@@ -22,6 +22,11 @@ pub struct LayerNote {
     /// The page waits for this one to be answered, 0 for none.
     pub ack: u64 = 0
     pub commits: bool = false
+    pub uploads: bool = false
+    /// The page starts over: nothing it showed counts any more.
+    pub clears: bool = false
+    /// Textures that go.
+    pub drops: Vec<u32> = []
     /// It broke the protocol.
     pub bad: bool = false
     pub bytes: Vec<u8> = []
@@ -33,16 +38,20 @@ pub struct LayerPort { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub fixed
 
 fn read_layers(bytes: [u8]) -> LayerNote {
     match compositor.decode(bytes[5..]) {
-        .Ok(m) => LayerNote { session: m.head.session.clone(), epoch: m.head.epoch, ack: m.head.ack, commits: m.op is .Commit(_), bytes: std.slice.to_vec(bytes) }
+        .Ok(m) => LayerNote {
+            session: m.head.session.clone(), epoch: m.head.epoch, ack: m.head.ack, commits: m.op is .Commit(_), uploads: m.op is .Upload { .. }, clears: m.op is .Clear
+            drops: if m.op is .Drop(ids) { ids.clone() } else { [] }, bytes: std.slice.to_vec(bytes)
+        }
         .Err(_) => LayerNote { bad: true }
     }
 }
 
-/// Ask for the page, as layers when there is a compositor to take them.
+/// Ask for the page, as layers when there is a compositor to take them. One or the other: pictures of the old kind
+/// carry no epoch, so while layers are asked for they are never shown.
 fn Browser.start_cast(mut b: Browser) {
-    let layers = if b.screen.is_some() { ",\"navitaLayers\":true,\"navitaEpoch\":${b.epoch}" } else { "" }
-    // Older children ignore the navita names and send ordinary JPEG frames.
-    b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"maxWidth\":5120,\"maxHeight\":3200,\"everyNthFrame\":1,\"navitaRows\":true,\"navitaGpu\":true,\"maxFramesInFlight\":3$layers}", .Casting)
+    b.layer_cast = b.screen.is_some()
+    let kind = if b.layer_cast { "\"navitaLayers\":true,\"navitaEpoch\":${b.epoch}" } else { "\"navitaRows\":true,\"navitaGpu\":true" }
+    b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"maxWidth\":5120,\"maxHeight\":3200,\"everyNthFrame\":1,$kind,\"maxFramesInFlight\":3}", .Casting)
 }
 
 /// Nothing the page sent so far may show from here on.
@@ -119,12 +128,12 @@ pub struct LayerClock {
     /// Newest frame sent, and the one bound to the window.
     sent: u64 = 0
     bound: u64 = 0
-    /// Frames up to this one are of another site.
+    /// Frames up to this one are of another page.
     floor: u64 = 0
     sent_at: u64 = 0
     /// Where the page was scrolled to in it.
     sent_y: f64 = 0.0
-    /// Since when textures have come in without their tree, 0 for no such thing.
+    /// Since when the textures are ahead of the tree, 0 when they fit it.
     batch: u64 = 0
     /// Frames bound so far, for the probe.
     pub frames: u64 = 0
@@ -137,50 +146,92 @@ fn frame_slot(last: u64, now: u64) -> u64 {
     if now >= due && now < due + LAYER_FRAME / 2 { due } else { now }
 }
 
+/// No frame sent so far may show any more, not even one the GPU is still at.
+fn LayerClock.fence(mut k: LayerClock) {
+    k.floor = k.sent
+    k.bound = k.sent
+    k.batch = 0
+}
+
+/// Whether a finished frame is one the window should take.
+fn LayerClock.takes(k: LayerClock, turn: u64) -> bool { turn > k.floor && turn != k.bound }
+
+pub struct LayerFed {
+    /// Commits the page waits for an answer to.
+    pub acks: Vec<u64> = []
+    /// The page broke the protocol.
+    pub broken: bool = false
+    /// What the window shows is of a page that is gone.
+    pub unbind: bool = false
+}
+
+/// Gives the compositor what has come in, after `begin` when a new epoch starts.
+fn feed_layers(mut s: compositor.Screen, mut k: LayerClock, begin: Option<u32>, move notes: Vec<LayerNote>, now: u64) -> LayerFed needs { compositor.Metal } {
+    let fed = LayerFed {}
+    if begin is .Some(epoch) { s.begin(epoch); k.fence(); fed.unbind = true }
+    for n in notes {
+        // A drop after its tree changes nothing. One before it takes pixels away from the tree that shows.
+        let holes = n.drops.any({ id => s.state.tree.layers.any({ l => if l.content is .Texture { id: t, .. } { t == id } else { false } }) })
+        if s.receive(n.bytes[5..]) is .Err(_) { k.fence(); fed.broken = true; fed.unbind = true; break }
+        if n.clears { k.fence(); fed.unbind = true }
+        if n.commits { k.batch = 0 } else if (n.uploads || holes) && k.batch == 0 { k.batch = now }
+        if n.commits && n.ack != 0 { fed.acks.push(n.ack) }
+    }
+    fed
+}
+
+/// Draws when there is something to draw and it is time. True to try again soon.
+fn draw_layers(mut s: compositor.Screen, mut k: LayerClock, w: u32, h: u32, scale: f32, now: u64) -> bool needs { compositor.Metal } {
+    // The tree for these textures isn't coming.
+    if k.batch != 0 && now > k.batch + LAYER_BATCH { k.batch = 0 }
+    if k.batch != 0 { return false }
+    // Animations take a frame each time the screen does. A scroll or a new tree needn't wait for that, only for the
+    // frame before it.
+    if now + 300_000 < k.sent_at + LAYER_FRAME && !(s.state.dirty && k.sent <= k.bound && now >= k.sent_at + LAYER_FRAME / 2) { return false }
+    match s.draw(w, h, scale, now) {
+        .Some(.Turn(t)) => {
+            k.sent = t
+            k.sent_at = frame_slot(k.sent_at, now)
+            k.sent_y = if s.state.offset(1) is .Some(o) { o.y } else { 0.0 }
+            false
+        }
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// When to look again, 0 for when something comes.
+fn rest_layers(mut s: compositor.Screen, mut k: LayerClock, again: bool, now: u64) -> u64 needs { compositor.Metal } {
+    let soon = again
+    if k.sent > k.bound {
+        if now <= k.sent_at + LAYER_LOST { return now + 1_000_000 }
+        // The GPU gave up on it. Whatever it showed is drawn again.
+        if s.gpu.wait() < k.sent { s.state.dirty = true; soon = true }
+        k.sent = k.bound
+    }
+    if k.batch != 0 { return k.batch + LAYER_BATCH + 1 }
+    if soon || s.state.moving || (s.state.dirty && s.state.ready) { std.num.max(k.sent_at + LAYER_FRAME, now + 500_000) } else { 0 }
+}
+
 /// Feeds the compositor, draws what is due and shows what the GPU has finished. True when the window must redraw.
 fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compositor.Metal, ui.WindowHost, ui.MacUnsafeHost } {
     let .Some(s) = std.mem.replace(mut w.scene.browser.screen, .None) else { return false }
     let changed = false
     let k = w.scene.layer_clock
     let now = std.perf.now_ns()
-    if std.mem.replace(mut w.scene.browser.layer_begin, false) {
-        s.begin(w.scene.browser.epoch)
-        k.floor = k.sent
-        k.bound = k.sent
-        k.batch = 0
-        if w.scene.layers_live {
-            let _ = w.runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { sh.clear_external(slot) } })
-            w.scene.layers_live = false
-            w.scene.shown = .None
-            changed = true
-        }
-    }
-    let acks: Vec<u64> = []
-    let broken = false
-    for n in std.mem.take(mut w.scene.browser.layer_notes) {
-        if s.receive(n.bytes[5..]) is .Err(_) { broken = true; break }
-        if n.commits { k.batch = 0 } else if k.batch == 0 { k.batch = now }
-        if n.commits && n.ack != 0 { acks.push(n.ack) }
+    let begin: Option<u32> = if std.mem.replace(mut w.scene.browser.layer_begin, false) { .Some(w.scene.browser.epoch) } else { .None }
+    let fed = feed_layers(mut s, mut k, begin, std.mem.take(mut w.scene.browser.layer_notes), now)
+    if fed.unbind && w.scene.layers_live {
+        let _ = w.runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { sh.clear_external(slot) } })
+        w.scene.layers_live = false
+        w.scene.shown = .None
+        changed = true
     }
     let v = w.scene.browser.view
     let pw = (v.w.to_f32() * v.scale).round().to_u32()
     let ph = (v.h.to_f32() * v.scale).round().to_u32()
-    let again = false
-    // Animations take a frame each time the screen does. A scroll or a new tree needn't wait for that, only for the
-    // frame before it.
-    let due = now + 300_000 >= k.sent_at + LAYER_FRAME || (s.state.dirty && k.sent <= k.bound && now >= k.sent_at + LAYER_FRAME / 2)
-    if !broken && due && (k.batch == 0 || now > k.batch + LAYER_BATCH) {
-        match s.draw(pw, ph, v.scale, now) {
-            .Some(.Turn(t)) => {
-                k.sent = t
-                k.sent_at = frame_slot(k.sent_at, now)
-                k.sent_y = if s.state.offset(1) is .Some(o) { o.y } else { 0.0 }
-            }
-            .Some(_) => again = true
-            .None => {}
-        }
-    }
-    if s.gpu.surface() is .Some(f) && f.turn > k.floor && f.turn != k.bound {
+    let again = !fed.broken && draw_layers(mut s, mut k, pw, ph, v.scale, now)
+    if s.gpu.surface() is .Some(f) && k.takes(f.turn) {
         let ok = false
         let _ = w.runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { ok = sh.bind_external(slot, .Surface, f.object, true) } })
         if ok {
@@ -193,20 +244,12 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
             changed = true
         }
     }
-    let flying = k.sent > k.bound
-    if flying && now > k.sent_at + LAYER_LOST {
-        // The GPU gave up on it. Whatever it showed is drawn again.
-        if s.gpu.wait() < k.sent { s.state.dirty = true; again = true }
-        k.sent = k.bound
-        flying = false
-    }
     // The page has a clock of its own for the ends of its animations.
     s.state.finished.clear()
-    w.scene.layer_at = if flying { now + 1_000_000 } else if again || s.state.moving || (s.state.dirty && s.state.ready && k.batch == 0) { std.num.max(k.sent_at + LAYER_FRAME, now + 500_000) }
-        else if k.batch != 0 { k.batch + LAYER_BATCH + 1 } else { 0 }
+    w.scene.layer_at = rest_layers(mut s, mut k, again, now)
     w.scene.layer_clock = k
     w.scene.browser.screen = .Some(move s)
-    for a in acks { w.scene.browser.shown(a) }
-    if broken { w.scene.browser.crash_page(); changed = true }
+    for a in fed.acks { w.scene.browser.shown(a) }
+    if fed.broken { w.scene.browser.crash_page(); changed = true }
     changed
 }
