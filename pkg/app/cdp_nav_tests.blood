@@ -48,6 +48,28 @@ test "same-document fragment navigation does not consume a form POST" {
     c.form = .Some(net.Request { url: "http://127.0.0.1:8080/p#result", method: "POST", body: std.bytes.of_str("a=1") })
     let blocked = navigate(mut c, mut p, 0, "http://127.0.0.1:8080/p#result", "", 0, 0)?
     assert blocked == .Some("{\"frameId\":\"target\",\"errorText\":\"net::ERR_ABORTED\"}") && c.nav.is_none()
+
+    // An attached CDP page session dismisses beforeunload during a tool goto.
+    c.form = .None
+    tool_enter(mut c, mut p, std.json.Value.parse("{\"seq\":1,\"name\":\"goto\",\"url\":\"http://127.0.0.1:8080/next\"}")?)
+    p.host.tools.sessions.push(web.ToolSession { window: c.window, ix: 1, sid: "page", page: true })
+    let reply = std.bytes.Bytes.new()
+    reply.push_byte(1)
+    reply.push_u32_le(1)
+    reply.push_str("{\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":false}}")
+    let tx = p.host.io.rx.sink()
+    let _ = tx.send(.WsMessage { id: net.WIRE, text: false, bytes: reply.into_vec() })
+    tx.release()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(result) = tool_step(mut c, mut p)? else { assert false }
+        assert result.failed && result.text.contains("net::ERR_ABORTED")
+        assert !c.tools.acted && c.nav.is_none()
+    }
+
+    // MCP/agent/run tools have no dialog prompt tool, so goto leaves a page with beforeunload.
+    p.host.tools.sessions.clear()
+    let allowed = navigate(mut c, mut p, 0, "http://127.0.0.1:8080/next", "", 0, 0)?
+    assert allowed.is_none() && c.nav.is_some()
 }
 
 
@@ -64,4 +86,43 @@ test "an HTTPS form stays protected after the inspector rebuilds a navigation an
         assert (next.method == "POST" && next.body == form.body) == (status >= 307)
         assert net.blocks_mixed_content(next.mode, next.dest, .None, std.url.parse(next.url)?, next.chain)
     }
+}
+
+test "document.open announces lifecycle init before its new completion" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://example.test/" })
+    c.sess.push(PageSess { ix: 1, sid: "", lifecycle: true })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    // The client has already seen the previous document finish. A fresh
+    // document.open has reached DOMContentLoaded, but an image is pending.
+    c.frames[0].seen = Steps { commit: true, dom: true, load: true }
+    p.host.view.scripts.opens = 1
+    p.host.view.scripts.dom_ready = true
+    p.host.view.scripts.loaded = false
+    sync_phases(mut c, mut p)
+    let events = std.text.from_utf8_lossy(c.tx)
+    assert events.contains("\"name\":\"init\"")
+    assert events.find("\"name\":\"init\"")? < events.find("\"name\":\"DOMContentLoaded\"")?
+    assert !events.contains("\"name\":\"load\"")
+    c.tx.clear()
+    p.host.view.scripts.loaded = true
+    sync_phases(mut c, mut p)
+    let done = std.text.from_utf8_lossy(c.tx)
+    assert done.contains("\"name\":\"load\"") && !done.contains("\"name\":\"init\"")
+
+    // A real navigation supplies its own init at commit. A stale opens
+    // counter on the surviving frame must not announce another one.
+    c.tx.clear()
+    replace_document(mut c, mut p,"https://example.test/next","second")
+    c.committed(p,0)
+    assert std.text.from_utf8_lossy(c.tx).contains("\"name\":\"init\"")
+    c.tx.clear()
+    sync_phases(mut c, mut p)
+    assert !std.text.from_utf8_lossy(c.tx).contains("\"name\":\"init\"")
 }
