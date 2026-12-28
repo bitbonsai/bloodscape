@@ -1,0 +1,68 @@
+/// Lossless updates against the one frame acknowledged by the window.
+/// The shift is a prediction only. Compare every block so fixed elements,
+/// new images and animations are repaired in the same frame.
+namespace framewire
+
+pub const MAX_PIXELS: u64 = 8_388_608
+pub const MAX_PATCH: u64 = 4_194_304
+const BLOCK: u64 = 1024
+
+/// None requests a key frame. Empty means the pixels haven't changed.
+pub fn patch(old: [u8], pixels: [u8], w: u32, h: u32, shift: i32) -> Option<Vec<u8>> {
+    let n = pixels.len()
+    let stride = w.to_u64() * 4
+    if n == 0 || n > MAX_PIXELS * 4 || old.len() != n || n != stride * h.to_u64() { return .None }
+    let dy = shift.to_i64()
+    let rows = h.to_i64()
+    if dy <= -rows || dy >= rows { return .None }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le((rows + dy).to_u32())
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(at + BLOCK, n)
+        let from = at.to_i64() + dy * stride.to_i64()
+        if from < 0 || from.to_u64() + end - at > n ||
+            !std.bytes.eq(old[from.to_u64()..from.to_u64() + (end - at)], pixels[at..end]) {
+            if bytes.len() + 4 + end - at > MAX_PATCH { return .None }
+            bytes.push_u32_le(at.to_u32())
+            bytes.push_bytes(pixels[at..end])
+        }
+        at = end
+    }
+    if bytes.len() == 4 { return .Some([]) }
+    .Some(bytes.into_vec())
+}
+
+/// Dimensions belong to the window. Only copy from its previous frame or
+/// strictly ordered, non-overlapping blocks inside the received payload.
+pub fn apply(old: [u8], bytes: [u8], w: u64, h: u64) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > MAX_PIXELS || h > MAX_PIXELS || w * h > MAX_PIXELS ||
+        old.len() != w * h * 4 || bytes.len() < 8 || bytes.len() > MAX_PATCH { return .None }
+    let shift = std.bytes.load_u32_le(bytes, 0).to_u64()
+    if shift == 0 || shift >= 2 * h { return .None }
+    let delta = (shift.to_i64() - h.to_i64()) * (w * 4).to_i64()
+    let out = std.bytes.Bytes.with_capacity(old.len())
+    let pos: u64 = 4
+    while pos < bytes.len() {
+        if pos + 4 > bytes.len() { return .None }
+        let at = std.bytes.load_u32_le(bytes, pos).to_u64()
+        pos += 4
+        if at < out.len() || at >= old.len() || at % BLOCK != 0 { return .None }
+        if at > out.len() {
+            let from = out.len().to_i64() + delta
+            let end = at.to_i64() + delta
+            if from < 0 || end > old.len().to_i64() { return .None }
+            out.push_bytes(old[from.to_u64()..end.to_u64()])
+        }
+        let size = std.num.min(BLOCK, old.len() - at)
+        if pos + size > bytes.len() { return .None }
+        out.push_bytes(bytes[pos..pos + size])
+        pos += size
+    }
+    if out.len() < old.len() {
+        let from = out.len().to_i64() + delta
+        if from < 0 || delta > 0 { return .None }
+        out.push_bytes(old[from.to_u64()..(old.len().to_i64() + delta).to_u64()])
+    }
+    .Some(out.into_vec())
+}

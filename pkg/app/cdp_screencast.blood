@@ -2,6 +2,10 @@
 namespace app
 
 priv struct Cast {
+    rows: bool = false
+    previous: Vec<u8> = []
+    previous_w: u32 = 0
+    previous_y: f32 = 0.0
     session: u32
     jpeg: bool
     quality: u32
@@ -33,10 +37,12 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
             if !(format is "" | "png" | "jpeg") { fail cdp_params("Invalid screencast format: $format") }
             c.casts.retain { x => x.session != session }
             if c.casts.len() >= 16 { fail cdp_fail("Too many screencasts") }
+            let rows = j_bool(v, "navitaRows", false) && !c.casts.any({ x => x.rows })
             c.casts.push(Cast {
-                session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
+                rows, session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
                 width: j_num(v, "maxWidth", 0.0), height: j_num(v, "maxHeight", 0.0)
-                every: std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64(), most: std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64()
+                every: if rows { 1 } else { std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64() }
+                most: if rows { 1 } else { std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64() }
             })
         }
         "Page.stopScreencast" => c.casts.retain { x => x.session != session }
@@ -71,19 +77,30 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } 
     let now = std.perf.now_ns()
     if !c.frames[0].seen.commit { return now + CAST_GAP }
     let marks = page_marks(mut p)
+    let look = now + CAST_GAP
     for i in 0..c.casts.len() {
         let x: view Cast = c.casts[i]
-        if x.waiting >= x.most || now < x.at + CAST_GAP { continue }
+        if x.waiting >= x.most { continue }
+        let gap = if x.rows { 16_666_667u64 } else { CAST_GAP }
+        if now < x.at + gap {
+            if x.rows { look = std.num.min(look, x.at + gap) }
+            continue
+        }
         if x.sent > 0 && x.marks == marks && now < x.at + CAST_LOOK { continue }
         cast_one(mut c, mut p, i, marks)
+        // Page.pump skips even ready work if its deadline has passed.
+        if c.casts[i].rows {
+            look = std.num.max(std.num.min(look, now + gap), std.perf.now_ns() + 1_000_000)
+        }
     }
-    now + CAST_GAP
+    look
 }
 
 priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks } {
     // A turn may have changed the DOM without reading geometry. The
     // renderer consumes an existing layout; don't paint the last one and
     // then mark the new version as seen.
+    let start = std.perf.now_ns()
     p.host.enter(p.top)
     p.host.ensure_layout()
     let (size, zoom) = p.host.shown_size()
@@ -95,20 +112,40 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
     let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
     let shot = try screenshot(mut p, clip, false)
     p.host.o.scale = was
-    c.casts[i].at = std.perf.now_ns()
+    let rows = c.casts[i].rows
+    c.casts[i].at = if rows { start } else { std.perf.now_ns() }
     c.casts[i].marks = marks
     let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
-    let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
-    if c.casts[i].sent > 0 && hash == c.casts[i].hash { return }
-    c.casts[i].hash = hash
-    c.casts[i].seen += 1
-    if (c.casts[i].seen - 1) % c.casts[i].every != 0 { return }
-    let img = image.Image { w, h, pixels: move px }
-    let bytes = try { if c.casts[i].jpeg { image.jpeg_encode(img, c.casts[i].quality)? } else { image.png_encode(img)? } } catch { _ => return }
+    let delta = rows && w.to_u64() * h.to_u64() <= framewire.MAX_PIXELS
+    let shift = ((clip.y - c.casts[i].previous_y) * was).round().to_i32()
+    let patch: Option<Vec<u8>> = if delta && w == c.casts[i].previous_w { framewire.patch(c.casts[i].previous, px, w, h, shift) } else { .None }
+    let partial = patch.is_some()
+    if delta {
+        if patch is .Some(data) && data.is_empty() { return }
+    } else {
+        c.casts[i].previous = []
+        let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
+        if c.casts[i].sent > 0 && hash == c.casts[i].hash { return }
+        c.casts[i].hash = hash
+        c.casts[i].seen += 1
+        if (c.casts[i].seen - 1) % c.casts[i].every != 0 { return }
+    }
+    let bytes = if move patch is .Some(data) { move data } else {
+        let img = image.Image { w, h, pixels: if delta { px.clone() } else { std.mem.take(mut px) } }
+        try { if !delta && c.casts[i].jpeg { image.jpeg_encode(img, c.casts[i].quality)? } else { image.png_encode(img)? } } catch { _ => return }
+    }
+    if delta {
+        c.casts[i].previous = move px
+        c.casts[i].hash = 0
+        c.casts[i].previous_w = w
+        c.casts[i].previous_y = clip.y
+    }
     c.casts[i].sent += 1
     c.casts[i].waiting += 1
     let session = c.casts[i].session
     let at = p.host.io.now_ms() / 1000.0
-    let meta = "{\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":${num(size.w.to_f64())},\"deviceHeight\":${num(size.h.to_f64())},\"scrollOffsetX\":${num(clip.x.to_f64())},\"scrollOffsetY\":${num(clip.y.to_f64())},\"timestamp\":${num(at)}}"
-    c.emit_to(session, "Page.screencastFrame", "{\"data\":\"${std.enc.base64_str(bytes, .Standard)}\",\"metadata\":$meta,\"sessionId\":${c.casts[i].sent}}")
+    let data = std.enc.base64_str(bytes, .Standard)
+    let update = if delta { "\"rows\":$partial,\"w\":$w,\"h\":$h," } else { "" }
+    let meta = "{${update}\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":${num(size.w.to_f64())},\"deviceHeight\":${num(size.h.to_f64())},\"scrollOffsetX\":${num(clip.x.to_f64())},\"scrollOffsetY\":${num(clip.y.to_f64())},\"timestamp\":${num(at)}}"
+    c.emit_to(session, "Page.screencastFrame", "{\"data\":\"$data\",\"metadata\":$meta,\"sessionId\":${c.casts[i].sent}}")
 }
