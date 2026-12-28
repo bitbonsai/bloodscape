@@ -11,9 +11,6 @@ pub const START_W: f32 = 1200.0
 pub const START_H: f32 = 864.0
 /// The page's picture among the window's textures. Tabs would each have their own.
 const PAGE_SLOT: u32 = 1
-/// Minimum quiet period after the last wheel or authoritative scroll progress before
-/// reconciling diverged predicted scroll (e.g. preventDefault() or non-scrollable target).
-const RECONCILE_IDLE_NS: u64 = 150_000_000
 
 @derive(Copy, Eq)
 pub enum WindowId { Main }
@@ -42,8 +39,6 @@ pub enum Msg {
     PageFocus
     /// Periodic check for OS Dark / Light Mode changes.
     CheckTheme
-    /// One-shot settle check to reconcile predicted scroll if a wheel yielded no scroll.
-    Reconcile
     /// The compositor's next frame is due.
     Frame
 }
@@ -70,7 +65,6 @@ pub struct Scene {
     check_theme: bool = false
     focused: Option<bool> = .None
     wake: i32 = -1
-    reconcile_at: u64 = 0
     /// The compositor's frame is in its slot.
     pub layers_live: bool = false
     /// When it has something to do again, 0 for when something comes.
@@ -289,25 +283,6 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
                 v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("words", trouble, quiet) }
             } else if s.layers_live && s.shown is .Some(size) {
                 if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
-            } else if s.browser.page.gpu.layout_plan() is .Some(plan) {
-                // Hardware Metal GPU-composited tiled scroll stack + opaque sRGB-composited fixed/sticky bands.
-                v.col("tiles", ui.Box { w: .Fixed(plan.wide), h: .Fixed(plan.high), justify: .Center, style: page_bg }) { mut v =>
-                    if plan.sp_top > 0.0 { v.spacer("sp_top", .Fixed(1.0), .Fixed(plan.sp_top)) }
-                    for td in plan.tiles {
-                        if ui.ExternalSlot.new(td.slot) is .Some(slot) {
-                            v.image_styled("t_${td.slot}", ui.Size { w: td.w_css, h: td.h_css }, ui.ImageId.external(slot), ui.StyleId.none())
-                        }
-                    }
-                    if plan.sp_bot > 0.0 { v.spacer("sp_bot", .Fixed(1.0), .Fixed(plan.sp_bot)) }
-                }
-                for band in s.browser.page.gpu.bands {
-                    let b_st = v.style(ui.Style { pad: ui.Insets { top: band.y_css } })
-                    v.col("ov_${band.slot}", ui.Box { w: .Fixed(plan.wide), h: .Fixed(plan.high), style: b_st }) { mut v =>
-                        if ui.ExternalSlot.new(band.slot) is .Some(slot) {
-                            v.image_styled("b_${band.slot}", ui.Size { w: band.w_css, h: band.h_css }, ui.ImageId.external(slot), ui.StyleId.none())
-                        }
-                    }
-                }
             } else if s.page_slot_live && s.shown is .Some(size) {
                 if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
             } else { v.text("wait", "Loading…", quiet) }
@@ -339,7 +314,6 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.reaping { sh.every("reap", std.time.millis(50), .Wake) }
     if s.behind { sh.every("retry", std.time.millis(4), .Retry) }
     if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
-    if s.reconcile_at != 0 { sh.at("reconcile", s.reconcile_at, .Reconcile) }
     if s.follow_system && !s.closing { sh.every("theme", std.time.millis(1000), .CheckTheme) }
 }
 
@@ -358,10 +332,6 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Close => { s.closing = true; cmds.quit() }
         .Wake | .Retry | .Frame => {}
         .CheckTheme => if s.follow_system { s.check_theme = true }
-        .Reconcile => {
-            s.reconcile_at = 0
-            if s.browser.page.gpu.snap_to_auth() { s.browser.gpu_panned = true }
-        }
         .Locate => locate(mut s, mut cmds)
         .Edit(change) => {
             s.editing = true
@@ -442,30 +412,15 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     Shown { runner: move runner, scene: move scene, child: move child }
 }
 
-priv fn clear_gpu_slots(mut runner: ui.app.Runner<WindowId, Msg>, clear_page: bool) needs { ui.WindowHost } {
+priv fn clear_page_slot(mut runner: ui.app.Runner<WindowId, Msg>) needs { ui.WindowHost } {
     let _ = runner.with_window(.Main, { mut sh =>
-        if clear_page {
-            if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { sh.clear_external(slot) }
-        }
-        let end_slot = scrollgpu.OVERLAY_SLOT_BASE + scrollgpu.OVERLAY_SLOTS.to_u32()
-        let s_id = scrollgpu.TILE_SLOT_BASE
-        while s_id < end_slot {
-            if ui.ExternalSlot.new(s_id) is .Some(slot) { sh.clear_external(slot) }
-            s_id += 1
-        }
+        if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { sh.clear_external(slot) }
     })
 }
 
 /// Whether a `.Note` from the child process requires an immediate window redraw on its own.
-/// `.Reply` carries no pixels; `.GpuFrame` invalidation is gated on atomic generation completion.
-pub fn note_needs_redraw(n: Note) -> bool { !(n is .Reply { .. } | .GpuFrame { .. } | .Layers(_)) }
-
-/// Whether the GPU compositor has all visible tiles for its current generation resident so queued
-/// tile uploads and overlay bands can be flushed atomically into live Metal slots.
-pub fn gpu_gen_ready(gpu: scrollgpu.Compositor) -> bool {
-    let vis_y = scrollgpu.snap_scroll(gpu.visual_scroll_y, gpu.scale)
-    gpu.overlays_ready && gpu.covers_current_gen(vis_y)
-}
+/// `.Reply` carries no pixels; `.Layers` invalidates when a frame is bound.
+pub fn note_needs_redraw(n: Note) -> bool { !(n is .Reply { .. } | .Layers(_)) }
 
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
@@ -476,13 +431,6 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         if w.scene.set_theme(system_appearance()) { w.runner.invalidate(.Main) }
     }
     if w.scene.browser.gone != "" {
-        if std.mem.replace(mut w.scene.browser.gpu_clear, false) {
-            w.scene.shown = .None
-            w.scene.page_slot_live = false
-            w.scene.reconcile_at = 0
-            clear_gpu_slots(mut w.runner, true)
-            w.runner.invalidate(.Main)
-        }
         if w.turn_layers(mut took) { w.runner.invalidate(.Main) }
         if w.scene.reaping { w.scene.reaping = !w.child.process.finished() }
         return open && !w.scene.closing
@@ -504,11 +452,9 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         if w.scene.browser.gone != "" { break }
     }
     if w.scene.browser.gone != "" {
-        let _ = std.mem.replace(mut w.scene.browser.gpu_clear, false)
         w.scene.shown = .None
         w.scene.page_slot_live = false
-        w.scene.reconcile_at = 0
-        clear_gpu_slots(mut w.runner, true)
+        clear_page_slot(mut w.runner)
         if w.child.process.status() is .Some(status) { w.scene.browser.gone = ending(status) }
         w.child.disconnect()
         let _ = w.turn_layers(mut took)
@@ -522,65 +468,11 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if w.scene.bar.value != was_bar || w.scene.message() != was_msg || w.scene.place() != was_place || w.scene.trouble() != had_trouble ||
         w.scene.browser.can_back() != was_back || w.scene.browser.can_forward() != was_fwd ||
         w.scene.browser.can_reload() != was_reload || w.scene.browser.is_loading() != was_load { changed = true }
-    let cleared_page = std.mem.replace(mut w.scene.browser.stale, false)
-    if cleared_page {
+    if std.mem.replace(mut w.scene.browser.stale, false) {
         w.scene.shown = .None
         w.scene.page_slot_live = false
-        w.scene.reconcile_at = 0
-        w.scene.browser.gpu_clear = true
-    }
-    if std.mem.replace(mut w.scene.browser.gpu_clear, false) {
-        clear_gpu_slots(mut w.runner, cleared_page)
+        clear_page_slot(mut w.runner)
         changed = true
-    }
-    let panned = std.mem.replace(mut w.scene.browser.gpu_panned, false)
-    let gen_complete = gpu_gen_ready(w.scene.browser.page.gpu)
-    let did_gpu_upload = false
-    if gen_complete && !w.scene.browser.gpu_uploads.is_empty() {
-        let gpu_uploads = std.mem.take(mut w.scene.browser.gpu_uploads)
-        let _ = w.runner.with_window(.Main, { mut sh =>
-            for up in gpu_uploads {
-                if up.rgba_ix < w.scene.browser.page.gpu.tiles.len() {
-                    if ui.ExternalSlot.new(up.slot) is .Some(slot) {
-                        if sh.upload_external(slot, w.scene.browser.page.gpu.tiles[up.rgba_ix].rgba, up.w.to_u64(), up.h.to_u64(), .Rgba8) {
-                            did_gpu_upload = true
-                        }
-                    }
-                }
-            }
-        })
-    }
-    let did_band_upload = false
-    if gen_complete && w.scene.browser.page.gpu.overlay_dirty {
-        let bands = w.scene.browser.page.gpu.build_overlay_bands()
-        let _ = w.runner.with_window(.Main, { mut sh =>
-            for b in move bands {
-                if ui.ExternalSlot.new(b.slot) is .Some(slot) {
-                    if sh.upload_external(slot, b.rgba, b.w.to_u64(), b.h.to_u64(), .Rgba8) {
-                        did_band_upload = true
-                    }
-                }
-            }
-        })
-    }
-    for ack in std.mem.take(mut w.scene.browser.gpu_acks) { w.scene.browser.shown(ack) }
-    if w.scene.browser.page.gpu.layout_plan().is_some() {
-        if w.scene.page_slot_live && gen_complete {
-            let _ = w.runner.with_window(.Main, { mut sh =>
-                if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { sh.clear_external(slot) }
-            })
-            w.scene.page_slot_live = false
-        }
-        let cur_y = scrollgpu.snap_scroll(w.scene.browser.page.gpu.drawn_scroll_y, w.scene.browser.page.gpu.scale)
-        if gen_complete || w.scene.shown.is_none() {
-            w.scene.shown = .Some((w.scene.browser.page.gpu.wide, w.scene.browser.page.gpu.high))
-        }
-        let moved = cur_y != w.scene.scroll_y
-        if moved || did_gpu_upload || did_band_upload || panned {
-            w.scene.scroll_y = cur_y
-            took = .Some(cur_y)
-            if did_gpu_upload || did_band_upload || moved { changed = true }
-        }
     }
     if std.mem.replace(mut w.scene.browser.picture, .None) is .Some(p) {
         let ok = false
@@ -597,12 +489,6 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         w.scene.browser.shown(p.ack)
     }
     if w.turn_layers(mut took) { changed = true }
-    let wheel_active = std.mem.replace(mut w.scene.browser.wheel_activity, false)
-    if w.scene.browser.page.gpu.needs_auth_reconcile() {
-        if w.scene.reconcile_at == 0 || wheel_active { w.scene.reconcile_at = std.perf.now_ns() + RECONCILE_IDLE_NS }
-    } else {
-        w.scene.reconcile_at = 0
-    }
     if changed { w.runner.invalidate(.Main) }
     if w.scene.browser.out != "" || w.child.behind() {
         let text = std.mem.take(mut w.scene.browser.out)
