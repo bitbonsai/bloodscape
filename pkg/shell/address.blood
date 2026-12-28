@@ -1,0 +1,146 @@
+/// Addresses: what a person may type in the location bar, and how a page's address is shown there.
+/// Pure, so tests can replay it.
+namespace shell
+
+/// What came of text typed as an address.
+@derive(Eq, Show)
+pub enum Typed {
+    Go { url: str }
+    /// It isn't one we open. `why` is for the person.
+    No { why: str }
+}
+
+const NOT_ONE: str = "That isn't a web address. Try one like example.com"
+/// Longer than any address a person types or needs to read.
+const MAX_ADDRESS: u64 = 8_192
+/// More of a host than this isn't shown. What is cut is the start: the end says whose it is.
+const MAX_PLACE: u64 = 40
+
+priv fn not_one() -> Typed { .No { why: NOT_ONE } }
+
+priv fn parsed(url: str) -> Option<std.url.Url> { (try std.url.parse(url)).ok() }
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if c < '0' || c > '9' { return false } }
+    s != ""
+}
+
+/// Where the first of `/`, `?`, `#` and `\` is, or the end.
+priv fn host_end(s: str) -> u64 {
+    for i in 0..s.len() { if s.byte(i) is '/' | '?' | '#' | '\\' { return i } }
+    s.len()
+}
+
+/// The scheme in front of `low`, which is in small letters, "" for none. `localhost:8080` has none.
+priv fn typed_scheme(low: str) -> str {
+    let at = low.find(":") ?? return ""
+    let name: str = low[..at].clone()
+    for i in 0..at {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z'
+        if !(letter || (i > 0 && ((c >= '0' && c <= '9') || c is '+' | '-' | '.'))) { return "" }
+    }
+    let rest: str = low[at + 1..].clone()
+    if all_digits(rest[..host_end(rest)].clone()) { "" } else { name }
+}
+
+/// Whether a name typed without a scheme can be a host. Without this every word would be one.
+priv fn is_host(typed: str, host: str) -> bool {
+    if host.starts_with("[") || host == "localhost" { return true }
+    let name: str = if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }
+    let labels = name.split(".")
+    if labels.len() < 2 || labels.any({ l => l == "" }) { return false }
+    let last: str = labels[labels.len() - 1].clone()
+    // The parser reads 3.14 as 3.0.0.14. Someone who means a number address writes all of it.
+    if all_digits(last) { return typed == host }
+    last.len() >= 2
+}
+
+/// Reads what was typed. The answer is an address the browser may be sent to, and nothing else is:
+/// `javascript:` and `data:` would run as the page that shows, or as no site at all.
+pub fn read_address(text: str) -> Typed {
+    let t: str = text.trim().clone()
+    if t == "" { return .No { why: "Type a web address" } }
+    if t.len() > MAX_ADDRESS { return .No { why: "That address is too long" } }
+    // The parser drops tabs and line ends, also from the middle of a scheme.
+    for i in 0..t.len() { if t.byte(i) < 32 || t.byte(i) == 127 { return not_one() } }
+    let low = t.ascii_lower_str()
+    if low == "about:blank" { return .Go { url: low } }
+    match typed_scheme(low) {
+        "" => read_bare(t)
+        "http" | "https" => if low.starts_with("http://") || low.starts_with("https://") { open_web(t) } else { not_one() }
+        "file" => open_file(t, low)
+        name => if name.len() > 20 { not_one() } else { .No { why: "Navita doesn't open $name: addresses" } }
+    }
+}
+
+priv fn open_web(text: str) -> Typed {
+    let .Some(u) = parsed(text) else { return not_one() }
+    if !(u.scheme is "http" | "https") || u.host == "" { return not_one() }
+    // https://bank.example@evil.example goes to evil.example.
+    if u.userinfo != "" { return .No { why: "Navita doesn't open addresses with a name or password in them" } }
+    .Go { url: u.text.clone() }
+}
+
+priv fn open_file(text: str, low: str) -> Typed {
+    if !low.starts_with("file:/") { return not_one() }
+    let .Some(u) = parsed(text) else { return not_one() }
+    if u.scheme != "file" { return not_one() }
+    if u.host != "" { return .No { why: "Navita only opens files on this Mac" } }
+    .Go { url: u.text.clone() }
+}
+
+priv fn read_bare(text: str) -> Typed {
+    let front: str = text[..host_end(text)].clone()
+    if front == "" || front.contains(" ") || front.contains("@") { return not_one() }
+    let .Some(u) = parsed("https://$text") else { return not_one() }
+    let typed: str = front[..front.find(":") ?? front.len()].clone()
+    if !is_host(typed, u.host) { return not_one() }
+    .Go { url: u.text.clone() }
+}
+
+/// `url` as the bar shows it: a name and password in front of the host can pose as one, so they go.
+pub fn shown_address(url: str) -> str {
+    let .Some(u) = parsed(url) else { return "" }
+    let text: str = u.text.clone()
+    // The parser writes any other @ before the host as %40.
+    if u.userinfo != "" { text = "${u.scheme}://${text[(text.find("@") ?? return "") + 1..]}" }
+    if text.len() <= MAX_ADDRESS { return text }
+    // A parsed address is plain ASCII, so any byte is a place to cut.
+    "${text[..MAX_ADDRESS]}…"
+}
+
+/// Whose page it is: the host as the network knows it (names in other scripts stay `xn--`), with a
+/// port that isn't the usual one.
+pub fn place_of(url: str) -> str {
+    let .Some(u) = parsed(url) else { return "" }
+    if u.scheme is "http" | "https" { return if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() } }
+    match u.scheme { "about" => "Blank page", "file" => "File on this Mac", _ => "No site" }
+}
+
+/// `place` short enough for the bar.
+pub fn short_place(place: str) -> str {
+    if place.len() <= MAX_PLACE { place.clone() } else { "…${place[place.len() - MAX_PLACE..]}" }
+}
+
+/// Whether two addresses belong to one site, by scheme, host and port.
+pub fn same_site(a: str, b: str) -> bool {
+    let .Some(x) = parsed(a) else { return false }
+    let .Some(y) = parsed(b) else { return false }
+    x.scheme == y.scheme && x.host == y.host && x.port == y.port
+}
+
+/// Why a page didn't come, from the browser's name for the error.
+pub fn why_not(url: str, error: str) -> str {
+    let place = short_place(place_of(url))
+    match error {
+        "net::ERR_NAME_NOT_RESOLVED" => "There is no site called $place, or this Mac is offline."
+        "net::ERR_CONNECTION_REFUSED" => "$place didn't accept the connection."
+        "net::ERR_TIMED_OUT" => "$place took too long to answer."
+        "net::ERR_EMPTY_RESPONSE" => "$place didn't send a proper answer."
+        "net::ERR_SSL_PROTOCOL_ERROR" | "net::ERR_CERT_AUTHORITY_INVALID" => "Navita couldn't make a safe connection to $place, so it didn't open the page."
+        "net::ERR_TOO_MANY_REDIRECTS" => "$place kept sending Navita to another address."
+        "net::ERR_FILE_NOT_FOUND" => "There is no such file on this Mac."
+        _ => "$place couldn't be opened."
+    }
+}

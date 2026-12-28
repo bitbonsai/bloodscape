@@ -19,7 +19,11 @@ pub struct Page {
     pub session: str = ""
     pub state: PageState = .Opening
     pub title: str = ""
-    pub url: str = ""
+    /// The address of the document that shows, as the browser reported it when it came.
+    pub url: str = "about:blank"
+    /// Where a load that hasn't brought a document yet goes to, "" for none.
+    pub bound: str = ""
+    pub loading: bool = false
     hands: Hands = Hands {}
     /// The view the page was last told of, and whether it has yet to answer.
     told: Option<View> = .None
@@ -27,7 +31,23 @@ pub struct Page {
 }
 
 @derive(Copy)
-priv enum Ask { Nothing, Targets, Attach, Paced, Resized, Casting }
+priv enum Ask {
+    Nothing
+    Targets
+    Attach
+    Paced
+    Resized
+    Casting
+    Create
+    /// The person's address number `trip`.
+    Went { trip: u64 }
+}
+
+/// An address the person asked for that didn't open.
+pub struct Failure {
+    pub url: str
+    pub why: str
+}
 
 @derive(Copy)
 priv struct Wait { id: u64, ask: Ask }
@@ -42,6 +62,13 @@ pub struct Browser {
     pub out: str = ""
     /// The newest picture, until the window takes it.
     pub picture: Option<Picture> = .None
+    /// The picture the window has is of another site than the address, so it must go.
+    pub stale: bool = false
+    /// The address the person asked for last, and whether it's still on its way.
+    pub asked: str = ""
+    pub going: bool = false
+    pub failure: Option<Failure> = .None
+    trip: u64 = 0
     view: View
     next_id: u64 = 1
     waits: Vec<Wait> = []
@@ -91,10 +118,63 @@ priv fn Browser.settle_view(mut b: Browser) {
     b.tell("Emulation.setDeviceMetricsOverride", "{\"width\":${v.w},\"height\":${v.h},\"deviceScaleFactor\":${number(v.scale.to_f64())},\"mobile\":false}", .Resized)
 }
 
+/// Opens an address that `read_address` let through. Before the page is there, it waits for it.
+pub fn Browser.go(mut b: Browser, url: str) {
+    if b.gone != "" { return }
+    b.hint = ""
+    b.failure = .None
+    b.asked = url.clone()
+    b.going = true
+    b.trip += 1
+    match b.page.state {
+        .Live => b.set_off()
+        .Opening => {}
+        // A page whose process died can't go anywhere. A new one takes its place.
+        .Crashed => {
+            let old = b.page.target.clone()
+            b.page = Page {}
+            b.picture = .None
+            b.stale = true
+            if old != "" { b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(old)}}", .Nothing) }
+            b.ask("", "Target.createTarget", "{\"url\":\"about:blank\"}", .Create)
+        }
+    }
+}
+
+priv fn Browser.set_off(mut b: Browser) {
+    let params = "{\"url\":${quoted(b.asked)}}"
+    b.tell("Page.navigate", params, .Went { trip: b.trip })
+}
+
+/// The person's address didn't open.
+priv fn Browser.fail_trip(mut b: Browser, error: str) {
+    b.going = false
+    b.page.bound = ""
+    b.failure = .Some(Failure { url: b.asked.clone(), why: why_not(b.asked, error) })
+}
+
+/// What the browser is busy opening, "" for nothing.
+pub fn Browser.bound_for(b: Browser) -> str {
+    if b.gone != "" { "" } else if b.going { b.asked.clone() } else { b.page.bound.clone() }
+}
+
+/// The page shows a document at `url` now.
+priv fn Browser.arrived(mut b: Browser, url: str) {
+    // What still shows is the old site. Under the new address it could pose as the new one.
+    if !same_site(b.page.url, url) {
+        b.stale = true
+        if std.mem.replace(mut b.picture, .None) is .Some(old) { b.shown(old.ack) }
+    }
+    b.page.url = url.clone()
+    b.page.bound = ""
+    b.going = false
+    b.failure = .None
+}
+
 /// The person did something in the page area.
 pub fn Browser.act(mut b: Browser, a: Act) {
-    if b.gone != "" || !(b.page.state is .Live) { return }
-    b.hint = ""
+    if b.gone != "" || !(b.page.state is .Live) || b.failure.is_some() { return }
+    if a is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = "" }
     let out: Vec<Command> = []
     b.page.hands.act(a, mut out)
     b.send_all(out)
@@ -137,8 +217,10 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.page.session = text_of(body, "sessionId")
             b.page.state = .Live
             b.settle_view()
+            b.tell("Page.enable", "{}", .Nothing)
             // JPEG at this quality keeps full colour detail, so text stays sharp, and it's quick on both ends.
             b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"everyNthFrame\":1}", .Casting)
+            if b.going { b.set_off() }
         }
         .Resized => { b.page.resizing = false; b.settle_view() }
         .Paced => {
@@ -147,6 +229,18 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.send_all(out)
         }
         .Casting => if failed { b.hint = "The page can't be shown" }
+        .Create => if failed { b.page.state = .Crashed; b.fail_trip("") }
+        .Went { trip } => {
+            // An address that a later one overtook is over, whatever came of it.
+            if trip != b.trip { return }
+            let error = if failed { "failed" } else { text_of(body, "errorText") }
+            if error == "" { return }
+            if error != "net::ERR_ABORTED" { b.fail_trip(error); return }
+            // The page that shows stays: there is no other.
+            b.going = false
+            b.page.bound = ""
+            b.hint = "${short_place(place_of(b.asked))} sent a file or nothing to show. Downloads aren't there yet."
+        }
         .Nothing => {}
     }
 }
@@ -154,13 +248,8 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
 priv fn Browser.adopt(mut b: Browser, info: std.json.Value) {
     if b.page.target != "" || text_of(info, "type") != "page" { return }
     b.page.target = text_of(info, "targetId")
-    b.name_page(info)
-    b.ask("", "Target.attachToTarget", "{\"targetId\":${quoted(text_of(info, "targetId"))},\"flatten\":true}", .Attach)
-}
-
-priv fn Browser.name_page(mut b: Browser, info: std.json.Value) {
     b.page.title = text_of(info, "title")
-    b.page.url = text_of(info, "url")
+    b.ask("", "Target.attachToTarget", "{\"targetId\":${quoted(text_of(info, "targetId"))},\"flatten\":true}", .Attach)
 }
 
 priv fn Browser.happened(mut b: Browser, method: str, session: str, params: std.json.Value) {
@@ -171,9 +260,38 @@ priv fn Browser.happened(mut b: Browser, method: str, session: str, params: std.
             b.hint = "This page opened a new tab. Tabs aren't there yet, so it was closed."
             b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(text_of(info, "targetId"))}}", .Nothing)
         }
-        "Target.targetInfoChanged" => if text_of(info, "targetId") == b.page.target { b.name_page(info) }
+        "Target.targetInfoChanged" => if text_of(info, "targetId") == b.page.target { b.page.title = text_of(info, "title") }
         "Target.targetCrashed" | "Target.targetDestroyed" => if text_of(params, "targetId") == b.page.target { b.page.state = .Crashed }
         "Inspector.targetCrashed" => if session == b.page.session { b.page.state = .Crashed }
+        _ => if session != "" && session == b.page.session { b.page_said(method, params) }
+    }
+}
+
+/// An event of the page itself. Those of frames inside it don't count: the address is the whole page's.
+priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
+    // Asking to leave is answered yes, or a page could keep the person from ever leaving. The rest is
+    // answered no, as nothing shows them yet.
+    if method == "Page.javascriptDialogOpening" {
+        b.tell("Page.handleJavaScriptDialog", "{\"accept\":${text_of(params, "type") == "beforeunload"}}", .Nothing)
+        return
+    }
+    if method == "Page.frameNavigated" {
+        let frame = part_of(params, "frame")
+        if text_of(frame, "id") == b.page.target { b.arrived("${text_of(frame, "url")}${text_of(frame, "urlFragment")}") }
+        return
+    }
+    // The browser names a page's main frame after the page.
+    if text_of(params, "frameId") != b.page.target { return }
+    match method {
+        "Page.navigatedWithinDocument" => b.arrived(text_of(params, "url"))
+        "Page.frameStartedNavigating" => { b.page.bound = text_of(params, "url"); b.hint = "" }
+        "Page.frameStartedLoading" => b.page.loading = true
+        "Page.frameStoppedLoading" => {
+            b.page.loading = false
+            // It ended without a document. The person's own addresses get their answer in `answered`.
+            if b.page.bound != "" && !b.going { b.hint = "${short_place(place_of(b.page.bound))} didn't open" }
+            b.page.bound = ""
+        }
         _ => {}
     }
 }

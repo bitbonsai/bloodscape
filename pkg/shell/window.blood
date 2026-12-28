@@ -1,10 +1,14 @@
-/// The native window around the page: a top strip with the page's title, and the page below it.
+/// The native window around the page: a top strip with the page's title, the location bar, and the page.
 namespace shell
 
-/// Room for the window's own buttons, which macOS draws over our content. The address bar goes here.
+/// Room for the window's own buttons, which macOS draws over our content. It keeps clicks here for
+/// itself, to move the window, so the location bar has a row of its own below.
 pub const STRIP: f32 = 28.0
+pub const BAR: f32 = 36.0
+/// What lies above the page.
+pub const TOP: f32 = STRIP + BAR
 pub const START_W: f32 = 1200.0
-pub const START_H: f32 = 828.0
+pub const START_H: f32 = 864.0
 /// The page's picture among the window's textures. Tabs would each have their own.
 const PAGE_SLOT: u32 = 1
 
@@ -20,6 +24,14 @@ pub enum Msg {
     /// The child's pipe may have room again.
     Retry
     Close
+    /// Cmd+L.
+    Locate
+    Edit(ui.FieldChange)
+    /// Enter and Escape in the bar.
+    Open
+    Restore
+    /// The keyboard went to the page.
+    PageFocus
 }
 
 /// What the window draws and changes by itself. The child process stays outside, so this can be tested.
@@ -29,23 +41,71 @@ pub struct Scene {
     pub shown: Option<(f32, f32)> = .None
     pub scroll_y: f64 = 0.0
     pub closing: bool = false
+    /// The location bar's text. While `editing` it's the person's, otherwise it follows the page.
+    pub bar: ui.TextField = ui.TextField {}
+    pub editing: bool = false
+    /// Why what was typed can't be opened, "" for nothing.
+    pub note: str = ""
     behind: bool = false
     focused: bool = false
     wake: i32 = -1
 }
 
-pub fn Scene.new(view: View) -> Scene { Scene { browser: Browser.new(view) } }
+pub fn Scene.new(view: View) -> Scene {
+    let s = Scene { browser: Browser.new(view) }
+    s.follow()
+    move s
+}
 
 /// What the person should read instead of a page, "" while the page shows.
 pub fn Scene.trouble(s: Scene) -> str {
     if s.browser.gone != "" { return "The browser stopped: ${s.browser.gone}. Close this window and start Navita again." }
-    if s.browser.page.state is .Crashed { return "This page crashed. Close this window and open the page again." }
+    if s.browser.page.state is .Crashed { return "This page crashed. Type an address to go on." }
+    if s.browser.failure is .Some(f) { return "${f.why} Press Cmd+L to change the address, or Escape to go back to the page before." }
     ""
+}
+
+/// The address that belongs in the bar: the shown page's, or the one the person asked for until
+/// something came of it.
+pub fn Scene.address(s: Scene) -> str {
+    if s.browser.failure is .Some(f) { return shown_address(f.url) }
+    shown_address(if s.browser.going { s.browser.asked } else { s.browser.page.url })
+}
+
+/// Whose page shows. The bar has it at all times, also while the person types.
+pub fn Scene.place(s: Scene) -> str {
+    if s.trouble() != "" { "No page" } else { short_place(place_of(s.browser.page.url)) }
+}
+
+/// One short line above the address, "" for nothing.
+pub fn Scene.message(s: Scene) -> str {
+    if s.note != "" { return s.note.clone() }
+    let to = s.browser.bound_for()
+    if to != "" { return "Loading ${short_place(place_of(to))}…" }
+    if s.browser.hint != "" { return s.browser.hint.clone() }
+    if s.browser.page.loading && s.trouble() == "" { "Loading…" } else { "" }
+}
+
+/// Puts the page's address in the bar, from its start, unless the person is typing there.
+pub fn Scene.follow(mut s: Scene) {
+    if s.editing { return }
+    let now = s.address()
+    if s.bar.value == now { return }
+    s.bar.set(now)
+    s.bar.select(0, 0)
+}
+
+/// The person is done with the bar: it shows the page's address again.
+priv fn Scene.leave_bar(mut s: Scene) {
+    s.editing = false
+    s.note = ""
+    s.follow()
+    s.bar.select(0, 0)
 }
 
 pub fn Scene.title(s: Scene) -> str {
     let p = s.browser.page
-    if p.title != "" { p.title.clone() } else if p.url != "" { p.url.clone() } else { "Navita" }
+    if s.trouble() == "" && p.title != "" { p.title.clone() } else { "Navita" }
 }
 
 /// The event as something done to the page, none for what isn't the page's business.
@@ -69,9 +129,38 @@ pub fn act_of(e: ui.InputEvent) -> Option<Act> {
     }
 }
 
-/// Whether a key belongs to the window: closing and quitting.
-priv fn closes(e: ui.InputEvent) -> bool {
-    e.kind is .Key { key: .Char { ch }, .. } && e.mods.cmd && !e.mods.ctrl && !e.mods.opt && (ch == 'w' || ch == 'q')
+const CMD: ui.Mods = ui.Mods { cmd: true }
+
+/// What a key means to the window itself, wherever the keyboard is, none for one the page gets.
+pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
+    if mods != CMD { return .None }
+    match key {
+        .Char { ch: 'w' } | .Char { ch: 'q' } => .Some(.Close)
+        .Char { ch: 'l' } => .Some(.Locate)
+        _ => .None
+    }
+}
+
+priv fn page_id() -> ui.Id { ui.key("root").child("page") }
+priv fn field_id() -> ui.Id { ui.key("root").child("bar").child("address") }
+
+priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let bar = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 12.0, right: 12.0, bottom: 6.0 } })
+    let whose = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let field = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), bg: .Some(ui.Color.from_rgb(0xffffff, 1.0))
+        radius: 6.0, border_w: 1.0, border: .Some(t.border), pressed_border: .Some(t.accent), pad: ui.Insets { left: 8.0, right: 8.0 }
+    })
+    v.row("bar", ui.Box { h: .Fixed(BAR), align: .Center, gap: 10.0, style: bar }) { mut v =>
+        v.text("place", s.place(), whose)
+        v.text_field("address", "Address", s.bar, ui.FieldSpec { h: .Fixed(28.0), style: field }, { move c => .Edit(c) })
+        v.on_key(.Enter, ui.Mods {}, .Open)
+        v.on_key(.Escape, ui.Mods {}, .Restore)
+        v.on_input { move e =>
+            if !s.editing && e.kind is .Down { button: .Left, .. } { .Send(.Locate) } else { .Pass }
+        }
+    }
 }
 
 pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
@@ -82,30 +171,35 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
     let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     v.col("root", ui.Box { h: .Fill }) { mut v =>
         v.row("strip", ui.Box { h: .Fixed(STRIP), align: .Center, gap: 12.0, style: strip }) { mut v =>
-            v.text("title", s.title(), name)
-            if s.browser.hint != "" { v.text("hint", s.browser.hint, quiet) }
+            let message = s.message()
+            if message == "" { v.text("title", s.title(), name) } else { v.text("message", message, quiet) }
         }
+        draw_bar(s, mut v)
         let trouble = s.trouble()
-        if trouble != "" {
-            v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center, style: page_bg }) { mut v => v.text("words", trouble, quiet) }
-            return
-        }
         v.stack("page", ui.Box { h: .Fill, style: page_bg }) { mut v =>
             // At its own size, not stretched: while the window changes size, text keeps its shape until
             // the page's next picture.
-            if s.shown is .Some(size) {
+            if trouble != "" {
+                v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("words", trouble, quiet) }
+            } else if s.shown is .Some(size) {
                 if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
             } else { v.text("wait", "Loading…", quiet) }
         }
         v.on_input { move e =>
-            if closes(e) { return .Send(.Close) }
+            if e.kind is .Key { key, .. } {
+                if window_key(key, e.mods) is .Some(m) { return .Send(move m) }
+                if key is .Escape && s.browser.failure.is_some() { return .Send(.Restore) }
+            }
+            if e.kind is .Focus { return .Send(.PageFocus) }
             if act_of(e) is .Some(a) { .Send(.Did(a)) } else { .Pass }
         }
+        // l, w and q, for when the keyboard isn't with the page.
+        for ch in [108u32, 119, 113] { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
     }
 }
 
 pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
-    let kind = ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(START_W, START_H), min: .Some(ui.app.Size.new(320.0, 240.0)) }
+    let kind = ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(START_W, START_H), min: .Some(ui.app.Size.new(480.0, 280.0)) }
     sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: .Light })
     sh.on_change({ info => .Changed(info) })
     if s.wake >= 0 { sh.fd(s.wake, .Wake) }
@@ -116,12 +210,41 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
     match move m {
         .Did(a) => s.browser.act(a)
         .Changed(info) => {
-            s.browser.resize(view_of(info.w, info.h, STRIP, info.scale))
-            if !s.focused { s.focused = true; cmds.focus(ui.key("root").child("page")) }
+            s.browser.resize(view_of(info.w, info.h, TOP, info.scale))
+            if s.focused { return }
+            s.focused = true
+            // Without an address there is nothing to look at yet, so the bar is where to begin.
+            if s.browser.going { cmds.focus(page_id()) } else { locate(mut s, mut cmds) }
         }
         .Close => { s.closing = true; cmds.quit() }
         .Wake | .Retry => {}
+        .Locate => locate(mut s, mut cmds)
+        .Edit(change) => {
+            s.editing = true
+            s.note = ""
+            let _ = s.bar.apply_change(change)
+        }
+        .Open => match read_address(s.bar.value) {
+            .No { why } => { s.editing = true; s.note = why }
+            .Go { url } => {
+                s.browser.go(url)
+                s.leave_bar()
+                cmds.focus(page_id())
+            }
+        }
+        .Restore => {
+            s.browser.failure = .None
+            s.leave_bar()
+            cmds.focus(page_id())
+        }
+        .PageFocus => s.leave_bar()
     }
+}
+
+priv fn locate(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    s.editing = true
+    s.bar.select_all()
+    cmds.focus(field_id())
 }
 
 /// The window and its child.
@@ -132,10 +255,12 @@ pub linear struct Shown {
     notes: Vec<Note>
 }
 
+/// `url` is one that `read_address` let through, or "" to begin with the bar.
 pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str) -> Shown needs { std.os.Libc, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
-    let view = view_of(START_W, START_H, STRIP, 2.0)
-    let child = Child.start(child_args(program, url, view.w, view.h))?
+    let view = view_of(START_W, START_H, TOP, 2.0)
+    let child = Child.start(child_args(program, view.w, view.h))?
     let scene = Scene.new(view)
+    if url != "" { scene.browser.go(url); scene.follow() }
     scene.wake = child.wake
     Shown { runner: move runner, scene: move scene, child: move child, notes: [] }
 }
@@ -149,6 +274,8 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { ui.Window
     let notes = std.mem.take(mut w.notes)
     for n in move notes { w.scene.browser.hear(move n) }
     if w.scene.browser.gone != "" && w.child.status() is .Some(status) { w.scene.browser.gone = ending(status) }
+    w.scene.follow()
+    if std.mem.replace(mut w.scene.browser.stale, false) { w.scene.shown = .None }
     took = .None
     if std.mem.replace(mut w.scene.browser.picture, .None) is .Some(p) {
         let ok = false

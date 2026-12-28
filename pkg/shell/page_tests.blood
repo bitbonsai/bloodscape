@@ -1,0 +1,208 @@
+namespace shell
+
+const VIEW: View = View { w: 800, h: 600, scale: 2.0 }
+
+priv fn heard(mut s: Scene, text: str) {
+    s.browser.hear(read_note(std.bytes.of_str(text)))
+    s.follow()
+}
+
+priv fn event(mut s: Scene, method: str, params: str) { heard(mut s, "{\"method\":\"$method\",\"sessionId\":\"S\",\"params\":$params}") }
+
+priv fn commit(mut s: Scene, url: str) { event(mut s, "Page.frameNavigated", "{\"frame\":{\"id\":\"T\",\"url\":${quoted(url)}}}") }
+
+/// The commands since the last call, without their zero bytes.
+priv fn sent(mut s: Scene) -> str { std.mem.take(mut s.browser.out).replace("\0", "\n") }
+
+/// The id of the last command `method` in `out`.
+priv fn id_of(out: str, method: str) -> u64 {
+    let id: u64 = 0
+    for line in out.split("\n") {
+        if line.contains("\"$method\"") { id = number_of(std.json.decode_value_bytes(std.bytes.of_str(line), 8) catch { std.json.Bad { .. } => return 0 }, "id").to_u64() }
+    }
+    id
+}
+
+/// A window whose page is up and shows the empty document.
+priv fn ready() -> Scene {
+    let s = Scene.new(VIEW)
+    heard(mut s, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T\",\"type\":\"page\",\"url\":\"about:blank\"}}}")
+    let id = id_of(sent(mut s), "Target.attachToTarget")
+    heard(mut s, "{\"id\":$id,\"result\":{\"sessionId\":\"S\"}}")
+    move s
+}
+
+/// A window that shows `url`.
+priv fn at(url: str) -> Scene {
+    let s = ready()
+    commit(mut s, url)
+    s.browser.stale = false
+    let _ = sent(mut s)
+    move s
+}
+
+priv fn does(mut s: Scene, move m: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update_scene(mut s, move m, mut cmds)
+}
+
+/// Types `text` over the whole bar and presses Enter.
+priv fn enter(mut s: Scene, text: str) {
+    does(mut s, .Locate)
+    let _ = s.bar.paste(text)
+    does(mut s, .Open)
+}
+
+test "an address given before the page is up is opened once it is" {
+    let s = Scene.new(VIEW)
+    s.browser.go("https://a.example/")
+    assert !sent(mut s).contains("Page.navigate")
+    heard(mut s, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T\",\"type\":\"page\"}}}")
+    let id = id_of(sent(mut s), "Target.attachToTarget")
+    heard(mut s, "{\"id\":$id,\"result\":{\"sessionId\":\"S\"}}")
+    let out = sent(mut s)
+    assert out.contains("\"Page.enable\"") && out.contains("\"url\":\"https://a.example/\"")
+}
+
+test "Enter sends the page to what was typed, and the place stays that of the page until the new one comes" {
+    let s = at("https://a.example/")
+    enter(mut s, "b.example/x")
+    assert sent(mut s).contains("\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://b.example/x\"}")
+    assert s.bar.value == "https://b.example/x"
+    assert s.place() == "a.example"
+    assert s.message() == "Loading b.example…"
+    commit(mut s, "https://b.example/x")
+    assert s.place() == "b.example"
+}
+
+test "the bar follows a redirect" {
+    let s = at("https://a.example/")
+    enter(mut s, "b.example")
+    commit(mut s, "https://www.c.example/home")
+    assert s.bar.value == "https://www.c.example/home" && s.place() == "www.c.example"
+    assert s.message() == ""
+}
+
+test "the bar follows links, fragments and addresses a script sets" {
+    let s = at("https://a.example/")
+    commit(mut s, "https://b.example/")
+    assert s.bar.value == "https://b.example/"
+    event(mut s, "Page.navigatedWithinDocument", "{\"frameId\":\"T\",\"url\":\"https://b.example/#two\"}")
+    assert s.bar.value == "https://b.example/#two"
+    event(mut s, "Page.frameNavigated", "{\"frame\":{\"id\":\"T\",\"url\":\"https://b.example/3\",\"urlFragment\":\"#x\"}}")
+    assert s.bar.value == "https://b.example/3#x"
+}
+
+test "a frame inside the page doesn't change the address" {
+    let s = at("https://a.example/")
+    event(mut s, "Page.frameNavigated", "{\"frame\":{\"id\":\"F\",\"parentId\":\"T\",\"url\":\"https://bank.example/\"}}")
+    event(mut s, "Page.navigatedWithinDocument", "{\"frameId\":\"F\",\"url\":\"https://bank.example/#a\"}")
+    event(mut s, "Page.frameStartedNavigating", "{\"frameId\":\"F\",\"url\":\"https://bank.example/\"}")
+    assert s.bar.value == "https://a.example/" && s.place() == "a.example" && s.message() == ""
+}
+
+test "a title can't change the place" {
+    let s = at("https://evil.example/")
+    heard(mut s, "{\"method\":\"Target.targetInfoChanged\",\"params\":{\"targetInfo\":{\"targetId\":\"T\",\"title\":\"https://bank.example\",\"url\":\"https://bank.example/\"}}}")
+    assert s.title() == "https://bank.example"
+    assert s.place() == "evil.example" && s.bar.value == "https://evil.example/"
+}
+
+test "the picture of one site never stays under the address of another" {
+    let s = at("https://evil.example/")
+    commit(mut s, "https://bank.example/")
+    assert s.browser.stale
+    let t = at("https://a.example/1")
+    commit(mut t, "https://a.example/2")
+    assert !t.browser.stale
+}
+
+test "Cmd+L selects the address and Escape brings the page's back" {
+    let s = at("https://a.example/")
+    does(mut s, .Locate)
+    assert s.bar.selected() == "https://a.example/"
+    let _ = s.bar.paste("half typed")
+    assert s.bar.value == "half typed"
+    does(mut s, .Restore)
+    assert s.bar.value == "https://a.example/" && !s.editing
+}
+
+test "Cmd+L, Cmd+W and Cmd+Q belong to the window, other keys to the page" {
+    assert window_key(.Char { ch: 'l' }, ui.Mods { cmd: true }) is .Some(.Locate)
+    assert window_key(.Char { ch: 'w' }, ui.Mods { cmd: true }) is .Some(.Close)
+    assert window_key(.Char { ch: 'q' }, ui.Mods { cmd: true }) is .Some(.Close)
+    assert window_key(.Char { ch: 'l' }, ui.Mods {}).is_none()
+    assert window_key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }).is_none()
+}
+
+test "a page that goes elsewhere doesn't touch what the person types, but its place shows" {
+    let s = at("https://a.example/")
+    does(mut s, .Locate)
+    let _ = s.bar.paste("half")
+    commit(mut s, "https://b.example/")
+    assert s.bar.value == "half" && s.place() == "b.example"
+    does(mut s, .Restore)
+    assert s.bar.value == "https://b.example/"
+}
+
+test "what isn't an address goes nowhere and says why" {
+    let s = at("https://a.example/")
+    for t in ["hello world", "javascript:alert(1)", "data:text/html,x"] {
+        enter(mut s, t)
+        assert !sent(mut s).contains("Page.navigate")
+        assert s.message() != "" && s.bar.value == t && s.place() == "a.example"
+    }
+}
+
+test "a page that can't load says so, and Escape goes back" {
+    let s = at("https://a.example/")
+    enter(mut s, "nowhere.example")
+    let id = id_of(sent(mut s), "Page.navigate")
+    heard(mut s, "{\"id\":$id,\"sessionId\":\"S\",\"result\":{\"frameId\":\"T\",\"errorText\":\"net::ERR_NAME_NOT_RESOLVED\"}}")
+    assert s.trouble().contains("no site called nowhere.example")
+    assert s.bar.value == "https://nowhere.example/" && s.place() == "No page"
+    // The page behind the message gets nothing.
+    does(mut s, .Did(.Press { x: 1.0, y: 1.0, mods: 0, button: .Left, clicks: 1 }))
+    assert sent(mut s) == ""
+    does(mut s, .Restore)
+    assert s.trouble() == "" && s.bar.value == "https://a.example/" && s.place() == "a.example"
+}
+
+test "the failure of an address that a later one overtook is ignored" {
+    let s = at("https://a.example/")
+    enter(mut s, "slow.example")
+    let slow = id_of(sent(mut s), "Page.navigate")
+    enter(mut s, "b.example")
+    heard(mut s, "{\"id\":$slow,\"sessionId\":\"S\",\"result\":{\"frameId\":\"T\",\"errorText\":\"net::ERR_ABORTED\"}}")
+    assert s.trouble() == "" && s.message() == "Loading b.example…"
+}
+
+test "a link that doesn't open leaves the page and says so" {
+    let s = at("https://a.example/")
+    event(mut s, "Page.frameStartedNavigating", "{\"frameId\":\"T\",\"url\":\"https://gone.example/\"}")
+    assert s.message() == "Loading gone.example…"
+    event(mut s, "Page.frameStoppedLoading", "{\"frameId\":\"T\"}")
+    assert s.message() == "gone.example didn't open"
+    assert s.trouble() == "" && s.bar.value == "https://a.example/"
+}
+
+test "a page may not keep the person from leaving, and its other questions get no" {
+    let s = at("https://a.example/")
+    event(mut s, "Page.javascriptDialogOpening", "{\"type\":\"beforeunload\"}")
+    assert sent(mut s).contains("{\"accept\":true}")
+    event(mut s, "Page.javascriptDialogOpening", "{\"type\":\"confirm\"}")
+    assert sent(mut s).contains("{\"accept\":false}")
+}
+
+test "after a crash an address opens in a new page" {
+    let s = at("https://a.example/")
+    heard(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T\"}}")
+    assert s.trouble().contains("crashed")
+    enter(mut s, "b.example")
+    let out = sent(mut s)
+    assert out.contains("\"Target.createTarget\"") && !out.contains("Page.navigate")
+    heard(mut s, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"U\",\"type\":\"page\"}}}")
+    let id = id_of(sent(mut s), "Target.attachToTarget")
+    heard(mut s, "{\"id\":$id,\"result\":{\"sessionId\":\"S2\"}}")
+    assert sent(mut s).contains("https://b.example/")
+}
