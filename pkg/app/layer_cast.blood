@@ -1,0 +1,1076 @@
+/// The page's side of the window's compositor. `paint.plan_layers` cuts the page into sheets of pixels and groups;
+/// this keeps the sheets in the window as textures, paints only tiles that would look different, and commits a tree
+/// that says where they go. Scrolling and the animations of layer_motion.blood then need nothing from here.
+namespace app
+
+/// Rows of a tile, in device pixels.
+priv const LAYER_ROWS: i32 = 512
+/// A sheet up to this many pixels is one texture.
+priv const LAYER_ONE: u64 = 1_572_864
+/// Textures the page keeps in the window. The window stops at `compositor.MAX_TEXTURE_BYTES`.
+priv const LAYER_BUDGET: u64 = 117_440_512
+priv const LAYER_IDS: u32 = 900
+/// Layers of a tree, with room for what a view transition adds.
+priv const LAYER_MOST: u64 = 250
+/// An upload is told in bands of this many rows, so that a small change is a small message.
+priv const LAYER_BAND: u32 = 32
+/// An element that just stopped moving keeps its layer, since pointers tend to come back.
+priv const LAYER_WARM: u64 = 1_000_000_000
+/// How long a transform set by a script has to rest before its pixels are made anew at its scale.
+priv const LAYER_REST: u64 = 200_000_000
+
+/// One texture in the window, a part of a slice.
+priv struct LayerTile {
+    // Which part.
+    node: u32
+    pseudo: css.Pseudo
+    order: u32
+    tx: i32
+    ty: i32
+    // Where, in device pixels of `scale`.
+    x: i32
+    y: i32
+    w: u32
+    h: u32
+    scale: f32
+    id: u32
+    /// `paint.layer_tile_mark` of what is in it.
+    mark: u64
+    /// It may not show the page any more.
+    stale: bool = false
+    /// Hashes of its rows, by band.
+    bands: Vec<u64> = []
+    used: u64 = 0
+}
+
+/// A part of a slice that the tree wants.
+@derive(Copy)
+priv struct LayerCell {
+    slice: u32
+    node: u32
+    pseudo: css.Pseudo
+    order: u32
+    tx: i32
+    ty: i32
+    x: i32
+    y: i32
+    w: u32
+    h: u32
+    scale: f32
+    /// It shows now. The others are for the next scroll.
+    shows: bool
+    /// How far outside.
+    far: f32
+}
+
+/// A picture of a view transition, in strips.
+priv struct LayerShot { w: u32, h: u32, strips: Vec<(u32, u32, u32)> = [] }
+priv struct LayerPair {
+    from: base.Rect
+    to: base.Rect
+    old: Option<LayerShot> = .None
+    new: Option<LayerShot> = .None
+}
+
+@derive(Copy)
+priv struct LayerZoom { node: u32, pseudo: css.Pseudo, used: f32, last: f32, since: u64 }
+
+priv struct LayerCast {
+    enabled: bool = false
+    epoch: u32 = 0
+    /// The document it shows, by when it was committed. 0 before the first.
+    page: u64 = 0
+    started: bool = false
+    tiles: Vec<LayerTile> = []
+    taken: Vec<bool> = []
+    bytes: u64 = 0
+    /// Layer ids by element, so that an animation finds the same layer in the next tree.
+    names: Map<u64, u32> = Map.new()
+    plan: paint.LayerPlan = paint.LayerPlan.none()
+    /// What `plan` was made from.
+    key: u64 = 0
+    view: base.Size = base.Size { w: 0.0, h: 0.0 }
+    scale: f32 = 0.0
+    /// Fewer groups: the page had too many, or their textures didn't fit.
+    few: bool = false
+    /// Not cut at all: one picture of what shows.
+    flat: bool = false
+    pass: u64 = 0
+    /// Tiles around what shows are still to come.
+    more: bool = false
+    /// The window runs all that moves, and the page looks again at `until`.
+    handed: bool = false
+    until: u64 = std.u64.MAX
+    warm: Vec<(u32, css.Pseudo, u64)> = []
+    zooms: Vec<LayerZoom> = []
+    /// The last scroll of the window the page knows of, and where the page was then.
+    seen: u32 = 0
+    synced: base.Point = base.Point { x: 0.0, y: 0.0 }
+    commit: u64 = 0
+    ports: str = ""
+    /// The view transition whose pictures are in the window.
+    morph: u64 = 0
+    root: Option<LayerShot> = .None
+    pairs: Vec<LayerPair> = []
+    /// One whose pictures don't fit: its end shows at once.
+    skipped: u64 = 0
+    /// The one that made the page ask for less. What it had before comes back after it.
+    squeezed: u64 = 0
+    /// Cutting this page failed, so it stays flat until then.
+    flat_till: u64 = 0
+    /// Where the page was scrolled to in the flat picture that the tiles hold.
+    flat_at: Option<base.Point> = .None
+    /// Whether the page can say no to a wheel, as the window was last told.
+    wheel: bool = false
+    /// The window has scrolled where the page didn't, and has to come back.
+    resync: bool = false
+    /// Nothing could be sent the last time.
+    failed: bool = false
+}
+
+/// What a try may change, to take it back when it fails.
+priv struct LayerSave { tiles: Vec<LayerTile>, taken: Vec<bool>, bytes: u64, morph: u64, root: Option<LayerShot>, pairs: Vec<LayerPair> }
+
+priv fn LayerCast.save(l: LayerCast) -> LayerSave {
+    LayerSave { tiles: l.tiles.clone(), taken: l.taken.clone(), bytes: l.bytes, morph: l.morph, root: l.root.clone(), pairs: l.pairs.clone() }
+}
+
+priv fn LayerCast.restore(mut l: LayerCast, s: LayerSave) {
+    l.tiles = s.tiles.clone()
+    l.taken = s.taken.clone()
+    l.bytes = s.bytes
+    l.morph = s.morph
+    l.root = s.root.clone()
+    l.pairs = s.pairs.clone()
+    l.key = 0
+    l.flat_at = .None
+}
+
+/// What a pass has for the window.
+priv struct LayerOut {
+    messages: Vec<Vec<u8>> = []
+    /// The last message is a new tree.
+    committed: bool = false
+    /// New places of scroll containers, as JSON.
+    ports: Option<str> = .None
+    /// Times and sizes, for tests.
+    painted: u32 = 0
+}
+
+priv fn LayerCast.take_id(mut l: LayerCast) -> u32 {
+    if l.taken.is_empty() { l.taken = Vec.filled(LAYER_IDS.to_u64() + 1, false) }
+    for i in 1u32..=LAYER_IDS { if !l.taken[i] { l.taken[i] = true; return i } }
+    0
+}
+
+priv fn LayerCast.free(mut l: LayerCast, id: u32, size: u64, mut gone: Vec<u32>) {
+    if id == 0 { return }
+    l.taken[id] = false
+    l.bytes = l.bytes.saturating_sub(size)
+    gone.push(id)
+}
+
+/// Tell the window what has gone. Before each upload, so that both sides count the same bytes at every message:
+/// the window ends a page that goes over its limit, even for a moment.
+priv fn flush_drops(mut out: LayerOut, head: compositor.Head, mut gone: Vec<u32>) {
+    if gone.is_empty() { return }
+    out.messages.push(compositor.encode_drop(head, gone))
+    gone.clear()
+}
+
+priv fn LayerTile.size(t: LayerTile) -> u64 { t.w.to_u64() * t.h.to_u64() * 4 }
+
+/// Forget all textures: the window does the same.
+priv fn LayerCast.forget(mut l: LayerCast) {
+    l.tiles.clear()
+    l.taken.clear()
+    l.bytes = 0
+    l.names.clear()
+    l.plan = paint.LayerPlan.none()
+    l.key = 0
+    l.few = false
+    l.flat = false
+    l.more = false
+    l.warm.clear()
+    l.zooms.clear()
+    l.commit = 0
+    l.ports = ""
+    l.morph = 0
+    l.root = .None
+    l.pairs.clear()
+    l.skipped = 0
+    l.squeezed = 0
+    l.flat_till = 0
+    l.flat_at = .None
+    l.resync = false
+}
+
+priv fn LayerCast.name(mut l: LayerCast, n: paint.LayerNode, index: u64, used: Set<u32>) -> u32 {
+    let kind: u64 = match n.kind { .Slice => 0, .Group => 1, .Clip => 2 }
+    let key = (n.node.to_u64() << 32) | (n.part.to_u64() & 0xFFFFF) << 12 | (pseudo_code(n.pseudo) << 4) | kind
+    if l.names.lookup(key) is .Some(id) { if !used.contains(id) { return id } }
+    if l.names.len() > 8192 { l.names.clear() }
+    let id = l.names.len().to_u32() + 1
+    if used.contains(id) { return 0x1000_0000 + index.to_u32() }
+    if l.names.contains(key) { return 0x1000_0000 + index.to_u32() }
+    l.names.insert(key, id)
+    id
+}
+
+priv fn pseudo_code(p: css.Pseudo) -> u64 {
+    match p { .None => 0, .Before => 1, .After => 2, .Marker => 3, .Backdrop => 4, _ => 5 }
+}
+
+/// Upload `bm` as texture `id`. `bands` are the hashes of what is there, empty for a new texture.
+priv fn send_pixels(mut out: LayerOut, head: compositor.Head, id: u32, bm: raster.Bitmap, mut bands: Vec<u64>) {
+    let stride = bm.w.to_u64() * 4
+    let n = ((bm.h + LAYER_BAND - 1) / LAYER_BAND).to_u64()
+    let next: Vec<u64> = Vec.with_capacity(n)
+    for b in 0..n {
+        let from = b * LAYER_BAND.to_u64() * stride
+        next.push(std.hash.xxh64(bm.px[from..std.num.min(from + LAYER_BAND.to_u64() * stride, bm.px.len())], 0))
+    }
+    let fresh = bands.len() != n
+    let b: u64 = 0
+    while b < n {
+        if !fresh && bands[b] == next[b] { b += 1; continue }
+        let e = b + 1
+        while e < n && (fresh || bands[e] != next[e]) { e += 1 }
+        let y = b.to_u32() * LAYER_BAND
+        let end = std.num.min(e.to_u32() * LAYER_BAND, bm.h)
+        let up = compositor.Upload { id, w: bm.w, h: bm.h, part: compositor.Part { x: 0, y, w: bm.w, h: end - y } }
+        out.messages.push(compositor.encode_upload(head, up, bm.px[y.to_u64() * stride..end.to_u64() * stride]))
+        b = e
+    }
+    bands = move next
+}
+
+priv fn box4(r: base.Rect) -> compositor.Box4 { compositor.Box4 { x: r.x, y: r.y, w: std.f32.max(r.w, 0.0), h: std.f32.max(r.h, 0.0) } }
+
+priv const ALL_RECT: base.Rect = base.Rect { x: -1.0e6, y: -1.0e6, w: 2.0e6, h: 2.0e6 }
+
+priv fn grown(r: base.Rect, by: f32) -> base.Rect { base.Rect { x: r.x - by, y: r.y - by, w: r.w + 2.0 * by, h: r.h + 2.0 * by } }
+
+/// What of a layer's own space can show in `r` of its parent's. Everything, when it isn't a flat transform.
+priv fn seen_through(m: [f32; 16], r: base.Rect) -> base.Rect {
+    if m[2] != 0.0 || m[3] != 0.0 || m[6] != 0.0 || m[7] != 0.0 || m[8] != 0.0 || m[9] != 0.0 || m[15] != 1.0 { return ALL_RECT }
+    let det = m[0] * m[5] - m[1] * m[4]
+    if !(det.abs() > 1.0e-6) || r.w > 1.0e6 { return ALL_RECT }
+    let x0: f32 = 1.0e9
+    let y0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let y1: f32 = -1.0e9
+    for c in [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())] {
+        let px = c.0 - m[12]
+        let py = c.1 - m[13]
+        let x = (m[5] * px - m[4] * py) / det
+        let y = (m[0] * py - m[1] * px) / det
+        x0 = std.f32.min(x0, x)
+        y0 = std.f32.min(y0, y)
+        x1 = std.f32.max(x1, x)
+        y1 = std.f32.max(y1, y)
+    }
+    base.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+priv fn stick_of(near: f32, far: f32, at: f32, size: f32, min: f32, max: f32) -> compositor.Stick {
+    let n = near.is_finite()
+    let f = far.is_finite()
+    if !n && !f { return compositor.Stick {} }
+    compositor.Stick { near: n, far: f, start: if n { near } else { 0.0 }, end: if f { far } else { 0.0 }, at, size, min, max: std.f32.max(min, max) }
+}
+
+priv fn sticky_of(p: paint.LayerPin) -> compositor.Sticky {
+    compositor.Sticky {
+        scroll: 1
+        x: stick_of(p.inset.l, p.inset.r, p.at.x, p.size.w, p.min.x, p.max.x)
+        y: stick_of(p.inset.t, p.inset.b, p.at.y, p.size.h, p.min.y, p.max.y)
+    }
+}
+
+/// How sharp the pixels in a group have to be: its transform's scale, once it rests.
+priv fn LayerCast.zoom_of(mut l: LayerCast, n: paint.LayerNode, moves: LayerMoves, now: u64) -> f32 {
+    if moves.list.find_index({ m => m.node == n.node && m.pseudo == n.pseudo && !m.poses.is_empty() }) is .Some(k) {
+        return std.f32.clamp(moves.list[k].zoom, 1.0, 3.0)
+    }
+    let .Some(m) = n.matrix else { return 1.0 }
+    let want = std.f32.max(std.f32.hypot(std.f32.hypot(m[0], m[1]), m[2]), std.f32.hypot(std.f32.hypot(m[4], m[5]), m[6]))
+    want = if !(want > 1.02) { 1.0 } else { std.f32.min(want, 3.0) }
+    let .Some(i) = l.zooms.find_index({ z => z.node == n.node && z.pseudo == n.pseudo }) else {
+        if want == 1.0 { return 1.0 }
+        if l.zooms.len() >= 256 { l.zooms.clear() }
+        l.zooms.push(LayerZoom { node: n.node, pseudo: n.pseudo, used: want, last: want, since: now })
+        return want
+    }
+    if (l.zooms[i].last - want).abs() > 0.001 { l.zooms[i].last = want; l.zooms[i].since = now }
+    if l.zooms[i].used != want {
+        if now >= l.zooms[i].since + LAYER_REST { l.zooms[i].used = want } else { l.until = std.num.min(l.until, l.zooms[i].since + LAYER_REST) }
+    }
+    l.zooms[i].used
+}
+
+/// The parts of the slices that show, and those a little further out.
+priv fn LayerCast.cells(mut l: LayerCast, moves: LayerMoves, scroll: base.Point, now: u64) -> Vec<LayerCell> {
+    let out: Vec<LayerCell> = []
+    let plan = std.mem.replace(mut l.plan, paint.LayerPlan.none())
+    let views: Vec<base.Rect> = []
+    let zooms: Vec<f32> = []
+    let port = base.Rect { x: 0.0, y: 0.0, w: l.view.w, h: l.view.h }
+    let wide = std.f32.clamp((l.view.w * l.scale - 0.01).ceil(), 64.0, compositor.MAX_SIDE.to_f32()).to_i32()
+    for i in 0..plan.nodes.len() {
+        let n: view paint.LayerNode = plan.nodes[i]
+        let v = if n.parent == layout.NONE { port } else { views[n.parent] }
+        let z: f32 = if n.parent == layout.NONE { 1.0 } else { zooms[n.parent] }
+        if n.scrolls && v.w <= 1.0e6 { v = v.offset(scroll.x, scroll.y) }
+        if n.kind is .Group {
+            let moved = moves.list.any({ m => m.node == n.node && m.pseudo == n.pseudo && !m.poses.is_empty() })
+            if n.pin is .Some(p) {
+                let s = sticky_of(p)
+                if v.w <= 1.0e6 { v = v.offset(0.0 - s.x.shift(scroll.x.to_f64(), l.view.w).to_f32(), 0.0 - s.y.shift(scroll.y.to_f64(), l.view.h).to_f32()) }
+            }
+            if moved { v = ALL_RECT } else if n.matrix is .Some(m) { v = seen_through(m, v) }
+            if n.blur > 0.0 { v = grown(v, 3.0 * n.blur) }
+            z = std.f32.min(z * l.zoom_of(n, moves, now), 3.0)
+        }
+        views.push(v)
+        zooms.push(z)
+        if !(n.kind is .Slice) || n.slice >= plan.slices.len() { continue }
+        let s: view paint.LayerSlice = plan.slices[n.slice]
+        if s.bounds.is_empty() { continue }
+        let scale = l.scale * z
+        // At most two screens around count as next.
+        let near = if v.w > 1.0e6 { v } else { base.Rect { x: v.x, y: v.y - v.h, w: v.w, h: v.h * 3.0 } }
+        let area = (s.bounds.w * scale).to_f64() * (s.bounds.h * scale).to_f64()
+        let one = !s.base && area <= LAYER_ONE.to_f64() && s.bounds.w * scale <= 4096.0 && s.bounds.h * scale <= 4096.0
+        if one {
+            if s.bounds.intersect(near).is_empty() { continue }
+            push_cell(mut out, n.slice, s, 0, 0, px_out(s.bounds, scale), scale, v)
+            continue
+        }
+        let part = s.bounds.intersect(if near.w > 1.0e6 { grown(s.bounds, 1.0) } else { near })
+        if part.is_empty() { continue }
+        let p = px_out(part, scale)
+        let x0 = floor_div(p.0, wide)
+        let x1 = floor_div(p.2 - 1, wide)
+        let y0 = floor_div(p.1, LAYER_ROWS)
+        let y1 = floor_div(p.3 - 1, LAYER_ROWS)
+        for ty in y0..=y1 {
+            for tx in x0..=x1 {
+                if out.len() >= 1024 { break }
+                let cell = (tx * wide, ty * LAYER_ROWS, (tx + 1) * wide, (ty + 1) * LAYER_ROWS)
+                let r = base.Rect { x: cell.0.to_f32() / scale, y: cell.1.to_f32() / scale, w: wide.to_f32() / scale, h: LAYER_ROWS.to_f32() / scale }
+                let full = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+                if s.base || s.rects.is_empty() { full = s.bounds.intersect(r) } else {
+                    for q in s.rects {
+                        let c = q.intersect(r)
+                        if !c.is_empty() { full = if full.is_empty() { c } else { full.union(c) } }
+                    }
+                }
+                if full.is_empty() { continue }
+                let q = px_out(full, scale)
+                let cut = (std.num.max(q.0, cell.0), std.num.max(q.1, cell.1), std.num.min(q.2, cell.2), std.num.min(q.3, cell.3))
+                push_cell(mut out, n.slice, s, tx, ty, cut, scale, v)
+            }
+        }
+    }
+    l.plan = move plan
+    out
+}
+
+priv fn floor_div(a: i32, b: i32) -> i32 { if a >= 0 { a / b } else { 0 - (b - 1 - a) / b } }
+
+priv fn whole_px(x: f32) -> i32 { std.f32.clamp(x, -1.0e8, 1.0e8).to_i32() }
+
+/// The device pixels a box touches: left, top, right, bottom.
+priv fn px_out(r: base.Rect, scale: f32) -> (i32, i32, i32, i32) {
+    (whole_px((r.x * scale + 0.01).floor()), whole_px((r.y * scale + 0.01).floor()), whole_px((r.right() * scale - 0.01).ceil()), whole_px((r.bottom() * scale - 0.01).ceil()))
+}
+
+priv fn push_cell(mut out: Vec<LayerCell>, slice: u32, s: paint.LayerSlice, tx: i32, ty: i32, p: (i32, i32, i32, i32), scale: f32, seen: base.Rect) {
+    if p.2 <= p.0 || p.3 <= p.1 { return }
+    let r = base.Rect { x: p.0.to_f32() / scale, y: p.1.to_f32() / scale, w: (p.2 - p.0).to_f32() / scale, h: (p.3 - p.1).to_f32() / scale }
+    let shows = seen.w > 1.0e6 || !r.intersect(seen).is_empty()
+    let far: f32 = if shows { 0.0 } else { std.f32.max(std.f32.max(r.y - seen.bottom(), seen.y - r.bottom()), std.f32.max(r.x - seen.right(), seen.x - r.right())) }
+    out.push(LayerCell {
+        slice, node: s.node, pseudo: s.pseudo, order: s.order, tx, ty
+        x: p.0, y: p.1, w: (p.2 - p.0).to_u32(), h: (p.3 - p.1).to_u32(), scale, shows, far
+    })
+}
+
+priv fn LayerCast.tile_of(l: LayerCast, c: LayerCell) -> Option<u64> {
+    l.tiles.find_index({ t => t.node == c.node && t.pseudo == c.pseudo && t.order == c.order && t.tx == c.tx && t.ty == c.ty && t.scale == c.scale })
+}
+
+/// Make room for `need` bytes by dropping what is furthest from showing.
+priv fn layer_room(mut l: LayerCast, need: u64, mut gone: Vec<u32>) -> bool {
+    while l.bytes + need > LAYER_BUDGET || l.tiles.len() + 8 > 512 {
+        let worst: Option<u64> = .None
+        for i in 0..l.tiles.len() {
+            if l.tiles[i].used == l.pass { continue }
+            if worst is .Some(w) { if l.tiles[w].used <= l.tiles[i].used { continue } }
+            worst = .Some(i)
+        }
+        let i = worst ?? return false
+        let size = l.tiles[i].size()
+        let id = l.tiles[i].id
+        let _ = try l.tiles.swap_remove(i)
+        l.free(id, size, mut gone)
+    }
+    true
+}
+
+priv fn layer_options(p: web.Page, c: LayerCell) -> paint.Options {
+    let clip = base.Rect { x: c.x.to_f32() / c.scale, y: c.y.to_f32() / c.scale, w: c.w.to_f32() / c.scale, h: c.h.to_f32() / c.scale }
+    let backdrop = if p.host.is_empty_dark_blank() { base.Color { r: 0x16, g: 0x18, b: 0x1b, a: 255 } } else { base.WHITE }
+    web.screen_paint(clip, c.scale, backdrop, p.host.o.print, p.host.o.lcd_text)
+}
+
+priv enum TileWork { Kept, Painted, Full }
+
+/// Bring one cell up to date.
+priv fn LayerCast.fill(mut l: LayerCast, mut p: web.Page, c: LayerCell, head: compositor.Head, mut out: LayerOut, mut gone: Vec<u32>) -> TileWork needs { std.tasks.Tasks } {
+    let at = l.tile_of(c)
+    if at is .Some(i) {
+        l.tiles[i].used = l.pass
+        if !l.tiles[i].stale && l.tiles[i].x == c.x && l.tiles[i].y == c.y && l.tiles[i].w == c.w && l.tiles[i].h == c.h { return .Kept }
+    }
+    let o = layer_options(p, c)
+    let mark = paint.layer_tile_mark(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, mut p.host.db, p.host.pictures, o, l.plan, c.slice)
+    if at is .Some(i) {
+        if l.tiles[i].mark == mark && l.tiles[i].w == c.w && l.tiles[i].h == c.h {
+            l.tiles[i].x = c.x
+            l.tiles[i].y = c.y
+            l.tiles[i].stale = false
+            return .Kept
+        }
+    }
+    let size = c.w.to_u64() * c.h.to_u64() * 4
+    let same = if at is .Some(i) { l.tiles[i].w == c.w && l.tiles[i].h == c.h } else { false }
+    if !same {
+        if at is .Some(i) {
+            let had = l.tiles[i].size()
+            let id = l.tiles[i].id
+            let _ = try l.tiles.swap_remove(i)
+            l.free(id, had, mut gone)
+        }
+        if !layer_room(mut l, size, mut gone) { return .Full }
+    }
+    let parallel = !p.host.pictures.items.is_empty() && std.tasks.Tasks.width() > 1
+    let bm = paint.render_layer_tile(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, mut p.host.db, p.host.pictures, o, l.plan, c.slice, parallel,
+        { images, jobs, mut ready => schedule_images(images, jobs, mut ready) })
+    if bm.w != c.w || bm.h != c.h { return .Full }
+    out.painted += 1
+    if same && l.tile_of(c) is .Some(i) {
+        let bands = std.mem.take(mut l.tiles[i].bands)
+        send_pixels(mut out, head, l.tiles[i].id, bm, mut bands)
+        l.tiles[i].bands = move bands
+        l.tiles[i].mark = mark
+        l.tiles[i].stale = false
+        l.tiles[i].x = c.x
+        l.tiles[i].y = c.y
+        return .Painted
+    }
+    if layer_put(mut l, c, bm, mark, head, mut out, mut gone) { .Painted } else { .Full }
+}
+
+/// A new texture for `c`, which `room` has made place for.
+priv fn layer_put(mut l: LayerCast, c: LayerCell, bm: raster.Bitmap, mark: u64, head: compositor.Head, mut out: LayerOut, mut gone: Vec<u32>) -> bool {
+    let id = l.take_id()
+    if id == 0 { return false }
+    flush_drops(mut out, head, mut gone)
+    let bands: Vec<u64> = []
+    send_pixels(mut out, head, id, bm, mut bands)
+    l.bytes += bm.px.len()
+    l.tiles.push(LayerTile { node: c.node, pseudo: c.pseudo, order: c.order, tx: c.tx, ty: c.ty, x: c.x, y: c.y, w: c.w, h: c.h, scale: c.scale, id, mark, bands: move bands, used: l.pass })
+    true
+}
+
+/// Upload a picture of a view transition. No strips for an empty one, `None` when there is no room.
+priv fn layer_shot(mut l: LayerCast, bm: raster.Bitmap, head: compositor.Head, mut out: LayerOut, mut gone: Vec<u32>) -> Option<LayerShot> {
+    if bm.w == 0 || bm.h == 0 { return .Some(LayerShot { w: 0, h: 0 }) }
+    if bm.w > compositor.MAX_SIDE || bm.px.len() != bm.w.to_u64() * bm.h.to_u64() * 4 { return .None }
+    if !layer_room(mut l, bm.px.len(), mut gone) { return .None }
+    let shot = LayerShot { w: bm.w, h: bm.h }
+    let y: u32 = 0
+    while y < bm.h {
+        let end = std.num.min(y + LAYER_ROWS.to_u32(), bm.h)
+        let id = l.take_id()
+        if id == 0 { return .None }
+        flush_drops(mut out, head, mut gone)
+        let stride = bm.w.to_u64() * 4
+        out.messages.push(compositor.encode_upload(head, compositor.Upload.whole(id, bm.w, end - y), bm.px[y.to_u64() * stride..end.to_u64() * stride]))
+        l.bytes += stride * (end - y).to_u64()
+        shot.strips.push((id, y, end))
+        y = end
+    }
+    .Some(move shot)
+}
+
+priv fn layer_unshot(mut l: LayerCast, s: LayerShot, mut gone: Vec<u32>) {
+    for x in s.strips { l.free(x.0, s.w.to_u64() * (x.2 - x.1).to_u64() * 4, mut gone) }
+}
+
+priv fn LayerCast.end_morph(mut l: LayerCast, mut gone: Vec<u32>) {
+    if std.mem.take(mut l.root) is .Some(s) { layer_unshot(mut l, s, mut gone) }
+    for x in std.mem.take(mut l.pairs) {
+        if x.old is .Some(s) { layer_unshot(mut l, s, mut gone) }
+        if x.new is .Some(s) { layer_unshot(mut l, s, mut gone) }
+    }
+    l.morph = 0
+}
+
+/// Send the pictures of a view transition that has just begun. False when they don't fit.
+priv fn LayerCast.begin_morph(mut l: LayerCast, p: web.Page, head: compositor.Head, mut out: LayerOut, mut gone: Vec<u32>) -> bool {
+    let serial = p.host.view_transition.serial() + 1
+    if l.morph == serial { return true }
+    l.end_morph(mut gone)
+    l.morph = serial
+    let old = layer_shot(mut l, p.host.view_transition.old_root(), head, mut out, mut gone) ?? return false
+    l.root = if old.strips.is_empty() { .None } else { .Some(move old) }
+    let k = 1.0 / l.scale
+    for g in p.host.view_transition.pairs() {
+        let pair = LayerPair { from: css_rect(g.old_rect, k), to: css_rect(g.new_rect, k) }
+        if g.old_bm is .Some(bm) {
+            let x = layer_shot(mut l, bm, head, mut out, mut gone) ?? return false
+            if !x.strips.is_empty() { pair.old = .Some(move x) }
+        } else { pair.from = pair.to }
+        if g.new_bm is .Some(bm) {
+            let x = layer_shot(mut l, bm, head, mut out, mut gone) ?? return false
+            if !x.strips.is_empty() { pair.new = .Some(move x) }
+        } else { pair.to = pair.from }
+        l.pairs.push(move pair)
+    }
+    true
+}
+
+priv fn css_rect(r: base.Rect, k: f32) -> base.Rect { base.Rect { x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k } }
+priv fn rows_of(r: base.Rect, y0: f32, y1: f32) -> base.Rect { base.Rect { x: r.x, y: r.y + r.h * y0, w: r.w, h: r.h * (y1 - y0) } }
+
+// Layer ids of a view transition. Tiles are `TILE_LAYER` and their texture, and elements count from 1.
+priv const TILE_LAYER: u32 = 0x4000_0000
+priv const MORPH_LAYER: u32 = 0x2000_0000
+
+/// Smoothstep, which is what `viewtransition.ease_in_out` is.
+priv const MORPH_EASE: compositor.Ease = compositor.Ease { x1: 0.33333334, y1: 0.0, x2: 0.6666667, y2: 1.0 }
+
+priv struct Morph { start_ns: u64, ms: f32, serial: u64 }
+
+priv fn Morph.anim(m: Morph, mut t: compositor.Tree, layer: u32, prop: compositor.Prop, from: [f32; 12], to: [f32; 12]) {
+    let id = mix_id(mix_id(m.serial, layer.to_u64()), prop.code().to_u64())
+    t.anims.push(compositor.Anim {
+        id: std.num.max((id & 0x7FFF_FFFF).to_u32() | 0x8000_0000, 1), layer, prop, start_ns: m.start_ns, duration_ms: m.ms
+        keys: [compositor.Key { at: 0.0, ease: MORPH_EASE, value: from }, compositor.Key { at: 1.0, value: to }]
+    })
+}
+
+/// The strips of one picture, moving from one box to another while it fades in or out.
+priv fn Morph.strips(m: Morph, mut t: compositor.Tree, parent: u32, mut id: u32, s: LayerShot, from: base.Rect, to: base.Rect, comes: bool, plus: bool) {
+    for x in s.strips {
+        let y0 = x.1.to_f32() / s.h.to_f32()
+        let y1 = x.2.to_f32() / s.h.to_f32()
+        let a = rows_of(from, y0, y1)
+        let b = rows_of(to, y0, y1)
+        id += 1
+        t.layers.push(compositor.Layer {
+            id, parent, bounds: box4(b), opacity: if comes { 1.0 } else { 0.0 }
+            blend: if plus { .PlusLighter } else { .SrcOver }
+            hard_edges: (if x.1 > 0 { compositor.EDGE_TOP } else { 0 }) | (if x.2 < s.h { compositor.EDGE_BOTTOM } else { 0 })
+            content: .Texture { id: x.0, part: compositor.Box4 { w: s.w.to_f32(), h: (x.2 - x.1).to_f32() } }
+        })
+        m.anim(mut t, id, .Opacity, compositor.one(if comes { 0.0 } else { 1.0 }), compositor.one(if comes { 1.0 } else { 0.0 }))
+        if a != b { m.anim(mut t, id, .Bounds, box4(a).value(), box4(b).value()) }
+    }
+}
+
+priv fn hard_edges(c: LayerTile, wide: i32) -> u8 {
+    let e: u8 = 0
+    if c.x == c.tx * wide { e = e | compositor.EDGE_LEFT }
+    if c.x + c.w.to_i32() == (c.tx + 1) * wide { e = e | compositor.EDGE_RIGHT }
+    if c.y == c.ty * LAYER_ROWS { e = e | compositor.EDGE_TOP }
+    if c.y + c.h.to_i32() == (c.ty + 1) * LAYER_ROWS { e = e | compositor.EDGE_BOTTOM }
+    e
+}
+
+/// What goes under a view transition's new picture: the old one. Gives the layer the new one goes in, 0 for none.
+priv fn LayerCast.open_morph(l: LayerCast, mut t: compositor.Tree, morph: Option<Morph>) -> u32 {
+    let .Some(m) = morph else { return 0 }
+    let port = base.Rect { x: 0.0, y: 0.0, w: l.view.w, h: l.view.h }
+    let box = MORPH_LAYER + 1
+    t.layers.push(compositor.Layer { id: box, bounds: box4(port), isolate: true })
+    let id = MORPH_LAYER + 1000
+    if l.root is .Some(s) { m.strips(mut t, box, mut id, s, port, port, false, false) }
+    let top = MORPH_LAYER + 2
+    t.layers.push(compositor.Layer { id: top, parent: box, bounds: box4(port), isolate: true, blend: if l.root.is_some() { .PlusLighter } else { .SrcOver } })
+    if l.root.is_some() { m.anim(mut t, top, .Opacity, compositor.one(0.0), compositor.one(1.0)) }
+    t.layers.push(compositor.Layer { id: MORPH_LAYER + 3, parent: top, bounds: box4(port), content: .Solid(t.background) })
+    top
+}
+
+/// The named elements of a view transition, over both pictures.
+priv fn LayerCast.close_morph(l: LayerCast, mut t: compositor.Tree, morph: Option<Morph>) {
+    let .Some(m) = morph else { return }
+    let port = base.Rect { x: 0.0, y: 0.0, w: l.view.w, h: l.view.h }
+    for k in 0..l.pairs.len() {
+        let x: view LayerPair = l.pairs[k]
+        let box = MORPH_LAYER + 10 + k.to_u32()
+        t.layers.push(compositor.Layer { id: box, parent: MORPH_LAYER + 1, bounds: box4(port), isolate: true })
+        let id = MORPH_LAYER + 2000 + k.to_u32() * 200
+        if x.old is .Some(s) { m.strips(mut t, box, mut id, s, x.from, x.to, false, false) }
+        if x.new is .Some(s) { m.strips(mut t, box, mut id, s, x.from, x.to, true, x.old.is_some()) }
+    }
+}
+
+/// The tree for the window: groups, and under each slice the tiles that are up to date.
+priv fn LayerCast.tree(mut l: LayerCast, moves: LayerMoves, background: base.Color, morph: Option<Morph>) -> compositor.Tree {
+    let ink = compositor.Ink.rgba(background.r, background.g, background.b, background.a)
+    let t = compositor.Tree { background: ink }
+    let top = l.open_morph(mut t, morph)
+    let plan = std.mem.replace(mut l.plan, paint.LayerPlan.none())
+    let wide = std.f32.clamp((l.view.w * l.scale - 0.01).ceil(), 64.0, compositor.MAX_SIDE.to_f32()).to_i32()
+    let ids: Vec<u32> = []
+    let used: Set<u32> = Set.new()
+    for i in 0..plan.nodes.len() {
+        let n: view paint.LayerNode = plan.nodes[i]
+        let parent = if n.parent == layout.NONE { top } else { ids[n.parent] }
+        if n.kind is .Slice {
+            ids.push(0)
+            if n.slice >= plan.slices.len() { continue }
+            let s: view paint.LayerSlice = plan.slices[n.slice]
+            for k in 0..l.tiles.len() {
+                let x: view LayerTile = l.tiles[k]
+                if x.stale || x.used != l.pass || x.node != s.node || x.pseudo != s.pseudo || x.order != s.order { continue }
+                t.layers.push(compositor.Layer {
+                    id: TILE_LAYER + x.id, parent
+                    bounds: compositor.Box4 { x: x.x.to_f32() / x.scale, y: x.y.to_f32() / x.scale, w: x.w.to_f32() / x.scale, h: x.h.to_f32() / x.scale }
+                    scroll: if n.scrolls { 1 } else { 0 }, hard_edges: hard_edges(x, wide)
+                    content: .Texture { id: x.id, part: compositor.Box4 { w: x.w.to_f32(), h: x.h.to_f32() } }
+                })
+            }
+            continue
+        }
+        let id = l.name(n, i, used)
+        used.insert(id)
+        ids.push(id)
+        let round = compositor.Corners { tl: n.radii[0], tr: n.radii[1], br: n.radii[2], bl: n.radii[3] }
+        let layer = compositor.Layer { id, parent, bounds: box4(n.rect), scroll: if n.scrolls { 1 } else { 0 } }
+        if n.kind is .Clip {
+            layer.clip = .Some(compositor.Round { rect: box4(n.rect), radii: round })
+            t.layers.push(move layer)
+            continue
+        }
+        layer.radii = round
+        layer.origin = [n.origin.x, n.origin.y, 0.0]
+        layer.opacity = std.f32.clamp(n.opacity, 0.0, 1.0)
+        layer.blur = n.blur
+        layer.backdrop = n.backdrop
+        layer.isolate = n.isolate
+        layer.backface_hidden = n.backface_hidden
+        layer.blend = if n.blend == 16 { .PlusLighter } else if n.blend < 12 { compositor.BLENDS[n.blend] } else { .SrcOver }
+        if n.pin is .Some(p) { layer.sticky = .Some(sticky_of(p)) }
+        if n.matrix is .Some(m) {
+            let cells: [f64; 16] = [0.0; 16]
+            for q in 0u64..16u64 { cells[q] = m[q].to_f64() }
+            // A plain move ends on whole pixels, or its text would look soft.
+            if m[0] == 1.0 && m[5] == 1.0 && m[1] == 0.0 && m[4] == 0.0 && m[14] == 0.0 && m[3] == 0.0 && m[7] == 0.0 && !moves.list.any({ x => x.node == n.node && x.pseudo == n.pseudo }) {
+                cells[12] = compositor.snap(cells[12], l.scale.to_f64())
+                cells[13] = compositor.snap(cells[13], l.scale.to_f64())
+            }
+            layer.transform = .Some(compositor.Mat4 { m: cells })
+        }
+        t.layers.push(move layer)
+        if n.part != 0 { continue }
+        if moves.list.find_index({ x => x.node == n.node && x.pseudo == n.pseudo }) is .Some(k) {
+            for a in moves.list[k].anims {
+                if a.prop is .Transform && n.nested_space { continue }
+                let b = a.clone()
+                b.layer = id
+                t.anims.push(move b)
+            }
+        }
+    }
+    l.close_morph(mut t, morph)
+    l.plan = move plan
+    t
+}
+
+/// Whether every animation the window was given has a layer it can move.
+priv fn handed_over(plan: paint.LayerPlan, moves: LayerMoves) -> bool {
+    moves.list.all({ m => plan.nodes.any({ n =>
+        n.kind is .Group && n.part == 0 && n.node == m.node && n.pseudo == m.pseudo && !(n.nested_space && m.anims.any({ a => a.prop is .Transform }))
+    }) })
+}
+
+/// The viewport as it is, without what `hide` names and with no view transition mixed in: the window does that.
+priv fn plain_shot(mut p: web.Page, clip: base.Rect, hide: [str]) -> raster.Bitmap needs { std.tasks.Tasks } {
+    let scale = p.host.o.scale
+    let back = if p.host.is_empty_dark_blank() { base.Color { r: 0x16, g: 0x18, b: 0x1b, a: 255 } } else { base.WHITE }
+    if p.host.view.styles.pool.is_empty() {
+        let (w, h) = shot_size(clip, scale)
+        let c = raster.Canvas.new(w, h)
+        c.fill_rect(base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }, back)
+        return c.finish()
+    }
+    let out = raster.Bitmap { w: 0, h: 0, px: [] }
+    for _ in 0..3 {
+        p.host.prepare_pictures(clip)
+        web.paint_selection(mut p.host)
+        let parallel = !p.host.pictures.items.is_empty() && std.tasks.Tasks.width() > 1
+        out = paint.render_jobs_excluding_vt(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, mut p.host.db, p.host.pictures,
+            web.screen_paint(clip, scale, back, p.host.o.print, p.host.o.lcd_text), parallel, hide, { images, jobs, mut ready => schedule_images(images, jobs, mut ready) })
+        // Text can need a font only once it is painted.
+        if !p.host.repaint_for_fonts() { break }
+    }
+    out
+}
+
+/// What shows as one picture, in strips: for pages that can't be cut. `None` when there is no room for it.
+priv fn LayerCast.flat_tree(mut l: LayerCast, mut p: web.Page, hide: [str], morph: Option<Morph>, changed: bool, head: compositor.Head, mut out: LayerOut, mut gone: Vec<u32>) -> Option<compositor.Tree> needs { std.tasks.Tasks } {
+    let scroll = p.host.view.scroll
+    let clip = base.Rect { x: scroll.x, y: scroll.y, w: l.view.w, h: l.view.h }
+    let (w, h) = shot_size(clip, l.scale)
+    let stride = w.to_u64() * 4
+    if w > compositor.MAX_SIDE || stride * h.to_u64() > LAYER_BUDGET { return .None }
+    let rows = (h + LAYER_ROWS.to_u32() - 1) / LAYER_ROWS.to_u32()
+    let kept = !changed && l.flat_at == .Some(scroll)
+    for row in 0..rows { if l.strip_of(row, w, strip_rows(row, h)).is_none() { kept = false } }
+    let bm = raster.Bitmap { w: 0, h: 0, px: [] }
+    if !kept {
+        p.host.view.tree.repin(scroll)
+        bm = plain_shot(mut p, clip, hide)
+        if bm.w != w || bm.h != h { return .None }
+        out.painted += 1
+    }
+    let ink = compositor.Ink.rgba(255, 255, 255, 255)
+    let t = compositor.Tree { background: ink }
+    let top = l.open_morph(mut t, morph)
+    for row in 0..rows {
+        let y = row * LAYER_ROWS.to_u32()
+        let high = strip_rows(row, h)
+        let bytes = stride * high.to_u64()
+        let i = l.strip_of(row, w, high) ?? l.tiles.len()
+        if !kept {
+            let part = raster.Bitmap { w, h: high, px: std.slice.to_vec(bm.px[y.to_u64() * stride..y.to_u64() * stride + bytes]) }
+            if i < l.tiles.len() {
+                let bands = std.mem.take(mut l.tiles[i].bands)
+                send_pixels(mut out, head, l.tiles[i].id, part, mut bands)
+                l.tiles[i].bands = move bands
+            } else {
+                if !layer_room(mut l, bytes, mut gone) { return .None }
+                let c = LayerCell { slice: 0, node: layout.NONE, pseudo: .None, order: std.u32.MAX, tx: 0, ty: row.to_i32(), x: 0, y: y.to_i32(), w, h: high, scale: l.scale, shows: true, far: 0.0 }
+                if !layer_put(mut l, c, part, 0, head, mut out, mut gone) { return .None }
+                // `room` may have moved the others.
+                i = l.tiles.len() - 1
+            }
+        }
+        l.tiles[i].used = l.pass
+        t.layers.push(compositor.Layer {
+            id: TILE_LAYER + l.tiles[i].id, parent: top
+            bounds: compositor.Box4 { x: 0.0, y: y.to_f32() / l.scale, w: w.to_f32() / l.scale, h: high.to_f32() / l.scale }
+            hard_edges: 15
+            content: .Texture { id: l.tiles[i].id, part: compositor.Box4 { w: w.to_f32(), h: high.to_f32() } }
+        })
+    }
+    l.close_morph(mut t, morph)
+    l.flat_at = .Some(scroll)
+    .Some(move t)
+}
+
+priv fn strip_rows(row: u32, h: u32) -> u32 { std.num.min(LAYER_ROWS.to_u32(), h - row * LAYER_ROWS.to_u32()) }
+
+priv fn LayerCast.strip_of(l: LayerCast, row: u32, w: u32, h: u32) -> Option<u64> {
+    l.tiles.find_index({ x => x.order == std.u32.MAX && x.ty == row.to_i32() && x.w == w && x.h == h })
+}
+
+/// One look at the page: what the window needs to show it as it is now. `p.host.o.scale` is device pixels to a
+/// CSS pixel, `page` tells documents apart, and `force` looks at every pixel again.
+///
+/// Each try ends in a whole tree or leaves nothing behind, neither here nor in the messages. The next one asks for
+/// less: first only the groups the page can't do without, then one flat picture, then that without a view transition.
+priv fn layer_turn(mut l: LayerCast, mut p: web.Page, session: str, ack: u64, page: u64, size: base.Size, now: u64, force: bool) -> LayerOut needs { std.tasks.Tasks } {
+    let out = LayerOut {}
+    let gone: Vec<u32> = []
+    let head = compositor.Head { session: base.own(session), epoch: l.epoch }
+    let scale = p.host.o.scale
+    let jump = false
+    if !l.started || l.page != page {
+        // Another page: nothing of the one before stays in the window.
+        l.forget()
+        l.started = true
+        l.page = page
+        l.failed = false
+        jump = true
+        out.messages.push(compositor.encode_clear(head))
+    }
+    // Until a tree has gone out the window knows of no scroll.
+    if l.commit == 0 { jump = true }
+    if l.view != size || l.scale != scale { l.key = 0; l.few = false; l.flat_till = 0; l.flat_at = .None; l.view = size; l.scale = scale }
+    l.pass += 1
+    let wheel = p.has_blocking_wheel_listener()
+    let serial = p.host.view_transition.serial() + 1
+    if l.squeezed != 0 && (l.squeezed != serial || !(p.host.view_transition.phase is .Animating)) {
+        l.squeezed = 0
+        l.few = false
+        l.flat_till = 0
+        l.key = 0
+    }
+    let start = out.messages.len()
+    let saved = l.save()
+    let again = force
+    let made: Option<(compositor.Tree, Vec<u8>, bool)> = .None
+    for _ in 0..5 {
+        made = l.look(mut p, head, size, now, again, jump || l.resync, wheel, mut out, mut gone)
+        if made.is_some() { break }
+        l.restore(saved)
+        out.messages.truncate(start)
+        gone.clear()
+        again = true
+        serial = p.host.view_transition.serial() + 1
+        let animating = p.host.view_transition.phase is .Animating
+        if animating && !l.few { l.squeezed = serial }
+        if !l.flat && !l.few { l.few = true }
+        else if !l.flat { l.flat_till = now + LAYER_WARM }
+        else if animating && l.skipped != serial { l.skipped = serial }
+        else { break }
+    }
+    p.host.view.tree.repin(p.host.view.scroll)
+    l.failed = made.is_none()
+    let .Some((t, bytes, changed)) = move made else { return out }
+    l.synced = p.host.view.scroll
+    l.wheel = wheel
+    l.resync = false
+    // What no tile of this pass or the margin uses goes when room is needed; what has no slice any more goes now.
+    if changed && !l.flat {
+        let i: u64 = 0
+        while i < l.tiles.len() {
+            let x: view LayerTile = l.tiles[i]
+            if x.used == l.pass || (x.order != std.u32.MAX && l.plan.slices.any({ s => s.node == x.node && s.pseudo == x.pseudo && s.order == x.order })) { i += 1; continue }
+            let had = x.size()
+            let id = x.id
+            let _ = try l.tiles.swap_remove(i)
+            l.free(id, had, mut gone)
+        }
+    }
+    let hash = std.hash.xxh64(bytes, 0)
+    if hash != l.commit || !out.messages.is_empty() || !gone.is_empty() {
+        l.commit = hash
+        head.ack = ack
+        out.messages.push(compositor.encode_commit(head, t))
+        out.committed = true
+        // After the tree that no longer names them.
+        flush_drops(mut out, head, mut gone)
+    }
+    let ports = l.ports_json()
+    if ports != l.ports { l.ports = ports.clone(); out.ports = .Some(move ports) }
+    out
+}
+
+/// One try of `layer_turn`: a tree the window will take, its bytes, and whether the page was cut anew. `None` when
+/// something didn't fit; the caller takes back what this has done.
+priv fn LayerCast.look(mut l: LayerCast, mut p: web.Page, head: compositor.Head, size: base.Size, now: u64, again: bool, force: bool, wheel: bool, mut out: LayerOut, mut gone: Vec<u32>) -> Option<(compositor.Tree, Vec<u8>, bool)> needs { std.tasks.Tasks } {
+    let scale = l.scale
+    l.until = std.u64.MAX
+    let scroll = p.host.view.scroll
+    let port = base.Rect { x: scroll.x, y: scroll.y, w: size.w, h: size.h }
+    let (names, _) = p.host.view_transition_exclusions(port)
+    let morph: Option<Morph> = .None
+    if p.host.view_transition.phase is .Animating && p.host.motion_epoch().is_some() && l.skipped != p.host.view_transition.serial() + 1 {
+        if !l.begin_morph(p, head, mut out, mut gone) { return .None }
+        morph = .Some(Morph { start_ns: p.host.view_transition.began_ns(), ms: (p.host.view_transition.lasts_ns().to_f64() / 1.0e6).to_f32(), serial: l.morph })
+        l.until = p.host.view_transition.began_ns() + p.host.view_transition.lasts_ns()
+    } else {
+        if l.morph != 0 { l.end_morph(mut gone) }
+        // Without their moving pictures they belong to the page again.
+        names.clear()
+    }
+    let moves = layer_moves(p.host, now)
+    let marks = std.bytes.Bytes.new()
+    p.content_marks(mut marks)
+    let key = mix_id(std.bytes.load_u64_le(std.hash.blake3(marks), 0), moves.hash)
+    for n in names { key = mix_id(key, std.hash.xxh64(std.bytes.of_str(n), 0)) }
+    for m in moves.list {
+        l.warm.retain { w => w.0 != m.node || w.1 != m.pseudo }
+        l.warm.push((m.node, m.pseudo, now + LAYER_WARM))
+    }
+    l.warm.retain { w => w.2 > now }
+    while l.warm.len() > 32 { let _ = try l.warm.remove(0) }
+    for w in l.warm { key = mix_id(key, w.0.to_u64()) }
+    let (mx, my, back) = p.host.viewport_scroll_limits()
+    let changed = key != l.key || again
+    let tree: Option<compositor.Tree> = .None
+    let prepared = false
+    for round in 0..4 {
+        if changed {
+            l.key = key
+            p.host.prepare_pictures(port)
+            web.paint_selection(mut p.host)
+            prepared = true
+            for t in mut l.tiles { t.stale = true }
+            l.flat = now < l.flat_till
+        }
+        if changed && !l.flat {
+            paint.rest_pins(mut p.host.view.tree)
+            let ports: Vec<u32> = []
+            for n in p.host.view.frames.keys_view() { ports.push(n) }
+            let moving: Vec<paint.LayerMotion> = []
+            for m in moves.list { moving.push(paint.LayerMotion { node: m.node, pseudo: m.pseudo, poses: m.poses.clone() }) }
+            for w in l.warm { if !moving.any({ m => m.node == w.0 && m.pseudo == w.1 }) { moving.push(paint.LayerMotion { node: w.0, pseudo: w.1 }) } }
+            l.plan = paint.plan_layers(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, p.host.pictures, scale,
+                base.Size { w: mx, h: my }, ports, moving, names, l.few)
+            l.flat = !l.plan.ok
+        }
+        if l.flat { break }
+        l.flat_at = .None
+        paint.rest_pins(mut p.host.view.tree)
+        let cells = l.cells(moves, scroll, now)
+        if !prepared && cells.any({ c => if l.tile_of(c) is .Some(i) { l.tiles[i].stale } else { true } }) {
+            p.host.prepare_pictures(port)
+            web.paint_selection(mut p.host)
+            prepared = true
+            paint.rest_pins(mut p.host.view.tree)
+        }
+        for c in cells { if c.shows { if l.fill(mut p, c, head, mut out, mut gone) is .Full { return .None } } }
+        // Text can need a font only once it is painted.
+        if out.painted > 0 && p.host.repaint_for_fonts() && round < 3 {
+            for t in mut l.tiles { t.mark = 0 }
+            changed = true
+            continue
+        }
+        // The nearest of the rest, a few at a time so that input never waits long.
+        let rest: Vec<LayerCell> = []
+        for c in cells { if !c.shows { rest.push(c) } }
+        rest.sort_by { a, b => if a.far < b.far { .Less } else if a.far > b.far { .Greater } else { .Equal } }
+        l.more = false
+        let busy = out.painted > 0
+        let fresh: u32 = 0
+        for c in rest {
+            let has = if l.tile_of(c) is .Some(i) { !l.tiles[i].stale } else { false }
+            if !has && (busy || fresh >= 2) { l.more = true; continue }
+            let before = out.painted
+            // Out of room is fine here: what shows has all it needs.
+            if l.fill(mut p, c, head, mut out, mut gone) is .Full { break }
+            if out.painted > before { fresh += 1 }
+        }
+        let back_color = if p.host.is_empty_dark_blank() { base.Color { r: 0x16, g: 0x18, b: 0x1b, a: 255 } } else { base.WHITE }
+        let background = paint.layer_background(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, web.screen_paint(port, scale, back_color, false))
+        tree = .Some(l.tree(moves, background, morph))
+        break
+    }
+    if l.flat {
+        l.more = false
+        tree = l.flat_tree(mut p, names, morph, changed, head, mut out, mut gone)
+        // Only the window's own animation runs without the page.
+        l.handed = morph.is_some() && moves.list.is_empty() && moves.all
+    } else {
+        l.handed = (morph.is_some() || !moves.list.is_empty()) && moves.all && handed_over(l.plan, moves)
+        l.until = std.num.min(l.until, moves.until)
+    }
+    let t = move tree ?? return .None
+    if t.layers.len() > LAYER_MOST { return .None }
+    // The window moves the page by itself only where the page would have done just that.
+    let lock = l.flat || morph.is_some() || back || l.plan.loose_ports || wheel || p.host.has_scroll_driven_anim() || snaps(p.host)
+    let x = scroll.x
+    let y = scroll.y
+    let far_x = std.f32.max(mx, x)
+    let far_y = std.f32.max(my, y)
+    t.scrolls.push(compositor.Scroll {
+        id: 1, view_w: size.w, view_h: size.h
+        min_x: if lock { x } else { std.f32.min(0.0, x) }, min_y: if lock { y } else { std.f32.min(0.0, y) }
+        max_x: if lock { x } else { far_x }, max_y: if lock { y } else { far_y }
+        x: x.to_f64(), y: y.to_f64(), seen: l.seen, force: force || x != l.synced.x || y != l.synced.y
+    })
+    // The window ends a page whose tree it can't take, so this side looks first.
+    let bytes = compositor.encode_commit(head, t)
+    if bytes.len() > compositor.MAX_COMMIT || compositor.decode(bytes) is .Err(_) { return .None }
+    .Some((move t, move bytes, changed))
+}
+
+/// Whether the page snaps, which the window doesn't know how to.
+priv fn snaps(h: web.Host) -> bool {
+    let root = h.doc.find(h.doc.root, base.atom.HTML)
+    if !root.is_some() || css.style_id(h.view.styles, root, .None) == css.NO_STYLE { return false }
+    !(css.computed_text(h.view.styles, root, .None, "scroll-snap-type") is "none" | "")
+}
+
+/// Where wheels go to the page alone: `[x, y, w, h, 1 when it stays with the window]` for each.
+priv fn LayerCast.ports_json(l: LayerCast) -> str {
+    let s = "["
+    if !l.flat {
+        for r in l.plan.ports {
+            if s.len() > 1 { s.push(",") }
+            s.push("[${num(r.rect.x.to_f64())},${num(r.rect.y.to_f64())},${num(r.rect.w.to_f64())},${num(r.rect.h.to_f64())},${if r.fixed { "1" } else { "0" }}]")
+        }
+    }
+    s.push("]")
+    s
+}
+
+/// `cast_tick` for a window with a compositor.
+priv fn layer_tick(mut c: Cdp, mut p: web.Page, now: u64) -> u64 needs { std.tasks.Tasks } {
+    if c.nav.is_some() && c.frames[0].url == "about:blank" { return now + WINDOW_GAP_120 }
+    if c.frames[0].url != "about:blank" && p.host.awaiting_first_paint() && now < c.frames[0].commit_ns + 500_000_000 { return now + WINDOW_GAP_120 }
+    if c.casts[0].waiting >= c.casts[0].most { return now + CAST_GAP }
+    if now < c.casts[0].at + WINDOW_GAP_120 { return c.casts[0].at + WINDOW_GAP_120 }
+    if p.host.view_transition.is_pending_cross_doc() {
+        p.host.maybe_activate_cross_doc()
+        if p.host.view_transition.is_pending_cross_doc() { return now + WINDOW_GAP_120 }
+    }
+    // The outgoing picture stays until the page has made the next one.
+    if p.host.view_transition.phase is .PendingSameDoc { return now + WINDOW_GAP_120 }
+    if c.casts[0].layers.failed && now < c.casts[0].at + CAST_LOOK { return c.casts[0].at + CAST_LOOK }
+    p.host.enter(p.top)
+    let due = now >= c.casts[0].layers.until
+    let motion = p.host.has_active_motion()
+    let ticks = due || (motion && !c.casts[0].layers.handed)
+    if ticks { web.tick(mut p.host, false) }
+    let marks = page_marks(mut p, true, ticks || p.host.cssom.motion_dirty)
+    let poll = p.host.needs_frame_poll()
+    // A listener leaves no mark in the document, and the window must hear of the first and last that can say no.
+    let told = !c.casts[0].layers.failed && !c.casts[0].layers.resync && c.casts[0].layers.wheel == p.has_blocking_wheel_listener()
+    let same = c.casts[0].sent > 0 && c.casts[0].marks == marks && !due && told
+    let again = poll && now >= c.casts[0].at + CAST_LOOK
+    if !same || again || c.casts[0].layers.more { layer_cast(mut c, mut p, now, again) }
+    let l: view LayerCast = c.casts[0].layers
+    if l.failed { return now + CAST_LOOK }
+    let look = if l.more || (p.host.has_active_motion() && !l.handed) { now + WINDOW_GAP_120 } else { now + CAST_LOOK }
+    look = std.num.min(look, l.until)
+    std.num.max(look, std.perf.now_ns() + 1_000_000)
+}
+
+priv fn layer_cast(mut c: Cdp, mut p: web.Page, now: u64, force: bool) needs { std.tasks.Tasks } {
+    let session = c.casts[0].session
+    let sid = c.sid_of(session) ?? return
+    p.host.ensure_layout()
+    let (size, zoom) = p.host.shown_size()
+    let was = p.host.o.scale
+    let l = std.mem.replace(mut c.casts[0].layers, LayerCast {})
+    p.host.o.scale = was * zoom
+    let out = layer_turn(mut l, mut p, sid, c.casts[0].sent + 1, c.frames[0].commit_ns + 1, size, now, force)
+    p.host.o.scale = was
+    c.casts[0].layers = move l
+    for m in out.messages { push_frame(mut c.tx, FRAME_LAYERS, session, m) }
+    if out.ports is .Some(rects) { c.emit_to(session, "Page.navitaPorts", "{\"epoch\":${c.casts[0].layers.epoch},\"rects\":$rects}") }
+    if out.committed { c.casts[0].sent += 1; c.casts[0].waiting += 1 }
+    c.casts[0].at = now
+    if !c.casts[0].layers.failed { c.casts[0].marks = page_marks(mut p, true, false) }
+}
+
+/// The window has scrolled the page by itself and says where to: `{x, y, seq}`. Called after the wheel event, whose
+/// own scroll may have rounded differently. With `held` a listener had a say in it, and may have said no: then the page
+/// is right about where it is, and the window comes back to that.
+priv fn layer_scrolled(mut c: Cdp, mut p: web.Page, v: std.json.Value, held: bool) {
+    let at = j_at(v, "navitaScroll")
+    if at is .Null || c.casts.is_empty() || !c.casts[0].layers.enabled { return }
+    let x = j_num(at, "x", 0.0).to_f32()
+    let y = j_num(at, "y", 0.0).to_f32()
+    let seq = j_num(at, "seq", 0.0)
+    if !x.is_finite() || !y.is_finite() || !(seq >= 1.0 && seq <= 4294967295.0) { return }
+    if held {
+        c.casts[0].layers.seen = seq.to_u32()
+        c.casts[0].layers.resync = true
+        return
+    }
+    p.host.enter(p.top)
+    let _ = web.scroll_to(mut p.host, .Viewport, base.Point { x, y })
+    c.casts[0].layers.seen = seq.to_u32()
+    c.casts[0].layers.synced = p.host.view.scroll
+}

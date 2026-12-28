@@ -1,0 +1,337 @@
+namespace shell
+
+priv fn layer_wire(payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(5 + payload.len())
+    b.push_byte(compositor.LEAD_BYTE)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    b.into_vec()
+}
+
+priv fn layer_head(epoch: u32, ack: u64 = 0) -> compositor.Head { compositor.Head { session: "S", epoch, ack } }
+
+/// A page 100 by 100 that is 1000 long, all of texture 1.
+priv fn long_tree(y: f64 = 0.0, seen: u32 = 0, force: bool = false, max: f32 = 900.0) -> compositor.Tree {
+    let all = compositor.Box4 { w: 100.0, h: 1000.0 }
+    compositor.Tree {
+        scrolls: [compositor.Scroll { id: 1, view_w: 100.0, view_h: 100.0, max_y: max, y, seen, force }]
+        layers: [compositor.Layer { id: 1, bounds: all, scroll: 1, content: .Texture { id: 1, part: compositor.Box4 { w: 1.0, h: 1.0 } } }]
+    }
+}
+
+/// A window whose page is there, with a compositor that has no GPU behind it.
+priv fn layered(mut s: Scene) {
+    s.browser.screen = .Some(compositor.Screen { state: compositor.Compositor.new(), gpu: closed_gpu() })
+    s.browser.page.target = "T"
+    s.browser.page.session = "S"
+    s.browser.page.state = .Live
+    s.browser.page.url = "https://a.test/"
+    s.browser.out = ""
+}
+
+priv fn closed_gpu() -> compositor.Gpu { compositor.Gpu.none() }
+
+priv fn commit_to(mut s: Scene, t: compositor.Tree) {
+    if std.mem.replace(mut s.browser.screen, .None) is .Some(x) {
+        x.state.commit(t.clone())
+        s.browser.screen = .Some(move x)
+    }
+}
+
+test "messages for the compositor are cut from the pipe between JSON and picture frames" {
+    let s = Splitter.new()
+    let msg = layer_wire(compositor.encode_commit(layer_head(4, 9), long_tree()))
+    s.feed(b"{\"id\":1,\"result\":{}}\0")
+    // In pieces, as a pipe gives them.
+    s.feed(msg[0..3])
+    assert s.next().is_some() && s.next().is_none() && !s.overflown()
+    s.feed(msg[3..])
+    s.feed(b"{\"id\":2,\"result\":{}}\0")
+    let body = s.next() ?? []
+    let note = read_note(body)
+    assert note is .Layers(_)
+    if note is .Layers(n) { assert n.session == "S" && n.epoch == 4 && n.ack == 9 && n.commits && !n.bad }
+    assert read_note(s.next() ?? []) is .Reply { id: 2, .. }
+}
+
+test "a message that is too long or broken ends the page, not the browser" {
+    let s = Splitter.new()
+    s.feed(b"\x02\xFF\xFF\xFF\x7F")
+    assert s.next().is_none() && s.overflown()
+    let bad = read_note(layer_wire(b"\x01\x04nonsense"))
+    assert bad is .Layers(_)
+    let w = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    layered(mut w)
+    w.browser.hear(move bad)
+    assert w.browser.gone == "" && w.browser.page.state is .Crashed && w.browser.layer_begin && w.browser.stale
+}
+
+test "only the epoch and session of the page that shows get through" {
+    let w = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    layered(mut w)
+    w.browser.epoch = 5
+    for (epoch, session) in [(4u32, "S"), (6u32, "S"), (std.u32.MAX, "S"), (5u32, "other")] {
+        let h = compositor.Head { session: session.clone(), epoch, ack: 3 }
+        w.browser.hear(read_note(layer_wire(compositor.encode_commit(h, long_tree()))))
+        assert w.browser.layer_notes.is_empty() && w.browser.epoch == 5 && w.browser.out == ""
+    }
+    w.browser.hear(read_note(layer_wire(compositor.encode_commit(layer_head(5), long_tree()))))
+    assert w.browser.layer_notes.len() == 1
+}
+
+test "another site starts a new epoch, and what the old page still sends is dropped" {
+    let w = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    layered(mut w)
+    let old = w.browser.epoch
+    w.browser.hear(read_note(layer_wire(compositor.encode_commit(layer_head(old), long_tree()))))
+    let nav = "{\"method\":\"Page.frameNavigated\",\"sessionId\":\"S\",\"params\":{\"frame\":{\"id\":\"T\",\"url\":\"https://b.test/\"}}}"
+    w.browser.hear(read_note(std.bytes.of_str(nav)))
+    assert w.browser.epoch == old + 1 && w.browser.layer_begin && w.browser.layer_notes.is_empty() && w.browser.stale
+    assert w.browser.out.contains("\"navitaLayers\":true,\"navitaEpoch\":${old + 1}")
+    w.browser.hear(read_note(layer_wire(compositor.encode_commit(layer_head(old), long_tree()))))
+    assert w.browser.layer_notes.is_empty()
+    // The same site goes on under the same number.
+    w.browser.layer_begin = false
+    w.browser.hear(read_note(std.bytes.of_str(nav.replace("b.test/", "b.test/next"))))
+    assert w.browser.epoch == old + 1 && !w.browser.layer_begin
+}
+
+test "a wheel moves the compositor at once and tells the page where to" {
+    let w = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    layered(mut w)
+    commit_to(mut w, long_tree())
+    w.browser.act(.Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: 30.0 })
+    assert w.browser.out.contains("\"deltaY\":${number(30.0)},\"navitaScroll\":{\"x\":${number(0.0)},\"y\":${number(30.0)},\"seq\":1}")
+    // The page is busy: the next two become one, with the newest offset.
+    w.browser.out = ""
+    w.browser.act(.Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: 10.0 })
+    w.browser.act(.Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: 5.0 })
+    assert w.browser.out == ""
+    let out: Vec<Command> = []
+    w.browser.page.hands.answered(mut out)
+    assert out.len() == 1 && out[0].params.contains("\"deltaY\":${number(15.0)},\"navitaScroll\":{\"x\":${number(0.0)},\"y\":${number(45.0)},\"seq\":3}")
+    // A page that lags doesn't pull it back, one that has caught up or insists does.
+    commit_to(mut w, long_tree(30.0, 1))
+    assert offset_y(w) == 45.0
+    commit_to(mut w, long_tree(44.0, 3))
+    assert offset_y(w) == 44.0
+    w.browser.act(.Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: 10.0 })
+    commit_to(mut w, long_tree(500.0, 3, true))
+    assert offset_y(w) == 500.0
+}
+
+priv fn offset_y(s: Scene) -> f64 {
+    let .Some(x) = s.browser.screen else { return -1.0 }
+    if x.state.offset(1) is .Some(o) { o.y } else { -1.0 }
+}
+
+test "wheels over a scroll box, or on a page that keeps its scroll, are left to the page" {
+    let w = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    layered(mut w)
+    commit_to(mut w, long_tree(200.0))
+    let event = "{\"method\":\"Page.navitaPorts\",\"sessionId\":\"S\",\"params\":{\"epoch\":${w.browser.epoch},\"rects\":[[0,210,40,40,0],[60,0,40,40,1]]}}"
+    w.browser.hear(read_note(std.bytes.of_str(event)))
+    assert w.browser.layer_ports.len() == 2
+    for (x, y) in [(20.0f32, 20.0f32), (70.0f32, 20.0f32)] {
+        w.browser.page.hands = Hands {}
+        w.browser.out = ""
+        w.browser.act(.Wheel { x, y, mods: 0, dx: 0.0, dy: 30.0 })
+        assert w.browser.out.contains("mouseWheel") && !w.browser.out.contains("navitaScroll") && offset_y(w) == 200.0
+    }
+    w.browser.page.hands = Hands {}
+    w.browser.act(.Wheel { x: 50.0, y: 90.0, mods: 0, dx: 0.0, dy: 30.0 })
+    assert offset_y(w) == 230.0
+    let still = long_tree(230.0, 1, true)
+    still.scrolls[0].min_y = 230.0
+    still.scrolls[0].max_y = 230.0
+    commit_to(mut w, still)
+    w.browser.page.hands = Hands {}
+    w.browser.out = ""
+    w.browser.act(.Wheel { x: 50.0, y: 90.0, mods: 0, dx: 0.0, dy: 30.0 })
+    assert offset_y(w) == 230.0 && !w.browser.out.contains("navitaScroll")
+}
+
+test "without a compositor the page is asked for the old kind of picture" {
+    let w = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    layered(mut w)
+    w.browser.screen = .None
+    w.browser.start_cast()
+    assert w.browser.out.contains("\"navitaGpu\":true") && !w.browser.out.contains("navitaLayers")
+    assert !w.browser.layer_cast
+}
+
+test "an animation that ends in the compositor stops it, holding the last value" {
+    let c = compositor.Compositor.new()
+    let t = long_tree()
+    t.anims.push(compositor.Anim { id: 7, layer: 1, prop: .Opacity, start_ns: 1_000_000_000, duration_ms: 100.0
+        keys: [compositor.Key { at: 0.0, value: compositor.one(0.0) }, compositor.Key { at: 1.0, value: compositor.one(1.0) }] })
+    c.commit(move t)
+    assert c.plan(100, 100, 1.0, 1_050_000_000) && c.moving && c.finished.is_empty()
+    let _ = c.plan(100, 100, 1.0, 1_200_000_000)
+    assert !c.moving && c.finished.contains(7)
+}
+
+test "late timers don't slow animations down" {
+    let at: u64 = 1_000_000_000
+    let last = at
+    for _ in 0..120 {
+        // The timer rounds up to a whole millisecond.
+        let now = (last + LAYER_FRAME) / 1_000_000 * 1_000_000 + 1_000_000
+        last = frame_slot(last, now)
+    }
+    assert last == at + 120 * LAYER_FRAME
+    // After a pause the count starts again, and an early frame counts from itself.
+    assert frame_slot(at, at + 900_000_000) == at + 900_000_000
+    assert frame_slot(at, at + 5_000_000) == at + 5_000_000
+}
+
+priv fn old_picture() -> Note { .Picture { session: "S", picture: Picture { ack: 5, wide: 100.0, high: 100.0, scroll_y: 0.0, w: 100, h: 100, rgba: Vec.filled(40_000, 9u8) } } }
+
+priv fn old_tile() -> Note {
+    .GpuFrame { session: "S", frame: scrollgpu.GpuFrame {
+        head: scrollgpu.FrameHead { session: "S", kind: scrollgpu.KIND_TILE, ack: 6, wide: 100.0, high: 100.0, scale: 1.0, doc_scroll_h: 256.0 }
+        tile_index: 0, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(102_400, 9u8)
+    } }
+}
+
+test "pictures without an epoch never show while the page is asked for layers" {
+    let w = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    layered(mut w)
+    w.browser.start_cast()
+    assert w.browser.layer_cast && !w.browser.out.contains("navitaGpu") && !w.browser.out.contains("navitaRows")
+    // Another site has just taken over, and its first layers aren't there yet.
+    w.browser.hear(read_note(std.bytes.of_str("{\"method\":\"Page.frameNavigated\",\"sessionId\":\"S\",\"params\":{\"frame\":{\"id\":\"T\",\"url\":\"https://b.test/\"}}}")))
+    w.browser.hear(old_picture())
+    w.browser.hear(old_tile())
+    assert w.browser.picture.is_none() && !w.browser.page.gpu.active && w.browser.gpu_uploads.is_empty()
+    assert w.browser.gone == "" && w.browser.page.state is .Live
+    // The same two do show where there is no compositor, so it is the cast that keeps them out.
+    let old = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    layered(mut old)
+    old.browser.screen = .None
+    old.browser.start_cast()
+    old.browser.page.told = .Some(View { w: 100, h: 100, scale: 1.0 })
+    old.browser.hear(old_picture())
+    assert old.browser.picture.is_some()
+    old.browser.hear(old_tile())
+    assert old.browser.page.gpu.active
+}
+
+priv fn note_of(payload: [u8]) -> LayerNote { if read_note(layer_wire(payload)) is .Layers(n) { n.clone() } else { LayerNote { bad: true } } }
+
+priv fn pixels(id: u32) -> LayerNote { note_of(compositor.encode_upload(layer_head(1), compositor.Upload.whole(id, 1, 1), [9u8, 9, 9, 255])) }
+
+test "a page that starts over loses its picture soon, and a frame still on its way never shows" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { compositor.Metal } {
+        let s = compositor.Screen.open()
+        defer s.close()
+        let k = LayerClock {}
+        let t: u64 = 1_000_000_000
+        let fed = feed_layers(mut s, mut k, .None, [pixels(1), note_of(compositor.encode_commit(layer_head(1, 4), long_tree()))], t)
+        assert fed.acks == [4u64] && !fed.unbind && !fed.broken
+        assert !draw_layers(mut s, mut k, 100, 100, 1.0, t) && k.sent > 0 && k.bound == 0
+        // It isn't bound yet when the page clears, and no commit follows.
+        let old = k.sent
+        let wiped = feed_layers(mut s, mut k, .None, [note_of(compositor.encode_clear(layer_head(1)))], t + 1_000_000)
+        assert !wiped.unbind && !wiped.broken && k.stale == t + 1_000_000 + LAYER_STALE
+        // Clearing again and again doesn't keep the old picture.
+        let _ = feed_layers(mut s, mut k, .None, [note_of(compositor.encode_clear(layer_head(1)))], t + 9_000_000)
+        assert !k.expired(t + LAYER_STALE) && k.expired(t + 1_000_000 + LAYER_STALE)
+        assert s.gpu.wait() >= old
+        let late = s.gpu.surface() ?? compositor.Surface { object: 0, turn: 0 }
+        assert late.turn == old && !k.takes(late.turn)
+        assert !draw_layers(mut s, mut k, 100, 100, 1.0, t + 20_000_000) && k.sent == old
+        // The window wakes for the end of it even when the page says nothing more.
+        assert rest_layers(mut s, mut k, false, t + 20_000_000) == k.stale
+        // What comes after does show.
+        let _ = feed_layers(mut s, mut k, .None, [pixels(1), note_of(compositor.encode_commit(layer_head(1), long_tree()))], t + 30_000_000)
+        let _ = draw_layers(mut s, mut k, 100, 100, 1.0, t + 30_000_000)
+        assert k.sent > old && k.takes(k.sent)
+        // Another site doesn't get that time.
+        assert feed_layers(mut s, mut k, .Some(2), [], t + 40_000_000).unbind && !k.takes(k.sent)
+    }
+}
+
+test "a drop after its tree doesn't hold up the frame, and then the window sleeps" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { compositor.Metal } {
+        let s = compositor.Screen.open()
+        defer s.close()
+        let k = LayerClock {}
+        let t: u64 = 1_000_000_000
+        let _ = feed_layers(mut s, mut k, .None, [pixels(1), pixels(2), note_of(compositor.encode_commit(layer_head(1), long_tree())), note_of(compositor.encode_drop(layer_head(1), [2u32]))], t)
+        assert k.batch == 0
+        let _ = draw_layers(mut s, mut k, 100, 100, 1.0, t)
+        assert k.sent > 0
+        assert s.gpu.wait() == k.sent
+        k.took(mut LayerFed {}, k.sent)
+        assert rest_layers(mut s, mut k, false, t) == 0
+        // One that takes away what shows waits for the next tree.
+        let sent = k.sent
+        let _ = feed_layers(mut s, mut k, .None, [note_of(compositor.encode_drop(layer_head(1), [1u32]))], t + 50_000_000)
+        assert k.batch != 0
+        let _ = draw_layers(mut s, mut k, 100, 100, 1.0, t + 60_000_000)
+        assert k.sent == sent && rest_layers(mut s, mut k, false, t + 60_000_000) == t + 50_000_000 + LAYER_BATCH + 1
+        // It doesn't come. The wait ends once and for all.
+        let end = t + 50_000_000 + LAYER_BATCH + 1
+        let _ = draw_layers(mut s, mut k, 100, 100, 1.0, end)
+        assert k.batch == 0 && k.sent > sent
+        assert s.gpu.wait() == k.sent
+        k.took(mut LayerFed {}, k.sent)
+        assert rest_layers(mut s, mut k, false, end) == 0
+    }
+}
+
+test "a frame that was late is still shown, and never on the next site" {
+    // Frame 10 shows and 11 took too long. The GPU has finished it by the time the window asks.
+    let fresh = LayerClock { sent: 11, bound: 10, waits: true }
+    let k = fresh
+    assert !k.lost(11) && k.sent == 11 && k.waits && k.takes(11)
+    // The next thing to come is another site, before 11 was bound.
+    provide { compositor.Metal } {
+        let s = compositor.Screen { state: compositor.Compositor.new(), gpu: closed_gpu() }
+        let fed = feed_layers(mut s, mut k, .Some(2), [], 1_000_000_000)
+        if k.takes(11) { k.took(mut fed, 11) }
+        assert fed.unbind && k.bound == 11 && k.frames == 0 && !k.waits && !k.takes(10) && k.takes(12)
+        // The same for one the GPU had given up on: it may still come.
+        let gone = fresh
+        assert gone.lost(10) && gone.sent == 11 && !gone.waits
+        let after = feed_layers(mut s, mut gone, .Some(3), [], 1_000_000_000)
+        if gone.takes(11) { gone.took(mut after, 11) }
+        assert after.unbind && gone.frames == 0
+    }
+    // Without another site it is bound at the next look, and then nothing is waited for.
+    let same = fresh
+    let fed = LayerFed {}
+    assert !same.lost(11) && same.takes(11)
+    same.took(mut fed, 11)
+    assert same.bound == 11 && !same.waits && !same.takes(11)
+}
+
+test "the GPU's own late frame is fenced off too" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { compositor.Metal } {
+        let s = compositor.Screen.open()
+        defer s.close()
+        let k = LayerClock {}
+        let t: u64 = 1_000_000_000
+        let _ = feed_layers(mut s, mut k, .None, [pixels(1), note_of(compositor.encode_commit(layer_head(1), long_tree()))], t)
+        let _ = draw_layers(mut s, mut k, 100, 100, 1.0, t)
+        assert s.gpu.wait() == k.sent
+        k.took(mut LayerFed {}, k.sent)
+        let _ = s.state.scroll_by(1, 0.0, 10.0)
+        let _ = draw_layers(mut s, mut k, 100, 100, 1.0, t + 10_000_000)
+        let late = k.sent
+        assert late > k.bound && k.waits
+        // The window looks once it is overdue: `wait` finishes it, and the window comes back for it.
+        let now = t + 11_000_000 + LAYER_LOST
+        let next = rest_layers(mut s, mut k, false, now)
+        assert next > now && next <= now + LAYER_FRAME && k.sent == late && k.waits
+        // Another site gets there first.
+        let fed = feed_layers(mut s, mut k, .Some(2), [], now + 1_000_000)
+        let f = s.gpu.surface() ?? compositor.Surface { object: 0, turn: 0 }
+        assert f.turn == late && !k.takes(f.turn) && fed.unbind
+        assert rest_layers(mut s, mut k, false, now + 1_000_000) == 0
+    }
+}

@@ -1,0 +1,233 @@
+namespace paint
+
+/// What the window's compositor makes of a plan, on the CPU: every slice painted alone and put together again.
+priv fn assembled(mut pg: Page, plan: LayerPlan, scroll: base.Point) -> raster.Bitmap {
+    let c = raster.Canvas.new(pg.t.viewport.w.to_u32(), pg.t.viewport.h.to_u32())
+    let cache = Cache.new()
+    let i: u64 = 0
+    while i < plan.nodes.len() { i = put_node(mut pg, mut c, mut cache, plan, i, scroll) }
+    c.finish()
+}
+
+priv fn put_node(mut pg: Page, mut c: raster.Canvas, mut cache: Cache, plan: LayerPlan, i: u64, scroll: base.Point) -> u64 {
+    let n: view LayerNode = plan.nodes[i]
+    let next = i + 1
+    c.save()
+    if n.scrolls { c.concat(translate(0.0 - scroll.x, 0.0 - scroll.y)) }
+    if n.pin is .Some(q) && q.inset.t.is_finite() {
+        let want = min2(max2(q.at.y, scroll.y + q.inset.t), q.max.y)
+        c.concat(translate(0.0, want - q.at.y))
+    }
+    match n.kind {
+        .Slice => {
+            let b = plan.slices[n.slice].bounds
+            let clip = ltrb(b.x.floor(), b.y.floor(), b.right().ceil(), b.bottom().ceil())
+            let bm = render_layer_tile(mut cache, pg.t, pg.d, pg.s, mut pg.db, pg.im, Options { clip }, plan, n.slice, false, { _, _, mut _out => () })
+            c.image(bm, rect(0.0, 0.0, clip.w, clip.h), clip, .Nearest, 1.0, .SrcOver)
+        }
+        .Clip => {
+            let shape = RBox { r: n.rect, rx: n.radii, ry: n.radii }
+            c.clip_path(path(shape), .NonZero)
+            while next < plan.nodes.len() && plan.nodes[next].parent == i.to_u32() { next = put_node(mut pg, mut c, mut cache, plan, next, scroll) }
+        }
+        .Group => {
+            if n.matrix is .Some(m) { c.concat(css.flat_matrix(m)) }
+            let fs: Vec<raster.Filter> = if n.blur > 0.0 { [.Blur { x: n.blur, y: n.blur }] } else { [] }
+            c.push_layer(n.opacity, blend_mode(n.blend), move fs)
+            while next < plan.nodes.len() && plan.nodes[next].parent == i.to_u32() { next = put_node(mut pg, mut c, mut cache, plan, next, scroll) }
+            c.pop_layer()
+        }
+    }
+    c.restore()
+    next
+}
+
+priv fn planned(pg: Page, few: bool = false) -> LayerPlan {
+    let cache = Cache.new()
+    let range = base.Size { w: max2(pg.t.page.w - pg.t.viewport.w, 0.0), h: max2(pg.t.page.h - pg.t.viewport.h, 0.0) }
+    plan_layers(mut cache, pg.t, pg.d, pg.s, pg.im, 1.0, range, [], [], [], few)
+}
+
+priv fn alike(a: raster.Bitmap, b: raster.Bitmap, by: i32) -> bool {
+    if a.w != b.w || a.h != b.h { return false }
+    for i in 0..a.px.len() { if (a.px[i].to_i32() - b.px[i].to_i32()).abs() > by { return false } }
+    true
+}
+
+priv fn pin_box(mut pg: Page, b: u32, fixed: bool, inset: base.Edges) {
+    let x = pg.t.boxes[b].x
+    let y = pg.t.boxes[b].y
+    pg.s.pool[b].position = if fixed { .Fixed } else { .Sticky }
+    if fixed { pg.t.boxes[b].origin = 0 }
+    pg.t.pins.push(layout.Pin { box: b, port: 0, x, y, fixed, inset })
+}
+
+/// What layout gives an inset that is `auto`.
+priv const NO_EDGE: f32 = std.f32.NEG_INFINITY
+
+priv fn group_of(pg: Page, plan: LayerPlan, b: u32) -> Option<u64> {
+    for i in 0..plan.nodes.len() { if plan.nodes[i].kind is .Group && plan.nodes[i].node == pg.t.boxes[b].node.ix { return .Some(i) } }
+    .None
+}
+
+test "a plain page is one opaque slice" {
+    let pg = page(80.0, 80.0)
+    let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 80.0, 80.0), rgb(0, 255, 0))
+    let a = add_box(mut pg, body, "div", rect(4.0, 4.0, 20.0, 20.0), rgb(255, 0, 0))
+    pg.s.pool[a].position = .Relative
+    let p = planned(pg)
+    assert p.ok
+    assert p.nodes.len() == 1 && p.slices.len() == 1 && p.slices[0].base && p.nodes[0].scrolls
+    assert alike(assembled(mut pg, p, base.Point { x: 0.0, y: 0.0 }), shot(mut pg), 0)
+}
+
+test "transform, opacity and blur become groups, and what lies apart stays on the page" {
+    let pg = page(160.0, 120.0)
+    let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 160.0, 120.0), rgb(240, 240, 255))
+    let turned = add_box(mut pg, body, "div", rect(10.0, 10.0, 30.0, 20.0), rgb(255, 0, 0))
+    pg.s.pool[turned].transform.push(.Translate(.Px(7.0), .Pct(50.0)))
+    let faded = add_box(mut pg, body, "div", rect(60.0, 10.0, 30.0, 30.0), rgb(0, 0, 255))
+    pg.s.pool[faded].opacity = 0.5
+    let kid = add_box(mut pg, faded, "div", rect(10.0, 10.0, 30.0, 30.0), rgb(0, 200, 0))
+    pg.s.pool[kid].position = .Relative
+    let soft = add_box(mut pg, body, "div", rect(20.0, 70.0, 40.0, 20.0), rgb(0, 0, 0))
+    pg.s.pool[soft].filters.push(.Blur(3.0))
+    // Later in order: one touches nothing, one lies over the faded box.
+    let apart = add_box(mut pg, body, "div", rect(130.0, 90.0, 20.0, 20.0), rgb(9, 9, 9))
+    pg.s.pool[apart].position = .Relative
+    let over = add_box(mut pg, body, "div", rect(70.0, 20.0, 50.0, 10.0), rgb(200, 100, 0))
+    pg.s.pool[over].position = .Relative
+    let p = planned(pg)
+    assert p.ok
+    let t = p.nodes[group_of(pg, p, turned) ?? 0]
+    assert t.kind is .Group && t.matrix.is_some()
+    assert p.nodes[group_of(pg, p, faded) ?? 0].opacity == 0.5
+    assert p.nodes[group_of(pg, p, soft) ?? 0].blur == 3.0
+    // The page's own slice and one above it for `over`.
+    let page_slices: u64 = 0
+    for s in p.slices { if s.item == 0 { page_slices += 1 } }
+    assert page_slices == 2
+    assert p.slices[p.nodes[p.nodes.len() - 1].slice].bounds == rect(70.0, 20.0, 50.0, 10.0)
+    assert alike(assembled(mut pg, p, base.Point { x: 0.0, y: 0.0 }), shot(mut pg), 3)
+    // Asked for few layers, there is nothing left to raise.
+    assert planned(pg, true).nodes.len() == 1
+}
+
+test "fixed and sticky boxes are groups that keep still, in painting order" {
+    let pg = page(100.0, 100.0)
+    pg.t.page = base.Size { w: 100.0, h: 400.0 }
+    let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 100.0, 400.0), rgb(250, 250, 250))
+    pg.t.boxes[1].h = 400.0
+    let part = add_box(mut pg, body, "section", rect(0.0, 40.0, 100.0, 200.0), rgb(220, 230, 240))
+    let stuck = add_box(mut pg, part, "h2", rect(0.0, 20.0, 60.0, 16.0), rgb(200, 0, 0))
+    pin_box(mut pg, stuck, false, base.Edges { t: 10.0, r: NO_EDGE, b: NO_EDGE, l: NO_EDGE })
+    let head = add_box(mut pg, body, "header", rect(0.0, 0.0, 100.0, 12.0), rgb(0, 0, 120))
+    pin_box(mut pg, head, true, base.Edges { t: 0.0, r: 0.0, b: NO_EDGE, l: 0.0 })
+    let late = add_box(mut pg, body, "div", rect(70.0, 300.0, 20.0, 20.0), rgb(0, 160, 0))
+    pg.s.pool[late].position = .Relative
+    let p = planned(pg)
+    assert p.ok
+    let h = p.nodes[group_of(pg, p, head) ?? 0]
+    assert h.kind is .Group && !h.scrolls && h.pin.is_none()
+    let s = p.nodes[group_of(pg, p, stuck) ?? 0]
+    assert s.scrolls
+    let pin = s.pin ?? { assert false; return }
+    assert pin.at.y == 60.0 && pin.min.y == 40.0 && pin.max.y == 224.0
+    // The late box scrolls under where the header is, so it has to be on a slice above it.
+    assert p.nodes[p.nodes.len() - 1].kind is .Slice && p.nodes[p.nodes.len() - 1].scrolls
+    for y in [0.0f32, 30.0, 120.0, 230.0] {
+        let got = assembled(mut pg, p, base.Point { x: 0.0, y })
+        pg.t.repin(base.Point { x: 0.0, y })
+        let want = render(pg.t, pg.d, pg.s, mut pg.db, pg.im, Options { clip: rect(0.0, y, 100.0, 100.0) })
+        rest_pins(mut pg.t)
+        assert alike(got, want, 0)
+    }
+}
+
+test "overflow around a group is a clip, and its corners stay round" {
+    let pg = page(100.0, 100.0)
+    let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 100.0, 100.0), rgb(255, 255, 255))
+    let card = add_box(mut pg, body, "div", rect(10.0, 10.0, 50.0, 50.0), rgb(230, 230, 0))
+    pg.s.pool[card].overflow_x = .Hidden
+    pg.s.pool[card].overflow_y = .Hidden
+    pg.s.pool[card].radius = [css.Radius { x: .Px(12.0), y: .Px(12.0) }; 4]
+    let photo = add_box(mut pg, card, "div", rect(0.0, 0.0, 50.0, 50.0), rgb(20, 20, 200))
+    pg.s.pool[photo].transform.push(.Scale(1.2, 1.2))
+    let p = planned(pg)
+    assert p.ok
+    let g = group_of(pg, p, photo) ?? { assert false; return }
+    let clip = p.nodes[p.nodes[g].parent]
+    assert clip.kind is .Clip && clip.radii == [12.0f32; 4] && clip.scrolls && !p.nodes[g].scrolls
+    assert alike(assembled(mut pg, p, base.Point { x: 0.0, y: 0.0 }), shot(mut pg), 2)
+}
+
+test "a frosted header keeps its blur for the compositor, and a masked group is one picture" {
+    let pg = page(100.0, 100.0)
+    let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 100.0, 100.0), rgb(255, 255, 255))
+    let head = add_box(mut pg, body, "header", rect(0.0, 0.0, 100.0, 20.0), base.Color { r: 255, g: 255, b: 255, a: 128 })
+    pg.s.pool[head].backdrop_filters.push(.Blur(12.0))
+    pin_box(mut pg, head, true, base.Edges { t: 0.0, r: 0.0, b: NO_EDGE, l: 0.0 })
+    let odd = add_box(mut pg, body, "div", rect(10.0, 40.0, 40.0, 40.0), rgb(0, 0, 0))
+    pg.s.pool[odd].filters.push(.Sepia(1.0))
+    pg.s.pool[odd].opacity = 0.7
+    let inner = add_box(mut pg, odd, "div", rect(0.0, 0.0, 10.0, 10.0), rgb(200, 0, 0))
+    pg.s.pool[inner].opacity = 0.5
+    let p = planned(pg)
+    assert p.ok
+    let h = p.nodes[group_of(pg, p, head) ?? 0]
+    assert h.backdrop == 12.0 && h.rect == rect(0.0, 0.0, 100.0, 20.0)
+    let g = group_of(pg, p, odd) ?? { assert false; return }
+    assert p.nodes[g].opacity == 0.7 && p.slices[p.nodes[g + 1].slice].whole
+    assert group_of(pg, p, inner).is_none()
+}
+
+test "a background fixed to the window can't be cut into layers" {
+    let pg = page(50.0, 50.0)
+    let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 50.0, 50.0), base.WHITE)
+    pg.s.pool[body].bg_layers.push(css.BgLayer {
+        image: .Url("x")
+        x: .Px(0.0), y: .Px(0.0), size: .Auto, repeat_x: .Repeat, repeat_y: .Repeat
+        origin: .PaddingBox, clip: .BorderBox, fixed: true
+    })
+    let p = planned(pg)
+    assert !p.ok && p.why != ""
+}
+
+priv fn tile_mark(mut pg: Page, mut cache: Cache, p: LayerPlan, o: Options, s: u32) -> u64 {
+    layer_tile_mark(mut cache, pg.t, pg.d, pg.s, mut pg.db, pg.im, o, p, s)
+}
+
+test "a tile's mark follows what is drawn in it, not the page around it" {
+    let pg = page(100.0, 100.0)
+    let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 100.0, 100.0), base.WHITE)
+    let a = add_box(mut pg, body, "div", rect(0.0, 0.0, 20.0, 20.0), rgb(255, 0, 0))
+    let moving = add_box(mut pg, body, "div", rect(60.0, 60.0, 20.0, 20.0), rgb(0, 0, 255))
+    pg.s.pool[moving].transform.push(.Translate(.Px(1.0), .Px(0.0)))
+    let cache = Cache.new()
+    let top = Options { clip: rect(0.0, 0.0, 100.0, 50.0) }
+    let low = Options { clip: rect(0.0, 50.0, 100.0, 50.0) }
+    let p = planned(pg)
+    let kid = p.nodes[(group_of(pg, p, moving) ?? 0) + 1].slice
+    let was = (tile_mark(mut pg, mut cache, p, top, 0), tile_mark(mut pg, mut cache, p, low, 0), tile_mark(mut pg, mut cache, p, low, kid))
+    // A transform that moves on repaints nothing at all.
+    pg.s.pool[moving].transform[0] = .Translate(.Px(9.0), .Px(4.0))
+    assert was == (tile_mark(mut pg, mut cache, p, top, 0), tile_mark(mut pg, mut cache, p, low, 0), tile_mark(mut pg, mut cache, p, low, kid))
+    pg.s.pool[a].background = rgb(250, 0, 0)
+    assert tile_mark(mut pg, mut cache, p, top, 0) != was.0 && tile_mark(mut pg, mut cache, p, low, 0) == was.1
+    pg.s.pool[moving].background = rgb(0, 9, 255)
+    assert tile_mark(mut pg, mut cache, p, low, 0) == was.1 && tile_mark(mut pg, mut cache, p, low, kid) != was.2
+}
+
+test "backdrop filters with more than a blur are left to the painter, unless they don't show" {
+    let pg = page(60.0, 60.0)
+    let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 60.0, 60.0), rgb(200, 100, 50))
+    let glass = add_box(mut pg, body, "div", rect(10.0, 10.0, 40.0, 40.0), base.Color { r: 255, g: 255, b: 255, a: 40 })
+    pg.s.pool[glass].backdrop_filters = [.Blur(3.0), .Blur(4.0)]
+    let p = planned(pg)
+    assert p.ok && p.nodes[group_of(pg, p, glass) ?? 0].backdrop == 5.0
+    let odd: Vec<Vec<css.Filter>> = [[.Brightness(0.5)], [.Saturate(1.8), .Blur(4.0)], [.Blur(4.0), .Invert(1.0)]]
+    for fs in odd {
+        pg.s.pool[glass].backdrop_filters = fs.clone()
+        assert !planned(pg).ok && !planned(pg, true).ok
+    }
+}

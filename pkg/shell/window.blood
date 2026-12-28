@@ -44,6 +44,8 @@ pub enum Msg {
     CheckTheme
     /// One-shot settle check to reconcile predicted scroll if a wheel yielded no scroll.
     Reconcile
+    /// The compositor's next frame is due.
+    Frame
 }
 
 /// What the window draws and changes by itself. The child process stays outside, so this can be tested.
@@ -69,6 +71,11 @@ pub struct Scene {
     focused: Option<bool> = .None
     wake: i32 = -1
     reconcile_at: u64 = 0
+    /// The compositor's frame is in its slot.
+    pub layers_live: bool = false
+    /// When it has something to do again, 0 for when something comes.
+    pub layer_at: u64 = 0
+    pub layer_clock: LayerClock = LayerClock {}
 }
 
 pub fn Scene.new(view: View) -> Scene {
@@ -280,6 +287,8 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             // the page's next picture.
             if trouble != "" {
                 v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("words", trouble, quiet) }
+            } else if s.layers_live && s.shown is .Some(size) {
+                if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
             } else if s.browser.page.gpu.layout_plan() is .Some(plan) {
                 // Hardware Metal GPU-composited tiled scroll stack + opaque sRGB-composited fixed/sticky bands.
                 v.col("tiles", ui.Box { w: .Fixed(plan.wide), h: .Fixed(plan.high), justify: .Center, style: page_bg }) { mut v =>
@@ -329,6 +338,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.wake >= 0 { sh.fd(s.wake, .Wake) }
     if s.reaping { sh.every("reap", std.time.millis(50), .Wake) }
     if s.behind { sh.every("retry", std.time.millis(4), .Retry) }
+    if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
     if s.reconcile_at != 0 { sh.at("reconcile", s.reconcile_at, .Reconcile) }
     if s.follow_system && !s.closing { sh.every("theme", std.time.millis(1000), .CheckTheme) }
 }
@@ -346,7 +356,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.browser.going { cmds.focus(page_id()) } else { locate(mut s, mut cmds) }
         }
         .Close => { s.closing = true; cmds.quit() }
-        .Wake | .Retry => {}
+        .Wake | .Retry | .Frame => {}
         .CheckTheme => if s.follow_system { s.check_theme = true }
         .Reconcile => {
             s.reconcile_at = 0
@@ -417,10 +427,12 @@ pub linear struct Shown {
 }
 
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
-pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str) -> Shown needs { CoreFoundation, std.os.Libc, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
+pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str) -> Shown needs { CoreFoundation, compositor.Metal, std.os.Libc, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
     let view = view_of(START_W, START_H, TOP, 2.0)
     let child = Child.start(child_args(program, view.w, view.h))?
     let scene = Scene.new(view)
+    let screen = compositor.Screen.open()
+    if screen.gpu.is_open() { scene.browser.screen = .Some(move screen) } else { screen.close() }
     let _ = scene.set_theme(system_appearance())
     if url != "" { scene.browser.go(url); scene.follow() }
     scene.wake = child.wake
@@ -446,7 +458,7 @@ priv fn clear_gpu_slots(mut runner: ui.app.Runner<WindowId, Msg>, clear_page: bo
 
 /// Whether a `.Note` from the child process requires an immediate window redraw on its own.
 /// `.Reply` carries no pixels; `.GpuFrame` invalidation is gated on atomic generation completion.
-pub fn note_needs_redraw(n: Note) -> bool { !(n is .Reply { .. } | .GpuFrame { .. }) }
+pub fn note_needs_redraw(n: Note) -> bool { !(n is .Reply { .. } | .GpuFrame { .. } | .Layers(_)) }
 
 /// Whether the GPU compositor has all visible tiles for its current generation resident so queued
 /// tile uploads and overlay bands can be flushed atomically into live Metal slots.
@@ -457,7 +469,7 @@ pub fn gpu_gen_ready(gpu: scrollgpu.Compositor) -> bool {
 
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
-pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
+pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, compositor.Metal, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.ProcSys } {
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
     took = .None
     if std.mem.replace(mut w.scene.check_theme, false) && w.scene.follow_system {
@@ -471,6 +483,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
             clear_gpu_slots(mut w.runner, true)
             w.runner.invalidate(.Main)
         }
+        if w.turn_layers(mut took) { w.runner.invalidate(.Main) }
         if w.scene.reaping { w.scene.reaping = !w.child.process.finished() }
         return open && !w.scene.closing
     }
@@ -498,6 +511,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         clear_gpu_slots(mut w.runner, true)
         if w.child.process.status() is .Some(status) { w.scene.browser.gone = ending(status) }
         w.child.disconnect()
+        let _ = w.turn_layers(mut took)
         w.scene.wake = -1
         w.scene.behind = false
         w.scene.reaping = !w.child.process.finished()
@@ -582,6 +596,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         }
         w.scene.browser.shown(p.ack)
     }
+    if w.turn_layers(mut took) { changed = true }
     let wheel_active = std.mem.replace(mut w.scene.browser.wheel_activity, false)
     if w.scene.browser.page.gpu.needs_auth_reconcile() {
         if w.scene.reconcile_at == 0 || wheel_active { w.scene.reconcile_at = std.perf.now_ns() + RECONCILE_IDLE_NS }
@@ -598,8 +613,10 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
 }
 
 /// The window goes first, so closing feels immediate, then the child and its pages. False if it had to be killed.
-pub fn Shown.close(move w: Shown) -> bool needs { ui.WindowHost, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
-    let Shown { runner, child, .. } = move w
+pub fn Shown.close(move w: Shown) -> bool needs { compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    let Shown { runner, child, scene } = move w
+    // The window lets go of the last frame before the GPU does.
     runner.close()
+    if std.mem.replace(mut scene.browser.screen, .None) is .Some(s) { s.close() }
     Child.end(move child)
 }
