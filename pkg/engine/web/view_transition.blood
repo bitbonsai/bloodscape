@@ -1,5 +1,5 @@
-/// Same-document and cross-document View Transitions (Step 1: root crossfade).
-/// State, snapshot memory bounds, origin security, and pixel blending live in `pkg/viewtransition`.
+/// Same-document and cross-document View Transitions (Step 1 root crossfade + Step 2 named element morphing).
+/// State, group matching, rect interpolation, memory bounds, origin security, and compositing live in `pkg/viewtransition`.
 namespace web
 
 pub struct ViewTransition {
@@ -35,27 +35,113 @@ pub fn is_main_view_transition_doc(h: Host) -> bool {
     h.view.parent == NO_SLOT && !h.view.retired && h.window_of(h.at) == 0
 }
 
-/// Capture the current main-frame viewport bitmap for a root crossfade, if painting is active
-/// and the viewport fits within the snapshot memory cap.
-priv fn capture_viewport_snapshot(mut h: Host) -> Option<raster.Bitmap> {
+/// Capture isolated bitmaps for discovered participating named elements that fit within `base_bytes`
+/// of the 32 MiB combined snapshot budget. Returns `(snapshots, exclude_item_mask)`.
+priv fn rasterize_named_candidates(
+    mut h: Host,
+    clip: base.Rect,
+    disc: paint.VtDiscovery,
+    base_bytes: u64,
+) -> (Vec<viewtransition.NamedSnapshot>, Vec<bool>) {
+    let exclude_items = Vec.filled(disc.item_count, false)
+    let selected: Vec<u64> = []
+    let used = base_bytes
+    for i in 0..disc.items.len() {
+        let cand: view paint.VtCandidate = disc.items[i]
+        if viewtransition.fits_combined_budget(used, cand.w, cand.h) {
+            used += cand.w.to_u64() * cand.h.to_u64() * 4
+            if cand.item_ix < exclude_items.len() { exclude_items[cand.item_ix] = true }
+            selected.push(i)
+        }
+    }
+    let snaps: Vec<viewtransition.NamedSnapshot> = Vec.with_capacity(selected.len())
+    for k in 0..selected.len() {
+        let cand: view paint.VtCandidate = disc.items[selected[k]]
+        let bm = paint.render_view_transition_element(
+            mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures,
+            clip, h.o.scale, cand.item_ix, exclude_items, cand.rect,
+        )
+        if viewtransition.valid_bitmap(bm) {
+            snaps.push(viewtransition.NamedSnapshot { name: base.own(cand.name), rect: cand.rect, bitmap: move bm })
+        } else if cand.item_ix < exclude_items.len() {
+            exclude_items[cand.item_ix] = false
+        }
+    }
+    (move snaps, move exclude_items)
+}
+
+/// Capture the outgoing/pre-update root snapshot (excluding captured named elements) plus
+/// isolated named element snapshots. Returns `.None` on duplicate `view-transition-name`,
+/// budget violation, or non-visual state.
+priv fn capture_old_state(mut h: Host) -> Option<(raster.Bitmap, Vec<viewtransition.NamedSnapshot>)> {
     if !is_main_view_transition_doc(h) || !h.o.visuals || h.o.reduced_motion || h.o.print || h.o.reader { return .None }
     if h.view.phase is .Empty | .Requested | .Failed || h.view.error.is_some() || h.view.barred { return .None }
     let (w0, h0) = viewport_pixels(h)
     if !viewtransition.fits_budget(w0, h0) { return .None }
+    h.view_transition.capturing = true
+    defer { h.view_transition.capturing = false }
     h.layout_for("output")
     let (w, rows) = viewport_pixels(h)
     if !viewtransition.fits_budget(w, rows) { return .None }
     let clip = base.Rect { x: h.view.scroll.x, y: h.view.scroll.y, w: h.view.size.w, h: h.view.size.h }
     if !paintable(clip, h.o.scale) { return .None }
-    h.view_transition.capturing = true
-    defer { h.view_transition.capturing = false }
-    let bm = h.paint(clip, base.WHITE)
-    if viewtransition.valid_bitmap(bm) { .Some(move bm) } else { .None }
+    if h.view.styles.pool.is_empty() {
+        let bm = h.paint(clip, base.WHITE)
+        return if viewtransition.valid_bitmap(bm) { .Some((move bm, [])) } else { .None }
+    }
+    h.prepare_pictures(clip)
+    paint_selection(mut h)
+    let root_bytes = w.to_u64() * rows.to_u64() * 4
+    let root_bm = raster.Bitmap { w: 0, h: 0, px: [] }
+    let old_named: Vec<viewtransition.NamedSnapshot> = []
+    for _round in 0..2 {
+        let disc = paint.discover_view_transition_elements(
+            mut h.paint_cache, h.view.tree, h.doc, h.view.styles, clip, h.o.scale, viewtransition.MAX_NAMED_ELEMENTS,
+        )
+        if disc.duplicate { return .None }
+        let (snaps, exclude_items) = rasterize_named_candidates(mut h, clip, disc, root_bytes)
+        let opts = screen_paint(clip, h.o.scale, base.WHITE, h.o.print, h.o.lcd_text)
+        let bm = if snaps.is_empty() {
+            paint.render_with(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, opts)
+        } else {
+            paint.render_with_skip_items(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, opts, exclude_items)
+        }
+        root_bm = move bm
+        old_named = move snaps
+        if !h.repaint_for_fonts() { break }
+    }
+    if viewtransition.valid_bitmap(root_bm) { .Some((move root_bm, move old_named)) } else { .None }
 }
 
-/// Before replacing the main-frame document on navigation, capture the outgoing viewport snapshot
-/// only if the outgoing document opted into `@view-transition { navigation: auto }` and shares
-/// an eligible HTTP(S) origin with `target_url`.
+/// Capture the incoming/post-update isolated named element snapshots.
+/// Caller MUST hold `h.view_transition.capturing = true`.
+/// Returns `.None` if viewport resized or duplicate `view-transition-name`s are present.
+priv fn capture_new_named_elements(mut h: Host) -> Option<Vec<viewtransition.NamedSnapshot>> {
+    h.layout_for("output")
+    let (vw, vh) = viewport_pixels(h)
+    let (ow, oh) = h.view_transition.snapshot_size()
+    if vw != ow || vh != oh { return .None }
+    let clip = base.Rect { x: h.view.scroll.x, y: h.view.scroll.y, w: h.view.size.w, h: h.view.size.h }
+    if !paintable(clip, h.o.scale) || h.view.styles.pool.is_empty() { return .Some([]) }
+    h.prepare_pictures(clip)
+    paint_selection(mut h)
+    let existing = h.view_transition.snapshot_bytes()
+    let new_named: Vec<viewtransition.NamedSnapshot> = []
+    for _round in 0..2 {
+        let disc = paint.discover_view_transition_elements(
+            mut h.paint_cache, h.view.tree, h.doc, h.view.styles, clip, h.o.scale, viewtransition.MAX_NAMED_ELEMENTS,
+        )
+        if disc.duplicate { return .None }
+        let (snaps, _exclude) = rasterize_named_candidates(mut h, clip, disc, existing)
+        new_named = move snaps
+        if !h.repaint_for_fonts() { break }
+    }
+    .Some(move new_named)
+}
+
+/// Before replacing the main-frame document on navigation, capture the outgoing viewport & named
+/// snapshots only if the outgoing document opted into `@view-transition { navigation: auto }`
+/// and shares an eligible HTTP(S) origin with `target_url`.
 pub fn capture_cross_doc_transition(mut h: Host, target_url: str) -> viewtransition.State {
     if !is_main_view_transition_doc(h) || !h.o.visuals || h.o.reduced_motion || h.o.print || h.o.reader {
         return viewtransition.State.new()
@@ -68,9 +154,10 @@ pub fn capture_cross_doc_transition(mut h: Host, target_url: str) -> viewtransit
     }
     if !h.view.styled || h.view.sheets_dirty { h.ensure_style() }
     if !h.view.css.view_transition_navigation_auto() { return viewtransition.State.new() }
-    let .Some(bm) = capture_viewport_snapshot(mut h) else { return viewtransition.State.new() }
+    let .Some(captured) = capture_old_state(mut h) else { return viewtransition.State.new() }
+    let (root_bm, old_named) = move captured
     let st = viewtransition.State.new()
-    let _ = st.capture_cross_doc(move bm, h.doc.url, target_url)
+    let _ = st.capture_cross_doc_named(move root_bm, move old_named, h.doc.url, target_url, h.page_now())
     move st
 }
 
@@ -78,6 +165,7 @@ pub fn capture_cross_doc_transition(mut h: Host, target_url: str) -> viewtransit
 /// has committed and finished initial style resolution.
 pub fn Host.maybe_activate_cross_doc(mut h: Host) {
     if !is_main_view_transition_doc(h) || !h.view_transition.is_pending_cross_doc() || h.view_transition.capturing { return }
+    if h.view_transition.pending_cross_doc_expired(h.page_now()) { return }
     if h.view.phase is .Failed || h.view.error.is_some() || h.view.barred || h.view.blank || h.view.opaque_origin {
         h.view_transition.clear()
         return
@@ -88,17 +176,47 @@ pub fn Host.maybe_activate_cross_doc(mut h: Host) {
     }
     if !h.view_transition.validate_incoming_origin(h.doc.url, h.view.opaque_origin) { return }
     if !(h.view.phase is .Interactive | .Complete) || blocked(h) { return }
+    h.view_transition.capturing = true
+    defer { h.view_transition.capturing = false }
     if !h.view.styled || h.view.sheets_dirty { h.ensure_style() }
-    let (vw, vh) = viewport_pixels(h)
     let opted_in = h.view.css.view_transition_navigation_auto()
-    let _ = h.view_transition.activate_cross_doc(
-        h.doc.url, h.view.opaque_origin, opted_in,
-        h.o.reduced_motion || !h.o.visuals || h.o.print,
-        vw, vh, h.page_now(),
+    let disabled = h.o.reduced_motion || !h.o.visuals || h.o.print || h.o.reader
+    if !opted_in || disabled {
+        h.view_transition.clear()
+        return
+    }
+    let .Some(new_named) = capture_new_named_elements(mut h) else {
+        h.view_transition.clear()
+        return
+    }
+    let (vw, vh) = viewport_pixels(h)
+    let _ = h.view_transition.activate_cross_doc_named(
+        h.doc.url, h.view.opaque_origin, opted_in, disabled,
+        vw, vh, move new_named, h.page_now(),
     )
 }
 
-/// Composite an active root view transition crossfade onto a newly painted main-frame bitmap.
+/// Prepare view-transition state before painting the live viewport and return the list of
+/// participating `view-transition-name`s to exclude from the live root layer so they don't ghost.
+pub fn Host.view_transition_exclusions(mut h: Host, clip: base.Rect) -> Vec<str> {
+    if !is_main_view_transition_doc(h) || h.o.print || h.view_transition.capturing { return [] }
+    if h.o.reduced_motion { h.view_transition.clear(); return [] }
+    if h.cssom.at_rest || !(h.cssom.motion is .Run) { return [] }
+    if h.view_transition.is_pending_cross_doc() { h.maybe_activate_cross_doc() }
+    if h.view_transition.phase is .Animating { let _ = h.view_transition.advance(h.page_now()) }
+    let (vw, vh) = viewport_pixels(h)
+    let scale = if h.o.scale > 0.01 && h.o.scale < 100.0 { h.o.scale } else { 1.0 }
+    let cw = std.num.max(std.f32.ceil(clip.w * scale - 0.01).to_u32(), 1)
+    let ch = std.num.max(std.f32.ceil(clip.h * scale - 0.01).to_u32(), 1)
+    if cw != vw || ch != vh { return [] }
+    if !h.view_transition.should_exclude_new(vw, vh) { return [] }
+    let names: view Vec<str> = h.view_transition.excluded_new_names()
+    let out: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() { out.push(base.own(names[i])) }
+    out
+}
+
+/// Composite an active view transition (root crossfade + named morph groups) onto a newly painted main-frame bitmap.
 pub fn Host.apply_view_transition(mut h: Host, mut bm: raster.Bitmap) {
     if !is_main_view_transition_doc(h) || h.o.print || h.view_transition.capturing { return }
     if h.o.reduced_motion { h.view_transition.clear(); return }
@@ -138,9 +256,10 @@ priv fn transition_start(mut rt: js.Runtime, callee: js.Value) {
     let h = Handle { ix: unwrap(rt, me).ix }
     if h.ix < rt.host.slots.view_transition.at.len() {
         let v = rt.host.slots.view_transition.at[h.ix]
-        if v.active && v.doc == rt.host.doc.root && is_main_view_transition_doc(rt.host) && rt.host.o.visuals && !rt.host.o.reduced_motion && !rt.host.o.print {
-            if capture_viewport_snapshot(mut rt.host) is .Some(bm) {
-                rt.host.slots.view_transition.at[h.ix].visual_token = rt.host.view_transition.capture_same_doc(move bm)
+        if v.active && v.doc == rt.host.doc.root && is_main_view_transition_doc(rt.host) && rt.host.o.visuals && !rt.host.o.reduced_motion && !rt.host.o.print && !rt.host.o.reader {
+            if capture_old_state(mut rt.host) is .Some(captured) {
+                let (root_bm, old_named) = move captured
+                rt.host.slots.view_transition.at[h.ix].visual_token = rt.host.view_transition.capture_same_doc_named(move root_bm, move old_named)
             }
         }
         let callback = rt.hidden(callee, 3)
@@ -179,9 +298,11 @@ priv fn transition_done(mut rt: js.Runtime, h: Handle) {
         rt.resolve(v.finished, js.UNDEFINED)
         return
     }
-    if v.visual_token != 0 && rt.host.o.visuals && !rt.host.o.reduced_motion && !rt.host.o.print && is_main_view_transition_doc(rt.host) {
-        rt.host.layout_for("output")
-        if rt.host.view_transition.start_same_doc(v.visual_token, rt.host.page_now()) {
+    if v.visual_token != 0 && rt.host.o.visuals && !rt.host.o.reduced_motion && !rt.host.o.print && !rt.host.o.reader && is_main_view_transition_doc(rt.host) {
+        rt.host.view_transition.capturing = true
+        let new_opt = capture_new_named_elements(mut rt.host)
+        rt.host.view_transition.capturing = false
+        if move new_opt is .Some(new_named) && rt.host.view_transition.start_same_doc_named(v.visual_token, move new_named, rt.host.page_now()) {
             rt.host.slots.view_transition.at[h.ix].animating = true
             rt.host.slots.view_transition.at[h.ix].ready_settled = true
             rt.resolve(v.ready, js.UNDEFINED)

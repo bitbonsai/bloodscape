@@ -340,3 +340,237 @@ test "main-window view transitions keep working after fresh_document with an ope
     assert same_mid.px[1] > 40 && same_mid.px[1] < 215
     assert same_mid.px[2] > 40 && same_mid.px[2] < 215
 }
+
+priv fn shot_px(bm: raster.Bitmap, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let i = (y.to_u64() * bm.w.to_u64() + x.to_u64()) * 4
+    (bm.px[i], bm.px[i + 1], bm.px[i + 2], bm.px[i + 3])
+}
+
+test "same-doc startViewTransition morphs named element to midpoint without root ghosting" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true, width: 120.0, height: 60.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html>
+        <style>
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; position: relative; }
+            #box { position: absolute; left: 0px; top: 10px; width: 20px; height: 20px; background: #ff0000; view-transition-name: box; }
+        </style>
+        <div id="box"></div>
+    """, "https://vt-morph.test/")
+    let before = p.screenshot(ShotOptions {})?
+    let b_a = shot_px(before, 10, 20)
+    let b_mid = shot_px(before, 50, 20)
+    assert b_a.0 == 255 && b_a.1 == 0 && b_a.2 == 0
+    assert b_mid.0 == 255 && b_mid.1 == 255 && b_mid.2 == 255
+
+    let _ = p.pause_time()
+    p.execute("""
+        globalThis.ready = false;
+        globalThis.finished = false;
+        const t = document.startViewTransition(() => {
+            const el = document.getElementById('box');
+            el.style.left = '80px';
+            el.style.background = '#0000ff';
+        });
+        t.ready.then(() => { ready = true; });
+        t.finished.then(() => { finished = true; });
+    """)?
+    assert p.step_time(10_000_000)
+    assert p.evaluate("ready")? == "true"
+    assert p.host.has_active_motion()
+    assert p.host.view_transition.group_count() == 1
+
+    // Jump to exact midpoint (125ms into 250ms transition):
+    // Rect A = (0, 10, 20, 20), Rect B = (80, 10, 20, 20) -> midpoint rect = (40, 10, 20, 20)!
+    assert p.step_time(115_000_000)
+    let mid = p.screenshot(ShotOptions {})?
+    // Midpoint (50, 20) must contain the blended purple morphing element (red + blue, no white bleed).
+    let at_mid = shot_px(mid, 50, 20)
+    assert at_mid.0 > 60 && at_mid.0 < 200
+    assert at_mid.1 < 20
+    assert at_mid.2 > 60 && at_mid.2 < 200
+    // Old position A (10, 20) and new position B (90, 20) must be pure white (zero ghosting in root!).
+    let at_old = shot_px(mid, 10, 20)
+    let at_new = shot_px(mid, 90, 20)
+    assert at_old.0 == 255 && at_old.1 == 255 && at_old.2 == 255
+    assert at_new.0 == 255 && at_new.1 == 255 && at_new.2 == 255
+
+    // Settle after 250ms: element is crisp blue at B, snapshots released, idle motion false.
+    assert p.step_time(150_000_000)
+    assert p.evaluate("finished")? == "true"
+    assert !p.host.has_active_motion()
+    assert p.host.view_transition.snapshot_bytes() == 0
+    let after = p.screenshot(ShotOptions {})?
+    let a_old = shot_px(after, 10, 20)
+    let a_mid = shot_px(after, 50, 20)
+    let a_new = shot_px(after, 90, 20)
+    assert a_old.0 == 255 && a_old.1 == 255 && a_old.2 == 255
+    assert a_mid.0 == 255 && a_mid.1 == 255 && a_mid.2 == 255
+    assert a_new.0 == 0 && a_new.1 == 0 && a_new.2 == 255
+}
+
+test "cross-doc @view-transition morphs .logo and article same-origin and drops all snapshots cross-origin" {
+    let page_a = """
+        <!doctype html>
+        <style>
+            @view-transition { navigation: auto; }
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; position: relative; }
+            .logo { position: absolute; left: 0px; top: 0px; width: 20px; height: 20px; background: #ff0000; view-transition-name: logo; }
+            article { position: absolute; left: 0px; top: 30px; width: 40px; height: 20px; background: #00aa00; view-transition-name: article; }
+        </style>
+        <div class="logo"></div>
+        <article></article>
+    """
+    let page_b = """
+        <!doctype html>
+        <style>
+            @view-transition { navigation: auto; }
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; position: relative; }
+            .logo { position: absolute; left: 80px; top: 0px; width: 20px; height: 20px; background: #0000ff; view-transition-name: logo; }
+            article { position: absolute; left: 40px; top: 30px; width: 80px; height: 20px; background: #00aa00; view-transition-name: article; }
+        </style>
+        <div class="logo"></div>
+        <article></article>
+    """
+
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: false, visuals: true, width: 120.0, height: 60.0 })
+    defer p.close()
+    let _ = p.set_content(page_a, "https://blog.test/index")
+    let _ = p.screenshot(ShotOptions {})?
+
+    let _ = p.set_content(page_b, "https://blog.test/post")
+    let _ = p.pause_time()
+    assert p.host.has_active_motion()
+    assert p.host.view_transition.group_count() == 2
+
+    // At midpoint (125ms):
+    // .logo morphs (0,0,20,20) -> (80,0,20,20) => midpoint (40,0,20,20) purple; (10,10) and (90,10) are white.
+    // article morphs (0,30,40,20) -> (40,30,80,20) => midpoint (20,30,60,20) green; (10,40) and (100,40) are white.
+    assert p.step_time(125_000_000)
+    let mid = p.screenshot(ShotOptions {})?
+    let logo_mid = shot_px(mid, 50, 10)
+    let logo_old = shot_px(mid, 10, 10)
+    let logo_new = shot_px(mid, 90, 10)
+    assert logo_mid.0 > 60 && logo_mid.0 < 200 && logo_mid.1 < 20 && logo_mid.2 > 60 && logo_mid.2 < 200
+    assert logo_old.0 == 255 && logo_old.1 == 255 && logo_old.2 == 255
+    assert logo_new.0 == 255 && logo_new.1 == 255 && logo_new.2 == 255
+
+    let art_mid = shot_px(mid, 50, 40)
+    let art_old = shot_px(mid, 10, 40)
+    let art_new = shot_px(mid, 100, 40)
+    assert art_mid.0 == 0 && art_mid.1 == 170 && art_mid.2 == 0
+    assert art_old.0 == 255 && art_old.1 == 255 && art_old.2 == 255
+    assert art_new.0 == 255 && art_new.1 == 255 && art_new.2 == 255
+
+    // Settle after 250ms: final screenshot paints crisp final positions and releases all snapshots.
+    assert p.step_time(150_000_000)
+    assert !p.host.has_active_motion()
+    let settled = p.screenshot(ShotOptions {})?
+    let s_logo_old = shot_px(settled, 10, 10)
+    let s_logo_new = shot_px(settled, 90, 10)
+    let s_art_old = shot_px(settled, 10, 40)
+    let s_art_new = shot_px(settled, 100, 40)
+    assert s_logo_old.0 == 255 && s_logo_old.1 == 255 && s_logo_old.2 == 255
+    assert s_logo_new.0 == 0 && s_logo_new.1 == 0 && s_logo_new.2 == 255
+    assert s_art_old.0 == 255 && s_art_old.1 == 255 && s_art_old.2 == 255
+    assert s_art_new.0 == 0 && s_art_new.1 == 170 && s_art_new.2 == 0
+    assert p.host.view_transition.snapshot_bytes() == 0
+
+    // Cross-origin navigation immediately drops ALL named + root snapshots with zero blending.
+    let _ = p.set_content(page_a, "https://origin-one.test/index")
+    let _ = p.screenshot(ShotOptions {})?
+    let _ = p.set_content(page_b, "https://origin-two.test/post")
+    assert !p.host.has_active_motion()
+    assert p.host.view_transition.snapshot_bytes() == 0
+    assert p.host.view_transition.group_count() == 0
+    let cross = p.screenshot(ShotOptions {})?
+    let c_old = shot_px(cross, 10, 10)
+    let c_new = shot_px(cross, 90, 10)
+    assert c_old.0 == 255 && c_old.1 == 255 && c_old.2 == 255
+    assert c_new.0 == 0 && c_new.1 == 0 && c_new.2 == 255
+}
+
+test "duplicate view-transition-name skips cleanly in same-doc and cross-doc transitions" {
+    // 1. Duplicate name in same-doc old state skips visual phase while running update & settling promises.
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true, width: 80.0, height: 60.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html>
+        <style>
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; }
+            .dup { width: 20px; height: 20px; background: #ff0000; view-transition-name: twin; }
+        </style>
+        <div class="dup" id="a"></div>
+        <div class="dup" id="b"></div>
+    """, "https://dup.test/")
+    let _ = p.screenshot(ShotOptions {})?
+    let _ = p.pause_time()
+    p.execute("""
+        globalThis.done = false;
+        const t = document.startViewTransition(() => {
+            document.getElementById('a').style.background = '#00ff00';
+        });
+        Promise.all([t.updateCallbackDone, t.ready, t.finished]).then(() => { done = true; });
+    """)?
+    assert p.step_time(20_000_000)
+    assert p.evaluate("done")? == "true"
+    assert !p.host.has_active_motion()
+    assert p.host.view_transition.snapshot_bytes() == 0
+
+    // 2. Duplicate name introduced in same-doc new state aborts cleanly and jumps to final DOM.
+    let _ = p.set_content("""
+        <!doctype html>
+        <style>
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; }
+            .box { width: 20px; height: 20px; background: #ff0000; view-transition-name: solo; }
+            .plain { width: 20px; height: 20px; background: #0000ff; }
+        </style>
+        <div class="box" id="x"></div>
+        <div class="plain" id="y"></div>
+    """, "https://dup.test/new")
+    let _ = p.screenshot(ShotOptions {})?
+    p.execute("""
+        globalThis.done2 = false;
+        const t = document.startViewTransition(() => {
+            document.getElementById('y').style.viewTransitionName = 'solo';
+            document.getElementById('x').style.background = '#00ff00';
+        });
+        Promise.all([t.updateCallbackDone, t.ready, t.finished]).then(() => { done2 = true; });
+    """)?
+    assert p.step_time(20_000_000)
+    assert p.evaluate("done2")? == "true"
+    assert !p.host.has_active_motion()
+    assert p.host.view_transition.snapshot_bytes() == 0
+    let after_dup = p.screenshot(ShotOptions {})?
+    let px_x = shot_px(after_dup, 10, 10)
+    assert px_x.0 == 0 && px_x.1 == 255 && px_x.2 == 0
+
+    // 3. Duplicate name in cross-doc incoming document drops snapshots cleanly.
+    let good_page = """
+        <!doctype html>
+        <style>
+            @view-transition { navigation: auto; }
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; }
+            .one { width: 20px; height: 20px; background: #ff0000; view-transition-name: card; }
+        </style>
+        <div class="one"></div>
+    """
+    let dup_page = """
+        <!doctype html>
+        <style>
+            @view-transition { navigation: auto; }
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; }
+            .one { width: 20px; height: 20px; background: #0000ff; view-transition-name: card; }
+        </style>
+        <div class="one"></div>
+        <div class="one"></div>
+    """
+    let _ = p.set_content(good_page, "https://dup.test/a")
+    let _ = p.screenshot(ShotOptions {})?
+    let _ = p.set_content(dup_page, "https://dup.test/b")
+    assert !p.host.has_active_motion()
+    assert p.host.view_transition.snapshot_bytes() == 0
+    let shot_dup = p.screenshot(ShotOptions {})?
+    let px_d = shot_px(shot_dup, 10, 10)
+    assert px_d.0 == 0 && px_d.1 == 0 && px_d.2 == 255
+}
