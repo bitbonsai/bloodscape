@@ -3,6 +3,7 @@ namespace app
 
 priv struct Cast {
     rows: bool = false
+    gpu: GpuCast = GpuCast {}
     previous: Vec<u8> = []
     previous_w: u32 = 0
     previous_y: f32 = 0.0
@@ -39,12 +40,13 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
             if !(format is "" | "png" | "jpeg") { fail cdp_params("Invalid screencast format: $format") }
             c.casts.retain { x => x.session != session }
             if c.casts.len() >= 16 { fail cdp_fail("Too many screencasts") }
-            let rows = j_bool(v, "navitaRows", false) && !c.casts.any({ x => x.rows })
+            let gpu_req = j_bool(v, "navitaGpu", false) && !c.casts.any({ x => x.rows })
+            let rows = (gpu_req || j_bool(v, "navitaRows", false)) && !c.casts.any({ x => x.rows })
             c.casts.push(Cast {
-                rows, session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
+                rows, gpu: GpuCast { enabled: gpu_req && rows }, session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
                 width: j_num(v, "maxWidth", 0.0), height: j_num(v, "maxHeight", 0.0)
                 every: if rows { 1 } else { std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64() }
-                most: if rows { 1 } else { std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64() }
+                most: if gpu_req && rows { 2 } else if rows { 1 } else { std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64() }
             })
         }
         "Page.stopScreencast" => c.casts.retain { x => x.session != session }
@@ -85,10 +87,11 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } 
     if !c.frames[0].seen.commit { return now + CAST_GAP }
     // A standard DevTools client retains its original polling and animation semantics.
     let window = c.casts.len() == 1 && c.casts[0].rows
+    let win_gap = if window && c.casts[0].gpu.enabled { WINDOW_GAP_120 } else { WINDOW_GAP }
     let active_motion = false
     if window {
-        if c.casts[0].waiting > 0 { return now + CAST_GAP }
-        if now < c.casts[0].at + WINDOW_GAP { return c.casts[0].at + WINDOW_GAP }
+        if c.casts[0].waiting >= c.casts[0].most { return now + CAST_GAP }
+        if now < c.casts[0].at + win_gap { return c.casts[0].at + win_gap }
         // CSS time normally advances on script tasks. A quiet page needs
         // a clock too, even when it never requests an animation callback.
         active_motion = p.host.has_active_motion()
@@ -98,20 +101,28 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } 
     let marks = page_marks(mut p, window, sample)
     let poll = !window || p.host.needs_frame_poll()
     let look = now + CAST_GAP
-    if window { look = now + (if p.host.has_active_motion() { WINDOW_GAP } else { CAST_LOOK }) }
+    if window { look = now + (if p.host.has_active_motion() || !c.casts[0].gpu.prefetch.is_empty() { win_gap } else { CAST_LOOK }) }
     for i in 0..c.casts.len() {
         let x: view Cast = c.casts[i]
         if x.waiting >= x.most { continue }
-        let gap = if x.rows { WINDOW_GAP } else { CAST_GAP }
+        let gap = if x.gpu.enabled { WINDOW_GAP_120 } else if x.rows { WINDOW_GAP } else { CAST_GAP }
         if now < x.at + gap {
             if x.rows { look = std.num.min(look, x.at + gap) }
             continue
         }
-        if x.sent > 0 && x.marks == marks && (!poll || now < x.at + CAST_LOOK) { continue }
-        cast_one(mut c, mut p, i, marks, window)
+        if x.sent > 0 && x.marks == marks && (!poll || now < x.at + CAST_LOOK) {
+            if x.gpu.enabled && !x.gpu.prefetch.is_empty() {
+                cast_gpu_prefetch(mut c, mut p, i)
+                let next = if !c.casts[i].gpu.prefetch.is_empty() { std.num.min(look, now + gap) } else { look }
+                look = std.num.max(next, std.perf.now_ns() + 1_000_000)
+            }
+            continue
+        }
+        if x.gpu.enabled { cast_gpu_one(mut c, mut p, i, marks) } else { cast_one(mut c, mut p, i, marks, window) }
         // Page.pump skips even ready work if its deadline has passed.
         if c.casts[i].rows {
-            let next = if p.host.has_active_motion() { std.num.min(look, now + gap) } else { look }
+            let want_fast = p.host.has_active_motion() || !c.casts[i].gpu.prefetch.is_empty()
+            let next = if want_fast { std.num.min(look, now + gap) } else { look }
             look = std.num.max(next, std.perf.now_ns() + 1_000_000)
         }
     }

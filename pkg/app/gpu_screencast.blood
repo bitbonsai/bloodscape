@@ -1,0 +1,429 @@
+/// GPU-composited tiled screencast, promoted fixed/sticky overlay emission,
+/// strip-only fallback painting, and zero-base64 binary frame streaming for Navita.
+namespace app
+
+priv const WINDOW_GAP_120: u64 = 8_333_333
+
+priv struct GpuCast {
+    enabled: bool = false
+    gen: u32 = 0
+    tile_mode: bool = false
+    content_hash: u64 = 0
+    sent_tiles: Vec<u32> = []
+    skip_items: Vec<bool> = []
+    max_tile: u32 = 0
+    last_scroll_y: f32 = 0.0
+    prefetch: Vec<u32> = []
+    viewport_active: bool = false
+    viewport_content_hash: u64 = 0
+}
+
+priv fn content_marks_hash(c: Cdp, mut p: web.Page) -> u64 {
+    let h = std.bytes.Bytes.new()
+    if !c.frames.is_empty() { h.push_bytes(std.bytes.of_str(c.frames[0].url)) }
+    p.content_marks(mut h)
+    std.bytes.load_u64_le(std.hash.blake3(h), 0)
+}
+
+priv fn record_sent_tile(mut sent: Vec<u32>, tile: u32, first_vis: u32, last_vis: u32) {
+    if sent.contains(tile) { return }
+    if sent.len() >= scrollgpu.TILE_SLOTS {
+        let mid = (first_vis + last_vis).to_i64()
+        let best_ix: u64 = 0
+        let best_dist: i64 = -1
+        for i in 0..sent.len() {
+            let d = (sent[i].to_i64() * 2 - mid).abs()
+            if d > best_dist { best_dist = d; best_ix = i }
+        }
+        sent[best_ix] = tile
+    } else {
+        sent.push(tile)
+    }
+}
+
+priv fn queue_prefetch(mut g: GpuCast, first_vis: u32, last_vis: u32, down: bool) {
+    g.prefetch.clear()
+    let cands: Vec<u32> = []
+    if down {
+        if last_vis + 1 <= g.max_tile { cands.push(last_vis + 1) }
+        if last_vis + 2 <= g.max_tile { cands.push(last_vis + 2) }
+        if first_vis > 0 { cands.push(first_vis - 1) }
+    } else {
+        if first_vis > 0 { cands.push(first_vis - 1) }
+        if first_vis > 1 { cands.push(first_vis - 2) }
+        if last_vis + 1 <= g.max_tile { cands.push(last_vis + 1) }
+    }
+    let vis_count = (last_vis - first_vis).to_u64() + 1
+    let max_pref = if scrollgpu.TILE_SLOTS > vis_count { scrollgpu.TILE_SLOTS - vis_count } else { 0 }
+    for t in cands {
+        if g.prefetch.len() >= max_pref { break }
+        if !g.sent_tiles.contains(t) && !g.prefetch.contains(t) { g.prefetch.push(t) }
+    }
+}
+
+priv fn paint_tile_bitmap(mut p: web.Page, clip: base.Rect, scale: f32, skip_items: [bool]) -> raster.Bitmap needs { std.tasks.Tasks } {
+    p.host.prepare_pictures(clip)
+    web.paint_selection(mut p.host)
+    let parallel = !p.host.pictures.items.is_empty() && !p.host.view.styles.pool.is_empty() && std.tasks.Tasks.width() > 1
+    let opts = web.screen_paint(clip, scale, base.WHITE, p.host.o.print, p.host.o.lcd_text)
+    let bm = paint.render_scroll_tile(
+        mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles,
+        mut p.host.db, p.host.pictures, opts, skip_items, parallel,
+        { images, jobs, mut ready => schedule_images(images, jobs, mut ready) }
+    )
+    if p.host.repaint_for_fonts() {
+        p.host.paint_cache.forget_scene()
+        p.host.prepare_pictures(clip)
+        web.paint_selection(mut p.host)
+        return paint.render_scroll_tile(
+            mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles,
+            mut p.host.db, p.host.pictures, opts, skip_items, parallel,
+            { images, jobs, mut ready => schedule_images(images, jobs, mut ready) }
+        )
+    }
+    move bm
+}
+
+priv fn make_frame_head(sid: str, ack: u64, gen: u32, flags: u32, size: base.Size, scale: f32, doc_scroll_w: f32, doc_scroll_h: f32, scroll_x: f32, scroll_y: f32) -> scrollgpu.FrameHead {
+    scrollgpu.FrameHead {
+        session: sid, ack, gen, flags
+        wide: size.w, high: size.h, scale
+        doc_scroll_h, doc_scroll_w
+        scroll_x: scroll_x.to_f64(), scroll_y: scroll_y.to_f64()
+    }
+}
+
+priv fn cast_gpu_prefetch(mut c: Cdp, mut p: web.Page, i: u64) needs { std.tasks.Tasks } {
+    if c.casts[i].gpu.prefetch.is_empty() || !c.casts[i].gpu.tile_mode { return }
+    let start = std.perf.now_ns()
+    p.host.enter(p.top)
+    p.host.ensure_layout()
+    let (size, zoom) = p.host.shown_size()
+    let eff_scale = p.host.o.scale * zoom
+    let (doc_scroll_w, doc_scroll_h, scroll_back) = p.host.viewport_scroll_limits()
+    let scroll_x = p.host.view.scroll.x
+    let scroll_y = p.host.view.scroll.y
+    if scroll_back || scroll_x != 0.0 { c.casts[i].gpu.prefetch.clear(); return }
+    let session = c.casts[i].session
+    let sid = c.sid_of(session) ?? return
+    let t = c.casts[i].gpu.prefetch[0]
+    let _ = try c.casts[i].gpu.prefetch.remove(0)
+    if c.casts[i].gpu.sent_tiles.contains(t) { return }
+    let th = scrollgpu.TILE_CSS_H.to_f32()
+    let clip = base.Rect { x: 0.0, y: t.to_f32() * th, w: size.w, h: th }
+    let skip = c.casts[i].gpu.skip_items.clone()
+    let bm = paint_tile_bitmap(mut p, clip, eff_scale, skip)
+    let (first_vis, last_vis) = scrollgpu.visible_tile_range(scroll_y.to_f64(), size.h, scrollgpu.TILE_CSS_H)
+    record_sent_tile(mut c.casts[i].gpu.sent_tiles, t, first_vis, last_vis)
+    let can_predict = !p.has_blocking_wheel_listener()
+    let flags: u32 = if can_predict { scrollgpu.FLAG_CAN_GPU_SCROLL } else { 0 }
+    c.casts[i].at = start
+    c.casts[i].sent += 1
+    c.casts[i].waiting += 1
+    let head = make_frame_head(sid, c.casts[i].sent, c.casts[i].gpu.gen, flags, size, eff_scale, doc_scroll_w, doc_scroll_h, scroll_x, scroll_y)
+    let payload = scrollgpu.encode_tile(move head, t, scrollgpu.TILE_CSS_H, bm.w, bm.h, bm.px)
+    c.emit_bin(session, payload)
+}
+
+priv fn cast_gpu_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    p.host.enter(p.top)
+    p.host.ensure_layout()
+    let (size, zoom) = p.host.shown_size()
+    let was = p.host.o.scale
+    let fit = zoom.to_f64()
+    if c.casts[i].width > 0.0 { fit = std.f64.min(fit, c.casts[i].width / (size.w * was).to_f64()) }
+    if c.casts[i].height > 0.0 { fit = std.f64.min(fit, c.casts[i].height / (size.h * was).to_f64()) }
+    let eff_scale = was * fit.to_f32()
+    let (doc_scroll_w, doc_scroll_h, scroll_back) = p.host.viewport_scroll_limits()
+    let scroll_x = p.host.view.scroll.x
+    let scroll_y = p.host.view.scroll.y
+    let content_hash = content_marks_hash(c, mut p)
+    let vp_w_px = std.f32.max((size.w * eff_scale - 0.01).ceil(), 1.0).to_u32()
+    let vp_h_px = std.f32.max((size.h * eff_scale - 0.01).ceil(), 1.0).to_u32()
+    let tile_h_px = (scrollgpu.TILE_CSS_H.to_f32() * eff_scale).round().to_u32()
+    let tile_px = vp_w_px.to_u64() * tile_h_px.to_u64()
+    let vp_px = vp_w_px.to_u64() * vp_h_px.to_u64()
+    let session = c.casts[i].session
+    let sid = c.sid_of(session) ?? return
+
+    let allow_tiles = !p.host.has_active_motion() && !p.host.needs_frame_poll() && !p.host.has_scroll_driven_anim() &&
+        scroll_x == 0.0 && !scroll_back && (fit - 1.0).abs() < 0.001 &&
+        tile_px > 0 && tile_px <= framewire.MAX_PIXELS && vp_px <= framewire.MAX_PIXELS &&
+        vp_w_px.to_u64() <= scrollgpu.MAX_SIDE && tile_px * 4 + 128 <= scrollgpu.MAX_BIN_MESSAGE
+
+    if allow_tiles {
+        let same_content = c.casts[i].gpu.tile_mode && c.casts[i].gpu.gen != 0 &&
+            c.casts[i].gpu.content_hash == content_hash && c.casts[i].previous_w == vp_w_px &&
+            (c.casts[i].previous_y - size.h).abs() < 0.01
+        if same_content {
+            let can_predict = !p.has_blocking_wheel_listener()
+            let flags: u32 = if can_predict { scrollgpu.FLAG_CAN_GPU_SCROLL } else { 0 }
+            let down = scroll_y >= c.casts[i].gpu.last_scroll_y
+            c.casts[i].gpu.last_scroll_y = scroll_y
+            let (first_vis, last_vis) = scrollgpu.visible_tile_range(scroll_y.to_f64(), size.h, scrollgpu.TILE_CSS_H)
+            let missing: Vec<u32> = []
+            let t = first_vis
+            while t <= last_vis {
+                if !c.casts[i].gpu.sent_tiles.contains(t) { missing.push(t) }
+                t += 1
+            }
+            if !missing.is_empty() {
+                let skip = c.casts[i].gpu.skip_items.clone()
+                let th = scrollgpu.TILE_CSS_H.to_f32()
+                for m_ix in 0..missing.len() {
+                    let tile_id = missing[m_ix]
+                    let clip = base.Rect { x: 0.0, y: tile_id.to_f32() * th, w: size.w, h: th }
+                    let bm = paint_tile_bitmap(mut p, clip, eff_scale, skip)
+                    record_sent_tile(mut c.casts[i].gpu.sent_tiles, tile_id, first_vis, last_vis)
+                    let last_in_burst = m_ix + 1 == missing.len()
+                    let ack: u64 = 0
+                    if last_in_burst {
+                        c.casts[i].sent += 1
+                        c.casts[i].waiting += 1
+                        ack = c.casts[i].sent
+                    }
+                    let head = make_frame_head(sid.clone(), ack, c.casts[i].gpu.gen, flags, size, eff_scale, doc_scroll_w, doc_scroll_h, scroll_x, scroll_y)
+                    let payload = scrollgpu.encode_tile(move head, tile_id, scrollgpu.TILE_CSS_H, bm.w, bm.h, bm.px)
+                    c.emit_bin(session, payload)
+                }
+                queue_prefetch(mut c.casts[i].gpu, first_vis, last_vis, down)
+                c.casts[i].at = start
+                c.casts[i].marks = page_marks(mut p, true, false)
+                return
+            }
+            // All visible tiles are already resident! Refresh prefetch queue and either send 1 prefetch tile or a tiny ScrollSync.
+            queue_prefetch(mut c.casts[i].gpu, first_vis, last_vis, down)
+            if !c.casts[i].gpu.prefetch.is_empty() {
+                let tile_id = c.casts[i].gpu.prefetch[0]
+                let _ = try c.casts[i].gpu.prefetch.remove(0)
+                let th = scrollgpu.TILE_CSS_H.to_f32()
+                let clip = base.Rect { x: 0.0, y: tile_id.to_f32() * th, w: size.w, h: th }
+                let skip = c.casts[i].gpu.skip_items.clone()
+                let bm = paint_tile_bitmap(mut p, clip, eff_scale, skip)
+                record_sent_tile(mut c.casts[i].gpu.sent_tiles, tile_id, first_vis, last_vis)
+                c.casts[i].sent += 1
+                c.casts[i].waiting += 1
+                let head = make_frame_head(sid, c.casts[i].sent, c.casts[i].gpu.gen, flags, size, eff_scale, doc_scroll_w, doc_scroll_h, scroll_x, scroll_y)
+                let payload = scrollgpu.encode_tile(move head, tile_id, scrollgpu.TILE_CSS_H, bm.w, bm.h, bm.px)
+                c.emit_bin(session, payload)
+            } else {
+                c.casts[i].sent += 1
+                c.casts[i].waiting += 1
+                let head = make_frame_head(sid, c.casts[i].sent, c.casts[i].gpu.gen, flags, size, eff_scale, doc_scroll_w, doc_scroll_h, scroll_x, scroll_y)
+                let payload = scrollgpu.encode_sync(move head)
+                c.emit_bin(session, payload)
+            }
+            c.casts[i].at = start
+            c.casts[i].marks = page_marks(mut p, true, false)
+            return
+        }
+
+        // New content generation: classify fixed/sticky overlays and start tiled mode if promotable.
+        let vp_clip = base.Rect { x: 0.0, y: scroll_y, w: size.w, h: size.h }
+        p.host.prepare_pictures(vp_clip)
+        web.paint_selection(mut p.host)
+        let plan = paint.plan_scroll_layers(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles)
+        if plan.promotable {
+            // Paint promoted overlays first so if any overlay exceeds binary budget we can fall back cleanly.
+            let ov_layers: Vec<scrollgpu.OverlayLayer> = []
+            let ov_bytes: u64 = 128 + plan.scroll_rects.len() * 16
+            let ov_ok = true
+            for desc in plan.layers {
+                if paint.render_scroll_overlay(
+                    mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles,
+                    mut p.host.db, p.host.pictures, desc.item_ix, eff_scale
+                ) is .Some(pair) {
+                    let (rect_doc, bm) = move pair
+                    if ov_bytes + 64 + bm.px.len() > scrollgpu.MAX_BIN_MESSAGE { ov_ok = false; break }
+                    ov_bytes += 64 + bm.px.len()
+                    let ink_dx = rect_doc.x - desc.cur_doc_x
+                    let ink_dy = rect_doc.y - desc.cur_doc_y
+                    let sflags: u8 = (if desc.has_top { scrollgpu.STICKY_HAS_TOP } else { 0 }) | (if desc.has_bottom { scrollgpu.STICKY_HAS_BOTTOM } else { 0 })
+                    ov_layers.push(scrollgpu.OverlayLayer {
+                        kind: if desc.fixed { scrollgpu.LAYER_FIXED } else { scrollgpu.LAYER_STICKY }
+                        x: desc.pin_x + ink_dx
+                        y: if desc.fixed { desc.pin_y + ink_dy } else { 0.0 }
+                        w: rect_doc.w, h: rect_doc.h
+                        nat_y: desc.nat_y, min_doc_y: desc.min_doc_y, max_doc_y: desc.max_doc_y
+                        inset_top: desc.inset_top, inset_bottom: desc.inset_bottom
+                        ink_dy, box_h: desc.box_h, sticky_flags: sflags
+                        pw: bm.w, ph: bm.h, rgba: move bm.px
+                    })
+                }
+            }
+            if ov_ok {
+                let srects: Vec<scrollgpu.ScrollRect> = []
+                for r in plan.scroll_rects { srects.push(scrollgpu.ScrollRect { x: r.x, y: r.y, w: r.w, h: r.h }) }
+                let has_ov_msg = !ov_layers.is_empty() || !srects.is_empty()
+                let can_predict = !p.has_blocking_wheel_listener()
+                c.casts[i].gpu.gen += 1
+                if c.casts[i].gpu.gen == 0 { c.casts[i].gpu.gen = 1 }
+                c.casts[i].gpu.tile_mode = true
+                c.casts[i].gpu.viewport_active = false
+                c.casts[i].gpu.content_hash = content_hash
+                c.casts[i].gpu.sent_tiles.clear()
+                c.casts[i].gpu.prefetch.clear()
+                c.casts[i].gpu.skip_items = plan.skip_items.clone()
+                c.casts[i].gpu.last_scroll_y = scroll_y
+                c.casts[i].previous = []
+                c.casts[i].previous_w = vp_w_px
+                c.casts[i].previous_y = size.h
+                let (first_vis, last_vis) = scrollgpu.visible_tile_range(scroll_y.to_f64(), size.h, scrollgpu.TILE_CSS_H)
+                let total_h = std.f32.max(doc_scroll_h + size.h, size.h)
+                let calc_max = ((total_h - 0.001) / scrollgpu.TILE_CSS_H.to_f32()).floor().to_u32()
+                c.casts[i].gpu.max_tile = std.num.max(calc_max, last_vis)
+                let base_flags: u32 = (if can_predict { scrollgpu.FLAG_CAN_GPU_SCROLL } else { 0 }) | (if has_ov_msg { scrollgpu.FLAG_HAS_OVERLAYS } else { 0 })
+                let th = scrollgpu.TILE_CSS_H.to_f32()
+                let skip = c.casts[i].gpu.skip_items.clone()
+                let t = first_vis
+                while t <= last_vis {
+                    let clip = base.Rect { x: 0.0, y: t.to_f32() * th, w: size.w, h: th }
+                    let bm = paint_tile_bitmap(mut p, clip, eff_scale, skip)
+                    record_sent_tile(mut c.casts[i].gpu.sent_tiles, t, first_vis, last_vis)
+                    let t_flags = if t == first_vis { base_flags | scrollgpu.FLAG_CLEAR_TILES } else { base_flags }
+                    let is_last = t == last_vis && !has_ov_msg
+                    let ack: u64 = 0
+                    if is_last {
+                        c.casts[i].sent += 1
+                        c.casts[i].waiting += 1
+                        ack = c.casts[i].sent
+                    }
+                    let head = make_frame_head(sid.clone(), ack, c.casts[i].gpu.gen, t_flags, size, eff_scale, doc_scroll_w, doc_scroll_h, scroll_x, scroll_y)
+                    let payload = scrollgpu.encode_tile(move head, t, scrollgpu.TILE_CSS_H, bm.w, bm.h, bm.px)
+                    c.emit_bin(session, payload)
+                    t += 1
+                }
+                if has_ov_msg {
+                    c.casts[i].sent += 1
+                    c.casts[i].waiting += 1
+                    let head = make_frame_head(sid, c.casts[i].sent, c.casts[i].gpu.gen, base_flags, size, eff_scale, doc_scroll_w, doc_scroll_h, scroll_x, scroll_y)
+                    let payload = scrollgpu.encode_overlays(move head, ov_layers, srects)
+                    c.emit_bin(session, payload)
+                }
+                queue_prefetch(mut c.casts[i].gpu, first_vis, last_vis, true)
+                c.casts[i].at = start
+                c.casts[i].marks = page_marks(mut p, true, false)
+                return
+            }
+        }
+    }
+
+    // Fallback binary viewport path (animations, backdrop-filter, canvas, unpromotable pins, horizontal scroll):
+    // uses strip-only painting when pure vertical scroll with no pins, and zero-base64 binary transfer!
+    cast_gpu_viewport(mut c, mut p, i, marks, start, size, was, fit, eff_scale, doc_scroll_w, doc_scroll_h, content_hash, sid)
+}
+
+/// Fallback viewport painter using strip-only incremental painting (when safe) and raw binary `KIND_VIEWPORT`.
+priv fn cast_gpu_viewport(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, start: u64, size: base.Size,
+    was: f32, fit: f64, eff_scale: f32, doc_scroll_w: f32, doc_scroll_h: f32, content_hash: u64, sid: str) needs { std.tasks.Tasks } {
+    c.casts[i].gpu.tile_mode = false
+    c.casts[i].gpu.prefetch.clear()
+    c.casts[i].gpu.sent_tiles.clear()
+    let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
+    let shift = ((clip.y - c.casts[i].previous_y) * eff_scale).round().to_i32()
+    let w_exp = std.f32.max((size.w * eff_scale - 0.01).ceil(), 1.0).to_u32()
+    let h_exp = std.f32.max((size.h * eff_scale - 0.01).ceil(), 1.0).to_u32()
+    let can_strip = c.casts[i].gpu.viewport_active && c.casts[i].gpu.viewport_content_hash == content_hash &&
+        w_exp == c.casts[i].previous_w && !c.casts[i].previous.is_empty() &&
+        c.casts[i].previous.len() == w_exp.to_u64() * h_exp.to_u64() * 4 &&
+        shift != 0 && shift.abs() < h_exp.to_i32() && p.host.view.tree.pins.is_empty() &&
+        (clip.x - 0.0).abs() < 0.001
+
+    p.host.o.scale = eff_scale
+    let shot_res: Result<raster.Bitmap, web.LoadError> = if can_strip {
+        let stride = w_exp.to_u64() * 4
+        let n = stride * h_exp.to_u64()
+        let out_px = Vec.filled(n, 255u8)
+        let abs_s = shift.abs().to_u64()
+        let keep_rows = h_exp.to_u64() - abs_s
+        if shift > 0 {
+            // Scrolled down: move rows [abs_s .. h_exp) to [0 .. keep_rows), paint bottom strip.
+            let src_start = abs_s * stride
+            let copy_len = keep_rows * stride
+            for k in 0..copy_len { out_px[k] = c.casts[i].previous[src_start + k] }
+            let strip_y = clip.y + keep_rows.to_f32() / eff_scale
+            let strip_h = abs_s.to_f32() / eff_scale
+            let strip_clip = base.Rect { x: clip.x, y: strip_y, w: clip.w, h: strip_h }
+            match try screenshot(mut p, strip_clip, false) {
+                .Ok(sb) => {
+                    let rows_to_copy = std.num.min(sb.h.to_u64(), abs_s)
+                    let dst_base = keep_rows * stride
+                    let row_bytes = std.num.min(sb.w.to_u64() * 4, stride)
+                    for r in 0..rows_to_copy {
+                        let s0 = r * sb.w.to_u64() * 4
+                        let d0 = dst_base + r * stride
+                        for k in 0..row_bytes { out_px[d0 + k] = sb.px[s0 + k] }
+                    }
+                    .Ok(raster.Bitmap { w: w_exp, h: h_exp, px: move out_px })
+                }
+                .Err(e) => .Err(e)
+            }
+        } else {
+            // Scrolled up: move rows [0 .. keep_rows) to [abs_s .. h_exp), paint top strip.
+            let dst_start = abs_s * stride
+            let copy_len = keep_rows * stride
+            for k in 0..copy_len { out_px[dst_start + k] = c.casts[i].previous[k] }
+            let strip_h = abs_s.to_f32() / eff_scale
+            let strip_clip = base.Rect { x: clip.x, y: clip.y, w: clip.w, h: strip_h }
+            match try screenshot(mut p, strip_clip, false) {
+                .Ok(sb) => {
+                    let rows_to_copy = std.num.min(sb.h.to_u64(), abs_s)
+                    let row_bytes = std.num.min(sb.w.to_u64() * 4, stride)
+                    for r in 0..rows_to_copy {
+                        let s0 = r * sb.w.to_u64() * 4
+                        let d0 = r * stride
+                        for k in 0..row_bytes { out_px[d0 + k] = sb.px[s0 + k] }
+                    }
+                    .Ok(raster.Bitmap { w: w_exp, h: h_exp, px: move out_px })
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+    } else {
+        try screenshot(mut p, clip, false)
+    }
+    p.host.o.scale = was
+    c.casts[i].at = start
+    c.casts[i].marks = marks
+    let raster.Bitmap { w, h, px } = match move shot_res { .Ok(m) => move m, .Err(_) => return }
+    c.casts[i].marks = page_marks(mut p, true, false)
+
+    let delta = w.to_u64() * h.to_u64() <= framewire.MAX_PIXELS
+    let patch: Option<Vec<u8>> = if delta && c.casts[i].gpu.viewport_active && w == c.casts[i].previous_w {
+        framewire.patch(c.casts[i].previous, px, w, h, shift)
+    } else { .None }
+    if delta && patch is .Some(data) && data.is_empty() { return }
+    let can_bin_full = px.len() + 128 <= scrollgpu.MAX_BIN_MESSAGE
+    let is_patch = patch.is_some()
+    if !is_patch && !can_bin_full {
+        // Rare oversized viewport (>32 MiB raw): fall back to legacy PNG JSON frame.
+        c.casts[i].gpu.viewport_active = false
+        c.casts[i].previous = []
+        let img = image.Image { w, h, pixels: move px }
+        let bytes = try image.png_encode(img) catch { _ => return }
+        c.casts[i].sent += 1
+        c.casts[i].waiting += 1
+        let at = p.host.io.now_ms() / 1000.0
+        let data = std.enc.base64_str(bytes, .Standard)
+        let meta = "{\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":${num(size.w.to_f64())},\"deviceHeight\":${num(size.h.to_f64())},\"scrollOffsetX\":${num(clip.x.to_f64())},\"scrollOffsetY\":${num(clip.y.to_f64())},\"timestamp\":${num(at)}}"
+        c.emit_to(c.casts[i].session, "Page.screencastFrame", "{\"data\":\"$data\",\"metadata\":$meta,\"sessionId\":${c.casts[i].sent}}")
+        return
+    }
+    let body = if move patch is .Some(data) { move data } else { px.clone() }
+    if delta {
+        c.casts[i].previous = move px
+        c.casts[i].previous_w = w
+        c.casts[i].previous_y = clip.y
+        c.casts[i].gpu.viewport_active = true
+        c.casts[i].gpu.viewport_content_hash = content_hash
+    } else {
+        c.casts[i].previous = []
+        c.casts[i].gpu.viewport_active = false
+    }
+    c.casts[i].sent += 1
+    c.casts[i].waiting += 1
+    let head = make_frame_head(sid, c.casts[i].sent, c.casts[i].gpu.gen, scrollgpu.FLAG_USE_VIEWPORT, size, eff_scale, doc_scroll_w, doc_scroll_h, clip.x, clip.y)
+    let payload = scrollgpu.encode_viewport(move head, w, h, body, is_patch)
+    c.emit_bin(c.casts[i].session, payload)
+}
