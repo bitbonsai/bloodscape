@@ -133,7 +133,7 @@ priv fn fmt1(x: f64) -> str {
     "$whole.$frac"
 }
 
-priv fn stream_scroll(mut w: shell.Shown, mut rec: Recorder, hz: u64, duration_ms: u64, dy: i64) needs { shell.CoreFoundation, std.sys.Stdio, ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
+priv fn stream_scroll(mut w: shell.Shown, mut rec: Recorder, hz: u64, duration_ms: u64, dy: i64) -> u64 needs { shell.CoreFoundation, std.sys.Stdio, ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
     let rate = if hz == 0 { 60 } else { hz }
     let period_ns = 1_000_000_000 / rate
     let dur_ns = duration_ms * 1_000_000
@@ -153,6 +153,8 @@ priv fn stream_scroll(mut w: shell.Shown, mut rec: Recorder, hz: u64, duration_m
     let upload_times: Vec<u64> = []
     let upload_lats: Vec<u64> = []
     let last_scroll = start_scroll
+    let reversals: u64 = 0
+    let max_rev_px: f64 = 0.0
     let took: Option<f64> = .None
     while std.perf.now_ns() < end_ns + 250_000_000 {
         let now = std.perf.now_ns()
@@ -172,6 +174,15 @@ priv fn stream_scroll(mut w: shell.Shown, mut rec: Recorder, hz: u64, duration_m
         if took is .Some(sy) {
             let done_ns = std.perf.now_ns()
             if sy != last_scroll {
+                if dy < 0 && sy + 0.01 < last_scroll {
+                    reversals += 1
+                    max_rev_px = std.f64.max(max_rev_px, last_scroll - sy)
+                    std.sys.Stdio.eprintln("  REVERSAL(down): ${fmt1(last_scroll)}->${fmt1(sy)} gpu=${w.scene.browser.page.gpu.active} gen=${w.scene.browser.page.gpu.gen} auth=${fmt1(w.scene.browser.page.gpu.auth_scroll_y)} vis=${fmt1(w.scene.browser.page.gpu.visual_scroll_y)} sent=${w.scene.browser.page.gpu.wheel_sent_seq} auth_seq=${w.scene.browser.page.gpu.auth_wheel_seq} inflight=${w.scene.browser.page.gpu.in_flight_wheels} pend=${w.scene.browser.page.gpu.pending_wheel}")
+                } else if dy > 0 && sy > last_scroll + 0.01 {
+                    reversals += 1
+                    max_rev_px = std.f64.max(max_rev_px, sy - last_scroll)
+                    std.sys.Stdio.eprintln("  REVERSAL(up): ${fmt1(last_scroll)}->${fmt1(sy)} gpu=${w.scene.browser.page.gpu.active} gen=${w.scene.browser.page.gpu.gen} auth=${fmt1(w.scene.browser.page.gpu.auth_scroll_y)} vis=${fmt1(w.scene.browser.page.gpu.visual_scroll_y)} sent=${w.scene.browser.page.gpu.wheel_sent_seq} auth_seq=${w.scene.browser.page.gpu.auth_wheel_seq} inflight=${w.scene.browser.page.gpu.in_flight_wheels} pend=${w.scene.browser.page.gpu.pending_wheel}")
+                }
                 last_scroll = sy
                 upload_times.push(done_ns)
                 // Match any pending wheel posts whose scroll target has now been reached.
@@ -204,9 +215,10 @@ priv fn stream_scroll(mut w: shell.Shown, mut rec: Recorder, hz: u64, duration_m
         (upload_times[upload_times.len() - 1] - upload_times[0]).to_f64() / 1_000_000_000.0
     } else { duration_ms.to_f64() / 1000.0 }
     let fps = if upload_times.len() >= 2 { (upload_times.len() - 1).to_f64() / span_s } else { 0.0 }
-    std.sys.Stdio.eprintln("stream: hz=$rate posted=$posted uploads=${upload_times.len()} fps=${fmt1(fps)} scroll=${fmt1(start_scroll)}->${fmt1(last_scroll)}")
+    std.sys.Stdio.eprintln("stream: hz=$rate posted=$posted uploads=${upload_times.len()} fps=${fmt1(fps)} scroll=${fmt1(start_scroll)}->${fmt1(last_scroll)} reversals=$reversals max_rev_px=${fmt1(max_rev_px)}")
     std.sys.Stdio.eprintln("  upload_gap_ms: p50=${fmt1(pct(gaps, 50, 100))} p95=${fmt1(pct(gaps, 95, 100))} p99=${fmt1(pct(gaps, 99, 100))} max=${fmt1(pct(gaps, 100, 100))}")
     std.sys.Stdio.eprintln("  wheel_to_upload_ms: n=${upload_lats.len()} p50=${fmt1(pct(upload_lats, 50, 100))} p95=${fmt1(pct(upload_lats, 95, 100))} max=${fmt1(pct(upload_lats, 100, 100))}")
+    reversals
 }
 
 priv fn say(w: shell.Shown) needs { std.sys.Stdio } {
@@ -228,6 +240,7 @@ pub fn main() -> u8 {
         runner.set_idle_wait_ms(20)
         let rec = Recorder {}
         let w = shell.Shown.open(move runner, args[1], first) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("probe: can't start (error $code)"); return 1 } }
+        let total_reversals: u64 = 0
         let i: u64 = 4
         // Start recording before initial wait if `record` is the first command.
         if i + 2 < args.len() && args[i] == "record" {
@@ -276,7 +289,7 @@ pub fn main() -> u8 {
                 let hz = std.num.parse_u64(args[i + 1]) ?? 60
                 let ms = std.num.clamp(std.num.parse_u64(args[i + 2]) ?? 2000, 100, 30_000)
                 let dy = std.num.parse_i64(args[i + 3]) ?? -10
-                stream_scroll(mut w, mut rec, hz, ms, dy)
+                total_reversals += stream_scroll(mut w, mut rec, hz, ms, dy)
                 i += 4
                 continue
             }
@@ -294,7 +307,7 @@ pub fn main() -> u8 {
         let ok = false
         let _ = w.runner.with_window(.Main, { mut sh => ok = sh.screenshot(args[3]) })
         let quit = w.close()
-        std.sys.Stdio.eprintln("picture saved: $ok, browser quit by itself: $quit")
-        if ok && quit { 0 } else { 1 }
+        std.sys.Stdio.eprintln("picture saved: $ok, browser quit by itself: $quit, scroll_reversals: $total_reversals")
+        if ok && quit && total_reversals == 0 { 0 } else { 1 }
     }
 }

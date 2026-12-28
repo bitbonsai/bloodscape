@@ -250,3 +250,102 @@ test "switching from KIND_VIEWPORT to GPU tiles and bumping content gen never fl
     // Tile 0 was updated in-place to gen 2; tile 1 stayed visible at gen 1 awaiting its replacement.
     assert s.browser.page.gpu.tiles[0].gen == 2 && s.browser.page.gpu.tiles[1].gen == 1
 }
+
+test "120Hz monotonic downward and upward wheel stream with delayed tiles never snaps backwards" {
+    let s = at("https://mauriciowolff.com/blog")
+    let v = View { w: 100, h: 512, scale: 1.0 }
+    s.browser.page.told = .Some(v)
+    let head = scrollgpu.FrameHead {
+        kind: scrollgpu.KIND_TILE, session: "S", ack: 0, wheel_seq: 0, gen: 1, flags: scrollgpu.FLAG_CAN_GPU_SCROLL
+        wide: 100.0, high: 512.0, scale: 1.0, doc_scroll_h: 4000.0, scroll_y: 0.0
+    }
+    for t in 0u32..8u32 {
+        let tile = scrollgpu.GpuFrame {
+            head: head.clone(), tile_index: t, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 255u8)
+        }
+        s.browser.hear(.GpuFrame { session: "S", frame: move tile })
+    }
+    let _ = sent(mut s)
+    let prev = s.browser.page.gpu.drawn_scroll_y
+    let seq: u64 = 0
+    for step in 1u64..81u64 {
+        s.browser.act(.Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: 10.0 })
+        let wid = id_of(sent(mut s), "Input.dispatchMouseEvent")
+        seq += 1
+        // Reply arrives immediately while child tile rasterization is still 8 wheels behind.
+        heard(mut s, "{\"id\":$wid,\"result\":{}}")
+        assert s.browser.page.gpu.in_flight_wheels == 0 && !s.browser.page.gpu.pending_wheel
+        assert s.browser.page.gpu.drawn_scroll_y >= prev
+        prev = s.browser.page.gpu.drawn_scroll_y
+        if step >= 10 && step % 5 == 0 {
+            let lag_seq = seq - 8
+            let lag_y = (lag_seq * 10).to_f64()
+            let lag_tile = scrollgpu.GpuFrame {
+                head: scrollgpu.FrameHead {
+                    kind: scrollgpu.KIND_TILE, session: "S", ack: 0, wheel_seq: lag_seq, gen: 1, flags: scrollgpu.FLAG_CAN_GPU_SCROLL
+                    wide: 100.0, high: 512.0, scale: 1.0, doc_scroll_h: 4000.0, scroll_y: lag_y
+                }
+                tile_index: 5, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 200u8)
+            }
+            s.browser.hear(.GpuFrame { session: "S", frame: move lag_tile })
+            assert s.browser.page.gpu.drawn_scroll_y >= prev && s.browser.page.gpu.visual_scroll_y >= prev
+            prev = s.browser.page.gpu.drawn_scroll_y
+        }
+    }
+    assert s.browser.page.gpu.drawn_scroll_y == 800.0
+    // Reverse and scroll back up to 0 with delayed stale frames: strictly non-increasing!
+    for step in 1u64..81u64 {
+        s.browser.act(.Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: -10.0 })
+        let wid = id_of(sent(mut s), "Input.dispatchMouseEvent")
+        seq += 1
+        heard(mut s, "{\"id\":$wid,\"result\":{}}")
+        assert s.browser.page.gpu.drawn_scroll_y <= prev
+        prev = s.browser.page.gpu.drawn_scroll_y
+        if step >= 10 && step % 5 == 0 {
+            let lag_seq = seq - 8
+            let lag_y = 800.0 - ((step - 8) * 10).to_f64()
+            let lag_sync = scrollgpu.GpuFrame {
+                head: scrollgpu.FrameHead {
+                    kind: scrollgpu.KIND_SYNC, session: "S", ack: 0, wheel_seq: lag_seq, gen: 1, flags: scrollgpu.FLAG_CAN_GPU_SCROLL
+                    wide: 100.0, high: 512.0, scale: 1.0, doc_scroll_h: 4000.0, scroll_y: lag_y
+                }
+            }
+            s.browser.hear(.GpuFrame { session: "S", frame: move lag_sync })
+            assert s.browser.page.gpu.drawn_scroll_y <= prev && s.browser.page.gpu.visual_scroll_y <= prev
+            prev = s.browser.page.gpu.drawn_scroll_y
+        }
+    }
+    assert s.browser.page.gpu.drawn_scroll_y == 0.0
+}
+
+test "dark-mode startup hides transient about:blank frames and enables hidden scrollbars" {
+    let s = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    let _ = s.set_theme(.Dark)
+    s.browser.go("https://mauriciowolff.com/")
+    heard(mut s, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T\",\"type\":\"page\",\"url\":\"about:blank\"}}}")
+    let id = id_of(sent(mut s), "Target.attachToTarget")
+    heard(mut s, "{\"id\":$id,\"result\":{\"sessionId\":\"S\"}}")
+    let out = sent(mut s)
+    assert out.contains("\"Emulation.setScrollbarsHidden\"")
+    let nav_pos = out.find("\"Page.navigate\"") ?? 999999
+    let cast_pos = out.find("\"Page.startScreencast\"") ?? 0
+    assert nav_pos < cast_pos
+
+    // Transient white about:blank frame arriving before target commits must be suppressed and acked.
+    let blank_vp = scrollgpu.GpuFrame {
+        head: scrollgpu.FrameHead { kind: scrollgpu.KIND_VIEWPORT, session: "S", ack: 1, gen: 0, flags: scrollgpu.FLAG_USE_VIEWPORT, wide: 100.0, high: 100.0, scale: 1.0 }
+        w: 100, h: 100, rgba: Vec.filled(100 * 100 * 4, 255u8)
+    }
+    s.browser.hear(.GpuFrame { session: "S", frame: move blank_vp })
+    assert s.browser.picture.is_none() && !s.browser.page.gpu.active
+    assert sent(mut s).contains("\"Page.screencastFrameAck\"")
+
+    // Once target commits, real page frames are displayed normally.
+    commit(mut s, "https://mauriciowolff.com/")
+    let real_vp = scrollgpu.GpuFrame {
+        head: scrollgpu.FrameHead { kind: scrollgpu.KIND_VIEWPORT, session: "S", ack: 2, gen: 0, flags: scrollgpu.FLAG_USE_VIEWPORT, wide: 100.0, high: 100.0, scale: 1.0 }
+        w: 100, h: 100, rgba: Vec.filled(100 * 100 * 4, 30u8)
+    }
+    s.browser.hear(.GpuFrame { session: "S", frame: move real_vp })
+    assert s.browser.picture.is_some()
+}
