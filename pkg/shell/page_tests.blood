@@ -306,3 +306,162 @@ test "CheckTheme and focus gain do not emit commands directly" {
     does(mut s, .Changed(ui.WindowInfo { focused: true }))
     assert sent(mut s) == ""
 }
+
+priv fn reply_history(mut s: Scene, current: u64, urls: Vec<str>) {
+    let id = id_of(sent(mut s), "Page.getNavigationHistory")
+    assert id != 0
+    let entries: Vec<str> = []
+    for i in 0..urls.len() {
+        let kind = if i == 0 && urls[i] == "about:blank" { "auto_toplevel" } else { "typed" }
+        entries.push("{\"id\":$i,\"url\":${quoted(urls[i])},\"userTypedURL\":${quoted(urls[i])},\"title\":\"\",\"transitionType\":\"$kind\"}")
+    }
+    heard(mut s, "{\"id\":$id,\"sessionId\":\"S\",\"result\":{\"currentIndex\":$current,\"entries\":[${std.text.join(entries, ",")}]}}")
+}
+
+test "Page.getNavigationHistory is queried on attach, navigation, within-document, and re-attach" {
+    let s = ready()
+    assert sent(mut s).contains("\"method\":\"Page.getNavigationHistory\"")
+    commit(mut s, "https://a.example/")
+    assert sent(mut s).contains("\"method\":\"Page.getNavigationHistory\"")
+    event(mut s, "Page.navigatedWithinDocument", "{\"frameId\":\"T\",\"url\":\"https://a.example/#top\"}")
+    assert sent(mut s).contains("\"method\":\"Page.getNavigationHistory\"")
+    heard(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T\"}}")
+    assert !s.browser.can_back() && !s.browser.can_forward() && !s.browser.can_reload()
+    enter(mut s, "b.example")
+    let _ = sent(mut s)
+    heard(mut s, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"U\",\"type\":\"page\"}}}")
+    let id = id_of(sent(mut s), "Target.attachToTarget")
+    heard(mut s, "{\"id\":$id,\"result\":{\"sessionId\":\"S2\"}}")
+    assert sent(mut s).contains("\"method\":\"Page.getNavigationHistory\"")
+}
+
+test "startup about:blank at index 0 is excluded from Back unless user explicitly navigated there" {
+    let s = ready()
+    reply_history(mut s, 0, ["about:blank"])
+    assert !s.browser.can_back() && !s.browser.can_forward()
+
+    commit(mut s, "https://a.example/")
+    reply_history(mut s, 1, ["about:blank", "https://a.example/"])
+    assert !s.browser.can_back() && !s.browser.can_forward()
+
+    commit(mut s, "https://a.example/page2")
+    reply_history(mut s, 2, ["about:blank", "https://a.example/", "https://a.example/page2"])
+    assert s.browser.can_back() && !s.browser.can_forward()
+
+    // Explicit user navigation to about:blank from the start unlocks Back to it.
+    let t = ready()
+    let _ = sent(mut t)
+    enter(mut t, "about:blank")
+    let _ = sent(mut t)
+    commit(mut t, "about:blank")
+    reply_history(mut t, 0, ["about:blank"])
+    commit(mut t, "https://a.example/")
+    reply_history(mut t, 1, ["about:blank", "https://a.example/"])
+    assert t.browser.can_back()
+}
+
+test "Back and Forward emit Page.navigateToHistoryEntry and ignore duplicate or disabled clicks" {
+    let s = ready()
+    let _ = sent(mut s)
+    commit(mut s, "https://a.example/1")
+    reply_history(mut s, 1, ["about:blank", "https://a.example/1"])
+    commit(mut s, "https://a.example/2")
+    reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    assert s.browser.can_back() && !s.browser.can_forward()
+
+    // Back from index 2 goes to entryId 1.
+    does(mut s, .Back)
+    let out = sent(mut s)
+    assert out.contains("\"method\":\"Page.navigateToHistoryEntry\",\"params\":{\"entryId\":1}")
+    // In-flight duplicate Back is ignored until the navigation commits.
+    assert !s.browser.can_back()
+    does(mut s, .Back)
+    assert sent(mut s) == ""
+
+    // Once index 1 commits, Back is disabled (index 0 is startup about:blank) and Forward is enabled.
+    commit(mut s, "https://a.example/1")
+    reply_history(mut s, 1, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    assert !s.browser.can_back() && s.browser.can_forward()
+    does(mut s, .Back)
+    assert sent(mut s) == ""
+
+    // Forward goes to entryId 2.
+    does(mut s, .Forward)
+    assert sent(mut s).contains("\"method\":\"Page.navigateToHistoryEntry\",\"params\":{\"entryId\":2}")
+    commit(mut s, "https://a.example/2")
+    reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    assert s.browser.can_back() && !s.browser.can_forward()
+    // Disconnected browser ignores Back/Forward/Reload cleanly.
+    heard(mut s, "{")
+    assert !s.browser.can_back() && !s.browser.can_forward() && !s.browser.can_reload()
+    does(mut s, .Back)
+    does(mut s, .Forward)
+    does(mut s, .Reload { hard: false })
+    assert sent(mut s) == ""
+}
+
+test "cross-site Back clears stale surface while same-site Back keeps it" {
+    let s = ready()
+    let _ = sent(mut s)
+    commit(mut s, "https://a.example/1")
+    reply_history(mut s, 1, ["about:blank", "https://a.example/1"])
+    commit(mut s, "https://b.example/2")
+    reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://b.example/2"])
+    s.browser.stale = false
+    s.browser.gpu_clear = false
+
+    does(mut s, .Back)
+    assert s.browser.stale && s.browser.gpu_clear
+    assert sent(mut s).contains("\"method\":\"Page.navigateToHistoryEntry\",\"params\":{\"entryId\":1}")
+
+    // Same-site Back does not mark surface stale before commit.
+    let t = ready()
+    let _ = sent(mut t)
+    commit(mut t, "https://a.example/1")
+    reply_history(mut t, 1, ["about:blank", "https://a.example/1"])
+    commit(mut t, "https://a.example/2")
+    reply_history(mut t, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    t.browser.stale = false
+    t.browser.gpu_clear = false
+    does(mut t, .Back)
+    assert !t.browser.stale && !t.browser.gpu_clear
+}
+
+test "Reload and Stop emit Page.reload and Page.stopLoading and leave the address bar" {
+    let s = at("https://a.example/")
+    does(mut s, .Locate)
+    let _ = s.bar.paste("partial")
+    assert s.editing
+
+    does(mut s, .Reload { hard: false })
+    assert !s.editing && s.bar.value == "https://a.example/"
+    assert sent(mut s).contains("\"method\":\"Page.reload\",\"params\":{\"ignoreCache\":false}")
+
+    does(mut s, .Reload { hard: true })
+    assert sent(mut s).contains("\"method\":\"Page.reload\",\"params\":{\"ignoreCache\":true}")
+
+    event(mut s, "Page.frameStartedLoading", "{\"frameId\":\"T\"}")
+    assert s.browser.is_loading()
+    does(mut s, .Stop)
+    assert !s.browser.is_loading()
+    assert sent(mut s).contains("\"method\":\"Page.stopLoading\",\"params\":{}")
+}
+
+test "navigation shortcuts respect address bar editing guard" {
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    assert shortcut_key(.Char { ch: '[' }, cmd, false) is .Some(.Back)
+    assert shortcut_key(.Char { ch: ']' }, cmd, false) is .Some(.Forward)
+    assert shortcut_key(.Left, cmd, false) is .Some(.Back)
+    assert shortcut_key(.Right, cmd, false) is .Some(.Forward)
+    assert shortcut_key(.Char { ch: 'r' }, cmd, false) is .Some(.Reload { hard: false })
+    assert shortcut_key(.Char { ch: 'r' }, cmd_shift, false) is .Some(.Reload { hard: true })
+    assert shortcut_key(.Char { ch: 'R' }, cmd_shift, false) is .Some(.Reload { hard: true })
+
+    // While editing the address bar, Cmd+Left and Cmd+Right stay text-field cursor movement.
+    assert shortcut_key(.Left, cmd, true).is_none()
+    assert shortcut_key(.Right, cmd, true).is_none()
+    assert shortcut_key(.Char { ch: '[' }, cmd, true) is .Some(.Back)
+    assert shortcut_key(.Char { ch: ']' }, cmd, true) is .Some(.Forward)
+    assert shortcut_key(.Char { ch: 'r' }, cmd, true) is .Some(.Reload { hard: false })
+}
