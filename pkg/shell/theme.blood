@@ -1,0 +1,96 @@
+/// System appearance detection (macOS Dark / Light Mode) and mapping to UI and DevTools themes.
+namespace shell
+
+@derive(Copy, Eq)
+pub enum Appearance { Light, Dark }
+
+/// CoreFoundation preferences calls used to read `AppleInterfaceStyle` on macOS.
+pub shareable extern service CoreFoundation {
+    @target(os: "macos")
+    fn cf_string_create_with_bytes(alloc: u64, @ptr bytes: [u8], num_bytes: i64, encoding: u32, is_external: u8) -> u64 = "CFStringCreateWithBytes";
+    @target(os: "macos")
+    fn cf_prefs_app_synchronize(app_id: u64) -> u8 = "CFPreferencesAppSynchronize";
+    @target(os: "macos")
+    fn cf_prefs_copy_app_value(key: u64, app_id: u64) -> u64 = "CFPreferencesCopyAppValue";
+    @target(os: "macos")
+    fn cf_get_type_id(cf: u64) -> u64 = "CFGetTypeID";
+    @target(os: "macos")
+    fn cf_string_get_type_id() -> u64 = "CFStringGetTypeID";
+    @target(os: "macos")
+    fn cf_string_get_c_string(the_string: u64, @ptr mut buffer: [u8], buffer_size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    @target(os: "macos")
+    fn cf_release(cf: u64) = "CFRelease";
+}
+
+priv const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100
+priv const STYLE_BUF_LEN: u64 = 64
+
+/// Maps macOS `AppleInterfaceStyle` preference text to an `Appearance`.
+/// Dark Mode sets `"Dark"` (or `"Dark..."`); Light Mode leaves the key absent (`""`).
+pub fn appearance_from_style(style: str) -> Appearance {
+    if style.starts_with("Dark") { .Dark } else { .Light }
+}
+
+/// Maps `Appearance` to the native window's `ui.tokens.Theme`.
+pub fn ui_theme(a: Appearance) -> ui.tokens.Theme {
+    match a {
+        .Dark => .Dark
+        .Light => .Light
+    }
+}
+
+/// Maps `Appearance` to the chrome color palette.
+pub fn palette_of(a: Appearance) -> ui.Theme {
+    match a {
+        .Dark => ui.Theme.dark()
+        .Light => ui.Theme.light()
+    }
+}
+
+/// CSS `prefers-color-scheme` value for `a`.
+pub fn color_scheme_name(a: Appearance) -> str {
+    match a {
+        .Dark => "dark"
+        .Light => "light"
+    }
+}
+
+/// JSON params for `Emulation.setEmulatedMedia` matching `a`.
+pub fn emulated_media_params(a: Appearance) -> str {
+    "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"${color_scheme_name(a)}\"}]}"
+}
+
+priv fn cf_str(s: str) -> u64 needs { CoreFoundation } {
+    let bytes = std.bytes.of_str(s)
+    CoreFoundation.cf_string_create_with_bytes(0, bytes, bytes.len().to_i64(), CF_STRING_ENCODING_UTF8, 0)
+}
+
+/// Reads the live OS appearance. On macOS, synchronizes and reads `AppleInterfaceStyle` from
+/// CoreFoundation preferences; on other platforms, falls back to `.Light`.
+pub fn system_appearance() -> Appearance needs { CoreFoundation } {
+    if !(std.os.target() is .MacOs) { return .Light }
+    let key = cf_str("AppleInterfaceStyle")
+    let app = cf_str("kCFPreferencesCurrentApplication")
+    if key == 0 || app == 0 {
+        if key != 0 { CoreFoundation.cf_release(key) }
+        if app != 0 { CoreFoundation.cf_release(app) }
+        return .Light
+    }
+    let _ = CoreFoundation.cf_prefs_app_synchronize(app)
+    let val = CoreFoundation.cf_prefs_copy_app_value(key, app)
+    CoreFoundation.cf_release(key)
+    CoreFoundation.cf_release(app)
+    if val == 0 { return .Light }
+    let is_str = CoreFoundation.cf_get_type_id(val) == CoreFoundation.cf_string_get_type_id()
+    if !is_str {
+        CoreFoundation.cf_release(val)
+        return .Light
+    }
+    let buf = std.bytes.Bytes.zeroed(STYLE_BUF_LEN)
+    let ok = CoreFoundation.cf_string_get_c_string(val, mut buf.slice_mut(0, STYLE_BUF_LEN), STYLE_BUF_LEN.to_i64(), CF_STRING_ENCODING_UTF8)
+    CoreFoundation.cf_release(val)
+    if ok == 0 { return .Light }
+    let end = std.bytes.find_byte(buf.view_range(0, STYLE_BUF_LEN), 0, STYLE_BUF_LEN, 0)
+    let text = std.text.from_utf8(std.slice.to_vec(buf.view_range(0, end))) ?? return .Light
+    appearance_from_style(text)
+}

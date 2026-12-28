@@ -32,6 +32,8 @@ pub enum Msg {
     Restore
     /// The keyboard went to the page.
     PageFocus
+    /// Periodic check for OS Dark / Light Mode changes.
+    CheckTheme
 }
 
 /// What the window draws and changes by itself. The child process stays outside, so this can be tested.
@@ -46,8 +48,12 @@ pub struct Scene {
     pub editing: bool = false
     /// Why what was typed can't be opened, "" for nothing.
     pub note: str = ""
+    /// Active appearance for window chrome and page `prefers-color-scheme`.
+    pub theme: Appearance = .Light
+    pub follow_system: bool = true
     behind: bool = false
     reaping: bool = false
+    check_theme: bool = false
     focused: Option<bool> = .None
     wake: i32 = -1
 }
@@ -56,6 +62,14 @@ pub fn Scene.new(view: View) -> Scene {
     let s = Scene { browser: Browser.new(view) }
     s.follow()
     move s
+}
+
+/// Applies `theme` to the window chrome and page emulation. Returns true when it changed.
+pub fn Scene.set_theme(mut s: Scene, theme: Appearance) -> bool {
+    let changed = s.theme != theme
+    s.theme = theme
+    s.browser.set_color_scheme(theme)
+    changed
 }
 
 /// What the person should read instead of a page, "" while the page shows.
@@ -147,11 +161,11 @@ priv fn page_id() -> ui.Id { ui.key("root").child("page") }
 priv fn field_id() -> ui.Id { ui.key("root").child("bar").child("address") }
 
 priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
-    let t = ui.Theme.light()
+    let t = palette_of(s.theme)
     let bar = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 12.0, right: 12.0, bottom: 6.0 } })
     let whose = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let field = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), bg: .Some(ui.Color.from_rgb(0xffffff, 1.0))
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), bg: .Some(t.surface)
         radius: 6.0, border_w: 1.0, border: .Some(t.border), pressed_border: .Some(t.accent), pad: ui.Insets { left: 8.0, right: 8.0 }
     })
     v.row("bar", ui.Box { h: .Fixed(BAR), align: .Center, gap: 10.0, style: bar }) { mut v =>
@@ -166,8 +180,8 @@ priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
 }
 
 pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
-    let t = ui.Theme.light()
-    let page_bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), clip_children: true })
+    let t = palette_of(s.theme)
+    let page_bg = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
     let strip = v.style(ui.Style { clip_children: true, bg: .Some(t.bg), pad: ui.Insets { left: 84.0, right: 12.0 } })
     let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
@@ -202,11 +216,12 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
 
 pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     let kind = ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(START_W, START_H), min: .Some(ui.app.Size.new(480.0, 280.0)) }
-    sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: .Light })
+    sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: ui_theme(s.theme) })
     sh.on_change({ info => .Changed(info) })
     if s.wake >= 0 { sh.fd(s.wake, .Wake) }
     if s.reaping { sh.every("reap", std.time.millis(50), .Wake) }
     if s.behind { sh.every("retry", std.time.millis(4), .Retry) }
+    if s.follow_system && !s.closing { sh.every("theme", std.time.millis(1000), .CheckTheme) }
 }
 
 pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -216,12 +231,14 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.browser.resize(view_of(info.w, info.h, TOP, info.scale))
             let previous = std.mem.replace(mut s.focused, .Some(info.focused))
             if previous == .Some(true) && !info.focused { s.browser.act(.Blur) }
+            if s.follow_system && info.focused && previous != .Some(true) { s.check_theme = true }
             if previous.is_some() { return }
             // Without an address there is nothing to look at yet, so the bar is where to begin.
             if s.browser.going { cmds.focus(page_id()) } else { locate(mut s, mut cmds) }
         }
         .Close => { s.closing = true; cmds.quit() }
         .Wake | .Retry => {}
+        .CheckTheme => if s.follow_system { s.check_theme = true }
         .Locate => locate(mut s, mut cmds)
         .Edit(change) => {
             s.editing = true
@@ -259,10 +276,11 @@ pub linear struct Shown {
 }
 
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
-pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str) -> Shown needs { std.os.Libc, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
+pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str) -> Shown needs { CoreFoundation, std.os.Libc, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
     let view = view_of(START_W, START_H, TOP, 2.0)
     let child = Child.start(child_args(program, view.w, view.h))?
     let scene = Scene.new(view)
+    let _ = scene.set_theme(system_appearance())
     if url != "" { scene.browser.go(url); scene.follow() }
     scene.wake = child.wake
     // Discovery must be in flight before the first potentially idle window poll.
@@ -273,9 +291,12 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
 
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
-pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
+pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
     took = .None
+    if std.mem.replace(mut w.scene.check_theme, false) && w.scene.follow_system {
+        if w.scene.set_theme(system_appearance()) { w.runner.invalidate(.Main) }
+    }
     if w.scene.browser.gone != "" {
         if w.scene.reaping { w.scene.reaping = !w.child.process.finished() }
         return open && !w.scene.closing
