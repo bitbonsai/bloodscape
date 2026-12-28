@@ -7,6 +7,7 @@ priv linear struct Ear {
     /// A byte here wakes the window.
     bell: i32
     sink: std.sync.Sink<Note>
+    pixel_cap: std.sync.Shared<std.sync.Atomic<u32>>
 }
 
 pub linear struct Child {
@@ -19,6 +20,9 @@ pub linear struct Child {
     tx: std.bytes.Bytes
     notes: std.sync.Channel<Note>
     ear: std.sys.Thread<()>
+    pixel_cap: std.sync.Shared<std.sync.Atomic<u32>>
+    prior_pixels: u64 = 0
+    told_pixels: u64 = 0
 }
 
 pub struct BrowserProcess {
@@ -61,11 +65,14 @@ pub fn Child.start(argv: Vec<str>) -> Child needs { std.os.Libc, std.sys.ProcSys
     for fd in [to, wake, bell] { std.os.fcntl_nonblocking(fd, true) ?? () }
     // One queued picture and at most one more being decoded or waiting to send.
     let notes = std.sync.Channel.new<Note>(1)
-    let ear = Ear { from, bell, sink: notes.sink() }
+    let pixel_cap = std.sync.Shared.new_atomic(0u32)
+    let ear = Ear { from, bell, sink: notes.sink(), pixel_cap: pixel_cap.share() }
     match std.sys.Thread.spawn(move ear, std.sys.Thread.Options { name: .Some("navita reader") }, { move a => listen(move a) }) {
-        .Ok(t) => Child { process: BrowserProcess { pid }, to, from, bell, wake, tx: std.bytes.Bytes.new(), notes: move notes, ear: move t }
+        .Ok(t) => Child { process: BrowserProcess { pid }, to, from, bell, wake, tx: std.bytes.Bytes.new(), notes: move notes, ear: move t, pixel_cap: move pixel_cap }
         .Err(e) => {
-            let Ear { sink, .. } = move e.arg
+            let Ear { sink, pixel_cap: ear_cap, .. } = move e.arg
+            ear_cap.release_atomic()
+            pixel_cap.release_atomic()
             std.sync.Sink.release(move sink)
             std.sync.Channel.release(move notes)
             let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
@@ -96,7 +103,7 @@ priv fn spawn_on(argv: Vec<str>, input: i32, output: i32) -> i32 needs { std.sys
 
 /// Reads and decodes away from the window's thread, so a big picture never holds up a key.
 priv fn listen(move ear: Ear) needs { std.os.Libc } {
-    let Ear { from, bell, sink } = move ear
+    let Ear { from, bell, sink, pixel_cap } = move ear
     let s = Splitter.new()
     let buf: Vec<u8> = std.Vec.filled(262_144, 0)
     let why = "it closed its pipe"
@@ -106,7 +113,8 @@ priv fn listen(move ear: Ear) needs { std.os.Libc } {
         s.feed(buf[0..n.to_u64()])
         let ended = false
         while s.next() is .Some(m) {
-            let note = read_note(m)
+            let cap = pixel_cap.with({ a => a.load(.SeqCst) }).to_u64()
+            let note = read_note_capped(m, cap)
             if note is .Gone { why: w } { why = w.clone(); ended = true; break }
             if std.sync.Sink.send(sink, move note).is_err() { ended = true; break }
             ring(bell)
@@ -116,6 +124,7 @@ priv fn listen(move ear: Ear) needs { std.os.Libc } {
     }
     let _ = std.sync.Sink.send(sink, .Gone { why })
     ring(bell)
+    pixel_cap.release_atomic()
     std.sync.Sink.release(move sink)
 }
 
@@ -131,6 +140,9 @@ pub fn Child.hear(mut c: Child) -> Option<Note> needs { std.os.Libc } {
 
 /// Takes `text` and writes what fits. The rest waits for the next call.
 pub fn Child.say(mut c: Child, text: str) needs { std.os.Libc } {
+    if track_sent_views(text, mut c.prior_pixels, mut c.told_pixels) is .Some(cap) {
+        c.pixel_cap.with { a => a.store(cap, .SeqCst) }
+    }
     c.tx.push_str(text)
     while c.tx.len() > 0 {
         let n = std.os.Libc.write(c.to, c.tx.view_range(0, std.num.min(c.tx.len(), 65_536))) catch {
@@ -177,8 +189,9 @@ pub fn BrowserProcess.finished(mut c: BrowserProcess) -> bool needs { std.sys.Pr
 
 pub fn Child.end(move c: Child) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     c.disconnect()
-    let Child { ear, notes, from, bell, wake, process, .. } = move c
+    let Child { ear, notes, pixel_cap, from, bell, wake, process, .. } = move c
     std.sys.Thread.join(move ear)
+    pixel_cap.release_atomic()
     std.sync.Channel.release(move notes)
     // On macOS shutdown wakes our reader, but close also releases a blocked peer writer.
     for fd in [from, bell, wake] { shut(fd) }
