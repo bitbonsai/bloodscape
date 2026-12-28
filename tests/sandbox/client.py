@@ -13,10 +13,11 @@ import urllib.request
 class Client:
     """A DevTools client in a few lines, so that this test needs nothing installed."""
 
-    def __init__(self, port):
+    def __init__(self, port, token=""):
         self.sock = socket.create_connection(("127.0.0.1", port), 20)
         key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall(f"GET /devtools/browser HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        q = f"?token={token}" if token else ""
+        self.sock.sendall(f"GET /devtools/browser{q} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
         self.file = self.sock.makefile("rb")
         status = self.file.readline()
@@ -70,14 +71,16 @@ class Client:
 
 
 class Browser:
-    def __init__(self, exe, env, folder, *args):
+    def __init__(self, exe, env, folder, *args, token=""):
         with socket.create_server(("127.0.0.1", 0)) as s:
             self.port = s.getsockname()[1]
         self.log = open(folder / f"serve-{self.port}.log", "w+")
-        self.p = subprocess.Popen([exe, "serve", "--cdp", "--port", str(self.port), *args], env=env, stdout=subprocess.DEVNULL, stderr=self.log)
+        extra = ["--token", token] if token else []
+        self.p = subprocess.Popen([exe, "serve", "--cdp", "--port", str(self.port), *extra, *args], env=env, stdout=subprocess.DEVNULL, stderr=self.log)
+        q = f"?token={token}" if token else ""
         for _ in range(400):
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=5).read()
+                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version{q}", timeout=5).read()
                 return
             except OSError:
                 if self.p.poll() is not None:

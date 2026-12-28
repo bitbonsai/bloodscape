@@ -2,12 +2,13 @@
 
     python3 tests/sandbox/sandbox.py out/blood-browser [NAME ...]
 
-The attacks are C calls in pkg/sandbox/hostile.blood. They run in a real page process of each kind,
-behind the real lock, and once more in a control run whose profile allows everything. An attack that
-fails in the control run too would prove nothing, so that is a failure of this test.
+The attacks are C calls in the test-only `pkg/sandbox/probe` binary (`out/sandbox-probe` alongside
+`out/blood-browser`, or `$SANDBOX_PROBE`). They run behind the real `sandbox.lock` profile, and once
+more in `--control` mode without the lock, where every attack must succeed: otherwise it would prove
+nothing. The shipping `blood-browser` binary does not include hostile probes or an unlocked control.
 
 Every file it reads, writes or tries to is one it made itself, in a new folder under out/ (which is in
-the home folder) that it leaves behind. Programs started are `true`; services are only looked up.
+the home folder) that it leaves behind. Programs started are `/usr/bin/true`; services are only looked up.
 """
 import ctypes
 import errno
@@ -29,6 +30,7 @@ from client import Browser as Any, Client
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BIN = str(pathlib.Path(sys.argv[1]).resolve())
+PROBE = str(pathlib.Path(os.environ.get("SANDBOX_PROBE") or (pathlib.Path(BIN).parent / "sandbox-probe")).resolve())
 ONLY = sys.argv[2:]
 (ROOT / "out").mkdir(exist_ok=True)
 DIR = pathlib.Path(tempfile.mkdtemp(prefix="sandbox-test-", dir=ROOT / "out")).resolve()
@@ -70,16 +72,14 @@ def sandboxed(pid):
 
 # ---- Attacks
 
-MODES = {"one-shot worker": ["__worker", "134217728", "8589934592", "fresh"],
-         "page process": ["__cdp-page"], "pooled page process": ["__cdp-pool-page"]}
-
-
 def attack(mode, attacks, port=0):
-    """{attack: result} from a process of this mode; 0 is success, everything else an error number."""
+    """{attack: result} from the test-only sandbox-probe binary; 0 is success, else an error number."""
+    if not pathlib.Path(PROBE).exists():
+        raise RuntimeError(f"missing test-only probe binary {PROBE}; build with: blood build sandbox.probe.main -o {PROBE}")
     ours, theirs = socket.socketpair()
     with ours, theirs:
         ours.settimeout(20)
-        p = subprocess.Popen([BIN, *mode, f"--control-port={port}", "--hostile", *attacks], stdin=theirs, env=ENV,
+        p = subprocess.Popen([PROBE, *mode, f"--control-port={port}", "--hostile", *attacks], stdin=theirs, env=ENV,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         theirs.close()
         text = b""
@@ -146,20 +146,35 @@ def hostile():
                "reach another port of this machine": f"tcp:{open_port}"}
 
     _, control_plan = plan("control")
-    got = attack(["__sandbox-control"], [*control_plan.values(), *allowed.values()], port)
+    got = attack(["--control"], [*control_plan.values(), *allowed.values(), "spawn:/bin/echo"], port)
     for name, a in {**control_plan, **allowed}.items():
         check(f"without the lock, possible: {name}", got[a] == 0, got[a])
+    check("probe spawn rejects programs other than /usr/bin/true", got["spawn:/bin/echo"] == -1, got["spawn:/bin/echo"])
 
-    for i, (mode, argv) in enumerate(MODES.items()):
-        d, attacks = plan(i)
-        got = attack(argv, [*attacks.values(), *allowed.values()], port)
-        for name, a in attacks.items():
-            check(f"{mode}, refused: {name}  (error {got[a]})", got[a] != 0, "THE ATTACK SUCCEEDED")
-        for name, a in allowed.items():
-            check(f"{mode}, still possible: {name}", got[a] == 0, got[a])
-        # What the process says is one thing, what is on disk another.
-        files = {p.name: p.read_text() for p in d.iterdir() if p.is_file()}
-        check(f"{mode}: files unchanged", files == dict.fromkeys(("secret", "overwrite", "rename", "delete"), SECRET), files)
+    d, attacks = plan("locked")
+    got = attack([], [*attacks.values(), *allowed.values()], port)
+    for name, a in attacks.items():
+        check(f"locked probe, refused: {name}  (error {got[a]})", got[a] != 0, "THE ATTACK SUCCEEDED")
+    for name, a in allowed.items():
+        check(f"locked probe, still possible: {name}", got[a] == 0, got[a])
+    # What the process says is one thing, what is on disk another.
+    files = {p.name: p.read_text() for p in d.iterdir() if p.is_file()}
+    check("locked probe: files unchanged", files == dict.fromkeys(("secret", "overwrite", "rename", "delete"), SECRET), files)
+
+    # Shipping blood-browser must not expose __sandbox-control or --hostile probes.
+    d_ship, _ = plan("ship")
+    r_ctl = run("__sandbox-control", "--hostile", f"delete:{d_ship}/delete", "spawn:/usr/bin/true")
+    check("shipping binary rejects __sandbox-control", r_ctl.returncode != 0 and (d_ship / "delete").exists(), (r_ctl.returncode, r_ctl.stderr))
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        ours.settimeout(10)
+        p = subprocess.Popen([BIN, "__cdp-page", "--hostile", "read:/etc/hosts"], stdin=theirs, env=ENV,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        theirs.close()
+        ours.shutdown(socket.SHUT_WR)
+        got_bytes = ours.recv(4096)
+        err = p.communicate(timeout=10)[1]
+    check("shipping __cdp-page ignores --hostile", got_bytes == b"" and b"read:/etc/hosts" not in err, (p.returncode, got_bytes, err))
 
 
 @section
@@ -180,7 +195,7 @@ def control_ports():
                 port = control.getsockname()[1]
                 tried.add(port)
                 blocked = f"tcp:{port}"
-                got = attack(["__cdp-page"], [blocked, allowed], port)
+                got = attack([], [blocked, allowed], port)
                 if got[blocked] != errno.EPERM or got[allowed] != 0:
                     failures.append(got)
                 if got[allowed] == 0:
@@ -226,8 +241,8 @@ class Web(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def Browser(*args):
-    return Any(BIN, ENV, DIR, *args)
+def Browser(*args, **kw):
+    return Any(BIN, ENV, DIR, *args, **kw)
 
 
 def site():
@@ -284,6 +299,51 @@ def real_processes():
         got = c.until(s, "document.title", "second", 2)
         check("from where it can't go back to files", got != "second", got)
 
+        # Blocker 2: file: -> data: and file: -> http: drop file passes synchronously before load/scripts run.
+        _, s = c.page(FILE_URL("page one.html"))
+        check("file tab ready before data: navigation", c.until(s, "document.title", "file") == "file")
+        probe_data = (
+            "data:text/html,"
+            + urllib.parse.quote(
+                f"<!doctype html><title>pending</title>"
+                f"<img src={json.dumps(FILE_URL('dot.svg'))} onload=\"window.__img='leaked'\" onerror=\"window.__img='blocked'\">"
+                f"<script>"
+                f"var r='blocked';"
+                f"try{{var x=new XMLHttpRequest();x.open('GET',{json.dumps(FILE_URL('style.css'))},false);x.send();if(x.responseText)r='leaked';}}catch(e){{}}"
+                f"window.__xhr=r;"
+                f"fetch({json.dumps(FILE_URL('style.css'))}).then(res=>res.text()).then(t=>{{window.__fetch=t?'leaked':'blocked';}},()=>{{window.__fetch='blocked';}});"
+                f"document.title='data-done';"
+                f"</script>"
+            )
+        )
+        c.send("Page.navigate", s, url=probe_data)
+        check("file: -> data: navigation commits", c.until(s, "document.title", "data-done") == "data-done")
+        got = c.until(s, "window.__xhr + ':' + (window.__fetch||'') + ':' + (window.__img||'')", "blocked:blocked:blocked", 3)
+        check("file: -> data: drops file pass before inline scripts or images run", got == "blocked:blocked:blocked", got)
+        c.send("Page.navigate", s, url=FILE_URL("second.html"))
+        got = c.until(s, "document.title", "second", 2)
+        check("after file: -> data:, tab cannot reopen files", got != "second", got)
+
+        # Blocker 3: untrusted content in about:blank sets .web = true and blocks subsequent file: grants.
+        t_doc, s = c.page()
+        c.send("Page.setDocumentContent", s, frameId=t_doc, html="<!doctype html><title>injected</title><p>untrusted")
+        check("Page.setDocumentContent updates about:blank", c.until(s, "document.title", "injected") == "injected")
+        c.send("Page.navigate", s, url=FILE_URL("second.html"))
+        got = c.until(s, "document.title", "second", 2)
+        check("about:blank after Page.setDocumentContent cannot open a file", got != "second", got)
+
+        _, s = c.page()
+        c.send("Page.addScriptToEvaluateOnNewDocument", s, source="window.__preload = 1;")
+        c.send("Page.navigate", s, url=FILE_URL("second.html"))
+        got = c.until(s, "document.title", "second", 2)
+        check("about:blank after addScriptToEvaluateOnNewDocument cannot open a file", got != "second", got)
+
+        _, s = c.page()
+        c.value(s, f"new Promise(r=>{{const f=document.createElement('iframe');f.onload=()=>r('ok');f.src={json.dumps(base)};document.body.appendChild(f);}})")
+        c.send("Page.navigate", s, url=FILE_URL("second.html"))
+        got = c.until(s, "document.title", "second", 2)
+        check("about:blank after loading a web subframe cannot open a file", got != "second", got)
+
         _, s = c.page(base)
         c.until(s, "document.title", "web")
         c.value(s, "document.body.innerHTML='<input type=file>';1")
@@ -298,18 +358,50 @@ def real_processes():
 
 @section
 def pool_reuse():
-    """Going through /dev/fd must still work behind the lock, or no page process is ever used again."""
+    """Going through /dev/fd must still work behind the lock, while scripted or injected processes are not reused when files are enabled."""
     with Browser() as b:
         c = Client(b.port)
         seen = []
         for _ in range(6):
             target, s = c.page()
-            c.value(s, "1")
+            c.send("Page.getFrameTree", s)
             seen.append(tuple(sorted(b.children())))
             c.send("Target.closeTarget", targetId=target)
             time.sleep(0.15)
         every = {p for t in seen for p in t}
-        check("blank page processes are used again", len(every) <= 3, seen)
+        check("untouched blank page processes are used again", len(every) <= 3, seen)
+
+        seen_scripted = []
+        for _ in range(5):
+            target, s = c.page()
+            c.value(s, "1")
+            seen_scripted.append(tuple(sorted(b.children())))
+            c.send("Target.closeTarget", targetId=target)
+            time.sleep(0.15)
+        every_scripted = {p for t in seen_scripted for p in t}
+        check("scripted blank page processes are not reused when files are enabled", len(every_scripted) >= 4, seen_scripted)
+
+        seen_content = []
+        for _ in range(5):
+            target, s = c.page()
+            c.send("Page.setDocumentContent", s, frameId=target, html="<p>x")
+            seen_content.append(tuple(sorted(b.children())))
+            c.send("Target.closeTarget", targetId=target)
+            time.sleep(0.15)
+        every_content = {p for t in seen_content for p in t}
+        check("setDocumentContent processes are not reused when files are enabled", len(every_content) >= 4, seen_content)
+
+    with Browser(token="sandbox-no-files") as b:
+        c = Client(b.port, token="sandbox-no-files")
+        seen_nofile = []
+        for _ in range(6):
+            target, s = c.page()
+            c.value(s, "1")
+            seen_nofile.append(tuple(sorted(b.children())))
+            c.send("Target.closeTarget", targetId=target)
+            time.sleep(0.15)
+        every_nofile = {p for t in seen_nofile for p in t}
+        check("scripted blank page processes are reused when files are disabled", len(every_nofile) <= 3, seen_nofile)
 
 
 @section
