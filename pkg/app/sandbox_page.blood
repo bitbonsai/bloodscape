@@ -1,0 +1,147 @@
+/// The macOS sandbox around page processes, on both sides: the parent prepares what a locked process
+/// can't get by itself, and the page process locks itself before it reads its first job.
+/// The profile and what it allows are in `pkg/sandbox`.
+namespace app
+
+/// How the parent names the port its clients use, in front of nothing else on a page's command line.
+priv const CONTROL_PORT: str = "--control-port="
+/// The helper that builds the font index. Not in `--help`.
+priv const FONTS_ARG: str = "__fonts"
+/// Runs the attacks of `pkg/sandbox/hostile.blood` without the lock, to show that they can succeed.
+/// It never loads a page.
+priv const UNLOCKED_ARG: str = "__sandbox-control"
+/// What a page process says when macOS refuses the lock. It has loaded nothing.
+priv const NO_SANDBOX: u8 = 78
+
+priv fn page_mode(args: Vec<str>) -> bool { args.len() > 0 && (args[0] == WORKER_ARG || args[0] == CDP_PAGE_ARG || args[0] == POOL_PAGE_ARG || args[0] == UNLOCKED_ARG) }
+
+/// Page code must not inherit credentials from the launching shell.
+priv fn page_variable(e: str) -> bool {
+    if !(std.os.target() is .MacOs) { return true }
+    for key in ["HOME=", "XDG_CACHE_HOME=", "TZ=", "BLOOD_JS_CACHE=", "BLOOD_REPLAY_TASKS=", "BLOOD_REPLAY_IO=", "BLOOD_DATA_CAP=", "BLOOD_LOAD_TRACE="] {
+        if e.starts_with(key) { return true }
+    }
+    false
+}
+
+/// Where this user's fonts and the font index are, by the rules of the I/O thread.
+priv fn page_places() -> sandbox.Places needs { std.sys.Env, sandbox.Os } {
+    let c = net.host_paths(net.Config {})
+    sandbox.Places { home: sandbox.real(c.home) ?? "", cache: sandbox.real(c.profile_dir) ?? "" }
+}
+
+/// Nothing the parent forgot to keep to itself may stay open: neither its clients nor its files. And
+/// what it didn't hand down becomes /dev/null, so that no later descriptor is taken for it.
+priv fn close_inherited() -> bool needs { std.sys.Fs, std.os.Libc, Sys } {
+    loop {
+        let fd = std.os.Libc.open("/dev/null", 0, 0) ?? return false
+        if fd >= sandbox.DESCRIPTORS { std.sys.close_raw(fd); break }
+    }
+    let entries = std.sys.Fs.list("/dev/fd") ?? return false
+    for e in entries {
+        let fd = std.num.parse_u64(e.name) ?? continue
+        if fd >= sandbox.DESCRIPTORS.to_u64() { let _ = Sys.close(fd.to_i32()) }
+    }
+    true
+}
+
+/// Every page process on macOS comes through here, whoever started it.
+priv fn locked_page(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Sys, sandbox.Os } {
+    if !close_inherited() { return NO_SANDBOX }
+    let attacks = args.find_index({ a => a == sandbox.HOSTILE_ARG })
+    if args[0] == UNLOCKED_ARG { return if attacks is .Some(i) { sandbox.hostile(args.slice(i + 1, args.len())) } else { 2 } }
+    let places = page_places()
+    for a in args {
+        if a.starts_with(CONTROL_PORT) {
+            places.control_port = std.num.parse_u64(a[CONTROL_PORT.len()..]) ?? return NO_SANDBOX
+            if places.control_port > 65535 { return NO_SANDBOX }
+        }
+    }
+    if !sandbox.lock(places) {
+        std.sys.Stdio.eprintln("blood-browser: macOS refused the sandbox, so this page process loads nothing")
+        return NO_SANDBOX
+    }
+    if attacks is .Some(i) { return sandbox.hostile(args.slice(i + 1, args.len())) }
+    provide { sandbox.HandedRoots } {
+        if args[0] == WORKER_ARG { return worker_main(args) }
+        if args[0] == CDP_PAGE_ARG { return cdp_page_main(web.WindowSeed.empty()) }
+        let seed = web.WindowSeed.prepare() ?? return 1
+        cdp_page_main(move seed)
+    }
+}
+
+/// Index the installed fonts for all page processes, which may read the index but not write it. This
+/// process sees no page: its document is the text below. It may write in the index's folder only.
+priv fn index_fonts() -> u8 needs { std.sys.Host, std.tasks.Tasks, sandbox.Os } {
+    let places = page_places()
+    places.builds_index = true
+    if places.cache == "" || !sandbox.lock(places) { return NO_SANDBOX }
+    let out = render(Job { what: .Screenshot, url: "data:text/html,<p>fonts", scripts: false })
+    if out.ok() { 0 } else { 1 }
+}
+
+/// Whether a folder of fonts has changed since the index was written, or there is none.
+priv fn fonts_changed(c: net.Config) -> bool needs { std.sys.Fs } {
+    let made = std.sys.Fs.stat(std.path.join(c.profile_dir, net.FONT_CACHE)) ?? return true
+    for dir in ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts", "${c.home}/Library/Fonts"] {
+        let st = std.sys.Fs.stat(dir) ?? continue
+        if st.changed.ns > made.modified.ns { return true }
+    }
+    false
+}
+
+/// Bring the font index up to date before the first page process asks for it.
+priv fn prepare_fonts(c: net.Config) needs { std.sys.Fs, std.sys.Process } {
+    if c.profile_dir.is_empty() || !fonts_changed(c) { return }
+    std.sys.Fs.make_dir_all(c.profile_dir) ?? return
+    let self_path = std.sys.Process.self_path() ?? return
+    let cmd = std.sys.command(self_path)
+    std.sys.arg(mut cmd, FONTS_ARG)
+    std.sys.timeout(mut cmd, 20_000_000_000)
+    let _ = std.sys.Process.run_status(cmd) ?? return
+    // When only fonts went away there was nothing new to write. Don't ask again each time.
+    std.sys.Fs.set_times(std.path.join(c.profile_dir, net.FONT_CACHE), .Omit, .Now) ?? ()
+}
+
+/// Commands that never start a page.
+priv fn pageless(args: Vec<str>) -> bool {
+    args.is_empty() || args[0] is "version" | "--version" | "-V" | "help" | "--help" | "-h" | "doctor" | "reference"
+        || args.len() == 2 && args[1] is "--help" | "-h"
+}
+
+/// Run `body`, which may start page processes, with what they need from an unlocked process at hand.
+@inline
+priv fn with_page_help(body: () -> u8) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } {
+    let c = net.host_paths(net.Config {})
+    prepare_fonts(c)
+    let folder = std.sys.Env.var("TMPDIR") ?? "/private/tmp"
+    sandbox.with_roots(folder, { => body() }) ?? {
+        std.sys.Stdio.eprintln("blood-browser: could not prepare the trusted certificates for page processes")
+        1
+    }
+}
+
+/// A page that is alone keeps its own time: when that is up it answers with what it has read so far.
+/// Its process is ended only when it doesn't come back at all.
+priv const ONE_PAGE_GRACE_MS: u64 = 10_000
+
+/// Nor is there a limit on its memory or its output, as there is none where it renders in this process.
+priv fn one_page_limits() -> PoolConfig { PoolConfig { size: 1, memory: 1 << 40, max_output: 0xE000_0000 } }
+
+/// A one-shot command for one page. On macOS a page never shares a process with whoever writes its output.
+priv fn one_page(b: Batch, entered: u64) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let code = many(b, .Some((std.perf.now_ns() - entered) / 1000))?
+    if b.job.timings && std.sys.Env.var("BLOOD_TRACE_CLI") == .Some("1") {
+        std.sys.Stdio.eprintln("cli-ns $entered ${std.perf.now_ns()}")
+    }
+    code
+}
+
+/// The cookies a one-shot command keeps. In-process rendering has the same in `run_batch`.
+priv fn save_jar(b: Batch, o: Output) needs { std.sys.Host } fails { std.sys.IoError } {
+    if b.jar.is_empty() || !o.ok() { return }
+    let .Some(cookies) = o.session_jar else { fail std.sys.IoError { kind: .Invalid, path: b.jar.clone() } }
+    let f = std.sys.AtomicFile.create(b.jar, 384)?
+    f.write_all(std.json.encode<Vec<net.Cookie>>(cookies)) catch { err => { f.abort(); fail err } }
+    f.commit()?
+}

@@ -22,11 +22,13 @@ priv fn batch_step(mut p: Pool, done: u64) -> BatchStep {
 }
 
 /// A sliding window bounds both process count and out-of-order results behind a slow URL.
-priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+priv fn many(b: Batch, setup_us: Option<u64> = .None) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let width = std.num.min(b.width, b.urls.len())
-    let p = Pool.new(PoolConfig { size: width })
+    let p = Pool.new(if setup_us.is_some() { one_page_limits() } else { PoolConfig { size: width } })
+    let grace: u64 = if setup_us.is_some() { ONE_PAGE_GRACE_MS } else { 0 }
+    if one_page_each(b.urls) { p.config.max_pages = 1 }
     defer { p.stop(mut poller) }
     let next: u64 = 0
     let done: u64 = 0
@@ -39,13 +41,17 @@ priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys,
             let .Some(slot) = p.idle() else { break }
             let job = b.job.clone()
             job.url = b.urls[next].clone()
+            job_files(mut job)
             next += 1
-            p.give(mut poller, slot, next, job.encode(), std.perf.now_ns() + job.timeout_ms * 1_000_000)
+            p.give(mut poller, slot, next, job.encode(), std.perf.now_ns() + (job.timeout_ms + grace) * 1_000_000)
         }
         match move batch_step(mut p, done) {
             .Print(f) => {
                 done += 1
-                code = std.num.max(code, emit(b, done, as_output(f.end))?)
+                let out = as_output(f.end)
+                save_jar(b, out)?
+                if b.job.timings && setup_us is .Some(us) { out.timings.push(Timing { stage: "cli setup", us }) }
+                code = std.num.max(code, emit(b, done, move out)?)
                 continue
             }
             .GiveUp => {
