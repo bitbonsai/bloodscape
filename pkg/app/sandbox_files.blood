@@ -98,7 +98,7 @@ priv fn client_opens(mut f: Front, t: u64, url: str) needs { std.sys.Fs, std.sys
     send_pass(mut f, t, FRAME_FILES, token)
 }
 
-/// Look at a command on its way from a client to page `t`: does it open a file?
+/// Look at a command on its way from a client to page `t`: does it open a file or introduce content/script?
 priv fn client_command(mut f: Front, t: u64, op: str, p: std.json.Value) needs { std.sys.Fs, std.sys.Poll, Sys } {
     if !(std.os.target() is .MacOs) || !f.cfg.page.files { return }
     match op {
@@ -108,6 +108,13 @@ priv fn client_command(mut f: Front, t: u64, op: str, p: std.json.Value) needs {
             // A file inside another page stays closed: that page may be anybody's.
             if frame is "" || frame == f.targets[t].id { client_opens(mut f, t, url) }
             else if from_elsewhere(url) { f.targets[host_of(f, t)].web = true }
+        }
+        "Page.setDocumentContent" | "Page.addScriptToEvaluateOnNewDocument" | "script.addPreloadScript" | "DOM.setOuterHTML" => {
+            f.targets[host_of(f, t)].web = true
+        }
+        "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.runScript" | "Runtime.compileScript"
+        | "POST execute/sync" | "POST execute/async" | "script.evaluate" | "script.callFunction" => {
+            f.targets[host_of(f, t)].scripted = true
         }
         "DOM.setFileInputFiles" | "input.setFiles" => {
             let l = j_at(p, "files")
@@ -123,10 +130,10 @@ priv fn upload_pass(mut f: Front, t: u64, path: str) needs { std.sys.Poll, Sys }
     if real != "" { let token = read_pass(real); send_pass(mut f, t, FRAME_UPLOAD, token) }
 }
 
-/// Whether the process of `t` may serve another page later. One that has shown a web page may be in
-/// the hands of that page, and the next one could be the user's file.
+/// Whether the process of `t` may serve another page later. One that has shown a web page,
+/// received document content or run script may be in untrusted hands, and the next one could be the user's file.
 priv fn may_reuse(f: Front, t: u64) -> bool {
-    !(std.os.target() is .MacOs) || !f.cfg.page.files || !f.targets[t].web && !f.targets[t].filed
+    !(std.os.target() is .MacOs) || !f.cfg.page.files || !f.targets[t].web && !f.targets[t].filed && !f.targets[t].scripted
 }
 
 // ---- DevTools and WebDriver, in the page process
@@ -144,6 +151,20 @@ priv fn take_files(mut held: Passes, mut frame: Vec<u8>) -> bool needs { Replies
     for i in 5..frame.len() { frame[i] = 0 }
     if n >= 0 { if kind == FRAME_FILES { held.pages.push(n) } else { held.uploads.push(n) } }
     true
+}
+
+/// Give passes back synchronously before starting a navigation to a page from elsewhere.
+priv fn give_back_for(mut held: Passes, url: str, uploads: bool) needs { Replies } {
+    if held.pages.is_empty() && held.uploads.is_empty() { return }
+    if !from_elsewhere(url) { return }
+    if uploads { for n in std.mem.take(mut held.uploads) { Replies.drop_pass(n) } }
+    for n in std.mem.take(mut held.pages) { Replies.drop_pass(n) }
+}
+
+/// Release all held passes synchronously (e.g. leaving a `file:` page or ending an assignment).
+priv fn drop_all_passes(mut held: Passes) needs { Replies } {
+    for n in std.mem.take(mut held.uploads) { Replies.drop_pass(n) }
+    for n in std.mem.take(mut held.pages) { Replies.drop_pass(n) }
 }
 
 /// Give passes back when window `c` is on its way to a page from elsewhere, before any of it arrives.

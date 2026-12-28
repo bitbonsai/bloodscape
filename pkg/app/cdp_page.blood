@@ -129,6 +129,10 @@ pub struct Cdp {
     home: u32 = 0
     /// It sees the whole page: `PageSess.whole`.
     whole: bool = false
+    /// Front already knows this process has loaded non-file content (including subframes).
+    told_web: bool = false
+    /// Process-wide sandbox file/upload passes lent to the active tab during its turn.
+    passes: Passes = Passes {}
 }
 
 priv const NONE_IX: u32 = 0xFFFF_FFFF
@@ -225,8 +229,20 @@ pub fn Cdp.answer(mut c: Cdp, session: u32, id: i64, r: Result<str, CdpError>) {
 
 pub fn Cdp.tell_front(mut c: Cdp, body: str) { push_frame(mut c.tx, FRAME_CTL, c.win, body) }
 
+/// Tell the front process when any frame in this process loads a page from elsewhere.
+priv fn note_web(mut c: Cdp, url: str) {
+    if !(std.os.target() is .MacOs) || c.told_web || !from_elsewhere(url) { return }
+    c.told_web = true
+    c.tell_front("{\"op\":\"web\"}")
+}
+
 /// Tell the front process the address and title when they change: they show in `Target` events.
 priv fn sync_info(mut c: Cdp, mut p: web.Page) {
+    if !c.told_web {
+        for i in 0..c.frames.len() {
+            if c.frames[i].live { note_web(mut c, c.frames[i].url) }
+        }
+    }
     if !c.frames[0].seen.commit { return }
     let title = if c.frames[0].seen.dom || p.host.view.phase is .Loading { p.title() } else { "" }
     if c.told_url == c.frames[0].url && c.told_title == title { return }
@@ -237,11 +253,11 @@ priv fn sync_info(mut c: Cdp, mut p: web.Page) {
 }
 
 /// Tell clients everything that changed.
-priv fn settle(mut c: Cdp, mut p: web.Page) { settle_until(mut c, mut p, true) }
+priv fn settle(mut c: Cdp, mut p: web.Page) needs { Replies } { settle_until(mut c, mut p, true) }
 
 /// With `leave` off, what scripts asked for that ends the document waits: the answer to the command
 /// that ran them comes first.
-priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) {
+priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) needs { Replies } {
     p.host.enter(p.top)
     for _round in 0..64 {
         sync_frames(mut c, mut p)
@@ -404,11 +420,13 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             let going = tabs[k].nav.is_some()
             if going { page.prepare_navigation(window) }
             give_back(mut held, tabs[k])
+            std.mem.swap(mut held, mut tabs[k].passes)
             settle(mut tabs[k], mut page)
-            give_back(mut held, tabs[k])
             if going && tabs[k].nav.is_none() { drawn = std.perf.now_ns() }
             if !tabs[k].driver.held.is_empty() { held_calls(mut tabs[k], mut page) }
             if tabs[k].tools.seq != 0 { tool_turn(mut tabs[k],mut page) }
+            std.mem.swap(mut held, mut tabs[k].passes)
+            give_back(mut held, tabs[k])
             if tabs[k].closing {
                 tabs[k].closing = false
                 if tabs[k].leaving(mut page, page.top) { tabs[k].tell_front("{\"op\":\"close\"}") }
@@ -452,9 +470,14 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
         if !page.host.tools.wire.is_empty() && new_windows(mut tabs, mut page) { continue }
         let frames = std.mem.take(mut page.host.tools.wire)
         for i in 0..frames.len() {
-            if frames[i].is_empty() { quit = true; break }
+            if frames[i].is_empty() {
+                for j in i + 1..frames.len() { if frames[j].len() >= 5 && frames[j][0] is FRAME_FILES | FRAME_UPLOAD { wipe_vec(mut frames[j]) } }
+                quit = true
+                break
+            }
             if frames[i][0] == FRAME_RETIRE {
                 if frames[i].len() == 13 && i + 1 == frames.len() { ticket = std.bytes.load_u64_le(frames[i], 5) }
+                for j in i + 1..frames.len() { if frames[j].len() >= 5 && frames[j][0] is FRAME_FILES | FRAME_UPLOAD { wipe_vec(mut frames[j]) } }
                 quit = true
                 break
             }
@@ -466,7 +489,9 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             // let it steal Start or Head using the previous pass's list.
             if t == 0 && tabs.len() > 1 { other_requests(mut tabs) }
             use_tab(mut tabs[t], mut page)
+            std.mem.swap(mut held, mut tabs[t].passes)
             wire_frame(mut tabs[t], mut page, frames[i])
+            std.mem.swap(mut held, mut tabs[t].passes)
             // Clients send a row of settings at once. Answer them in one write.
             if i + 1 < frames.len() && brief_command(frames[i + 1]) && tabs[t].tx.len() < 16384 { continue }
             send_reply(mut tabs[t], page.host.tools)
@@ -482,6 +507,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
         if page.runtimes[i].terminated || page.runtimes[i].out_of_memory { ticket = 0 }
     }
     let by_thread = relayed(page)
+    drop_all_passes(mut held)
     if ticket != 0 { page.return_sheet(mut window) }
     page.close()
     (ticket, by_thread)
@@ -602,7 +628,7 @@ priv fn new_windows(mut tabs: Vec<Cdp>, mut p: web.Page) -> bool {
     any
 }
 
-priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks } {
+priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks, Replies } {
     if f.len() < 5 { return }
     let session = f[1].to_u32() | (f[2].to_u32() << 8) | (f[3].to_u32() << 16) | (f[4].to_u32() << 24)
     let v = std.json.decode_value_bytes(f[5..], 512) catch { std.json.Bad { .. } => { c.damaged = true; return } }
@@ -663,7 +689,7 @@ priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks
     }
 }
 
-priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) {
+priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) needs { Replies } {
     match j_str(v, "op") {
         "desktop" => apply_desktop(mut c,mut p,v)
         "inspectorInfo" => p.inspector_info(j_str(v,"url"),j_str(v,"title"))
