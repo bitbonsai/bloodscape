@@ -465,3 +465,162 @@ test "navigation shortcuts respect address bar editing guard" {
     assert shortcut_key(.Char { ch: ']' }, cmd, true) is .Some(.Forward)
     assert shortcut_key(.Char { ch: 'r' }, cmd, true) is .Some(.Reload { hard: false })
 }
+
+test "malformed Page.getNavigationHistory payloads clear history and disable nav" {
+    let huge_url = "https://a.example/"
+    for _ in 0..1024 { huge_url.push("12345678") }
+    let bad_bodies = [
+        "{\"currentIndex\":0,\"entries\":{}}",
+        "{\"currentIndex\":0,\"entries\":[]}",
+        "{\"entries\":[{\"id\":0,\"url\":\"https://a.example/\"}]}",
+        "{\"currentIndex\":-1,\"entries\":[{\"id\":0,\"url\":\"https://a.example/\"}]}",
+        "{\"currentIndex\":0.5,\"entries\":[{\"id\":0,\"url\":\"https://a.example/\"}]}",
+        "{\"currentIndex\":1e308,\"entries\":[{\"id\":0,\"url\":\"https://a.example/\"}]}",
+        "{\"currentIndex\":2,\"entries\":[{\"id\":0,\"url\":\"https://a.example/\"}]}",
+        "{\"currentIndex\":0,\"entries\":[\"not-an-object\"]}",
+        "{\"currentIndex\":0,\"entries\":[{\"id\":-1,\"url\":\"https://a.example/\"}]}",
+        "{\"currentIndex\":0,\"entries\":[{\"id\":1.5,\"url\":\"https://a.example/\"}]}",
+        "{\"currentIndex\":0,\"entries\":[{\"id\":1e308,\"url\":\"https://a.example/\"}]}",
+        "{\"currentIndex\":0,\"entries\":[{\"id\":0,\"url\":123}]}",
+        "{\"currentIndex\":0,\"entries\":[{\"id\":0,\"url\":${quoted(huge_url)}}]}",
+    ]
+    for bad in bad_bodies {
+        let s = ready()
+        let _ = sent(mut s)
+        commit(mut s, "https://a.example/1")
+        reply_history(mut s, 1, ["about:blank", "https://a.example/1"])
+        commit(mut s, "https://a.example/2")
+        reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+        assert s.browser.can_back()
+
+        commit(mut s, "https://a.example/3")
+        let id = id_of(sent(mut s), "Page.getNavigationHistory")
+        assert id != 0
+        heard(mut s, "{\"id\":$id,\"sessionId\":\"S\",\"result\":$bad}")
+        assert s.browser.page.history.is_empty()
+        assert s.browser.page.history_index.is_none()
+        assert !s.browser.can_back() && !s.browser.can_forward()
+    }
+}
+
+test "no-op HistoryMove success without loading events clears history_moving and re-queries history" {
+    let s = ready()
+    let _ = sent(mut s)
+    commit(mut s, "https://a.example/1")
+    reply_history(mut s, 1, ["about:blank", "https://a.example/1"])
+    commit(mut s, "https://a.example/2")
+    reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+
+    does(mut s, .Back)
+    let move_id = id_of(sent(mut s), "Page.navigateToHistoryEntry")
+    assert move_id != 0
+    assert !s.browser.can_back() && s.browser.page.bound == "https://a.example/1"
+
+    // Child replies {} with no frameStartedLoading or frameNavigated.
+    heard(mut s, "{\"id\":$move_id,\"sessionId\":\"S\",\"result\":{}}")
+    assert s.browser.page.bound == ""
+    assert s.browser.can_back()
+    reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    assert s.browser.can_back() && !s.browser.can_forward()
+}
+
+test "failed HistoryMove clears history_moving and bound and recovers via Page.getNavigationHistory" {
+    let s = ready()
+    let _ = sent(mut s)
+    commit(mut s, "https://a.example/1")
+    reply_history(mut s, 1, ["about:blank", "https://a.example/1"])
+    commit(mut s, "https://a.example/2")
+    reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+
+    does(mut s, .Back)
+    let move_id = id_of(sent(mut s), "Page.navigateToHistoryEntry")
+    assert move_id != 0
+    assert !s.browser.can_back() && s.browser.page.bound == "https://a.example/1"
+
+    heard(mut s, "{\"id\":$move_id,\"sessionId\":\"S\",\"error\":{\"code\":-32000,\"message\":\"No entry with passed id\"}}")
+    assert s.browser.page.bound == ""
+    reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    assert s.browser.can_back() && !s.browser.can_forward()
+}
+
+test "Back, Forward, Reload, and Stop supersede an in-flight Browser.go and ignore its ERR_ABORTED" {
+    // Back supersedes in-flight go.
+    let s1 = ready()
+    let _ = sent(mut s1)
+    commit(mut s1, "https://a.example/1")
+    reply_history(mut s1, 1, ["about:blank", "https://a.example/1"])
+    commit(mut s1, "https://a.example/2")
+    reply_history(mut s1, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    enter(mut s1, "slow.example")
+    let go1 = id_of(sent(mut s1), "Page.navigate")
+    does(mut s1, .Back)
+    let _ = sent(mut s1)
+    heard(mut s1, "{\"id\":$go1,\"sessionId\":\"S\",\"result\":{\"frameId\":\"T\",\"errorText\":\"net::ERR_ABORTED\"}}")
+    assert s1.browser.hint == "" && s1.browser.failure.is_none()
+
+    // Forward supersedes in-flight go.
+    let s2 = ready()
+    let _ = sent(mut s2)
+    commit(mut s2, "https://a.example/1")
+    reply_history(mut s2, 1, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    enter(mut s2, "slow.example")
+    let go2 = id_of(sent(mut s2), "Page.navigate")
+    does(mut s2, .Forward)
+    let _ = sent(mut s2)
+    heard(mut s2, "{\"id\":$go2,\"sessionId\":\"S\",\"result\":{\"frameId\":\"T\",\"errorText\":\"net::ERR_ABORTED\"}}")
+    assert s2.browser.hint == "" && s2.browser.failure.is_none()
+
+    // Reload supersedes in-flight go.
+    let s3 = at("https://a.example/1")
+    enter(mut s3, "slow.example")
+    let go3 = id_of(sent(mut s3), "Page.navigate")
+    does(mut s3, .Reload { hard: false })
+    let _ = sent(mut s3)
+    heard(mut s3, "{\"id\":$go3,\"sessionId\":\"S\",\"result\":{\"frameId\":\"T\",\"errorText\":\"net::ERR_ABORTED\"}}")
+    assert s3.browser.hint == "" && s3.browser.failure.is_none() && !s3.browser.going
+
+    // Stop supersedes in-flight go.
+    let s4 = at("https://a.example/1")
+    enter(mut s4, "slow.example")
+    let go4 = id_of(sent(mut s4), "Page.navigate")
+    does(mut s4, .Stop)
+    let _ = sent(mut s4)
+    heard(mut s4, "{\"id\":$go4,\"sessionId\":\"S\",\"result\":{\"frameId\":\"T\",\"errorText\":\"net::ERR_ABORTED\"}}")
+    assert s4.browser.hint == "" && s4.browser.failure.is_none() && !s4.browser.going
+}
+
+test "stale History and HistoryMove replies are ignored after superseding nav or crash/re-attach" {
+    let s = ready()
+    let old_hist = id_of(sent(mut s), "Page.getNavigationHistory")
+    assert old_hist != 0
+    commit(mut s, "https://a.example/1")
+    let _ = sent(mut s)
+    commit(mut s, "https://a.example/2")
+    reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    assert s.browser.can_back()
+
+    // Late reply to the earlier Page.getNavigationHistory is ignored.
+    heard(mut s, "{\"id\":$old_hist,\"sessionId\":\"S\",\"result\":{\"currentIndex\":0,\"entries\":[{\"id\":0,\"url\":\"about:blank\"}]}}")
+    assert s.browser.can_back() && s.browser.page.history.len() == 3
+
+    // Late HistoryMove reply after a superseding go() does not clobber or re-query.
+    does(mut s, .Back)
+    let old_move = id_of(sent(mut s), "Page.navigateToHistoryEntry")
+    enter(mut s, "c.example")
+    let _ = sent(mut s)
+    heard(mut s, "{\"id\":$old_move,\"sessionId\":\"S\",\"error\":{\"code\":-32000,\"message\":\"aborted\"}}")
+    assert sent(mut s) == "" && s.browser.going
+
+    // Late History reply from before a crash/re-attach is ignored on the replacement page.
+    commit(mut s, "https://c.example/")
+    let pre_crash_hist = id_of(sent(mut s), "Page.getNavigationHistory")
+    heard(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T\"}}")
+    enter(mut s, "d.example")
+    let _ = sent(mut s)
+    heard(mut s, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"U\",\"type\":\"page\"}}}")
+    let att = id_of(sent(mut s), "Target.attachToTarget")
+    heard(mut s, "{\"id\":$att,\"result\":{\"sessionId\":\"S2\"}}")
+    let _ = sent(mut s)
+    heard(mut s, "{\"id\":$pre_crash_hist,\"sessionId\":\"S\",\"result\":{\"currentIndex\":2,\"entries\":[{\"id\":0,\"url\":\"about:blank\"},{\"id\":1,\"url\":\"https://a.example/\"},{\"id\":2,\"url\":\"https://c.example/\"}]}}")
+    assert s.browser.page.history.is_empty() && !s.browser.can_back()
+}
