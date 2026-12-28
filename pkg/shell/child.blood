@@ -7,6 +7,7 @@ priv linear struct Ear {
     /// A byte here wakes the window.
     bell: i32
     sink: std.sync.Sink<Note>
+    pic_sink: std.sync.Sink<u8>
     pixel_cap: std.sync.Shared<std.sync.Atomic<u32>>
 }
 
@@ -19,6 +20,8 @@ pub linear struct Child {
     pub wake: i32
     tx: std.bytes.Bytes
     notes: std.sync.Channel<Note>
+    /// Bounds queued decoded pictures to 1 without stalling small replies and events.
+    pic_slots: std.sync.Channel<u8>
     ear: std.sys.Thread<()>
     pixel_cap: std.sync.Shared<std.sync.Atomic<u32>>
     prior_pixels: u64 = 0
@@ -63,17 +66,20 @@ pub fn Child.start(argv: Vec<str>) -> Child needs { std.os.Libc, std.sys.ProcSys
     shut(their_in)
     shut(their_out)
     for fd in [to, wake, bell] { std.os.fcntl_nonblocking(fd, true) ?? () }
-    // One queued picture and at most one more being decoded or waiting to send.
-    let notes = std.sync.Channel.new<Note>(1)
+    // Small replies/events batch up to 64; decoded pictures stay capped at 1 queued + 1 in reader.
+    let notes = std.sync.Channel.new<Note>(64)
+    let pic_slots = std.sync.Channel.new<u8>(1)
     let pixel_cap = std.sync.Shared.new_atomic(0u32)
-    let ear = Ear { from, bell, sink: notes.sink(), pixel_cap: pixel_cap.share() }
+    let ear = Ear { from, bell, sink: notes.sink(), pic_sink: pic_slots.sink(), pixel_cap: pixel_cap.share() }
     match std.sys.Thread.spawn(move ear, std.sys.Thread.Options { name: .Some("navita reader") }, { move a => listen(move a) }) {
-        .Ok(t) => Child { process: BrowserProcess { pid }, to, from, bell, wake, tx: std.bytes.Bytes.new(), notes: move notes, ear: move t, pixel_cap: move pixel_cap }
+        .Ok(t) => Child { process: BrowserProcess { pid }, to, from, bell, wake, tx: std.bytes.Bytes.new(), notes: move notes, pic_slots: move pic_slots, ear: move t, pixel_cap: move pixel_cap }
         .Err(e) => {
-            let Ear { sink, pixel_cap: ear_cap, .. } = move e.arg
+            let Ear { sink, pic_sink, pixel_cap: ear_cap, .. } = move e.arg
             ear_cap.release_atomic()
             pixel_cap.release_atomic()
+            std.sync.Sink.release(move pic_sink)
             std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move pic_slots)
             std.sync.Channel.release(move notes)
             let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
             fail std.os.Errno { code: 35 }
@@ -103,7 +109,7 @@ priv fn spawn_on(argv: Vec<str>, input: i32, output: i32) -> i32 needs { std.sys
 
 /// Reads and decodes away from the window's thread, so a big picture never holds up a key.
 priv fn listen(move ear: Ear) needs { std.os.Libc } {
-    let Ear { from, bell, sink, pixel_cap } = move ear
+    let Ear { from, bell, sink, pic_sink, pixel_cap } = move ear
     let s = Splitter.new()
     let buf: Vec<u8> = std.Vec.filled(262_144, 0)
     let why = "it closed its pipe"
@@ -116,6 +122,9 @@ priv fn listen(move ear: Ear) needs { std.os.Libc } {
             let cap = pixel_cap.with({ a => a.load(.SeqCst) }).to_u64()
             let note = read_note_capped(m, cap)
             if note is .Gone { why: w } { why = w.clone(); ended = true; break }
+            if note is .Picture { .. } {
+                if std.sync.Sink.send(pic_sink, 1u8).is_err() { ended = true; break }
+            }
             if std.sync.Sink.send(sink, move note).is_err() { ended = true; break }
             ring(bell)
         }
@@ -125,17 +134,22 @@ priv fn listen(move ear: Ear) needs { std.os.Libc } {
     let _ = std.sync.Sink.send(sink, .Gone { why })
     ring(bell)
     pixel_cap.release_atomic()
+    std.sync.Sink.release(move pic_sink)
     std.sync.Sink.release(move sink)
 }
 
 /// A full pipe means the window has yet to wake, so a lost byte is no loss.
 priv fn ring(bell: i32) needs { std.os.Libc } { let _ = try std.os.Libc.write(bell, [1u8]) }
 
-/// Take one note per turn. Its successor will ring the bell again.
-pub fn Child.hear(mut c: Child) -> Option<Note> needs { std.os.Libc } {
+/// Everything the child said since the last call, freeing picture slots as pictures are drained.
+pub fn Child.hear(mut c: Child, mut out: Vec<Note>) needs { std.os.Libc } {
     let sink: [u8; 256] = [0; 256]
     while (std.os.Libc.read(c.wake, mut sink) ?? 0) > 0 {}
-    match move c.notes.try_recv() { .Ok(note) => .Some(move note), .Err(_) => .None }
+    let start = out.len()
+    let _ = c.notes.drain(mut out)
+    for i in start..out.len() {
+        if out[i] is .Picture { .. } { let _ = c.pic_slots.try_recv() }
+    }
 }
 
 /// Takes `text` and writes what fits. The rest waits for the next call.
@@ -173,6 +187,7 @@ pub fn Child.disconnect(mut c: Child) needs { std.os.Libc } {
     c.to = -1
     c.tx.clear()
     c.notes.close()
+    c.pic_slots.close()
     let _ = try std.os.Libc.shutdown(c.from, 2)
     c.process.stopping = std.perf.now_ns()
 }
@@ -189,9 +204,10 @@ pub fn BrowserProcess.finished(mut c: BrowserProcess) -> bool needs { std.sys.Pr
 
 pub fn Child.end(move c: Child) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     c.disconnect()
-    let Child { ear, notes, pixel_cap, from, bell, wake, process, .. } = move c
+    let Child { ear, notes, pic_slots, pixel_cap, from, bell, wake, process, .. } = move c
     std.sys.Thread.join(move ear)
     pixel_cap.release_atomic()
+    std.sync.Channel.release(move pic_slots)
     std.sync.Channel.release(move notes)
     // On macOS shutdown wakes our reader, but close also releases a blocked peer writer.
     for fd in [from, bell, wake] { shut(fd) }
