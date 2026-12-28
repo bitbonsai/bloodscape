@@ -13,6 +13,7 @@ priv struct GpuCast {
     skip_items: Vec<bool> = []
     max_tile: u32 = 0
     last_scroll_y: f32 = 0.0
+    has_untracked_scroller: bool = false
     prefetch: Vec<u32> = []
     viewport_active: bool = false
     viewport_content_hash: u64 = 0
@@ -28,7 +29,7 @@ priv fn content_marks_hash(c: Cdp, mut p: web.Page) -> u64 {
 priv fn record_sent_tile(mut sent: Vec<u32>, tile: u32, first_vis: u32, last_vis: u32) {
     if sent.contains(tile) { return }
     if sent.len() >= scrollgpu.TILE_SLOTS {
-        let mid = (first_vis + last_vis).to_i64()
+        let mid = first_vis.to_i64() + last_vis.to_i64()
         let best_ix: u64 = 0
         let best_dist: i64 = -1
         for i in 0..sent.len() {
@@ -88,8 +89,10 @@ priv fn make_frame_head(sid: str, ack: u64, gen: u32, flags: u32, size: base.Siz
     scrollgpu.FrameHead {
         session: sid.clone(), ack, gen, flags
         wide: size.w, high: size.h, scale
-        doc_scroll_h, doc_scroll_w
-        scroll_x: scroll_x.to_f64(), scroll_y: scroll_y.to_f64()
+        doc_scroll_h: std.f32.clamp(doc_scroll_h, 0.0, scrollgpu.MAX_COORD)
+        doc_scroll_w: std.f32.clamp(doc_scroll_w, 0.0, scrollgpu.MAX_COORD)
+        scroll_x: std.f64.clamp(scroll_x.to_f64(), 0.0 - scrollgpu.MAX_SCROLL, scrollgpu.MAX_SCROLL)
+        scroll_y: std.f64.clamp(scroll_y.to_f64(), 0.0, scrollgpu.MAX_SCROLL)
     }
 }
 
@@ -115,7 +118,7 @@ priv fn cast_gpu_prefetch(mut c: Cdp, mut p: web.Page, i: u64) needs { std.tasks
     let bm = paint_tile_bitmap(mut p, clip, eff_scale, skip)
     let (first_vis, last_vis) = scrollgpu.visible_tile_range(scroll_y.to_f64(), size.h, scrollgpu.TILE_CSS_H)
     record_sent_tile(mut c.casts[i].gpu.sent_tiles, t, first_vis, last_vis)
-    let can_predict = !p.has_blocking_wheel_listener()
+    let can_predict = !p.has_blocking_wheel_listener() && !c.casts[i].gpu.has_untracked_scroller && p.host.view.frames.is_empty() && doc_scroll_h > 0.0
     let flags: u32 = if can_predict { scrollgpu.FLAG_CAN_GPU_SCROLL } else { 0 }
     c.casts[i].at = start
     c.casts[i].sent += 1
@@ -141,15 +144,21 @@ priv fn cast_gpu_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { st
     let content_hash = content_marks_hash(c, mut p)
     let vp_w_px = std.f32.max((size.w * eff_scale - 0.01).ceil(), 1.0).to_u32()
     let vp_h_px = std.f32.max((size.h * eff_scale - 0.01).ceil(), 1.0).to_u32()
-    let tile_h_px = (scrollgpu.TILE_CSS_H.to_f32() * eff_scale).round().to_u32()
+    let tile_h_f = scrollgpu.TILE_CSS_H.to_f32() * eff_scale
+    let exact_tile_scale = (tile_h_f - tile_h_f.round()).abs() < 0.001
+    let tile_h_px = std.f32.max((tile_h_f - 0.01).ceil(), 1.0).to_u32()
     let tile_px = vp_w_px.to_u64() * tile_h_px.to_u64()
     let vp_px = vp_w_px.to_u64() * vp_h_px.to_u64()
+    let max_tile_vp_h = ((scrollgpu.TILE_SLOTS - 1) * scrollgpu.TILE_CSS_H.to_u64()).to_f32()
     let session = c.casts[i].session
     let sid = c.sid_of(session) ?? return
 
     let allow_tiles = !p.host.has_active_motion() && !p.host.needs_frame_poll() && !p.host.has_scroll_driven_anim() &&
         scroll_x == 0.0 && !scroll_back && (fit - 1.0).abs() < 0.001 &&
-        tile_px > 0 && tile_px <= framewire.MAX_PIXELS && vp_px <= framewire.MAX_PIXELS &&
+        exact_tile_scale && size.h >= scrollgpu.TILE_CSS_H.to_f32() && size.h <= max_tile_vp_h &&
+        doc_scroll_h <= scrollgpu.MAX_COORD && doc_scroll_w <= scrollgpu.MAX_COORD &&
+        scroll_y >= 0.0 && scroll_y.to_f64() <= scrollgpu.MAX_SCROLL &&
+        tile_px > 0 && tile_px <= vp_px && tile_px <= framewire.MAX_PIXELS && vp_px <= framewire.MAX_PIXELS &&
         vp_w_px.to_u64() <= scrollgpu.MAX_SIDE && tile_px * 4 + 128 <= scrollgpu.MAX_BIN_MESSAGE
 
     if allow_tiles {
@@ -157,7 +166,7 @@ priv fn cast_gpu_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { st
             c.casts[i].gpu.content_hash == content_hash && c.casts[i].previous_w == vp_w_px &&
             (c.casts[i].previous_y - size.h).abs() < 0.01
         if same_content {
-            let can_predict = !p.has_blocking_wheel_listener()
+            let can_predict = !p.has_blocking_wheel_listener() && !c.casts[i].gpu.has_untracked_scroller && p.host.view.frames.is_empty() && doc_scroll_h > 0.0
             let flags: u32 = if can_predict { scrollgpu.FLAG_CAN_GPU_SCROLL } else { 0 }
             let down = scroll_y >= c.casts[i].gpu.last_scroll_y
             c.casts[i].gpu.last_scroll_y = scroll_y
@@ -225,9 +234,10 @@ priv fn cast_gpu_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { st
         web.paint_selection(mut p.host)
         let plan = paint.plan_scroll_layers(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles)
         if plan.promotable {
-            // Paint promoted overlays first so if any overlay exceeds binary budget we can fall back cleanly.
+            // Paint promoted overlays first so if any overlay exceeds pixel_cap or binary budget we can fall back cleanly.
             let ov_layers: Vec<scrollgpu.OverlayLayer> = []
             let ov_bytes: u64 = 128 + plan.scroll_rects.len() * 16
+            let ov_total_px: u64 = 0
             let ov_ok = true
             for desc in plan.layers {
                 if paint.render_scroll_overlay(
@@ -235,17 +245,37 @@ priv fn cast_gpu_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { st
                     mut p.host.db, p.host.pictures, desc.item_ix, eff_scale
                 ) is .Some(pair) {
                     let (rect_doc, bm) = move pair
-                    if ov_bytes + 64 + bm.px.len() > scrollgpu.MAX_BIN_MESSAGE { ov_ok = false; break }
-                    ov_bytes += 64 + bm.px.len()
+                    let opx = bm.w.to_u64() * bm.h.to_u64()
                     let snapped_x = (desc.cur_doc_x * eff_scale).round() / eff_scale
                     let snapped_y = (desc.cur_doc_y * eff_scale).round() / eff_scale
                     let ink_dx = rect_doc.x - snapped_x
                     let ink_dy = rect_doc.y - snapped_y
+                    let lx = desc.pin_x + ink_dx
+                    let ly = if desc.fixed { desc.pin_y + ink_dy } else { 0.0 }
+                    let lim_c = scrollgpu.MAX_COORD
+                    let coords_ok = lx >= 0.0 - lim_c && lx <= lim_c && ly >= 0.0 - lim_c && ly <= lim_c &&
+                        desc.nat_y >= 0.0 - lim_c && desc.nat_y <= lim_c &&
+                        desc.min_doc_y >= 0.0 - lim_c && desc.min_doc_y <= lim_c &&
+                        desc.max_doc_y >= 0.0 - lim_c && desc.max_doc_y <= lim_c && desc.min_doc_y <= desc.max_doc_y &&
+                        desc.inset_top >= 0.0 - lim_c && desc.inset_top <= lim_c &&
+                        desc.inset_bottom >= 0.0 - lim_c && desc.inset_bottom <= lim_c &&
+                        ink_dy >= 0.0 - lim_c && ink_dy <= lim_c &&
+                        desc.box_h >= 0.0 && desc.box_h <= lim_c &&
+                        rect_doc.w > 0.0 && rect_doc.h > 0.0 &&
+                        rect_doc.w <= scrollgpu.MAX_SIDE.to_f32() && rect_doc.h <= scrollgpu.MAX_SIDE.to_f32()
+                    if !coords_ok || bm.w == 0 || bm.h == 0 ||
+                        bm.w.to_u64() > scrollgpu.MAX_SIDE || bm.h.to_u64() > scrollgpu.MAX_SIDE ||
+                        opx > vp_px || ov_total_px + opx > vp_px * 2 || ov_total_px + opx > scrollgpu.MAX_PIXELS ||
+                        ov_bytes + 64 + bm.px.len() > scrollgpu.MAX_BIN_MESSAGE {
+                        ov_ok = false
+                        break
+                    }
+                    ov_total_px += opx
+                    ov_bytes += 64 + bm.px.len()
                     let sflags: u8 = (if desc.has_top { scrollgpu.STICKY_HAS_TOP } else { 0 }) | (if desc.has_bottom { scrollgpu.STICKY_HAS_BOTTOM } else { 0 })
                     ov_layers.push(scrollgpu.OverlayLayer {
                         kind: if desc.fixed { scrollgpu.LAYER_FIXED } else { scrollgpu.LAYER_STICKY }
-                        x: desc.pin_x + ink_dx
-                        y: if desc.fixed { desc.pin_y + ink_dy } else { 0.0 }
+                        x: lx, y: ly
                         w: rect_doc.w, h: rect_doc.h
                         nat_y: desc.nat_y, min_doc_y: desc.min_doc_y, max_doc_y: desc.max_doc_y
                         inset_top: desc.inset_top, inset_bottom: desc.inset_bottom
@@ -256,9 +286,17 @@ priv fn cast_gpu_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { st
             }
             if ov_ok {
                 let srects: Vec<scrollgpu.ScrollRect> = []
-                for r in plan.scroll_rects { srects.push(scrollgpu.ScrollRect { x: r.x, y: r.y, w: r.w, h: r.h }) }
+                for r in plan.scroll_rects {
+                    if r.x >= 0.0 - scrollgpu.MAX_COORD && r.x <= scrollgpu.MAX_COORD &&
+                        r.y >= 0.0 - scrollgpu.MAX_COORD && r.y <= scrollgpu.MAX_COORD &&
+                        r.w >= 0.0 && r.w <= scrollgpu.MAX_COORD && r.h >= 0.0 && r.h <= scrollgpu.MAX_COORD {
+                        srects.push(scrollgpu.ScrollRect { x: r.x, y: r.y, w: r.w, h: r.h })
+                    } else {
+                        plan.has_untracked_scroller = true
+                    }
+                }
                 let has_ov_msg = !ov_layers.is_empty() || !srects.is_empty()
-                let can_predict = !p.has_blocking_wheel_listener()
+                let can_predict = !p.has_blocking_wheel_listener() && !plan.has_untracked_scroller && p.host.view.frames.is_empty() && doc_scroll_h > 0.0
                 c.casts[i].gpu.gen += 1
                 if c.casts[i].gpu.gen == 0 { c.casts[i].gpu.gen = 1 }
                 c.casts[i].gpu.tile_mode = true
@@ -268,6 +306,7 @@ priv fn cast_gpu_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { st
                 c.casts[i].gpu.prefetch.clear()
                 c.casts[i].gpu.skip_items = plan.skip_items.clone()
                 c.casts[i].gpu.last_scroll_y = scroll_y
+                c.casts[i].gpu.has_untracked_scroller = plan.has_untracked_scroller
                 c.casts[i].previous = []
                 c.casts[i].previous_w = vp_w_px
                 c.casts[i].previous_y = size.h
@@ -330,7 +369,9 @@ priv fn cast_gpu_viewport(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, start
         w_exp == c.casts[i].previous_w && !c.casts[i].previous.is_empty() &&
         c.casts[i].previous.len() == w_exp.to_u64() * h_exp.to_u64() * 4 &&
         shift != 0 && shift.abs() < h_exp.to_i32() && p.host.view.tree.pins.is_empty() &&
-        (clip.x - 0.0).abs() < 0.001
+        (clip.x - 0.0).abs() < 0.001 &&
+        !p.host.needs_frame_poll() && !p.host.has_active_motion() && !p.host.has_scroll_driven_anim() &&
+        !paint.has_fixed_background(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles)
 
     p.host.o.scale = eff_scale
     let shot_res: Result<raster.Bitmap, web.LoadError> = if can_strip {

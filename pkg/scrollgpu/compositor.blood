@@ -73,6 +73,7 @@ pub struct Compositor {
     pub visual_scroll_y: f64 = 0.0
     pub drawn_scroll_y: f64 = 0.0
     pub in_flight_wheels: u32 = 0
+    pub pending_wheel: bool = false
     pub overlay_dirty: bool = false
     pub overlays_ready: bool = true
     pub tiles: Vec<TileSlot> = []
@@ -103,6 +104,7 @@ pub fn Compositor.reset(mut c: Compositor) {
     c.visual_scroll_y = 0.0
     c.drawn_scroll_y = 0.0
     c.in_flight_wheels = 0
+    c.pending_wheel = false
     c.overlay_dirty = false
     c.overlays_ready = true
     for i in 0..c.tiles.len() {
@@ -144,20 +146,44 @@ pub fn sticky_ink_viewport_y(l: OverlayLayer, scroll_y: f64, viewport_h: f32) ->
 /// First and last (inclusive) tile indices needed to cover `[scroll_y, scroll_y + high)`.
 pub fn visible_tile_range(scroll_y: f64, high: f32, tile_css_h: u32) -> (u32, u32) {
     let th = if tile_css_h == 0 { TILE_CSS_H.to_f64() } else { tile_css_h.to_f64() }
-    let y0 = if scroll_y < 0.0 { 0.0 } else { scroll_y }
-    let y1 = y0 + std.f64.max(high.to_f64(), 1.0) - 0.001
+    let y0 = std.f64.clamp(scroll_y, 0.0, MAX_SCROLL)
+    let y1 = std.f64.clamp(y0 + std.f64.clamp(high.to_f64(), 1.0, MAX_SIDE.to_f64()) - 0.001, 0.0, MAX_SCROLL + MAX_SIDE.to_f64())
     let first = (y0 / th).floor().to_u32()
     let last = if y1 <= 0.0 { 0u32 } else { (y1 / th).floor().to_u32() }
     (first, last)
 }
 
 priv fn Compositor.find_tile(c: Compositor, tile_index: u32) -> Option<u64> {
+    let stale: Option<u64> = .None
     for i in 0..c.tiles.len() {
-        if c.tiles[i].valid && c.tiles[i].gen == c.gen && c.tiles[i].tile_index == tile_index {
+        if c.tiles[i].valid && c.tiles[i].tile_index == tile_index {
+            if c.tiles[i].gen == c.gen { return .Some(i) }
+            if stale.is_none() { stale = .Some(i) }
+        }
+    }
+    stale
+}
+
+priv fn Compositor.find_tile_gen(c: Compositor, tile_index: u32, gen: u32) -> Option<u64> {
+    for i in 0..c.tiles.len() {
+        if c.tiles[i].valid && c.tiles[i].gen == gen && c.tiles[i].tile_index == tile_index {
             return .Some(i)
         }
     }
     .None
+}
+
+/// Whether all tiles covering `[scroll_y, scroll_y + high)` are resident AND at the current generation `c.gen`.
+priv fn Compositor.covers_current_gen(c: Compositor, scroll_y: f64) -> bool {
+    if !c.active || c.high <= 0.0 || c.wide <= 0.0 { return false }
+    let (first, last) = visible_tile_range(scroll_y, c.high, c.tile_css_h)
+    if (last - first).to_u64() + 1 > c.tiles.len() { return false }
+    let t = first
+    while t <= last {
+        if c.find_tile_gen(t, c.gen).is_none() { return false }
+        t += 1
+    }
+    true
 }
 
 /// Whether all tiles needed to draw `[scroll_y, scroll_y + high)` are resident in cache.
@@ -174,10 +200,10 @@ pub fn Compositor.covers(c: Compositor, scroll_y: f64) -> bool {
 }
 
 /// Reconciles `visual_scroll_y` with authoritative `auth_scroll_y` without causing backwards jitter
-/// while newer wheel inputs are still in flight.
+/// while newer wheel inputs are still in flight or queued in `Hands.turn_next`.
 priv fn Compositor.reconcile(mut c: Compositor, prev_auth: f64) {
     let clamped_vis = std.f64.clamp(c.visual_scroll_y, 0.0, c.doc_scroll_h.to_f64())
-    if !c.can_gpu_scroll || c.in_flight_wheels == 0 {
+    if !c.can_gpu_scroll || (c.in_flight_wheels == 0 && !c.pending_wheel) {
         c.visual_scroll_y = c.auth_scroll_y
     } else {
         // If authoritative scroll jumped outside the predicted interval [prev_auth, visual_scroll_y],
@@ -196,16 +222,53 @@ priv fn Compositor.reconcile(mut c: Compositor, prev_auth: f64) {
     }
 }
 
+/// Snaps a diverged predicted `visual_scroll_y` back to `auth_scroll_y` when no wheel is active
+/// (e.g., after a `preventDefault()` or non-scrollable wheel event that emitted no `KIND_SYNC`).
+pub fn Compositor.snap_to_auth(mut c: Compositor) -> bool {
+    if !c.active || c.in_flight_wheels > 0 || c.pending_wheel { return false }
+    if (c.visual_scroll_y - c.auth_scroll_y).abs() <= 0.01 && (c.drawn_scroll_y - c.auth_scroll_y).abs() <= 0.01 { return false }
+    c.visual_scroll_y = c.auth_scroll_y
+    if c.covers(c.visual_scroll_y) {
+        if c.overlays.is_empty() && c.overlays_ready {
+            c.drawn_scroll_y = c.visual_scroll_y
+        } else {
+            c.overlay_dirty = true
+        }
+    }
+    true
+}
+
+/// Whether predicted `visual_scroll_y` currently differs from authoritative `auth_scroll_y`
+/// after all in-flight and queued wheels have finished.
+pub fn Compositor.needs_auth_reconcile(c: Compositor) -> bool {
+    c.active && c.in_flight_wheels == 0 && !c.pending_wheel && (c.visual_scroll_y - c.auth_scroll_y).abs() > 0.5
+}
+
 priv fn Compositor.apply_head(mut c: Compositor, h: FrameHead) {
     let prev_auth = c.auth_scroll_y
-    let clear = (h.flags & FLAG_CLEAR_TILES) != 0 || h.gen != c.gen || h.wide != c.wide || h.high != c.high || h.scale != c.scale
-    if clear {
-        for i in 0..c.tiles.len() { c.tiles[i].valid = false }
+    let geom_changed = !c.active || h.wide != c.wide || h.high != c.high || h.scale != c.scale
+    let gen_changed = (h.flags & FLAG_CLEAR_TILES) != 0 || h.gen != c.gen
+    let clear_all = geom_changed || (gen_changed && (h.scroll_y - prev_auth).abs() > c.high.to_f64())
+    if clear_all {
+        for i in 0..c.tiles.len() {
+            c.tiles[i].valid = false
+            c.tiles[i].rgba = []
+        }
         c.overlays.clear()
         c.scroll_rects.clear()
         c.bands.clear()
         c.overlays_ready = (h.flags & FLAG_HAS_OVERLAYS) == 0
         c.overlay_dirty = false
+    } else if gen_changed {
+        // Same-viewport content generation bump (e.g. hover/focus restyle): keep existing tiles
+        // valid in place while new-generation tiles overwrite them so the viewport never flashes blank.
+        if (h.flags & FLAG_HAS_OVERLAYS) == 0 {
+            c.overlays.clear()
+            c.scroll_rects.clear()
+            c.bands.clear()
+            c.overlays_ready = true
+            c.overlay_dirty = false
+        }
     }
     c.gen = h.gen
     c.wide = h.wide
@@ -216,7 +279,7 @@ priv fn Compositor.apply_head(mut c: Compositor, h: FrameHead) {
     c.can_gpu_scroll = (h.flags & FLAG_CAN_GPU_SCROLL) != 0
     c.auth_scroll_x = h.scroll_x
     c.auth_scroll_y = h.scroll_y
-    if clear {
+    if clear_all {
         c.visual_scroll_y = h.scroll_y
         c.drawn_scroll_y = h.scroll_y
     } else {
@@ -229,18 +292,32 @@ pub fn Compositor.put_tile(mut c: Compositor, move frame: GpuFrame) -> Option<Ti
     c.tile_css_h = if frame.tile_css_h == 0 { TILE_CSS_H } else { frame.tile_css_h }
     c.apply_head(frame.head)
     let target: u64 = c.tiles.len()
-    // 1. Reuse existing slot for same tile_index.
+    // 1. Reuse existing slot for same tile_index (current or previous gen -> in-place update, zero flicker).
     if c.find_tile(frame.tile_index) is .Some(ix) {
         target = ix
     } else {
-        // 2. Use any free or stale-generation slot.
+        // 2. Prefer an invalid (free) slot first.
         for i in 0..c.tiles.len() {
-            if !c.tiles[i].valid || c.tiles[i].gen != c.gen { target = i; break }
+            if !c.tiles[i].valid { target = i; break }
         }
-        // 3. Evict the tile farthest from the current visible center.
+        // 3. Otherwise evict a stale-generation slot farthest from authoritative scroll (keeping
+        // visible previous-generation tiles intact until their own replacements arrive).
         if target >= c.tiles.len() {
-            let (first, last) = visible_tile_range(c.visual_scroll_y, c.high, c.tile_css_h)
-            let mid = (first + last).to_i64()
+            let (first, last) = visible_tile_range(c.auth_scroll_y, c.high, c.tile_css_h)
+            let mid = first.to_i64() + last.to_i64()
+            let best_dist: i64 = -1
+            for i in 0..c.tiles.len() {
+                if c.tiles[i].gen != c.gen {
+                    let d = (c.tiles[i].tile_index.to_i64() * 2 - mid).abs()
+                    if d > best_dist { best_dist = d; target = i }
+                }
+            }
+        }
+        // 4. All slots are current generation: evict the tile farthest from the child's authoritative
+        // visible center (`c.auth_scroll_y`), matching `app.record_sent_tile`.
+        if target >= c.tiles.len() {
+            let (first, last) = visible_tile_range(c.auth_scroll_y, c.high, c.tile_css_h)
+            let mid = first.to_i64() + last.to_i64()
             let best_dist: i64 = -1
             target = 0
             for i in 0..c.tiles.len() {
@@ -326,7 +403,7 @@ pub fn Compositor.apply_sync(mut c: Compositor, frame: GpuFrame) -> bool {
 /// Immediately predicts a wheel delta on the GPU when safe and resident in the tile cache.
 /// Returns true if `visual_scroll_y` advanced.
 pub fn Compositor.predict_wheel(mut c: Compositor, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-    if !c.active || !c.can_gpu_scroll || !c.overlays_ready { return false }
+    if !c.active || !c.can_gpu_scroll || !c.overlays_ready || !c.covers_current_gen(c.visual_scroll_y) { return false }
     if dy == 0.0 || dx != 0.0 || c.auth_scroll_x != 0.0 || c.doc_scroll_h <= 0.0 { return false }
     // Never predict-pan the main document if the pointer is over a nested scrollable box.
     let doc_x = x + c.auth_scroll_x.to_f32()
@@ -409,8 +486,8 @@ pub fn Compositor.layout_plan(c: Compositor) -> Option<TilePlan> {
 
 @derive(Copy)
 priv struct Span {
-    y0: i32
-    y1: i32
+    y0: i64
+    y1: i64
 }
 
 /// Exact integer sRGB premultiplied `SrcOver` matching `pkg/raster/blit.blood`.
@@ -452,23 +529,23 @@ pub fn Compositor.build_overlay_bands(mut c: Compositor) -> Vec<BandUpload> {
         return move out
     }
     let scale = c.scale
-    let vp_w = std.f32.max((c.wide * scale - 0.01).ceil(), 1.0).to_i32()
-    let vp_h = std.f32.max((c.high * scale - 0.01).ceil(), 1.0).to_i32()
-    // 1. Collect visible vertical spans in device pixels for each overlay.
+    let vp_w = std.f32.max((c.wide * scale - 0.01).ceil(), 1.0).to_i64()
+    let vp_h = std.f32.max((c.high * scale - 0.01).ceil(), 1.0).to_i64()
+    // 1. Collect visible vertical spans in device pixels using i64 arithmetic to prevent overflow.
     let spans: Vec<Span> = []
-    let ov_vy: Vec<i32> = []
-    let ov_vx: Vec<i32> = []
+    let ov_vy: Vec<i64> = []
+    let ov_vx: Vec<i64> = []
     for i in 0..c.overlays.len() {
         let l: view OverlayLayer = c.overlays[i]
-        let vx_css = l.x - c.auth_scroll_x.to_f32()
-        let vy_css = if l.kind == LAYER_FIXED { l.y } else { sticky_ink_viewport_y(l, sy, c.high) }
-        let vx = (vx_css * scale).round().to_i32()
-        let vy = (vy_css * scale).round().to_i32()
+        let vx_css = (l.x.to_f64() - c.auth_scroll_x)
+        let vy_css = if l.kind == LAYER_FIXED { l.y.to_f64() } else { sticky_ink_viewport_y(l, sy, c.high).to_f64() }
+        let vx = std.f64.clamp(vx_css * scale.to_f64(), -1.0e12, 1.0e12).round().to_i64()
+        let vy = std.f64.clamp(vy_css * scale.to_f64(), -1.0e12, 1.0e12).round().to_i64()
         ov_vx.push(vx)
         ov_vy.push(vy)
-        let y0 = std.num.max(0i32, vy)
-        let y1 = std.num.min(vp_h, vy + l.ph.to_i32())
-        if y0 < y1 && vx < vp_w && vx + l.pw.to_i32() > 0 {
+        let y0 = std.num.max(0i64, vy)
+        let y1 = std.num.min(vp_h, vy + l.ph.to_i64())
+        if y0 < y1 && vx < vp_w && vx + l.pw.to_i64() > 0 {
             spans.push(Span { y0, y1 })
         }
     }
@@ -499,7 +576,7 @@ pub fn Compositor.build_overlay_bands(mut c: Compositor) -> Vec<BandUpload> {
     while merged.len() > OVERLAY_SLOTS {
         // Merge the two closest adjacent spans.
         let best: u64 = 0
-        let best_gap = std.i32.MAX
+        let best_gap = std.i64.MAX
         for k in 0..merged.len() - 1 {
             let g = merged[k + 1].y0 - merged[k].y1
             if g < best_gap { best_gap = g; best = k }
@@ -508,8 +585,8 @@ pub fn Compositor.build_overlay_bands(mut c: Compositor) -> Vec<BandUpload> {
         let _ = try merged.remove(best + 1)
     }
     // 3. For each merged band, copy underlying tile rows and blend every intersecting overlay in exact z-order.
-    let tile_px_h = (c.tile_css_h.to_f32() * scale).round().to_i32()
-    let scroll_px = (sy * scale.to_f64()).round().to_i32()
+    let tile_px_h = std.f32.max((c.tile_css_h.to_f32() * scale - 0.01).ceil(), 1.0).to_i64()
+    let scroll_px = std.f64.clamp(sy * scale.to_f64(), 0.0, 1.0e12).round().to_i64()
     let stride = vp_w.to_u64() * 4
     let new_bands: Vec<BandDraw> = []
     for b_ix in 0..merged.len() {
@@ -517,7 +594,7 @@ pub fn Compositor.build_overlay_bands(mut c: Compositor) -> Vec<BandUpload> {
         let bh = (sp.y1 - sp.y0).to_u32()
         let buf = Vec.filled(stride * bh.to_u64(), 255u8)
         // Copy background rows from resident tiles.
-        let row: i32 = 0
+        let row: i64 = 0
         while row < sp.y1 - sp.y0 {
             let doc_py = scroll_px + sp.y0 + row
             let t_idx = if doc_py >= 0 && tile_px_h > 0 { (doc_py / tile_px_h).to_u32() } else { 0u32 }
@@ -539,9 +616,9 @@ pub fn Compositor.build_overlay_bands(mut c: Compositor) -> Vec<BandUpload> {
             let vx = ov_vx[oi]
             let vy = ov_vy[oi]
             let oy0 = std.num.max(sp.y0, vy)
-            let oy1 = std.num.min(sp.y1, vy + l.ph.to_i32())
-            let ox0 = std.num.max(0i32, vx)
-            let ox1 = std.num.min(vp_w, vx + l.pw.to_i32())
+            let oy1 = std.num.min(sp.y1, vy + l.ph.to_i64())
+            let ox0 = std.num.max(0i64, vx)
+            let ox1 = std.num.min(vp_w, vx + l.pw.to_i64())
             if oy0 >= oy1 || ox0 >= ox1 { continue }
             let l_stride = l.pw.to_u64() * 4
             let py = oy0

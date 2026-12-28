@@ -23,6 +23,8 @@ pub struct ScrollLayerDesc {
 
 pub struct ScrollPlan {
     pub promotable: bool = false
+    /// True if the page has fixed/sticky nested scrollers or >16 nested scrollers, so GPU wheel prediction must stay off.
+    pub has_untracked_scroller: bool = false
     pub layers: Vec<ScrollLayerDesc> = []
     /// Indexed by `Scene.items` index; true for promoted root items omitted from document tiles.
     pub skip_items: Vec<bool> = []
@@ -146,22 +148,50 @@ priv fn has_ancestor_clip(tree: layout.Tree, styles: css.Styles, sc: Scene, b: u
     false
 }
 
+priv fn scene_has_fixed_bg(tree: layout.Tree, styles: css.Styles, sc: Scene) -> bool {
+    for i in 0..tree.boxes.len() {
+        let st_ix = tree.boxes[i].style
+        if st_ix < styles.pool.len() {
+            let s: view css.ComputedStyle = used_style(sc, styles, st_ix)
+            for bg in s.bg_layers {
+                if bg.fixed { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether any box in the document uses `background-attachment: fixed`, including lazily lowered styles.
+pub fn has_fixed_background(mut cache: Cache, tree: layout.Tree, doc: dom.Document, styles: css.Styles) -> bool {
+    if tree.boxes.is_empty() || !valid_links(tree, doc, styles) { return false }
+    let (scene, key) = take_tile_scene(mut cache, tree, doc, styles)
+    defer { put_tile_scene(mut cache, key, move scene) }
+    scene_has_fixed_bg(tree, styles, scene)
+}
+
+priv fn in_pinned_ancestor(tree: layout.Tree, styles: css.Styles, sc: Scene, b: u32) -> bool {
+    let at = b
+    let steps: u32 = 0
+    while at != NONE && at != 0 && steps < MAX_DEPTH {
+        if at < tree.boxes.len() && tree.boxes[at].style < styles.pool.len() {
+            let s: view css.ComputedStyle = used_style(sc, styles, tree.boxes[at].style)
+            if s.position is .Fixed | .Sticky { return true }
+        }
+        at = tree.boxes[at].origin
+        steps += 1
+    }
+    false
+}
+
 /// Classifies whether the current document can be safely GPU-scrolled via document tiles plus
 /// promoted fixed/sticky overlay layers, and collects nested scrollable box rectangles.
 pub fn plan_scroll_layers(mut cache: Cache, tree: layout.Tree, doc: dom.Document, styles: css.Styles) -> ScrollPlan {
     let plan = ScrollPlan {}
     if tree.boxes.is_empty() || !valid_links(tree, doc, styles) { return plan }
-    // Reject pages with background-attachment: fixed on any box.
-    for i in 0..tree.boxes.len() {
-        let st_ix = tree.boxes[i].style
-        if st_ix < styles.pool.len() {
-            for bg in styles.pool[st_ix].bg_layers {
-                if bg.fixed { return plan }
-            }
-        }
-    }
     let (scene, key) = take_tile_scene(mut cache, tree, doc, styles)
     defer { put_tile_scene(mut cache, key, move scene) }
+    // Reject pages with background-attachment: fixed on any box (checking lazily lowered styles too).
+    if scene_has_fixed_bg(tree, styles, scene) { return plan }
     // Map each viewport pin (pin.port == 0) by its box index.
     let pin_of_box: Map<u32, u64> = Map.new()
     let vp_pin_count: u64 = 0
@@ -176,7 +206,6 @@ pub fn plan_scroll_layers(mut cache: Cache, tree: layout.Tree, doc: dom.Document
     if vp_pin_count > 8 { return plan }
     // Collect nested scrollable container rects (document coords) so the window skips GPU prediction over them.
     for i in 1..tree.boxes.len() {
-        if plan.scroll_rects.len() >= 16 { break }
         if i.to_u32() == scene.viewport_overflow { continue }
         let bx: view layout.LBox = tree.boxes[i]
         if bx.node.is_none() || bx.style >= styles.pool.len() { continue }
@@ -187,7 +216,11 @@ pub fn plan_scroll_layers(mut cache: Cache, tree: layout.Tree, doc: dom.Document
         let cw = bx.client_width()
         let ch = bx.h - bx.border.t - bx.border.b
         if (sy && bx.scroll_h > ch + 1.0) || (sx && bx.scroll_w > cw + 1.0) {
-            plan.scroll_rects.push(base.Rect { x: scene.at[i].x, y: scene.at[i].y, w: bx.w, h: bx.h })
+            if in_pinned_ancestor(tree, styles, scene, i.to_u32()) || plan.scroll_rects.len() >= 16 {
+                plan.has_untracked_scroller = true
+            } else {
+                plan.scroll_rects.push(base.Rect { x: scene.at[i].x, y: scene.at[i].y, w: bx.w, h: bx.h })
+            }
         }
     }
     if vp_pin_count == 0 {

@@ -171,3 +171,78 @@ test "scroll prediction respects nested scroll rects, tile cache boundaries, and
     let _ = c.apply_sync(final_sync)
     assert c.visual_scroll_y == 180.0
 }
+
+test "wire rejects unbounded scroll, doc_scroll, overlay, and scroll_rect coordinates" {
+    let h_bad_scroll = make_head(KIND_SYNC)
+    h_bad_scroll.scroll_y = 1.0e20
+    assert decode_frame(encode_sync(h_bad_scroll), 1000).is_none()
+
+    let h_neg_scroll = make_head(KIND_SYNC)
+    h_neg_scroll.scroll_y = -1.0
+    assert decode_frame(encode_sync(h_neg_scroll), 1000).is_none()
+
+    let h_bad_doc = make_head(KIND_SYNC)
+    h_bad_doc.doc_scroll_h = 1.0e20
+    assert decode_frame(encode_sync(h_bad_doc), 1000).is_none()
+
+    let bad_ov = OverlayLayer {
+        kind: LAYER_FIXED, x: 1.0e20, y: 0.0, w: 4.0, h: 4.0
+        pw: 2, ph: 2, rgba: Vec.filled(16, 255u8)
+    }
+    assert decode_frame(encode_overlays(make_head(KIND_OVERLAYS), [move bad_ov], []), 1000).is_none()
+
+    let bad_range_ov = OverlayLayer {
+        kind: LAYER_STICKY, x: 0.0, y: 0.0, w: 4.0, h: 4.0
+        nat_y: 100.0, min_doc_y: 500.0, max_doc_y: 100.0
+        pw: 2, ph: 2, rgba: Vec.filled(16, 255u8)
+    }
+    assert decode_frame(encode_overlays(make_head(KIND_OVERLAYS), [move bad_range_ov], []), 1000).is_none()
+
+    let bad_sr = ScrollRect { x: 0.0, y: 1.0e20, w: 10.0, h: 10.0 }
+    assert decode_frame(encode_overlays(make_head(KIND_OVERLAYS), [], [bad_sr]), 1000).is_none()
+}
+
+test "overlay band compositor handles large valid coordinates in i64 without overflow" {
+    let c = Compositor.new()
+    let hd = FrameHead {
+        kind: KIND_TILE, session: "S1", gen: 1, flags: FLAG_CAN_GPU_SCROLL | FLAG_HAS_OVERLAYS
+        wide: 4.0, high: 8.0, scale: 16.0, doc_scroll_h: 16_000_000.0, scroll_y: 15_000_000.0
+    }
+    let (first, last) = visible_tile_range(15_000_000.0, 8.0, 8)
+    let t = first
+    while t <= last {
+        let f = GpuFrame { head: hd.clone(), tile_index: t, tile_css_h: 8, w: 64, h: 128, rgba: Vec.filled(64 * 128 * 4, 255u8) }
+        let _ = c.put_tile(move f)
+        t += 1
+    }
+    let far_ov = OverlayLayer {
+        kind: LAYER_FIXED, x: 0.0, y: 16_000_000.0, w: 4.0, h: 4.0
+        pw: 4, ph: 4, rgba: Vec.filled(4 * 4 * 4, 255u8)
+    }
+    c.put_overlays(GpuFrame { head: hd.clone(), overlays: [move far_ov] })
+    // Off-screen extreme coordinate produces 0 bands without overflowing i32.
+    assert c.build_overlay_bands().is_empty()
+}
+
+test "tile eviction uses auth_scroll_y to stay in lockstep with child cache" {
+    let c = Compositor.new()
+    let hd = FrameHead {
+        kind: KIND_TILE, session: "S1", gen: 1, flags: FLAG_CAN_GPU_SCROLL
+        wide: 100.0, high: 256.0, scale: 1.0, doc_scroll_h: 4000.0, scroll_y: 0.0
+    }
+    // Fill all 8 slots with tiles 0..7 at auth_scroll_y = 0.
+    for t in 0u32..8u32 {
+        let f = GpuFrame { head: hd.clone(), tile_index: t, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 255u8) }
+        let _ = c.put_tile(move f)
+    }
+    // Predict far ahead to visual_scroll_y = 1536 (tile 6), while auth_scroll_y is still 0 (tile 0).
+    c.wheel_sent()
+    assert c.predict_wheel(50.0, 50.0, 0.0, 1536.0)
+    assert c.visual_scroll_y == 1536.0
+    // Insert tile 8 with auth_scroll_y = 0. Child evicts tile 7 (farthest from auth_scroll_y = 0),
+    // NOT tile 0 (which would be farthest from visual_scroll_y = 1536).
+    let f8 = GpuFrame { head: hd.clone(), tile_index: 8, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 255u8) }
+    let _ = c.put_tile(move f8)
+    assert c.tiles[0].tile_index == 0
+    assert c.tiles[7].tile_index == 8
+}
