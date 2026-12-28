@@ -1,0 +1,113 @@
+namespace shell
+
+priv fn bin_wire(payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(5 + payload.len())
+    b.push_byte(scrollgpu.WIRE_MAGIC)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    b.into_vec()
+}
+
+test "external slots support multiple Metal texture layers" {
+    assert ui.ExternalSlot.new(0).is_none()
+    for n in 1u32..17u32 {
+        assert ui.ExternalSlot.new(n).is_some()
+    }
+}
+
+test "splitter separates mixed JSON and binary GPU frames cleanly" {
+    let s = Splitter.new()
+    let head = scrollgpu.FrameHead {
+        kind: scrollgpu.KIND_SYNC, session: "S1", ack: 7, gen: 1, flags: scrollgpu.FLAG_CAN_GPU_SCROLL
+        wide: 800.0, high: 600.0, scale: 2.0, doc_scroll_h: 1200.0, scroll_y: 40.0
+    }
+    let bin = bin_wire(scrollgpu.encode_sync(head))
+    let json = std.bytes.of_str("{\"id\":1,\"result\":{}}\0")
+    s.feed(json)
+    s.feed(bin)
+    s.feed(json)
+
+    let m1 = s.next() ?? { assert false; return }
+    assert read_note_capped(m1, 2_000_000) is .Reply { id: 1, .. }
+    let m2 = s.next() ?? { assert false; return }
+    assert read_note_capped(m2, 2_000_000) is .GpuFrame { session: "S1", .. }
+    let m3 = s.next() ?? { assert false; return }
+    assert read_note_capped(m3, 2_000_000) is .Reply { id: 1, .. }
+    assert s.next().is_none()
+}
+
+test "invalid GPU frame halts processing, clears tile cache, and preserves gone reason" {
+    let b = Browser.new(View { w: 4, h: 4, scale: 2.0 })
+    b.page.session = "S1"
+    b.page.told = .Some(View { w: 4, h: 4, scale: 2.0 })
+    b.out = ""
+
+    let good_head = scrollgpu.FrameHead {
+        kind: scrollgpu.KIND_TILE, session: "S1", ack: 1, gen: 1, flags: scrollgpu.FLAG_CAN_GPU_SCROLL
+        wide: 4.0, high: 4.0, scale: 2.0, doc_scroll_h: 16.0, scroll_y: 0.0
+    }
+    let good_tile = scrollgpu.GpuFrame {
+        head: good_head, tile_index: 0, tile_css_h: 4, w: 8, h: 8, rgba: Vec.filled(8 * 8 * 4, 255u8)
+    }
+    b.hear(.GpuFrame { session: "S1", frame: move good_tile })
+    assert b.gone == "" && b.page.gpu.active && b.gpu_uploads.len() == 1 && b.gpu_acks.len() == 1
+
+    // Mismatched dimensions fail validation, clear GPU cache, and set gone.
+    let bad_head = scrollgpu.FrameHead {
+        kind: scrollgpu.KIND_TILE, session: "S1", ack: 2, gen: 1, flags: scrollgpu.FLAG_CAN_GPU_SCROLL
+        wide: 4.0, high: 4.0, scale: 2.0, doc_scroll_h: 16.0, scroll_y: 0.0
+    }
+    let bad_tile = scrollgpu.GpuFrame {
+        head: bad_head, tile_index: 0, tile_css_h: 4, w: 16, h: 8, rgba: Vec.filled(16 * 8 * 4, 255u8)
+    }
+    b.hear(.GpuFrame { session: "S1", frame: move bad_tile })
+    assert b.gone == "invalid frame update"
+    assert !b.page.gpu.active && b.gpu_uploads.is_empty() && b.gpu_acks.is_empty() && b.gpu_clear
+}
+
+test "cross-site navigation resets GPU tile cache and prevents stale cross-origin pixels" {
+    let s = at("https://example.com/")
+    s.browser.page.told = .Some(VIEW)
+    let head = scrollgpu.FrameHead {
+        kind: scrollgpu.KIND_TILE, session: "S", ack: 1, gen: 1, flags: scrollgpu.FLAG_CAN_GPU_SCROLL
+        wide: 800.0, high: 600.0, scale: 2.0, doc_scroll_h: 2000.0, scroll_y: 0.0
+    }
+    let tile = scrollgpu.GpuFrame {
+        head, tile_index: 0, tile_css_h: 4, w: 1600, h: 8, rgba: Vec.filled(1600 * 8 * 4, 255u8)
+    }
+    s.browser.hear(.GpuFrame { session: "S", frame: move tile })
+    assert s.browser.page.gpu.active
+    s.browser.gpu_clear = false
+
+    commit(mut s, "https://other.org/")
+    assert s.browser.stale && !s.browser.page.gpu.active && s.browser.gpu_clear
+}
+
+test "wheel events predict on GPU immediately and balance in-flight wheel counts" {
+    let s = at("https://example.com/")
+    let v = View { w: 100, h: 256, scale: 1.0 }
+    s.browser.page.told = .Some(v)
+    let head = scrollgpu.FrameHead {
+        kind: scrollgpu.KIND_TILE, session: "S", ack: 0, gen: 1, flags: scrollgpu.FLAG_CAN_GPU_SCROLL
+        wide: 100.0, high: 256.0, scale: 1.0, doc_scroll_h: 2000.0, scroll_y: 0.0
+    }
+    for t in 0u32..2u32 {
+        let tile = scrollgpu.GpuFrame {
+            head: head.clone(), tile_index: t, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 255u8)
+        }
+        s.browser.hear(.GpuFrame { session: "S", frame: move tile })
+    }
+    let _ = sent(mut s)
+    s.browser.act(.Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: 40.0 })
+    assert s.browser.gpu_panned && s.browser.page.gpu.visual_scroll_y == 40.0 && s.browser.page.gpu.in_flight_wheels == 1
+    // Second wheel while first is in flight predicts on GPU immediately; Hands merges it so in_flight_wheels stays 1.
+    s.browser.act(.Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: 30.0 })
+    assert s.browser.page.gpu.visual_scroll_y == 70.0 && s.browser.page.gpu.in_flight_wheels == 1
+    let first_id = id_of(sent(mut s), "Input.dispatchMouseEvent")
+    // Reply to first wheel dispatches the merged second wheel (in_flight_wheels: 1 -> 0 -> 1).
+    heard(mut s, "{\"id\":$first_id,\"result\":{}}")
+    assert s.browser.page.gpu.in_flight_wheels == 1
+    let second_id = id_of(sent(mut s), "Input.dispatchMouseEvent")
+    heard(mut s, "{\"id\":$second_id,\"result\":{}}")
+    assert s.browser.page.gpu.in_flight_wheels == 0
+}
