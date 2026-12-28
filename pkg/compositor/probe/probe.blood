@@ -1,0 +1,80 @@
+namespace compositor.probe
+
+const USAGE: str = "usage: compositor-probe [FRAMES [PNG]]\nDraws FRAMES (120) at 2400x1600, prints times, and saves what a headless window shows of the middle one.\n"
+
+pub struct Times {
+    /// Microseconds for each frame: planning, handing over, GPU, and from the start until the picture is ready.
+    pub plan: Vec<f64> = []
+    pub send: Vec<f64> = []
+    pub gpu: Vec<f64> = []
+    pub all: Vec<f64> = []
+}
+
+const TICK: u64 = 8_333_333
+
+priv fn us(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1000.0 }
+
+/// Frame `i` of the scene, scrolled a little further than the last. False when it can't be drawn.
+pub fn step(mut s: compositor.Screen, i: u64, mut t: Times) -> bool needs { compositor.Metal } {
+    let _ = s.state.scroll_by(1, 0.0, 6.0)
+    let from = std.perf.now_ns()
+    if !s.state.plan(2400, 1600, 2.0, 1_000_000_000 + i * TICK) { return false }
+    t.plan.push(us(from))
+    let mid = std.perf.now_ns()
+    if !(s.gpu.render(s.state.frame()) is .Turn(_)) { return false }
+    t.send.push(us(mid))
+    let _ = s.gpu.wait()
+    t.all.push(us(from))
+    t.gpu.push(s.gpu.time().to_f64() / 1000.0)
+    true
+}
+
+pub fn middle(v: [f64], part: f64) -> f64 {
+    let a = std.slice.to_vec(v)
+    if a.is_empty() { return 0.0 }
+    a.sort_by { (x: f64, y: f64) -> Ordering => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    a[std.num.min((a.len().to_f64() * part).to_u64(), a.len() - 1)]
+}
+
+/// Puts the newest frame over the whole of `sh` and draws the window offscreen.
+pub fn show(mut sh: ui.Window, s: compositor.Screen, slot: ui.ExternalSlot) -> bool needs { compositor.Metal, ui.WindowHost, ui.MacUnsafeHost } {
+    let f = s.gpu.surface() ?? return false
+    if !sh.bind_external(slot, .Surface, f.object, true) { return false }
+    let r = ui.Rect.new(0.0, 0.0, WIDE, HIGH)
+    sh.core.fb.images.clear()
+    sh.core.fb.images.push(ui.engine.image_inst(r, r, ui.ImageId.external(slot), 0, 1.0))
+    sh.core.plan_frame()
+    let _ = sh.flush_offscreen(b"", .Paint, false)
+    sh.core.gpu.error is .None
+}
+
+pub fn main() -> u8 {
+    provide { compositor.Metal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host } {
+        let args = std.os.args()
+        let frames = if args.len() > 0 { std.num.parse_u64(args[0]) catch { _ => { std.sys.Stdio.eprintln(USAGE); return 2 } } } else { 120 }
+        let from = std.perf.now_ns()
+        let s = compositor.Screen.open()
+        defer s.close()
+        if !s.gpu.is_open() { std.sys.Stdio.eprintln("no GPU: ${s.gpu.why}"); return 1 }
+        std.sys.Stdio.eprintln("open: ${us(from) / 1000.0} ms")
+        from = std.perf.now_ns()
+        if !load(mut s) { std.sys.Stdio.eprintln("the scene was refused"); return 1 }
+        std.sys.Stdio.eprintln("load: ${us(from) / 1000.0} ms, textures: ${s.state.texture_bytes} bytes")
+        let t = Times {}
+        for i in 0..frames {
+            if !step(mut s, i, mut t) { std.sys.Stdio.eprintln("frame $i failed"); return 1 }
+            if i == frames / 2 && args.len() > 1 {
+                let sh = ui.Window.open(WIDE, HIGH, "probe", .Light, .Headless { scale: .Retina2x })
+                let ok = show(mut sh, s, ui.ExternalSlot { raw: 1 }) && sh.screenshot(args[1])
+                sh.close()
+                if !ok { std.sys.Stdio.eprintln("the window didn't take the frame"); return 1 }
+            }
+        }
+        let f: view compositor.Frame = s.state.frame()
+        std.sys.Stdio.eprintln("last frame: ${f.passes.len()} passes, ${f.quads.len()} quads, ${f.targets.len()} targets")
+        for (name, v) in [("plan", t.plan.clone()), ("send", t.send.clone()), ("gpu", t.gpu.clone()), ("all", t.all.clone())] {
+            std.sys.Stdio.eprintln("$name: median ${middle(v, 0.5)} us, 95% ${middle(v, 0.95)} us, worst ${middle(v, 1.0)} us")
+        }
+        0
+    }
+}
