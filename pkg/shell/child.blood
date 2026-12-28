@@ -10,7 +10,7 @@ priv linear struct Ear {
 }
 
 pub linear struct Child {
-    pid: i32
+    pub process: BrowserProcess
     to: i32
     from: i32
     bell: i32
@@ -19,8 +19,14 @@ pub linear struct Child {
     tx: std.bytes.Bytes
     notes: std.sync.Channel<Note>
     ear: std.sys.Thread<()>
+}
+
+pub struct BrowserProcess {
+    pid: i32
     /// Its wait status once it has ended.
     ended: Option<i32> = .None
+    stopping: u64 = 0
+    killed: bool = false
 }
 
 /// How long a child may take to end its pages after its pipe closes.
@@ -53,10 +59,11 @@ pub fn Child.start(argv: Vec<str>) -> Child needs { std.os.Libc, std.sys.ProcSys
     shut(their_in)
     shut(their_out)
     for fd in [to, wake, bell] { std.os.fcntl_nonblocking(fd, true) ?? () }
-    let notes = std.sync.Channel.new<Note>(64)
+    // One queued picture and at most one more being decoded or waiting to send.
+    let notes = std.sync.Channel.new<Note>(1)
     let ear = Ear { from, bell, sink: notes.sink() }
     match std.sys.Thread.spawn(move ear, std.sys.Thread.Options { name: .Some("navita reader") }, { move a => listen(move a) }) {
-        .Ok(t) => Child { pid, to, from, bell, wake, tx: std.bytes.Bytes.new(), notes: move notes, ear: move t }
+        .Ok(t) => Child { process: BrowserProcess { pid }, to, from, bell, wake, tx: std.bytes.Bytes.new(), notes: move notes, ear: move t }
         .Err(e) => {
             let Ear { sink, .. } = move e.arg
             std.sync.Sink.release(move sink)
@@ -104,7 +111,7 @@ priv fn listen(move ear: Ear) needs { std.os.Libc } {
             if std.sync.Sink.send(sink, move note).is_err() { ended = true; break }
             ring(bell)
         }
-        if s.overflown() { why = "it sent a message without an end"; ended = true }
+        if s.overflown() { why = "it sent too large a message"; ended = true }
         if ended { break }
     }
     let _ = std.sync.Sink.send(sink, .Gone { why })
@@ -115,11 +122,11 @@ priv fn listen(move ear: Ear) needs { std.os.Libc } {
 /// A full pipe means the window has yet to wake, so a lost byte is no loss.
 priv fn ring(bell: i32) needs { std.os.Libc } { let _ = try std.os.Libc.write(bell, [1u8]) }
 
-/// Everything the child said since the last call.
-pub fn Child.hear(mut c: Child, mut out: Vec<Note>) needs { std.os.Libc } {
+/// Take one note per turn. Its successor will ring the bell again.
+pub fn Child.hear(mut c: Child) -> Option<Note> needs { std.os.Libc } {
     let sink: [u8; 256] = [0; 256]
     while (std.os.Libc.read(c.wake, mut sink) ?? 0) > 0 {}
-    let _ = c.notes.drain(mut out)
+    match move c.notes.try_recv() { .Ok(note) => .Some(move note), .Err(_) => .None }
 }
 
 /// Takes `text` and writes what fits. The rest waits for the next call.
@@ -138,7 +145,7 @@ pub fn Child.say(mut c: Child, text: str) needs { std.os.Libc } {
 pub fn Child.behind(c: Child) -> bool { c.tx.len() > 0 }
 
 /// Its wait status if it has ended.
-pub fn Child.status(mut c: Child) -> Option<i32> needs { std.sys.ProcSys } {
+pub fn BrowserProcess.status(mut c: BrowserProcess) -> Option<i32> needs { std.sys.ProcSys } {
     if c.ended is .None {
         let s = std.sys.SpawnStatus { value: 0 }
         if (std.sys.ProcSys.wait(c.pid, mut s, std.sys.WNOHANG) ?? 0) == c.pid { c.ended = .Some(s.value) }
@@ -146,26 +153,37 @@ pub fn Child.status(mut c: Child) -> Option<i32> needs { std.sys.ProcSys } {
     c.ended
 }
 
-/// Closing its pipe is how the browser is told to quit; it ends its pages first. One that doesn't is killed.
-pub fn Child.end(move c: Child) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+/// Break both directions before waiting. A child writing a frame may be blocked on its
+/// output socket and unable to notice EOF on the command socket.
+pub fn Child.disconnect(mut c: Child) needs { std.os.Libc } {
+    if c.to < 0 { return }
     shut(c.to)
+    c.to = -1
+    c.tx.clear()
     c.notes.close()
-    let from = std.perf.now_ns()
-    let killed = false
-    while c.status() is .None {
-        if !killed && std.perf.now_ns() - from > GRACE_NS {
-            let _ = std.sys.ProcSys.kill(c.pid, std.sys.SIGKILL)
-            killed = true
-        }
-        std.time.sleep(std.time.millis(5))
-    }
-    // Wakes the reader even if something else still holds the other end.
     let _ = try std.os.Libc.shutdown(c.from, 2)
-    let Child { ear, notes, from: source, bell, wake, .. } = move c
+    c.process.stopping = std.perf.now_ns()
+}
+
+/// Poll during shutdown so a broken child can't hold up the window.
+pub fn BrowserProcess.finished(mut c: BrowserProcess) -> bool needs { std.sys.ProcSys } {
+    if c.status().is_some() { return true }
+    if !c.killed && std.perf.now_ns() - c.stopping > GRACE_NS {
+        let _ = std.sys.ProcSys.kill(c.pid, std.sys.SIGKILL)
+        c.killed = true
+    }
+    false
+}
+
+pub fn Child.end(move c: Child) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    c.disconnect()
+    let Child { ear, notes, from, bell, wake, process, .. } = move c
     std.sys.Thread.join(move ear)
     std.sync.Channel.release(move notes)
-    for fd in [source, bell, wake] { shut(fd) }
-    !killed
+    // On macOS shutdown wakes our reader, but close also releases a blocked peer writer.
+    for fd in [from, bell, wake] { shut(fd) }
+    while !process.finished() { std.time.sleep(std.time.millis(5)) }
+    !process.killed
 }
 
 /// How a process ended, in words.

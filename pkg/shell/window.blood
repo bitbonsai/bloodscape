@@ -47,7 +47,8 @@ pub struct Scene {
     /// Why what was typed can't be opened, "" for nothing.
     pub note: str = ""
     behind: bool = false
-    focused: bool = false
+    reaping: bool = false
+    focused: Option<bool> = .None
     wake: i32 = -1
 }
 
@@ -61,6 +62,7 @@ pub fn Scene.new(view: View) -> Scene {
 pub fn Scene.trouble(s: Scene) -> str {
     if s.browser.gone != "" { return "The browser stopped: ${s.browser.gone}. Close this window and start Navita again." }
     if s.browser.page.state is .Crashed { return "This page crashed. Type an address to go on." }
+    if s.browser.page.url == "" { return "This page has a missing or oversized address. Type another address to continue." }
     if s.browser.failure is .Some(f) { return "${f.why} Press Cmd+L to change the address, or Escape to go back to the page before." }
     ""
 }
@@ -166,7 +168,7 @@ priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
 pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
     let t = ui.Theme.light()
     let page_bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), clip_children: true })
-    let strip = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 84.0, right: 12.0 } })
+    let strip = v.style(ui.Style { clip_children: true, bg: .Some(t.bg), pad: ui.Insets { left: 84.0, right: 12.0 } })
     let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     v.col("root", ui.Box { h: .Fill }) { mut v =>
@@ -203,6 +205,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: .Light })
     sh.on_change({ info => .Changed(info) })
     if s.wake >= 0 { sh.fd(s.wake, .Wake) }
+    if s.reaping { sh.every("reap", std.time.millis(50), .Wake) }
     if s.behind { sh.every("retry", std.time.millis(4), .Retry) }
 }
 
@@ -211,8 +214,9 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Did(a) => s.browser.act(a)
         .Changed(info) => {
             s.browser.resize(view_of(info.w, info.h, TOP, info.scale))
-            if s.focused { return }
-            s.focused = true
+            let previous = std.mem.replace(mut s.focused, .Some(info.focused))
+            if previous == .Some(true) && !info.focused { s.browser.act(.Blur) }
+            if previous.is_some() { return }
             // Without an address there is nothing to look at yet, so the bar is where to begin.
             if s.browser.going { cmds.focus(page_id()) } else { locate(mut s, mut cmds) }
         }
@@ -252,7 +256,6 @@ pub linear struct Shown {
     pub runner: ui.app.Runner<WindowId, Msg>
     pub scene: Scene
     child: Child
-    notes: Vec<Note>
 }
 
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
@@ -262,21 +265,35 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     let scene = Scene.new(view)
     if url != "" { scene.browser.go(url); scene.follow() }
     scene.wake = child.wake
-    Shown { runner: move runner, scene: move scene, child: move child, notes: [] }
+    // Discovery must be in flight before the first potentially idle window poll.
+    child.say(std.mem.take(mut scene.browser.out))
+    scene.behind = child.behind()
+    Shown { runner: move runner, scene: move scene, child: move child }
 }
 
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
 pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
-    w.child.hear(mut w.notes)
-    let changed = !w.notes.is_empty()
-    let notes = std.mem.take(mut w.notes)
-    for n in move notes { w.scene.browser.hear(move n) }
-    if w.scene.browser.gone != "" && w.child.status() is .Some(status) { w.scene.browser.gone = ending(status) }
+    took = .None
+    if w.scene.browser.gone != "" {
+        if w.scene.reaping { w.scene.reaping = !w.child.process.finished() }
+        return open && !w.scene.closing
+    }
+    let note = w.child.hear()
+    let changed = note.is_some()
+    if note is .Some(n) { w.scene.browser.hear(move n) }
+    if w.scene.browser.gone != "" {
+        if w.child.process.status() is .Some(status) { w.scene.browser.gone = ending(status) }
+        w.child.disconnect()
+        w.scene.wake = -1
+        w.scene.behind = false
+        w.scene.reaping = !w.child.process.finished()
+        w.runner.invalidate(.Main)
+        return open && !w.scene.closing
+    }
     w.scene.follow()
     if std.mem.replace(mut w.scene.browser.stale, false) { w.scene.shown = .None }
-    took = .None
     if std.mem.replace(mut w.scene.browser.picture, .None) is .Some(p) {
         let ok = false
         let _ = w.runner.with_window(.Main, { mut sh =>

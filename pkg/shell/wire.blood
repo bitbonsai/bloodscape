@@ -1,8 +1,8 @@
 /// DevTools messages on a pipe: JSON texts that each end with a zero byte.
 namespace shell
 
-/// More than any picture of a window needs. A child that sends more without an end is broken.
-pub const MAX_MESSAGE: u64 = 268_435_456
+/// Includes the base64 JPEG. Limit JSON structure separately before allocating a tree.
+pub const MAX_MESSAGE: u64 = 16_777_216
 
 /// Cuts a stream of bytes into messages.
 pub struct Splitter {
@@ -20,6 +20,7 @@ pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
     let n = s.rx.len()
     let end = std.bytes.find_byte(s.rx.view_range(0, n), s.scanned, n, 0)
     if end >= n { s.scanned = n; return .None }
+    if end > MAX_MESSAGE { return .None }
     let body = std.slice.to_vec(s.rx.view_range(0, end))
     s.rx.consume(end + 1)
     s.scanned = 0
@@ -81,8 +82,21 @@ pub fn part_of(v: std.json.Value, key: str) -> std.json.Value {
     if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
 }
 
-/// The child shows pages, so what it says is input from a stranger: anything odd ends it.
+/// Each collection and each extra element costs a node. Counting delimiters even inside
+/// strings gives a conservative bound without parsing the message twice.
+priv fn too_complex(bytes: [u8]) -> bool {
+    let count: u64 = 0
+    for c in bytes {
+        if c is '[' | '{' | ',' {
+            count += 1
+            if count > 16_384 { return true }
+        }
+    }
+    false
+}
+
 pub fn read_note(bytes: [u8]) -> Note {
+    if bytes.len() > MAX_MESSAGE || too_complex(bytes) { return .Gone { why: "it sent too large a message" } }
     let v = std.json.decode_value_bytes(bytes, 64) catch { std.json.Bad { .. } => return .Gone { why: "it sent a message that isn't JSON" } }
     if v.get_view("id") is .Some(id) {
         let failed = v.get_view("error").is_some()
@@ -96,20 +110,23 @@ pub fn read_note(bytes: [u8]) -> Note {
     else { .Gone { why: "it sent a picture that can't be read" } }
 }
 
-/// Windows go up to 16384 points a side; two screens' worth of pixels is plenty.
-const MAX_PIXELS: u64 = 134_217_728
+/// A 5K screen fits in 64 MiB of RGBA.
+const MAX_PIXELS: u64 = 16_777_216
 
 priv fn read_picture(params: std.json.Value) -> Option<Picture> {
     let meta = part_of(params, "metadata")
+    let wide = number_of(meta, "deviceWidth")
+    let high = number_of(meta, "deviceHeight")
+    if !(wide.to_f32() > 0.0 && wide <= MAX_SIDE.to_f64() && high.to_f32() > 0.0 && high <= MAX_SIDE.to_f64()) { return .None }
     let ack = number_of(params, "sessionId").to_u64()
     let .Some(data) = params.get_view("data") else { return .None }
     let .Some(text) = data.as_str_view() else { return .None }
     let raw = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { std.Malformed { .. } => return .None }
     let rgba: Vec<u8> = []
-    let head = image.decode_into(raw, image.Caps { max_pixels: MAX_PIXELS }, mut rgba) catch { _e => return .None }
-    if head.w == 0 || head.h == 0 || rgba.len() != head.w.to_u64() * head.h.to_u64() * 4 { return .None }
+    let .Ok(head) = try image.decode_into(raw, image.Caps { max_pixels: MAX_PIXELS }, mut rgba) else { return .None }
+    if head.w == 0 || head.h == 0 || head.w > MAX_SIDE || head.h > MAX_SIDE || rgba.len() != head.w.to_u64() * head.h.to_u64() * 4 { return .None }
     .Some(Picture {
-        ack, wide: number_of(meta, "deviceWidth").to_f32(), high: number_of(meta, "deviceHeight").to_f32()
+        ack, wide: wide.to_f32(), high: high.to_f32()
         scroll_y: number_of(meta, "scrollOffsetY"), w: head.w.to_u64(), h: head.h.to_u64(), rgba: move rgba
     })
 }

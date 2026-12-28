@@ -75,7 +75,7 @@ pub struct Browser {
 }
 
 /// The page takes at most this much, as Chrome's DevTools do.
-const MAX_SIDE: u32 = 16_384
+pub const MAX_SIDE: u32 = 16_384
 
 priv fn side(x: f32) -> u32 { if !(x >= 1.0) { 1 } else if x > MAX_SIDE.to_f32() { MAX_SIDE } else { x.to_u32() } }
 
@@ -92,6 +92,7 @@ pub fn Browser.new(view: View) -> Browser {
 }
 
 priv fn Browser.ask(mut b: Browser, session: str, method: str, params: str, ask: Ask) {
+    if b.gone != "" { return }
     let id = b.next_id
     b.next_id += 1
     b.out.push(command(id, session, method, params))
@@ -161,7 +162,7 @@ pub fn Browser.bound_for(b: Browser) -> str {
 /// The page shows a document at `url` now.
 priv fn Browser.arrived(mut b: Browser, url: str) {
     // What still shows is the old site. Under the new address it could pose as the new one.
-    if !same_site(b.page.url, url) {
+    if url == "" || !same_site(b.page.url, url) {
         b.stale = true
         if std.mem.replace(mut b.picture, .None) is .Some(old) { b.shown(old.ack) }
     }
@@ -173,7 +174,8 @@ priv fn Browser.arrived(mut b: Browser, url: str) {
 
 /// The person did something in the page area.
 pub fn Browser.act(mut b: Browser, a: Act) {
-    if b.gone != "" || !(b.page.state is .Live) || b.failure.is_some() { return }
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    if !(a is .Blur) && (b.failure.is_some() || b.page.url == "") { return }
     if a is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = "" }
     let out: Vec<Command> = []
     b.page.hands.act(a, mut out)
@@ -188,8 +190,15 @@ priv fn Browser.send_all(mut b: Browser, out: Vec<Command>) {
 pub fn Browser.shown(mut b: Browser, ack: u64) { b.tell("Page.screencastFrameAck", "{\"sessionId\":$ack}", .Nothing) }
 
 pub fn Browser.hear(mut b: Browser, move note: Note) {
+    if b.gone != "" { return }
     match move note {
-        .Gone { why } => if b.gone == "" { b.gone = why }
+        .Gone { why } => {
+            b.gone = why
+            b.out = ""
+            b.picture = .None
+            b.going = false
+            b.hint = ""
+        }
         // One that was drawn over before the window took it still needs its answer, or the page stops at two.
         .Picture { session, picture } => {
             if session != b.page.session { return }
@@ -219,7 +228,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.settle_view()
             b.tell("Page.enable", "{}", .Nothing)
             // JPEG at this quality keeps full colour detail, so text stays sharp, and it's quick on both ends.
-            b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"everyNthFrame\":1}", .Casting)
+            b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"maxWidth\":5120,\"maxHeight\":3200}", .Casting)
             if b.going { b.set_off() }
         }
         .Resized => { b.page.resizing = false; b.settle_view() }
@@ -245,22 +254,43 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
     }
 }
 
+/// Keep untrusted titles on one line and bound the work of shaping text in the window.
+priv fn page_title(info: std.json.Value) -> str {
+    let .Some(value) = info.get_view("title") else { return "" }
+    let .Some(title) = value.as_str_view() else { return "" }
+    let out = ""
+    let count = 0u64
+    for c in title.chars() {
+        if count == 200 { break }
+        let control = c < 32 || (c >= 127 && c <= 159) || c == 0x061C || c == 0x200E || c == 0x200F ||
+            (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+        out.push_scalar(if control { 32 } else { c })
+        count += 1
+    }
+    move out
+}
+
 priv fn Browser.adopt(mut b: Browser, info: std.json.Value) {
-    if b.page.target != "" || text_of(info, "type") != "page" { return }
-    b.page.target = text_of(info, "targetId")
-    b.page.title = text_of(info, "title")
-    b.ask("", "Target.attachToTarget", "{\"targetId\":${quoted(text_of(info, "targetId"))},\"flatten\":true}", .Attach)
+    if text_of(info, "type") != "page" { return }
+    let id = text_of(info, "targetId")
+    if id == "" || id == b.page.target { return }
+    if b.page.target != "" {
+        // A noopener popup has no openerId, just like the first page.
+        b.hint = "Closed a new page. Tabs aren't available yet."
+        b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(id)}}", .Nothing)
+        return
+    }
+    b.page.title = page_title(info)
+    b.ask("", "Target.attachToTarget", "{\"targetId\":${quoted(id)},\"flatten\":true}", .Attach)
+    b.page.target = id
 }
 
 priv fn Browser.happened(mut b: Browser, method: str, session: str, params: std.json.Value) {
-    let info = part_of(params, "targetInfo")
     match method {
-        "Target.targetCreated" => {
-            if text_of(info, "openerId") == "" { b.adopt(info); return }
-            b.hint = "This page opened a new tab. Tabs aren't there yet, so it was closed."
-            b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(text_of(info, "targetId"))}}", .Nothing)
+        "Target.targetCreated" => if params.get_view("targetInfo") is .Some(info) { b.adopt(info) }
+        "Target.targetInfoChanged" => if params.get_view("targetInfo") is .Some(info) {
+            if text_of(info, "targetId") == b.page.target { b.page.title = page_title(info) }
         }
-        "Target.targetInfoChanged" => if text_of(info, "targetId") == b.page.target { b.page.title = text_of(info, "title") }
         "Target.targetCrashed" | "Target.targetDestroyed" => if text_of(params, "targetId") == b.page.target { b.page.state = .Crashed }
         "Inspector.targetCrashed" => if session == b.page.session { b.page.state = .Crashed }
         _ => if session != "" && session == b.page.session { b.page_said(method, params) }
@@ -276,15 +306,15 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
         return
     }
     if method == "Page.frameNavigated" {
-        let frame = part_of(params, "frame")
-        if text_of(frame, "id") == b.page.target { b.arrived("${text_of(frame, "url")}${text_of(frame, "urlFragment")}") }
+        let .Some(frame) = params.get_view("frame") else { return }
+        if text_of(frame, "id") == b.page.target { b.arrived(frame_address(frame)) }
         return
     }
     // The browser names a page's main frame after the page.
     if text_of(params, "frameId") != b.page.target { return }
     match method {
-        "Page.navigatedWithinDocument" => b.arrived(text_of(params, "url"))
-        "Page.frameStartedNavigating" => { b.page.bound = text_of(params, "url"); b.hint = "" }
+        "Page.navigatedWithinDocument" => b.arrived(frame_address(params))
+        "Page.frameStartedNavigating" => { b.page.bound = frame_address(params); b.hint = "" }
         "Page.frameStartedLoading" => b.page.loading = true
         "Page.frameStoppedLoading" => {
             b.page.loading = false
