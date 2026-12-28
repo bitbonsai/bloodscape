@@ -30,6 +30,8 @@ priv const CAST_GAP: u64 = 33_000_000
 /// Drawing on a canvas leaves no trace in the document, so look again this often.
 priv const CAST_LOOK: u64 = 250_000_000
 
+priv const WINDOW_GAP: u64 = 16_666_667
+
 priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -> str fails { CdpError } {
     match method {
         "Page.startScreencast" => {
@@ -52,12 +54,15 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
 }
 
 /// A number that changes when a document's content, styles or scroll position do.
-priv fn page_marks(mut p: web.Page) -> u64 {
+priv fn page_marks(mut p: web.Page, window: bool) -> u64 {
     let back = p.host.at
     let h = std.bytes.Bytes.new()
+    if window { p.host.window_marks(mut h) }
     for d in 0u32..p.host.documents() {
         p.host.enter(d)
         if p.host.view.retired { continue }
+        // Animation samples advance style_pass only when they change.
+        if window && !p.host.cssom.anims.is_empty() && p.host.view.phase is .Interactive | .Complete { p.host.ensure_style() }
         h.push_u64_le(p.host.doc.version)
         h.push_u32_le(p.host.view.style_pass.to_u32())
         h.push_u32_le(p.host.view.scroll.x.to_bits())
@@ -65,7 +70,7 @@ priv fn page_marks(mut p: web.Page) -> u64 {
         h.push_u32_le(p.host.view.size.w.to_bits())
         h.push_u32_le(p.host.view.size.h.to_bits())
         h.push_u32_le(p.host.view.images.len().to_u32())
-        if !p.host.cssom.anims.is_empty() { h.push_u64_le(std.perf.now_ns()) }
+        if !window && !p.host.cssom.anims.is_empty() { h.push_u64_le(std.perf.now_ns()) }
     }
     p.host.enter(back)
     std.bytes.load_u64_le(std.hash.blake3(h), 0)
@@ -76,17 +81,28 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } 
     if c.casts.is_empty() { return std.u64.MAX }
     let now = std.perf.now_ns()
     if !c.frames[0].seen.commit { return now + CAST_GAP }
-    let marks = page_marks(mut p)
+    // A standard DevTools client retains its original polling and animation semantics.
+    let window = c.casts.len() == 1 && c.casts[0].rows
+    if window {
+        if c.casts[0].waiting > 0 { return now + CAST_GAP }
+        if now < c.casts[0].at + WINDOW_GAP { return c.casts[0].at + WINDOW_GAP }
+        // CSS time normally advances on script tasks. A quiet page needs
+        // a clock too, even when it never requests an animation callback.
+        if !p.host.cssom.anims.is_empty() { web.tick(mut p.host, false) }
+    }
+    let marks = page_marks(mut p, window)
+    let poll = !window || p.host.needs_frame_poll()
     let look = now + CAST_GAP
+    if window { look = now + (if p.host.cssom.anims.is_empty() { CAST_LOOK } else { WINDOW_GAP }) }
     for i in 0..c.casts.len() {
         let x: view Cast = c.casts[i]
         if x.waiting >= x.most { continue }
-        let gap = if x.rows { 16_666_667u64 } else { CAST_GAP }
+        let gap = if x.rows { WINDOW_GAP } else { CAST_GAP }
         if now < x.at + gap {
             if x.rows { look = std.num.min(look, x.at + gap) }
             continue
         }
-        if x.sent > 0 && x.marks == marks && now < x.at + CAST_LOOK { continue }
+        if x.sent > 0 && x.marks == marks && (!poll || now < x.at + CAST_LOOK) { continue }
         cast_one(mut c, mut p, i, marks)
         // Page.pump skips even ready work if its deadline has passed.
         if c.casts[i].rows {
