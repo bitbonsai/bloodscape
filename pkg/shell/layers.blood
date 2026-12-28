@@ -12,6 +12,9 @@ const LAYER_SLOT: u32 = 14
 const LAYER_FRAME: u64 = 8_333_333
 /// Uploads come before the tree that uses them. The window waits for that this long before it draws anyway.
 const LAYER_BATCH: u64 = 100_000_000
+/// A page that starts over within its site sends all its pixels anew, which takes a while. Its last picture may stay
+/// this long for them, so that a link doesn't flash.
+const LAYER_STALE: u64 = 200_000_000
 /// A frame the GPU hasn't finished by then is lost.
 const LAYER_LOST: u64 = 250_000_000
 
@@ -135,6 +138,8 @@ pub struct LayerClock {
     sent_y: f64 = 0.0
     /// Since when the textures are ahead of the tree, 0 when they fit it.
     batch: u64 = 0
+    /// When the picture of a page that has started over must go, 0 when what shows is current.
+    stale: u64 = 0
     /// Frames bound so far, for the probe.
     pub frames: u64 = 0
 }
@@ -153,6 +158,9 @@ fn LayerClock.fence(mut k: LayerClock) {
     k.batch = 0
 }
 
+/// Whether the picture in the window has to go now, with or without a new one.
+fn LayerClock.expired(k: LayerClock, now: u64) -> bool { k.stale != 0 && now >= k.stale }
+
 /// Whether a finished frame is one the window should take.
 fn LayerClock.takes(k: LayerClock, turn: u64) -> bool { turn > k.floor && turn != k.bound }
 
@@ -161,7 +169,7 @@ pub struct LayerFed {
     pub acks: Vec<u64> = []
     /// The page broke the protocol.
     pub broken: bool = false
-    /// What the window shows is of a page that is gone.
+    /// What the window shows is of another site, or of a page that is gone.
     pub unbind: bool = false
 }
 
@@ -173,7 +181,10 @@ fn feed_layers(mut s: compositor.Screen, mut k: LayerClock, begin: Option<u32>, 
         // A drop after its tree changes nothing. One before it takes pixels away from the tree that shows.
         let holes = n.drops.any({ id => s.state.tree.layers.any({ l => if l.content is .Texture { id: t, .. } { t == id } else { false } }) })
         if s.receive(n.bytes[5..]) is .Err(_) { k.fence(); fed.broken = true; fed.unbind = true; break }
-        if n.clears { k.fence(); fed.unbind = true }
+        if n.clears {
+            k.fence()
+            if k.stale == 0 { k.stale = now + LAYER_STALE }
+        }
         if n.commits { k.batch = 0 } else if (n.uploads || holes) && k.batch == 0 { k.batch = now }
         if n.commits && n.ack != 0 { fed.acks.push(n.ack) }
     }
@@ -209,8 +220,9 @@ fn rest_layers(mut s: compositor.Screen, mut k: LayerClock, again: bool, now: u6
         if s.gpu.wait() < k.sent { s.state.dirty = true; soon = true }
         k.sent = k.bound
     }
-    if k.batch != 0 { return k.batch + LAYER_BATCH + 1 }
-    if soon || s.state.moving || (s.state.dirty && s.state.ready) { std.num.max(k.sent_at + LAYER_FRAME, now + 500_000) } else { 0 }
+    let next: u64 = if k.batch != 0 { k.batch + LAYER_BATCH + 1 }
+        else if soon || s.state.moving || (s.state.dirty && s.state.ready) { std.num.max(k.sent_at + LAYER_FRAME, now + 500_000) } else { 0 }
+    if k.stale == 0 { next } else if next == 0 { k.stale } else { std.num.min(next, k.stale) }
 }
 
 /// Feeds the compositor, draws what is due and shows what the GPU has finished. True when the window must redraw.
@@ -221,12 +233,6 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
     let now = std.perf.now_ns()
     let begin: Option<u32> = if std.mem.replace(mut w.scene.browser.layer_begin, false) { .Some(w.scene.browser.epoch) } else { .None }
     let fed = feed_layers(mut s, mut k, begin, std.mem.take(mut w.scene.browser.layer_notes), now)
-    if fed.unbind && w.scene.layers_live {
-        let _ = w.runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { sh.clear_external(slot) } })
-        w.scene.layers_live = false
-        w.scene.shown = .None
-        changed = true
-    }
     let v = w.scene.browser.view
     let pw = (v.w.to_f32() * v.scale).round().to_u32()
     let ph = (v.h.to_f32() * v.scale).round().to_u32()
@@ -237,10 +243,22 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
         if ok {
             k.bound = f.turn
             k.frames += 1
+            k.stale = 0
+            fed.unbind = false
             w.scene.layers_live = true
             w.scene.shown = .Some((v.w.to_f32(), v.h.to_f32()))
             w.scene.scroll_y = k.sent_y
             took = .Some(k.sent_y)
+            changed = true
+        }
+    }
+    // Nothing new took its place.
+    if fed.unbind || k.expired(now) {
+        k.stale = 0
+        if w.scene.layers_live {
+            let _ = w.runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { sh.clear_external(slot) } })
+            w.scene.layers_live = false
+            w.scene.shown = .None
             changed = true
         }
     }
