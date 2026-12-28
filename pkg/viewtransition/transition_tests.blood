@@ -1,0 +1,191 @@
+namespace viewtransition
+
+priv fn solid(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> raster.Bitmap {
+    let n = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(n * 4)
+    for _ in 0..n {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(a)
+    }
+    raster.Bitmap { w, h, px: move px }
+}
+
+test "ease_in_out and progress produce smooth monotonic curve" {
+    assert ease_in_out(-0.5) == 0.0
+    assert ease_in_out(0.0) == 0.0
+    assert ease_in_out(0.5) == 0.5
+    assert ease_in_out(1.0) == 1.0
+    assert ease_in_out(1.5) == 1.0
+    let q1 = ease_in_out(0.25)
+    let q3 = ease_in_out(0.75)
+    // Ease-in-out starts slower than linear and ends slower than linear.
+    assert q1 > 0.0 && q1 < 0.25
+    assert q3 > 0.75 && q3 < 1.0
+    assert progress(0, DEFAULT_DURATION_NS) == 0.0
+    assert progress(DEFAULT_DURATION_NS / 2, DEFAULT_DURATION_NS) == 0.5
+    assert progress(DEFAULT_DURATION_NS, DEFAULT_DURATION_NS) == 1.0
+    assert progress(DEFAULT_DURATION_NS + 100, DEFAULT_DURATION_NS) == 1.0
+}
+
+test "alpha blending interpolates premultiplied RGBA8 accurately" {
+    let old = solid(4, 4, 200, 0, 0, 255)
+    let live = solid(4, 4, 0, 0, 200, 255)
+
+    // alpha = 0 -> exact old pixels
+    let out0 = live.clone()
+    assert blend_in_place(old, mut out0, 0.0)
+    assert out0.px[0] == 200 && out0.px[1] == 0 && out0.px[2] == 0 && out0.px[3] == 255
+
+    // alpha = 0.5 -> midpoint blend (100, 0, 100, 255)
+    let out50 = live.clone()
+    assert blend_in_place(old, mut out50, 0.5)
+    assert out50.px[0] == 100 && out50.px[1] == 0 && out50.px[2] == 100 && out50.px[3] == 255
+
+    // alpha = 1.0 -> exact new pixels
+    let out1 = live.clone()
+    assert blend_in_place(old, mut out1, 1.0)
+    assert out1.px[0] == 0 && out1.px[1] == 0 && out1.px[2] == 200 && out1.px[3] == 255
+
+    // Translucent premultiplied pixels stay valid premultiplied RGBA8 (c <= a).
+    let old_t = solid(2, 2, 100, 0, 0, 128)
+    let new_t = solid(2, 2, 0, 200, 0, 255)
+    let out_t = new_t.clone()
+    assert blend_in_place(old_t, mut out_t, 0.5)
+    assert out_t.px[0] == 50 && out_t.px[1] == 100 && out_t.px[2] == 0
+    assert out_t.px[3] >= 191 && out_t.px[3] <= 192
+    assert out_t.px[0] <= out_t.px[3] && out_t.px[1] <= out_t.px[3]
+}
+
+test "same-doc transition lifecycle: pending, midpoint blend, settlement, and idle mark" {
+    let s = State.new()
+    let tok = s.capture_same_doc(solid(8, 8, 255, 0, 0, 255))
+    assert tok != 0
+    assert s.phase is .PendingSameDoc
+    assert !s.is_active_at(1_000_000_000)
+
+    // During PendingSameDoc, composite holds the old snapshot.
+    let frame_pending = solid(8, 8, 0, 255, 0, 255)
+    assert s.composite(mut frame_pending, 1_000_000_000, 8, 8)
+    assert frame_pending.px[0] == 255 && frame_pending.px[1] == 0
+
+    // Start animation at t = 1s for 250ms.
+    assert s.start_same_doc(tok, 1_000_000_000)
+    assert s.phase is .Animating
+    assert s.is_active_at(1_000_000_000)
+    assert s.is_active_at(1_125_000_000)
+    assert !s.is_active_at(1_250_000_000)
+
+    // Midpoint at 125ms blends old red and new green.
+    let mid = solid(8, 8, 0, 255, 0, 255)
+    assert s.composite(mut mid, 1_125_000_000, 8, 8)
+    assert mid.px[0] >= 127 && mid.px[0] <= 128
+    assert mid.px[1] >= 127 && mid.px[1] <= 128
+    let mark_mid = s.mark(1_125_000_000)
+    let mark_later = s.mark(1_150_000_000)
+    assert mark_mid != mark_later
+
+    // After 250ms, mark transitions to the settled idle value and composite releases memory.
+    let mark_end_before_clear = s.mark(1_260_000_000)
+    assert mark_end_before_clear != mark_later
+    let done = solid(8, 8, 0, 255, 0, 255)
+    assert !s.composite(mut done, 1_260_000_000, 8, 8)
+    assert done.px[0] == 0 && done.px[1] == 255
+    assert s.phase is .Idle
+    assert s.snapshot_bytes() == 0
+    assert s.mark(1_260_000_000) == mark_end_before_clear
+    assert s.mark(2_000_000_000) == mark_end_before_clear
+}
+
+test "skip and size mismatch immediately abort and release snapshot" {
+    let s = State.new()
+    let tok = s.capture_same_doc(solid(8, 8, 255, 0, 0, 255))
+    assert s.start_same_doc(tok, 1_000_000_000)
+    // Token 0 and mismatched tokens must never abort an unrelated active transition.
+    s.skip(0)
+    s.skip(tok + 99)
+    assert s.phase is .Animating
+    assert s.is_active_at(1_050_000_000)
+    s.skip(tok)
+    assert s.phase is .Idle
+    assert s.snapshot_bytes() == 0
+    assert !s.is_active_at(1_050_000_000)
+
+    // Size mismatch fallback leaves destination pixels untouched and drops snapshot.
+    let tok2 = s.capture_same_doc(solid(8, 8, 255, 0, 0, 255))
+    assert s.start_same_doc(tok2, 1_000_000_000)
+    let resized = solid(12, 8, 0, 0, 255, 255)
+    assert !s.composite(mut resized, 1_100_000_000, 12, 8)
+    assert resized.px[0] == 0 && resized.px[2] == 255
+    assert s.phase is .Idle
+    assert s.snapshot_bytes() == 0
+}
+
+test "memory cap rejects snapshots larger than 32 MiB" {
+    assert fits_budget(1280, 720)
+    assert fits_budget(2560, 1440)
+    // 4096 * 2049 * 4 > 32 MiB
+    assert !fits_budget(4096, 2049)
+    assert !fits_budget(0, 100)
+    // Huge u32 dimensions must return false without u64 multiplication overflow.
+    assert !fits_budget(std.u32.MAX, std.u32.MAX)
+    assert !fits_budget(0x8000_0000u32, 0x8000_0000u32)
+    assert !valid_bitmap(raster.Bitmap { w: std.u32.MAX, h: std.u32.MAX, px: [] })
+    let s = State.new()
+    // Malformed / oversized bitmap header rejected cleanly.
+    let fake_big = raster.Bitmap { w: 4096, h: 2049, px: [] }
+    assert s.capture_same_doc(move fake_big) == 0
+    assert s.capture_same_doc(raster.Bitmap { w: std.u32.MAX, h: std.u32.MAX, px: [] }) == 0
+    assert s.phase is .Idle
+}
+
+test "origin security rules for cross-document transitions" {
+    assert eligible_url("https://example.com/a")
+    assert eligible_url("http://localhost:8080/a")
+    assert !eligible_url("file:///tmp/a.html")
+    assert !eligible_url("about:blank")
+    assert !eligible_url("data:text/html,hi")
+    assert !eligible_url("chrome-error://chromewebdata/")
+
+    assert same_origin("https://example.com/a", "https://example.com/b")
+    assert same_origin("https://example.com:443/a", "https://example.com/b")
+    assert !same_origin("https://example.com/a", "http://example.com/b")
+    assert !same_origin("https://example.com/a", "https://other.com/b")
+    assert !same_origin("https://example.com:8443/a", "https://example.com/b")
+    assert !same_origin("file:///tmp/a.html", "file:///tmp/b.html")
+    assert !same_origin("file:///tmp/a.html", "https://example.com/b")
+
+    // Cross-origin capture refused outright.
+    let s = State.new()
+    assert !s.capture_cross_doc(solid(4, 4, 255, 0, 0, 255), "https://a.test/1", "https://b.test/2")
+    assert s.phase is .Idle
+
+    // Same-origin capture stays PendingCrossDoc and never blends before opt-in activation.
+    assert s.capture_cross_doc(solid(4, 4, 255, 0, 0, 255), "https://a.test/1", "https://a.test/2")
+    assert s.is_pending_cross_doc()
+    let pre = solid(4, 4, 0, 0, 255, 255)
+    assert !s.composite(mut pre, 1_000_000_000, 4, 4)
+    assert pre.px[2] == 255
+
+    // Redirect to cross-origin drops snapshot immediately.
+    assert !s.validate_incoming_origin("https://evil.test/2", false)
+    assert s.phase is .Idle && s.snapshot_bytes() == 0
+
+    // Missing opt-in or reduced motion drops snapshot immediately.
+    assert s.capture_cross_doc(solid(4, 4, 255, 0, 0, 255), "https://a.test/1", "https://a.test/2")
+    assert !s.activate_cross_doc("https://a.test/2", false, false, false, 4, 4, 1_000_000_000)
+    assert s.phase is .Idle && s.snapshot_bytes() == 0
+
+    assert s.capture_cross_doc(solid(4, 4, 255, 0, 0, 255), "https://a.test/1", "https://a.test/2")
+    assert !s.activate_cross_doc("https://a.test/2", false, true, true, 4, 4, 1_000_000_000)
+    assert s.phase is .Idle && s.snapshot_bytes() == 0
+
+    // Valid same-origin + opt-in activates animation.
+    assert s.capture_cross_doc(solid(4, 4, 255, 0, 0, 255), "https://a.test/1", "https://a.test/2")
+    assert s.activate_cross_doc("https://a.test/2", false, true, false, 4, 4, 1_000_000_000)
+    assert s.phase is .Animating
+    let mid = solid(4, 4, 0, 0, 255, 255)
+    assert s.composite(mut mid, 1_125_000_000, 4, 4)
+    assert mid.px[0] >= 127 && mid.px[0] <= 128 && mid.px[2] >= 127 && mid.px[2] <= 128
+}
