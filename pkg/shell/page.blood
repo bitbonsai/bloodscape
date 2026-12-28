@@ -14,6 +14,11 @@ pub struct View {
     pub scale: f32
 }
 
+pub struct HistoryEntry {
+    pub id: u64
+    pub url: str
+}
+
 pub struct Page {
     pub target: str = ""
     pub session: str = ""
@@ -24,6 +29,13 @@ pub struct Page {
     /// Where a load that hasn't brought a document yet goes to, "" for none.
     pub bound: str = ""
     pub loading: bool = false
+    pub history: Vec<HistoryEntry> = []
+    pub history_index: Option<u64> = .None
+    /// True while entry 0 is the synthetic startup `about:blank` from `child_args` / `createTarget`.
+    /// Cleared if the user explicitly navigates to `about:blank` from the initial page.
+    startup_blank: bool = true
+    /// Prevents duplicate in-flight Back/Forward commands before the navigation commits.
+    history_moving: bool = false
     hands: Hands = Hands {}
     surface: Surface = Surface {}
     pub gpu: scrollgpu.Compositor = scrollgpu.Compositor.new()
@@ -32,6 +44,10 @@ pub struct Page {
     told: Option<View> = .None
     resizing: bool = false
     emulated_scheme: Option<Appearance> = .None
+}
+
+priv fn Page.min_history_index(p: Page) -> u64 {
+    if p.startup_blank && p.history.len() > 0 && p.history[0].url == "about:blank" { 1 } else { 0 }
 }
 
 @derive(Copy)
@@ -44,6 +60,8 @@ priv enum Ask {
     Resized
     Casting
     Create
+    History
+    HistoryMove
     /// The person's address number `trip`.
     Went { trip: u64 }
 }
@@ -151,6 +169,10 @@ pub fn Browser.go(mut b: Browser, url: str) {
     b.asked = url.clone()
     b.going = true
     b.trip += 1
+    b.page.history_moving = false
+    if url == "about:blank" && b.page.history.len() <= 1 {
+        b.page.startup_blank = false
+    }
     match b.page.state {
         .Live => b.set_off()
         .Opening => {}
@@ -158,6 +180,7 @@ pub fn Browser.go(mut b: Browser, url: str) {
         .Crashed => {
             let old = b.page.target.clone()
             b.page = Page {}
+            if url == "about:blank" { b.page.startup_blank = false }
             b.picture = .None
             b.gpu_uploads.clear()
             b.gpu_acks.clear()
@@ -173,6 +196,87 @@ pub fn Browser.go(mut b: Browser, url: str) {
 priv fn Browser.set_off(mut b: Browser) {
     let params = "{\"url\":${quoted(b.asked)}}"
     b.tell("Page.navigate", params, .Went { trip: b.trip })
+}
+
+priv fn Browser.request_history(mut b: Browser) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    b.tell("Page.getNavigationHistory", "{}", .History)
+}
+
+/// Clears displayed pixels and GPU tiles when crossing sites.
+priv fn Browser.clear_surface(mut b: Browser) {
+    b.stale = true
+    b.page.gpu.reset()
+    b.gpu_uploads.clear()
+    b.gpu_clear = true
+    b.gpu_panned = false
+    for ack in std.mem.take(mut b.gpu_acks) { b.shown(ack) }
+    if std.mem.replace(mut b.picture, .None) is .Some(old) { b.shown(old.ack) }
+}
+
+pub fn Browser.can_back(b: Browser) -> bool {
+    if b.gone != "" || !(b.page.state is .Live) || b.page.history_moving { return false }
+    let .Some(idx) = b.page.history_index else { return false }
+    idx > b.page.min_history_index() && idx < b.page.history.len()
+}
+
+pub fn Browser.can_forward(b: Browser) -> bool {
+    if b.gone != "" || !(b.page.state is .Live) || b.page.history_moving { return false }
+    let .Some(idx) = b.page.history_index else { return false }
+    idx + 1 < b.page.history.len()
+}
+
+pub fn Browser.can_reload(b: Browser) -> bool {
+    b.gone == "" && (b.page.state is .Live)
+}
+
+pub fn Browser.is_loading(b: Browser) -> bool {
+    b.gone == "" && (b.page.state is .Live) && (b.going || b.page.loading || b.page.bound != "")
+}
+
+priv fn Browser.move_history(mut b: Browser, target_idx: u64) {
+    if b.gone != "" || !(b.page.state is .Live) || b.page.history_moving { return }
+    if target_idx >= b.page.history.len() { return }
+    let entry_id = b.page.history[target_idx].id
+    let entry_url = b.page.history[target_idx].url.clone()
+    b.hint = ""
+    b.failure = .None
+    b.going = false
+    b.page.history_moving = true
+    b.page.bound = entry_url.clone()
+    if entry_url == "" || !same_site(b.page.url, entry_url) {
+        b.clear_surface()
+    }
+    b.tell("Page.navigateToHistoryEntry", "{\"entryId\":$entry_id}", .HistoryMove)
+}
+
+pub fn Browser.back(mut b: Browser) {
+    if !b.can_back() { return }
+    let .Some(idx) = b.page.history_index else { return }
+    b.move_history(idx - 1)
+}
+
+pub fn Browser.forward(mut b: Browser) {
+    if !b.can_forward() { return }
+    let .Some(idx) = b.page.history_index else { return }
+    b.move_history(idx + 1)
+}
+
+pub fn Browser.reload(mut b: Browser, hard: bool) {
+    if !b.can_reload() { return }
+    b.hint = ""
+    b.failure = .None
+    b.page.history_moving = false
+    b.tell("Page.reload", "{\"ignoreCache\":${if hard { "true" } else { "false" }}}", .Nothing)
+}
+
+pub fn Browser.stop(mut b: Browser) {
+    if !b.can_reload() { return }
+    b.going = false
+    b.page.loading = false
+    b.page.bound = ""
+    b.page.history_moving = false
+    b.tell("Page.stopLoading", "{}", .Nothing)
 }
 
 /// The person's address didn't open.
@@ -191,18 +295,14 @@ pub fn Browser.bound_for(b: Browser) -> str {
 priv fn Browser.arrived(mut b: Browser, url: str) {
     // What still shows is the old site. Under the new address it could pose as the new one.
     if url == "" || !same_site(b.page.url, url) {
-        b.stale = true
-        b.page.gpu.reset()
-        b.gpu_uploads.clear()
-        b.gpu_clear = true
-        b.gpu_panned = false
-        for ack in std.mem.take(mut b.gpu_acks) { b.shown(ack) }
-        if std.mem.replace(mut b.picture, .None) is .Some(old) { b.shown(old.ack) }
+        b.clear_surface()
     }
     b.page.url = url.clone()
     b.page.bound = ""
+    b.page.history_moving = false
     b.going = false
     b.failure = .None
+    b.request_history()
 }
 
 /// The person did something in the page area.
@@ -348,6 +448,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.tell("Page.enable", "{}", .Nothing)
             // Older children ignore navitaGpu/navitaRows and send ordinary JPEG frames.
             b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"maxWidth\":5120,\"maxHeight\":3200,\"everyNthFrame\":1,\"navitaRows\":true,\"navitaGpu\":true,\"maxFramesInFlight\":2}", .Casting)
+            b.request_history()
             if b.going { b.set_off() }
         }
         .Resized => { b.page.resizing = false; b.settle_view() }
@@ -366,6 +467,37 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
         }
         .Casting => if failed { b.hint = "The page can't be shown" }
         .Create => if failed { b.page.state = .Crashed; b.fail_trip("") }
+        .History => {
+            if failed { return }
+            let entries_val = part_of(body, "entries")
+            let list: Vec<HistoryEntry> = []
+            for i in 0..entries_val.len() {
+                if entries_val.at_view(i) is .Some(e) {
+                    let id = number_of(e, "id").to_u64()
+                    let url = text_of(e, "url")
+                    list.push(HistoryEntry { id, url })
+                }
+            }
+            if list.is_empty() {
+                b.page.history = []
+                b.page.history_index = .None
+                return
+            }
+            let idx_f = number_of(body, "currentIndex")
+            if idx_f < 0.0 || !idx_f.is_finite() {
+                b.page.history = move list
+                b.page.history_index = .None
+                return
+            }
+            let idx = idx_f.to_u64()
+            b.page.history = move list
+            b.page.history_index = if idx < b.page.history.len() { .Some(idx) } else { .None }
+        }
+        .HistoryMove => if failed {
+            b.page.history_moving = false
+            b.page.bound = ""
+            b.request_history()
+        }
         .Went { trip } => {
             // An address that a later one overtook is over, whatever came of it.
             if trip != b.trip { return }
@@ -461,6 +593,7 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
         "Page.frameStartedLoading" => b.page.loading = true
         "Page.frameStoppedLoading" => {
             b.page.loading = false
+            b.page.history_moving = false
             // It ended without a document. The person's own addresses get their answer in `answered`.
             if b.page.bound != "" && !b.going { b.hint = "${short_place(place_of(b.page.bound))} didn't open" }
             b.page.bound = ""
