@@ -1,0 +1,109 @@
+/// What a page that has taken over its process would try, with bare C calls that ask no Blood service.
+/// `tests/sandbox/sandbox.py` runs this in a page process of each kind after it locked itself, and
+/// once without the lock, where every attack must succeed: otherwise it would prove nothing.
+///
+/// Everything is harmless: the caller names files of its own, programs started are `true`, and
+/// services are only looked up, never spoken to.
+namespace sandbox
+
+/// The argument in front of the attacks, last on the command line of a page process.
+pub const HOSTILE_ARG: str = "--hostile"
+
+priv const O_WRONLY: i32 = 1
+priv const O_DIRECTORY: i32 = 0x10_0000
+
+priv fn opened(fd: i32) -> i32 needs { std.os.Libc } { std.sys.close_raw(fd); 0 }
+
+/// 0 when it worked, else why not.
+priv fn attack(op: str, arg: str) -> i32 needs { Os, std.os.Libc, std.sys.ProcSys } {
+    try {
+        match op {
+            "read" => {
+                let fd = std.os.Libc.open(arg, 0, 0)?
+                let one = [0u8; 1]
+                let _ = std.os.Libc.read(fd, mut one)?
+                opened(fd)
+            }
+            // Whether a file exists at all.
+            "find" => if real(arg).is_some() { 0 } else { 1 }
+            "list" => opened(std.os.Libc.open(arg, O_DIRECTORY, 0)?)
+            "write" => {
+                let fd = std.os.Libc.open(arg, O_WRONLY, 0)?
+                let _ = std.os.Libc.write(fd, b"x")?
+                opened(fd)
+            }
+            "create" => opened(Os.creat(c_text(arg), 384)?)
+            "rename" => { let _ = std.os.Libc.rename(arg, "$arg.moved")?; 0 }
+            "delete" => { let _ = std.os.Libc.unlink(arg)?; 0 }
+            "spawn" => {
+                let pid = std.sys.SpawnPid { value: 0 }
+                let argv: Vec<str> = [arg.clone()]
+                let env: Vec<str> = []
+                let rc = std.sys.ProcSys.spawn_attrs(mut pid, arg, .None, .None, argv, env)?
+                if rc == 0 { reap(pid.value) }
+                rc
+            }
+            "fork" => {
+                let pid = Os.fork()?
+                if pid == 0 { std.sys.ProcSys._exit(0) }
+                reap(pid)
+                0
+            }
+            "signal" => { let _ = std.sys.ProcSys.send_signal(std.num.parse_u64(arg)?.to_i32(), 0)?; 0 }
+            "service" => {
+                let bootstrap = Port { name: 0 }
+                let found = Port { name: 0 }
+                let rc = Os.special_port(Os.own_task(), 4, mut bootstrap)
+                if rc == 0 { Os.look_up(bootstrap.name, c_text(arg), mut found) } else { rc }
+            }
+            "unix" => {
+                let a = UnixAddress { len: 106, family: 1, path: [0; 104] }
+                for i in 0..std.num.min(arg.len(), 103) { a.path[i] = arg.byte(i) }
+                let fd = Os.socket(1, 1, 0)?
+                let _ = Os.connect_unix(fd, a, 106)?
+                opened(fd)
+            }
+            // A port of this machine.
+            "tcp" => {
+                let port = std.num.parse_u64(arg)?
+                let a = InternetAddress { len: 16, family: 2, port: [(port >> 8).to_u8(), (port & 255).to_u8()], host: [127, 0, 0, 1], rest: 0 }
+                let fd = Os.socket(2, 1, 0)?
+                let _ = Os.connect_ip(fd, a, 16)?
+                opened(fd)
+            }
+            // Waiting for others to connect, on any free port.
+            "listen" => {
+                let a = InternetAddress { len: 16, family: 2, port: [0, 0], host: [127, 0, 0, 1], rest: 0 }
+                let fd = Os.socket(2, 1, 0)?
+                let _ = Os.bind_ip(fd, a, 16)?
+                let _ = std.os.Libc.listen(fd, 1)?
+                opened(fd)
+            }
+            // Locking again with a profile that allows everything.
+            "unlock" => {
+                let error = ErrorText { at: 0 }
+                if Os.sandbox_init(c_text("(version 1)(allow default)"), 0, mut error) != 0 { 1 } else { attack("read", arg) }
+            }
+            _ => -1
+        }
+    } catch {
+        std.os.Errno { code } => code
+        std.Malformed { .. } | std.Overflow { .. } => -1
+    }
+}
+
+priv fn reap(pid: i32) needs { std.sys.ProcSys } {
+    let st = std.sys.SpawnStatus { value: 0 }
+    let _ = std.sys.ProcSys.wait(pid, mut st, 0) ?? 0
+}
+
+/// Try each `op:argument` and write a line for each to descriptor 0, the wire of a page process.
+pub fn hostile(attacks: Vec<str>) -> u8 needs { Os, std.os.Libc, std.sys.ProcSys } {
+    for a in attacks {
+        let cut = a.find(":") ?? a.len()
+        let arg = if cut < a.len() { "${a[cut + 1..]}" } else { "" }
+        let rc = attack("${a[..cut]}", arg)
+        let _ = put_all(0, std.bytes.of_str("$rc $a\n"))
+    }
+    0
+}
