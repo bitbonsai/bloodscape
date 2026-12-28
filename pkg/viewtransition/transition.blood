@@ -1,0 +1,275 @@
+/// Root crossfade state, snapshot memory bounds, origin security checks, and premultiplied RGBA8 blending.
+namespace viewtransition
+
+/// Default root crossfade duration (~250 ms).
+pub const DEFAULT_DURATION_NS: u64 = 250_000_000
+
+/// Hard ceiling on a stored viewport snapshot (32 MiB, matching `pkg/framecache`).
+pub const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, PendingSameDoc, PendingCrossDoc, Animating }
+
+/// Per-page View Transitions Step 1 state.
+pub struct State {
+    pub phase: Phase = .Idle
+    pub token: u64 = 0
+    pub cross_document: bool = false
+    /// Guard set while painting the old snapshot itself to prevent recursive blending.
+    pub capturing: bool = false
+    priv old: raster.Bitmap = raster.Bitmap { w: 0, h: 0, px: [] }
+    priv origin_url: str = ""
+    priv start_ns: u64 = 0
+    priv duration_ns: u64 = DEFAULT_DURATION_NS
+    priv next_token: u64 = 1
+    priv epoch: u64 = 0
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Whether a bitmap of dimensions `w` x `h` fits within `MAX_SNAPSHOT_BYTES`.
+pub fn fits_budget(w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 { return false }
+    w.to_u64() * h.to_u64() * 4 <= MAX_SNAPSHOT_BYTES
+}
+
+/// Whether `bm` has non-empty valid dimensions, fits the snapshot cap, and has exact RGBA8 byte length.
+pub fn valid_bitmap(bm: raster.Bitmap) -> bool {
+    fits_budget(bm.w, bm.h) && bm.px.len() == bm.w.to_u64() * bm.h.to_u64() * 4
+}
+
+/// Only HTTP(S) URLs with a non-empty host are eligible for cross-document transitions.
+/// Explicitly rejects `file:`, `about:`, `data:`, `blob:`, error pages, and malformed URLs.
+pub fn eligible_url(url: str) -> bool {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    (u.scheme == "http" || u.scheme == "https") && !u.host.is_empty()
+}
+
+/// Strict same-origin check for cross-document view transitions (scheme + host + port, HTTP(S) only).
+pub fn same_origin(from_url: str, to_url: str) -> bool {
+    let a = std.url.parse(from_url) catch { std.Malformed { .. } => return false }
+    let b = std.url.parse(to_url) catch { std.Malformed { .. } => return false }
+    if !(a.scheme == "http" || a.scheme == "https") || a.host.is_empty() { return false }
+    if !(b.scheme == "http" || b.scheme == "https") || b.host.is_empty() { return false }
+    a.scheme == b.scheme && a.host == b.host && a.origin() == b.origin()
+}
+
+/// Smooth ease-in-out curve (cubic smoothstep) mapping `[0, 1] -> [0, 1]`.
+pub fn ease_in_out(t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Eased crossfade progress in `[0, 1]` for `elapsed_ns` out of `duration_ns`.
+pub fn progress(elapsed_ns: u64, duration_ns: u64) -> f32 {
+    if duration_ns == 0 || elapsed_ns >= duration_ns { return 1.0 }
+    let raw = (elapsed_ns.to_f64() / duration_ns.to_f64()).to_f32()
+    ease_in_out(raw)
+}
+
+/// Crossfade premultiplied RGBA8 `old` (weight `1 - alpha`) with `dst` (weight `alpha`) in place.
+/// Returns `false` and leaves `dst` untouched on size or buffer mismatch.
+pub fn blend_in_place(old: raster.Bitmap, mut dst: raster.Bitmap, alpha: f32) -> bool {
+    if old.w != dst.w || old.h != dst.h || !valid_bitmap(old) || dst.px.len() != old.px.len() {
+        return false
+    }
+    let clamped = std.f32.clamp(alpha, 0.0, 1.0)
+    let a = (clamped * 256.0 + 0.5).to_u32()
+    if a >= 256 { return true }
+    let n = dst.px.len()
+    if a == 0 {
+        for i in 0..n { dst.px[i] = old.px[i] }
+        return true
+    }
+    let inv = 256u32 - a
+    for i in 0..n {
+        let o = old.px[i].to_u32()
+        let d = dst.px[i].to_u32()
+        dst.px[i] = ((o * inv + d * a + 128) >> 8).to_u8()
+    }
+    true
+}
+
+/// Release any captured snapshot and return immediately to `Idle`.
+pub fn State.clear(mut s: State) {
+    s.old = raster.Bitmap { w: 0, h: 0, px: [] }
+    s.origin_url = ""
+    s.start_ns = 0
+    s.cross_document = false
+    s.token = 0
+    if !(s.phase is .Idle) {
+        s.phase = .Idle
+        s.epoch += 1
+    }
+}
+
+/// Abort a specific transition token (or any active transition when `token == 0`).
+pub fn State.skip(mut s: State, token: u64) {
+    if token == 0 || s.token == token { s.clear() }
+}
+
+/// Store the pre-update viewport bitmap for a same-document `document.startViewTransition()`.
+/// Returns a non-zero token on success, or `0` if the bitmap was rejected (e.g. over memory cap).
+pub fn State.capture_same_doc(mut s: State, move bm: raster.Bitmap) -> u64 {
+    s.clear()
+    if !valid_bitmap(bm) { return 0 }
+    let tok = s.next_token
+    s.next_token += 1
+    s.old = move bm
+    s.token = tok
+    s.phase = .PendingSameDoc
+    s.cross_document = false
+    s.origin_url = ""
+    s.epoch += 1
+    tok
+}
+
+/// Begin the crossfade animation for a previously captured same-document transition.
+pub fn State.start_same_doc(mut s: State, token: u64, now_ns: u64, duration_ns: u64 = DEFAULT_DURATION_NS) -> bool {
+    if !(s.phase is .PendingSameDoc) || s.token != token || !valid_bitmap(s.old) {
+        if s.token == token { s.clear() }
+        return false
+    }
+    s.phase = .Animating
+    s.start_ns = now_ns
+    s.duration_ns = if duration_ns == 0 { DEFAULT_DURATION_NS } else { duration_ns }
+    s.epoch += 1
+    true
+}
+
+/// Capture the outgoing viewport bitmap for a cross-document navigation.
+/// Immediately rejects ineligible schemes (`file:`, `about:`, etc.), cross-origin targets, or oversize bitmaps.
+pub fn State.capture_cross_doc(mut s: State, move bm: raster.Bitmap, from_url: str, to_url: str) -> bool {
+    s.clear()
+    if !eligible_url(from_url) || !same_origin(from_url, to_url) || !valid_bitmap(bm) {
+        return false
+    }
+    let tok = s.next_token
+    s.next_token += 1
+    s.old = move bm
+    s.token = tok
+    s.phase = .PendingCrossDoc
+    s.cross_document = true
+    s.origin_url = base.own(from_url)
+    s.epoch += 1
+    true
+}
+
+pub fn State.is_pending_cross_doc(s: State) -> bool { s.phase is .PendingCrossDoc }
+
+/// Early origin check when the incoming document's final post-redirect URL arrives.
+/// Drops the captured snapshot immediately on mismatch or opaque origin.
+pub fn State.validate_incoming_origin(mut s: State, incoming_url: str, opaque_origin: bool) -> bool {
+    if !(s.phase is .PendingCrossDoc) { return false }
+    if opaque_origin || !same_origin(s.origin_url, incoming_url) {
+        s.clear()
+        return false
+    }
+    true
+}
+
+/// Activate (or immediately drop) a pending cross-document transition once the incoming document is styled.
+pub fn State.activate_cross_doc(
+    mut s: State,
+    incoming_url: str,
+    opaque_origin: bool,
+    opted_in: bool,
+    reduced_motion: bool,
+    viewport_w: u32,
+    viewport_h: u32,
+    now_ns: u64,
+    duration_ns: u64 = DEFAULT_DURATION_NS,
+) -> bool {
+    if !(s.phase is .PendingCrossDoc) { return false }
+    if !opted_in || reduced_motion || opaque_origin || !same_origin(s.origin_url, incoming_url) ||
+       s.old.w != viewport_w || s.old.h != viewport_h {
+        s.clear()
+        return false
+    }
+    s.phase = .Animating
+    s.start_ns = now_ns
+    s.duration_ns = if duration_ns == 0 { DEFAULT_DURATION_NS } else { duration_ns }
+    s.epoch += 1
+    true
+}
+
+/// Adjust animation start timestamp when virtual/page time jumps forward (`jump()`).
+pub fn State.shift_back(mut s: State, delta_ns: u64) {
+    if s.phase is .Animating {
+        s.start_ns = s.start_ns.saturating_sub(delta_ns)
+    }
+}
+
+/// Whether an animation is actively crossfading at `now_ns`.
+/// Returns `false` during `Idle`, `PendingSameDoc`, `PendingCrossDoc`, or once `duration_ns` elapses.
+pub fn State.is_active_at(s: State, now_ns: u64) -> bool {
+    if !(s.phase is .Animating) { return false }
+    now_ns.saturating_sub(s.start_ns) < s.duration_ns
+}
+
+/// Advance the state clock, releasing the snapshot immediately once the animation ends.
+pub fn State.advance(mut s: State, now_ns: u64) -> bool {
+    if !(s.phase is .Animating) { return false }
+    if now_ns.saturating_sub(s.start_ns) >= s.duration_ns {
+        s.clear()
+        return false
+    }
+    true
+}
+
+/// Current eased alpha in `[0, 1]` if blending should occur, or `.None` when idle/done/pending-cross-doc.
+pub fn State.alpha_at(s: State, now_ns: u64) -> Option<f32> {
+    if s.phase is .PendingSameDoc { return .Some(0.0) }
+    if !(s.phase is .Animating) { return .None }
+    let elapsed = now_ns.saturating_sub(s.start_ns)
+    if elapsed >= s.duration_ns { return .None }
+    .Some(progress(elapsed, s.duration_ns))
+}
+
+/// Blend the captured snapshot with the live rendered viewport `dst` at `now_ns`.
+/// Drops the snapshot immediately if viewport dimensions changed, `dst` size mismatches, or animation finished.
+/// Never displays a snapshot while `PendingCrossDoc` (before incoming opt-in and same-origin verification).
+pub fn State.composite(mut s: State, mut dst: raster.Bitmap, now_ns: u64, viewport_w: u32, viewport_h: u32) -> bool {
+    if s.capturing { return false }
+    if s.phase is .Idle | .PendingCrossDoc { return false }
+    if s.old.w != viewport_w || s.old.h != viewport_h || dst.w != s.old.w || dst.h != s.old.h {
+        s.clear()
+        return false
+    }
+    if s.phase is .PendingSameDoc {
+        return blend_in_place(s.old, mut dst, 0.0)
+    }
+    let elapsed = now_ns.saturating_sub(s.start_ns)
+    if elapsed >= s.duration_ns {
+        s.clear()
+        return false
+    }
+    let a = progress(elapsed, s.duration_ns)
+    if !blend_in_place(s.old, mut dst, a) {
+        s.clear()
+        return false
+    }
+    true
+}
+
+/// Dirty mark for `Host.window_marks`: changes every millisecond while animating,
+/// changes once on settlement so the final crisp frame is emitted, and stays constant while idle.
+pub fn State.mark(s: State, now_ns: u64) -> u64 {
+    match s.phase {
+        .Animating => {
+            let elapsed = now_ns.saturating_sub(s.start_ns)
+            if elapsed < s.duration_ns {
+                let ms = (elapsed / 1_000_000) & 0x7FFF_FFFF
+                (s.epoch << 32) | 0x8000_0000 | ms
+            } else {
+                (s.epoch + 1) << 32
+            }
+        }
+        .PendingSameDoc => (s.epoch << 32) | 1
+        .Idle | .PendingCrossDoc => s.epoch << 32
+    }
+}
+
+pub fn State.snapshot_bytes(s: State) -> u64 { s.old.px.len() }
+pub fn State.snapshot_size(s: State) -> (u32, u32) { (s.old.w, s.old.h) }
