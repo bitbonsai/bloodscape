@@ -17,6 +17,9 @@ pub struct Cache {
     priv scene_key: u64 = 0
     priv tile_scene: Option<Scene> = .None
     priv tile_scene_key: u64 = 0
+    /// The scene with pinned boxes at rest: `rest_pins`.
+    priv layer_scene: Option<Scene> = .None
+    priv layer_scene_key: u64 = 0
     /// The document and style pass `cached_scene` was built from.
     priv scene_doc: u32 = 0
     priv scene_pass: u64 = 0
@@ -30,6 +33,7 @@ pub fn Cache.new() -> Cache { Cache { glyphs: new_glyphs(), decoded: Map.new() }
 pub fn Cache.forget_scene(mut c: Cache) {
     c.cached_scene = .None
     c.tile_scene = .None
+    c.layer_scene = .None
     c.scene_armed = false
 }
 
@@ -40,6 +44,7 @@ pub fn Cache.scene_for(mut c: Cache, doc: u32, style_pass: u64) {
     if c.scene_doc != doc || c.scene_pass != style_pass {
         c.cached_scene = .None
         c.tile_scene = .None
+        c.layer_scene = .None
     }
     c.scene_doc = doc
     c.scene_pass = style_pass
@@ -67,6 +72,10 @@ priv struct Painter {
     lcd: bool = false
     /// Stacking items to omit (used by View Transitions root & isolated named captures).
     skip_items: Vec<bool> = []
+    /// The slice being painted, `NONE` for everything. `place` and `how` are the plan's.
+    only: u32 = NONE
+    place: Vec<u32> = []
+    how: Vec<Placed> = []
 }
 
 /// Boxes nested deeper than this aren't painted, so a hostile page can't run the stack out.
@@ -276,6 +285,20 @@ priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_
     if ix < p.skip_items.len() && p.skip_items[ix] { return }
     if ix != 0 && !sees(p, v.scene.items[ix].reach) { return }
     if p.depth >= MAX_DEPTH { return }
+    if p.only != NONE && ix < p.how.len() {
+        if p.how[ix] is .Raised {
+            // Planes that share its space are next to it, not in it.
+            if v.scene.spatial.lookup(ix) is .Some(s) && s.preserve { for k in v.scene.items[ix].kids { paint_item(mut p, mut db, v, k, base_box) } }
+            return
+        }
+        if p.how[ix] is .Leaf {
+            if !takes(p, ix, 0) { return }
+            let only = std.mem.replace(mut p.only, NONE)
+            paint_item(mut p, mut db, v, ix, base_box)
+            p.only = only
+            return
+        }
+    }
     p.depth += 1
     let b = v.scene.items[ix].box
     if v.scene.items[ix].changes_canvas {
@@ -380,7 +403,7 @@ priv fn paint_item_body(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, 
     let kids: [u32] = v.scene.items[ix].kids
     let count = if v.scene.spatial.lookup(ix) is .Some(s) && s.preserve { 0u64 } else { kids.len() }
     let own = inline || ix == 0 || sees(p, v.scene.ink[b])
-    if own && !inline {
+    if own && !inline && takes(p, ix, PART_DECOR) {
         save(mut p)
         if chain { clip_chain(mut p, v, b, base_box) }
         paint_decor(mut p, mut db, v, b)
@@ -391,7 +414,7 @@ priv fn paint_item_body(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, 
         paint_item(mut p, mut db, v, kids[k], base_box)
         k += 1
     }
-    if own {
+    if own && takes(p, ix, PART_INSIDE) {
         save(mut p)
         if chain { clip_chain(mut p, v, b, base_box) }
         if inline { paint_inline_item(mut p, mut db, v, ix) } else { paint_inside(mut p, mut db, v, b) }
@@ -401,7 +424,7 @@ priv fn paint_item_body(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, 
         paint_item(mut p, mut db, v, kids[k], base_box)
         k += 1
     }
-    if own && b != 0 && !inline && has_outline(style(v, b)) {
+    if own && b != 0 && !inline && has_outline(style(v, b)) && takes(p, ix, PART_OUTLINE) {
         save(mut p)
         if chain { clip_chain(mut p, v, b, base_box) }
         paint_outline(mut p, v, b)
@@ -650,6 +673,13 @@ pub fn color_filter(f: css.Filter) -> [f32; 20] {
 /// Sample the already-painted backdrop, not the contents of the new group.
 /// Reflect the input at the border and round only the output clip.
 priv fn backdrop(mut p: Painter,v: View,s: css.ComputedStyle,r: base.Rect) {
+    if p.c.marking {
+        // Not drawn, but what it does counts.
+        p.c.push_layer(s.opacity,.Copy,filters_of(p,v,s.backdrop_filters,r))
+        p.c.fill_rect(r,base.TRANSPARENT)
+        p.c.pop_layer()
+        return
+    }
     if p.c.record || !sees(p,r) || p.c.canvas.pixels().px.len() > 64_000_000 { return }
     let filters = filters_of(p,v,s.backdrop_filters,r)
     save(mut p)

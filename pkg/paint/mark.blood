@@ -1,0 +1,192 @@
+/// A number for a list of draw operations: two lists with the same number draw the same.
+namespace paint
+
+priv struct Mark { h: u64 = 0x9E37_79B9_7F4A_7C15 }
+
+@inline
+priv fn Mark.u(mut m: Mark, x: u64) {
+    let h = (m.h ^ x).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    m.h = h ^ (h >> 29)
+}
+
+@inline
+priv fn Mark.f(mut m: Mark, x: f32) { m.u(x.to_bits().to_u64()) }
+
+/// Two of them in one step.
+@inline
+priv fn Mark.ff(mut m: Mark, x: f32, y: f32) { m.u((x.to_bits().to_u64() << 32) | y.to_bits().to_u64()) }
+
+priv fn Mark.color(mut m: Mark, c: base.Color) {
+    m.u((c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64())
+}
+
+priv fn Mark.rect(mut m: Mark, r: base.Rect) {
+    m.ff(r.x, r.y)
+    m.ff(r.w, r.h)
+}
+
+priv fn Mark.affine(mut m: Mark, a: base.Affine) {
+    m.ff(a.a, a.b)
+    m.ff(a.c, a.d)
+    m.ff(a.e, a.f)
+}
+
+priv fn Mark.bytes(mut m: Mark, b: [u8]) {
+    let n = b.len()
+    m.u(n)
+    let i: u64 = 0
+    while i + 8 <= n {
+        m.u(std.bytes.load_u64_le(b, i))
+        i += 8
+    }
+    let rest: u64 = 0
+    while i < n {
+        rest = (rest << 8) | b[i].to_u64()
+        i += 1
+    }
+    m.u(rest)
+}
+
+priv fn Mark.bitmap(mut m: Mark, b: raster.Bitmap) {
+    m.u((b.w.to_u64() << 32) | b.h.to_u64())
+    m.bytes(b.px)
+}
+
+priv fn Mark.path(mut m: Mark, p: raster.Path) {
+    m.u(p.verbs.len())
+    for v in p.verbs { m.u(match v { .Move => 1, .Line => 2, .Quad => 3, .Cubic => 4, .Close => 5 }) }
+    for q in p.pts { m.ff(q.x, q.y) }
+}
+
+priv fn Mark.rule(mut m: Mark, r: raster.FillRule) { m.u(if r is .NonZero { 1 } else { 2 }) }
+
+priv fn Mark.stops(mut m: Mark, s: [raster.Stop], spread: raster.Spread, straight: bool) {
+    m.u(s.len() * 8 + (match spread { .Pad => 0u64, .Repeat => 1, .Reflect => 2 }) * 2 + (if straight { 1u64 } else { 0 }))
+    for x in s { m.f(x.at); m.color(x.color) }
+}
+
+priv fn Mark.source(mut m: Mark, s: raster.Source) {
+    match s {
+        .Solid(c) => { m.u(1); m.color(c) }
+        .Linear { from, to, stops, spread, straight } => {
+            m.u(2)
+            m.ff(from.x, from.y)
+            m.ff(to.x, to.y)
+            m.stops(stops, spread, straight)
+        }
+        .Radial { c0, r0, c1, r1, stops, spread, map, straight } => {
+            m.u(3)
+            m.ff(c0.x, c0.y)
+            m.ff(c1.x, c1.y)
+            m.ff(r0, r1)
+            m.affine(map)
+            m.stops(stops, spread, straight)
+        }
+        .Conic { center, angle, stops, spread, straight } => {
+            m.u(4)
+            m.ff(center.x, center.y)
+            m.f(angle)
+            m.stops(stops, spread, straight)
+        }
+    }
+}
+
+priv fn Mark.filter(mut m: Mark, f: raster.Filter) {
+    match f {
+        .Blur { x, y } => { m.u(1); m.ff(x, y) }
+        .Matrix(a) => { m.u(2); for x in a { m.f(x) } }
+        .LinearMatrix(a) => { m.u(3); for x in a { m.f(x) } }
+        .DropShadow { dx, dy, sigma, color } => { m.u(4); m.ff(dx, dy); m.f(sigma); m.color(color) }
+        .Offset { dx, dy } => { m.u(5); m.ff(dx, dy) }
+        // Its numbers come from the document, whose change makes a new picture anyway.
+        .Noise(_) => { m.u(6); m.u(std.perf.now_ns()) }
+    }
+}
+
+priv fn Mark.run(mut m: Mark, r: fonts.Run) {
+    m.u((r.face.ix.to_u64() << 3) | (if r.synth_italic { 1u64 } else { 0 }) | (if r.synth_bold { 2u64 } else { 0 }) | (if r.rtl { 4u64 } else { 0 }))
+    m.f(r.size)
+    m.u(r.glyphs.len())
+    for g in r.glyphs {
+        m.u((g.id.to_u64() << 32) | g.advance.to_bits().to_u64())
+        if g.dx != 0.0 || g.dy != 0.0 { m.ff(g.dx, g.dy) }
+    }
+}
+
+priv fn Mark.picture(mut m: Mark, images: Images, ix: u32) {
+    m.u(ix.to_u64())
+    if ix >= images.items.len() { return }
+    match images.items[ix] {
+        .Pixels(bm) => m.bitmap(bm)
+        .Encoded(e) => {
+            // A file never changes, and another one in its place is another size or starts and ends differently.
+            m.u((e.w.to_u64() << 32) | e.h.to_u64())
+            let n = e.bytes.len()
+            m.u(n)
+            let part = std.num.min(n, 256)
+            m.bytes(e.bytes[0..part])
+            m.bytes(e.bytes[n - part..n])
+        }
+        .Vector(d) => { m.u(d.version); m.u(d.nodes.len()) }
+        .Broken => m.u(9)
+    }
+}
+
+priv fn Mark.draw(mut m: Mark, d: Draw, t: layout.Tree, images: Images) {
+    match d {
+        .Save => m.u(1)
+        .Restore => m.u(2)
+        .Concat(a) => { m.u(3); m.affine(a) }
+        .Clip(r) => { m.u(4); m.rect(r) }
+        .ClipPath(p, rule) => { m.u(5); m.path(p); m.rule(rule) }
+        .Rect(r, c) => { m.u(6); m.rect(r); m.color(c) }
+        .Fill(p, rule, s) => { m.u(7); m.path(p); m.rule(rule); m.source(s) }
+        .Stroke(p, st, s) => {
+            m.u(8)
+            m.path(p)
+            m.ff(st.width, st.miter)
+            m.f(st.dash_offset)
+            m.u((match st.cap { .Butt => 0u64, .Round => 1, .Square => 2 }) * 16 + (match st.join { .Miter => 0u64, .Round => 1, .Bevel => 2 }) * 4 + (if st.prune_empty { 1u64 } else { 0 }))
+            m.u(st.dash.len())
+            for x in st.dash { m.f(x) }
+            m.source(s)
+        }
+        .Shadow(p, sigma, c) => { m.u(9); m.path(p); m.f(sigma); m.color(c) }
+        .Layer(alpha, blend, fs) => {
+            m.u(10)
+            m.f(alpha)
+            m.u(blend_mark(blend))
+            m.u(fs.len())
+            for f in fs { m.filter(f) }
+        }
+        .EndLayer => m.u(11)
+        .Text(f, x, y, c) => {
+            m.u(12)
+            m.ff(x, y)
+            m.color(c)
+            if f < t.frags.len() && t.frags[f].run < t.runs.len() { m.run(t.runs[t.frags[f].run]) }
+            if t.elisions.lookup(f) is .Some(n) { m.u(1 + n.to_u64()) }
+        }
+        .Label(r, _text, x, y, c) => { m.u(13); m.ff(x, y); m.color(c); m.run(r) }
+        .Picture(ix, dst, part, alpha) => { m.u(14); m.rect(dst); m.rect(part); m.f(alpha); m.picture(images, ix) }
+        .Pattern(p, rule, bm, a, alpha) => { m.u(15); m.path(p); m.rule(rule); m.bitmap(bm); m.affine(a); m.f(alpha) }
+        .Bitmap(bm, dst, alpha) => { m.u(16); m.bitmap(bm); m.rect(dst); m.f(alpha) }
+    }
+}
+
+priv fn blend_mark(b: raster.Blend) -> u64 {
+    let all: [raster.Blend; 26] = [.SrcOver, .SrcIn, .SrcOut, .SrcAtop, .DstOver, .DstIn, .DstOut, .DstAtop, .Xor, .Copy, .Lighter
+        .Multiply, .Screen, .Overlay, .Darken, .Lighten, .ColorDodge, .ColorBurn, .HardLight, .SoftLight
+        .Difference, .Exclusion, .Hue, .Saturation, .Color, .Luminosity]
+    for i in 0u64..26 { if all[i] == b { return i } }
+    99
+}
+
+priv fn mark_of(ops: [Draw], clip: base.Rect, scale: f32, lcd: bool, t: layout.Tree, images: Images) -> u64 {
+    let m = Mark {}
+    m.rect(clip)
+    m.f(scale)
+    m.u(if lcd { 1 } else { 0 })
+    for d in ops { m.draw(d, t, images) }
+    if m.h == 0 { 1 } else { m.h }
+}
