@@ -74,6 +74,10 @@ pub struct Compositor {
     pub drawn_scroll_y: f64 = 0.0
     pub in_flight_wheels: u32 = 0
     pub pending_wheel: bool = false
+    pub wheel_sent_seq: u64 = 0
+    pub auth_wheel_seq: u64 = 0
+    pub pred_min_y: f64 = 0.0
+    pub pred_max_y: f64 = 0.0
     pub overlay_dirty: bool = false
     pub overlays_ready: bool = true
     pub tiles: Vec<TileSlot> = []
@@ -105,6 +109,8 @@ pub fn Compositor.reset(mut c: Compositor) {
     c.drawn_scroll_y = 0.0
     c.in_flight_wheels = 0
     c.pending_wheel = false
+    c.pred_min_y = 0.0
+    c.pred_max_y = 0.0
     c.overlay_dirty = false
     c.overlays_ready = true
     for i in 0..c.tiles.len() {
@@ -174,7 +180,7 @@ priv fn Compositor.find_tile_gen(c: Compositor, tile_index: u32, gen: u32) -> Op
 }
 
 /// Whether all tiles covering `[scroll_y, scroll_y + high)` are resident AND at the current generation `c.gen`.
-priv fn Compositor.covers_current_gen(c: Compositor, scroll_y: f64) -> bool {
+pub fn Compositor.covers_current_gen(c: Compositor, scroll_y: f64) -> bool {
     if !c.active || c.high <= 0.0 || c.wide <= 0.0 { return false }
     let (first, last) = visible_tile_range(scroll_y, c.high, c.tile_css_h)
     if (last - first).to_u64() + 1 > c.tiles.len() { return false }
@@ -199,19 +205,32 @@ pub fn Compositor.covers(c: Compositor, scroll_y: f64) -> bool {
     true
 }
 
+/// Whether all dispatched wheel events have both replied AND been reflected in an
+/// authoritative frame (`auth_wheel_seq >= wheel_sent_seq`), with no queued wheel pending.
+pub fn Compositor.wheels_settled(c: Compositor) -> bool {
+    c.in_flight_wheels == 0 && !c.pending_wheel && c.auth_wheel_seq >= c.wheel_sent_seq
+}
+
 /// Reconciles `visual_scroll_y` with authoritative `auth_scroll_y` without causing backwards jitter
-/// while newer wheel inputs are still in flight or queued in `Hands.turn_next`.
-priv fn Compositor.reconcile(mut c: Compositor, prev_auth: f64) {
+/// while newer wheel inputs are still in flight, queued in `Hands.turn_next`, or awaiting their
+/// corresponding authoritative frame (`head_wheel_seq < wheel_sent_seq`).
+priv fn Compositor.reconcile(mut c: Compositor, prev_auth: f64, head_wheel_seq: u64) {
+    if head_wheel_seq > c.auth_wheel_seq { c.auth_wheel_seq = head_wheel_seq }
     let clamped_vis = std.f64.clamp(c.visual_scroll_y, 0.0, c.doc_scroll_h.to_f64())
-    if !c.can_gpu_scroll || (c.in_flight_wheels == 0 && !c.pending_wheel) {
+    if !c.can_gpu_scroll || c.wheels_settled() {
         c.visual_scroll_y = c.auth_scroll_y
+        c.pred_min_y = c.auth_scroll_y
+        c.pred_max_y = c.auth_scroll_y
     } else {
-        // If authoritative scroll jumped outside the predicted interval [prev_auth, visual_scroll_y],
-        // e.g., script called window.scrollTo() or direction reversed cleanly, snap to authoritative.
-        let lo = std.f64.min(prev_auth, clamped_vis) - 1.0
-        let hi = std.f64.max(prev_auth, clamped_vis) + 1.0
+        // Keep predicted scroll monotonic as long as authoritative scroll lies within the
+        // predicted interval [pred_min_y, pred_max_y] union prev_auth. Only snap if script
+        // jumped outside (e.g. window.scrollTo) or authoritative scroll passed a tile clamp.
+        let lo = std.f64.min(prev_auth, std.f64.min(clamped_vis, c.pred_min_y)) - 1.0
+        let hi = std.f64.max(prev_auth, std.f64.max(clamped_vis, c.pred_max_y)) + 1.0
         if c.auth_scroll_y < lo || c.auth_scroll_y > hi {
             c.visual_scroll_y = c.auth_scroll_y
+            c.pred_min_y = c.auth_scroll_y
+            c.pred_max_y = c.auth_scroll_y
         } else {
             c.visual_scroll_y = clamped_vis
         }
@@ -219,6 +238,8 @@ priv fn Compositor.reconcile(mut c: Compositor, prev_auth: f64) {
     // Never leave visual_scroll_y pointing at an uncached tile if authoritative position is covered.
     if !c.covers(c.visual_scroll_y) && c.covers(c.auth_scroll_y) {
         c.visual_scroll_y = c.auth_scroll_y
+        c.pred_min_y = c.auth_scroll_y
+        c.pred_max_y = c.auth_scroll_y
     }
 }
 
@@ -226,6 +247,9 @@ priv fn Compositor.reconcile(mut c: Compositor, prev_auth: f64) {
 /// (e.g., after a `preventDefault()` or non-scrollable wheel event that emitted no `KIND_SYNC`).
 pub fn Compositor.snap_to_auth(mut c: Compositor) -> bool {
     if !c.active || c.in_flight_wheels > 0 || c.pending_wheel { return false }
+    if c.wheel_sent_seq > c.auth_wheel_seq { c.auth_wheel_seq = c.wheel_sent_seq }
+    c.pred_min_y = c.auth_scroll_y
+    c.pred_max_y = c.auth_scroll_y
     if (c.visual_scroll_y - c.auth_scroll_y).abs() <= 0.01 && (c.drawn_scroll_y - c.auth_scroll_y).abs() <= 0.01 { return false }
     c.visual_scroll_y = c.auth_scroll_y
     if c.covers(c.visual_scroll_y) {
@@ -280,10 +304,13 @@ priv fn Compositor.apply_head(mut c: Compositor, h: FrameHead) {
     c.auth_scroll_x = h.scroll_x
     c.auth_scroll_y = h.scroll_y
     if clear_all {
+        if h.wheel_seq > c.auth_wheel_seq { c.auth_wheel_seq = h.wheel_seq }
         c.visual_scroll_y = h.scroll_y
         c.drawn_scroll_y = h.scroll_y
+        c.pred_min_y = h.scroll_y
+        c.pred_max_y = h.scroll_y
     } else {
-        c.reconcile(prev_auth)
+        c.reconcile(prev_auth, h.wheel_seq)
     }
 }
 
@@ -367,7 +394,7 @@ pub fn Compositor.put_overlays(mut c: Compositor, move frame: GpuFrame) {
         c.can_gpu_scroll = (frame.head.flags & FLAG_CAN_GPU_SCROLL) != 0
         c.auth_scroll_x = frame.head.scroll_x
         c.auth_scroll_y = frame.head.scroll_y
-        c.reconcile(prev_auth)
+        c.reconcile(prev_auth, frame.head.wheel_seq)
     }
     c.overlays = move frame.overlays
     c.scroll_rects = move frame.scroll_rects
@@ -386,12 +413,15 @@ pub fn Compositor.apply_sync(mut c: Compositor, frame: GpuFrame) -> bool {
     let was = c.visual_scroll_y
     let was_drawn = c.drawn_scroll_y
     if (frame.head.flags & FLAG_USE_VIEWPORT) != 0 {
+        if frame.head.wheel_seq > c.auth_wheel_seq { c.auth_wheel_seq = frame.head.wheel_seq }
         c.active = false
         c.can_gpu_scroll = false
         c.auth_scroll_x = frame.head.scroll_x
         c.auth_scroll_y = frame.head.scroll_y
         c.visual_scroll_y = frame.head.scroll_y
         c.drawn_scroll_y = frame.head.scroll_y
+        c.pred_min_y = frame.head.scroll_y
+        c.pred_max_y = frame.head.scroll_y
         return false
     }
     if frame.head.gen == c.gen && c.active {
@@ -401,7 +431,7 @@ pub fn Compositor.apply_sync(mut c: Compositor, frame: GpuFrame) -> bool {
         c.can_gpu_scroll = (frame.head.flags & FLAG_CAN_GPU_SCROLL) != 0
         c.auth_scroll_x = frame.head.scroll_x
         c.auth_scroll_y = frame.head.scroll_y
-        c.reconcile(prev_auth)
+        c.reconcile(prev_auth, frame.head.wheel_seq)
         if c.covers(c.visual_scroll_y) {
             if c.overlays.is_empty() && c.overlays_ready {
                 c.drawn_scroll_y = c.visual_scroll_y
@@ -449,6 +479,13 @@ pub fn Compositor.predict_wheel(mut c: Compositor, x: f32, y: f32, dx: f32, dy: 
         }
         if !c.covers(next_y) { return false }
     }
+    let was_vis = c.visual_scroll_y
+    if c.wheels_settled() && (was_vis - c.auth_scroll_y).abs() <= 0.01 {
+        c.pred_min_y = was_vis
+        c.pred_max_y = was_vis
+    }
+    c.pred_min_y = std.f64.min(c.pred_min_y, std.f64.min(was_vis, next_y))
+    c.pred_max_y = std.f64.max(c.pred_max_y, std.f64.max(was_vis, next_y))
     c.visual_scroll_y = next_y
     if c.overlays.is_empty() {
         c.drawn_scroll_y = next_y
@@ -458,9 +495,10 @@ pub fn Compositor.predict_wheel(mut c: Compositor, x: f32, y: f32, dx: f32, dy: 
     true
 }
 
-/// Called when a paced `mouseWheel` command is dispatched to the child process.
-pub fn Compositor.wheel_sent(mut c: Compositor) {
-    c.in_flight_wheels += 1
+/// Called when a `mouseWheel` command is dispatched to the child process.
+pub fn Compositor.wheel_sent(mut c: Compositor, paced: bool = true) {
+    c.wheel_sent_seq += 1
+    if paced { c.in_flight_wheels += 1 }
 }
 
 /// Called when a paced `mouseWheel` command receives its DevTools reply.

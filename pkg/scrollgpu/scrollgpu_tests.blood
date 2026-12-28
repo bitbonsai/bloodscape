@@ -2,7 +2,7 @@ namespace scrollgpu
 
 priv fn make_head(kind: u8) -> FrameHead {
     FrameHead {
-        kind, session: "S1", ack: 42, gen: 3, flags: FLAG_CAN_GPU_SCROLL
+        kind, session: "S1", ack: 42, wheel_seq: 9, gen: 3, flags: FLAG_CAN_GPU_SCROLL
         wide: 1200.0, high: 800.0, scale: 2.0, doc_scroll_h: 4000.0, doc_scroll_w: 0.0
         scroll_x: 0.0, scroll_y: 120.0
     }
@@ -12,7 +12,7 @@ test "binary wire round-trips tile, overlays, viewport, and sync frames" {
     let rgba = Vec.filled(4 * 2 * 4, 17u8)
     let raw_tile = encode_tile(make_head(KIND_TILE), 2, 256, 4, 2, rgba)
     let t = decode_frame(raw_tile, 1000) ?? { assert false; return }
-    assert t.head.kind == KIND_TILE && t.head.session == "S1" && t.head.ack == 42 && t.head.gen == 3
+    assert t.head.kind == KIND_TILE && t.head.session == "S1" && t.head.ack == 42 && t.head.wheel_seq == 9 && t.head.gen == 3
     assert t.tile_index == 2 && t.tile_css_h == 256 && t.w == 4 && t.h == 2 && t.rgba.len() == 32 && t.rgba[0] == 17
 
     let ov = OverlayLayer {
@@ -164,10 +164,14 @@ test "scroll prediction respects nested scroll rects, tile cache boundaries, and
     c.wheel_sent()
     assert c.predict_wheel(80.0, 20.0, 0.0, 500.0)
     assert c.visual_scroll_y == 256.0
-    // Once all wheels finish, sync snaps to authoritative.
+    // Once all wheels finish, a stale sync (wheel_seq < wheel_sent_seq) must NOT snap backwards;
+    // only a sync reflecting the last dispatched wheel (wheel_seq >= 2) settles to authoritative.
     c.wheel_replied()
     c.wheel_replied()
-    let final_sync = GpuFrame { head: FrameHead { kind: KIND_SYNC, session: "S1", gen: 1, flags: FLAG_CAN_GPU_SCROLL, wide: 100.0, high: 256.0, scale: 1.0, doc_scroll_h: 2000.0, scroll_y: 180.0 } }
+    let stale_sync = GpuFrame { head: FrameHead { kind: KIND_SYNC, session: "S1", wheel_seq: 1, gen: 1, flags: FLAG_CAN_GPU_SCROLL, wide: 100.0, high: 256.0, scale: 1.0, doc_scroll_h: 2000.0, scroll_y: 100.0 } }
+    let _ = c.apply_sync(stale_sync)
+    assert c.visual_scroll_y == 256.0
+    let final_sync = GpuFrame { head: FrameHead { kind: KIND_SYNC, session: "S1", wheel_seq: 2, gen: 1, flags: FLAG_CAN_GPU_SCROLL, wide: 100.0, high: 256.0, scale: 1.0, doc_scroll_h: 2000.0, scroll_y: 180.0 } }
     let _ = c.apply_sync(final_sync)
     assert c.visual_scroll_y == 180.0
 }
@@ -281,4 +285,79 @@ test "equidistant tile eviction breaks ties deterministically by tile_index acro
     }
     assert !asc_has_0 && asc_has_7
     assert !perm_has_0 && perm_has_7
+}
+
+test "monotonic 120Hz scroll down and up has zero backwards snap-backs even when wheel replies outpace stale tiles" {
+    let c = Compositor.new()
+    let hd = FrameHead {
+        kind: KIND_TILE, session: "S1", wheel_seq: 0, gen: 1, flags: FLAG_CAN_GPU_SCROLL
+        wide: 100.0, high: 512.0, scale: 1.0, doc_scroll_h: 4000.0, scroll_y: 0.0
+    }
+    for t in 0u32..8u32 {
+        let f = GpuFrame { head: hd.clone(), tile_index: t, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 1u8) }
+        let _ = c.put_tile(move f)
+    }
+    // 1. 120 downward ticks (dy = +10 each, total 1200 px). Every wheel replies immediately
+    //    (in_flight_wheels == 0 between ticks), while child tiles/syncs lag 8-10 ticks behind!
+    let prev_y = c.drawn_scroll_y
+    let seq: u64 = 0
+    for step in 1u64..121u64 {
+        assert c.predict_wheel(50.0, 50.0, 0.0, 10.0)
+        c.wheel_sent()
+        seq += 1
+        // Wheel replies quickly before child paints/sends the corresponding frame!
+        c.wheel_replied()
+        assert c.in_flight_wheels == 0 && !c.pending_wheel
+        assert c.drawn_scroll_y >= prev_y
+        prev_y = c.drawn_scroll_y
+        // Every 4 ticks, a lagged tile or sync arrives from 8 ticks earlier (80 px behind!).
+        if step >= 10 && step % 4 == 0 {
+            let lag_seq = seq - 8
+            let lag_y = (lag_seq * 10).to_f64()
+            let sync = GpuFrame {
+                head: FrameHead {
+                    kind: KIND_SYNC, session: "S1", wheel_seq: lag_seq, gen: 1, flags: FLAG_CAN_GPU_SCROLL
+                    wide: 100.0, high: 512.0, scale: 1.0, doc_scroll_h: 4000.0, scroll_y: lag_y
+                }
+            }
+            let _ = c.apply_sync(sync)
+            assert c.visual_scroll_y >= prev_y && c.drawn_scroll_y >= prev_y
+            prev_y = c.drawn_scroll_y
+        }
+    }
+    assert c.drawn_scroll_y == 1200.0
+    // Final authoritative sync settles cleanly with zero jump.
+    let done_down = GpuFrame {
+        head: FrameHead {
+            kind: KIND_SYNC, session: "S1", wheel_seq: seq, gen: 1, flags: FLAG_CAN_GPU_SCROLL
+            wide: 100.0, high: 512.0, scale: 1.0, doc_scroll_h: 4000.0, scroll_y: 1200.0
+        }
+    }
+    let _ = c.apply_sync(done_down)
+    assert c.visual_scroll_y == 1200.0 && c.wheels_settled()
+
+    // 2. 120 upward ticks (dy = -10 each, back to 0 px) with lagged stale frames.
+    prev_y = c.drawn_scroll_y
+    for step in 1u64..121u64 {
+        assert c.predict_wheel(50.0, 50.0, 0.0, -10.0)
+        c.wheel_sent()
+        seq += 1
+        c.wheel_replied()
+        assert c.drawn_scroll_y <= prev_y
+        prev_y = c.drawn_scroll_y
+        if step >= 10 && step % 4 == 0 {
+            let lag_seq = seq - 8
+            let lag_y = 1200.0 - ((step - 8) * 10).to_f64()
+            let sync = GpuFrame {
+                head: FrameHead {
+                    kind: KIND_SYNC, session: "S1", wheel_seq: lag_seq, gen: 1, flags: FLAG_CAN_GPU_SCROLL
+                    wide: 100.0, high: 512.0, scale: 1.0, doc_scroll_h: 4000.0, scroll_y: lag_y
+                }
+            }
+            let _ = c.apply_sync(sync)
+            assert c.visual_scroll_y <= prev_y && c.drawn_scroll_y <= prev_y
+            prev_y = c.drawn_scroll_y
+        }
+    }
+    assert c.drawn_scroll_y == 0.0
 }
