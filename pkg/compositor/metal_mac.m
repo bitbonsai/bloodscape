@@ -18,10 +18,10 @@ _Static_assert(sizeof(Cmd) == 32 && sizeof(Pass) == 32, "plan.blood");
 #define BUSY 0uLL
 #define FAILED UINT64_MAX
 
-// What the GPU has finished.
+// The last turn the GPU is through with, the last one that worked, and how long that took.
 @interface NavitaTurns : NSObject {
 @public
-    _Atomic uint64_t done, bad, gpu_ns;
+    _Atomic uint64_t done, good, gpu_ns;
 }
 @end
 @implementation NavitaTurns
@@ -49,14 +49,17 @@ _Static_assert(sizeof(Cmd) == 32 && sizeof(Pass) == 32, "plan.blood");
 
 static NavitaGpu *gpu_of(uint64_t g) { return (__bridge NavitaGpu *)(void *)(uintptr_t)g; }
 
+static void raise_to(_Atomic uint64_t *at, uint64_t turn) {
+    uint64_t was = atomic_load(at);
+    while (was < turn && !atomic_compare_exchange_weak(at, &was, turn)) {}
+}
+
 static void settle(NavitaTurns *t, id<MTLCommandBuffer> cb, uint64_t turn) {
-    if (cb.status == MTLCommandBufferStatusError) {
-        atomic_store(&t->bad, turn);
-    } else {
+    if (cb.status != MTLCommandBufferStatusError) {
         atomic_store(&t->gpu_ns, (uint64_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e9));
+        raise_to(&t->good, turn);
     }
-    uint64_t was = atomic_load(&t->done);
-    while (was < turn && !atomic_compare_exchange_weak(&t->done, &was, turn)) {}
+    raise_to(&t->done, turn);
 }
 
 static id<MTLRenderPipelineState> make_pipe(NavitaGpu *g, id<MTLLibrary> lib, NSString *name, bool over, NSError **error) {
@@ -146,14 +149,11 @@ uint64_t navita_gpu_upload(uint64_t handle, uint32_t slot, uint32_t x, uint32_t 
     }
 }
 
-// The newest finished frame, or -1.
+// The newest finished frame, or -1. A frame that failed is never it.
 static int newest(NavitaGpu *g) {
-    uint64_t done = atomic_load(&g->turns->done), bad = atomic_load(&g->turns->bad);
-    int best = -1;
-    for (int i = 0; i < RING; i++) {
-        if (g->turn[i] && g->turn[i] <= done && g->turn[i] != bad && (best < 0 || g->turn[i] > g->turn[best])) best = i;
-    }
-    return best;
+    uint64_t good = atomic_load(&g->turns->good);
+    for (int i = 0; i < RING; i++) if (good && g->turn[i] == good) return i;
+    return -1;
 }
 
 static bool make_frame(NavitaGpu *g, int i, uint32_t w, uint32_t h) {
