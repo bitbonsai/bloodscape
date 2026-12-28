@@ -26,6 +26,7 @@ pub struct Page {
     pub loading: bool = false
     hands: Hands = Hands {}
     surface: Surface = Surface {}
+    pub gpu: scrollgpu.Compositor = scrollgpu.Compositor.new()
     /// A frame for the previous size may be in flight during a resize.
     prior: Option<View> = .None
     told: Option<View> = .None
@@ -39,6 +40,7 @@ priv enum Ask {
     Targets
     Attach
     Paced
+    PacedWheel
     Resized
     Casting
     Create
@@ -65,6 +67,11 @@ pub struct Browser {
     pub out: str = ""
     /// The newest picture, until the window takes it.
     pub picture: Option<Picture> = .None
+    /// Pending GPU tile uploads and acks for the window thread.
+    pub gpu_uploads: Vec<scrollgpu.TileUpload> = []
+    pub gpu_acks: Vec<u64> = []
+    pub gpu_clear: bool = false
+    pub gpu_panned: bool = false
     /// The picture the window has is of another site than the address, so it must go.
     pub stale: bool = false
     /// The address the person asked for last, and whether it's still on its way.
@@ -152,6 +159,10 @@ pub fn Browser.go(mut b: Browser, url: str) {
             let old = b.page.target.clone()
             b.page = Page {}
             b.picture = .None
+            b.gpu_uploads.clear()
+            b.gpu_acks.clear()
+            b.gpu_clear = true
+            b.gpu_panned = false
             b.stale = true
             if old != "" { b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(old)}}", .Nothing) }
             b.ask("", "Target.createTarget", "{\"url\":\"about:blank\"}", .Create)
@@ -181,6 +192,11 @@ priv fn Browser.arrived(mut b: Browser, url: str) {
     // What still shows is the old site. Under the new address it could pose as the new one.
     if url == "" || !same_site(b.page.url, url) {
         b.stale = true
+        b.page.gpu.reset()
+        b.gpu_uploads.clear()
+        b.gpu_clear = true
+        b.gpu_panned = false
+        for ack in std.mem.take(mut b.gpu_acks) { b.shown(ack) }
         if std.mem.replace(mut b.picture, .None) is .Some(old) { b.shown(old.ack) }
     }
     b.page.url = url.clone()
@@ -194,13 +210,24 @@ pub fn Browser.act(mut b: Browser, a: Act) {
     if b.gone != "" || !(b.page.state is .Live) { return }
     if !(a is .Blur) && (b.failure.is_some() || b.page.url == "") { return }
     if a is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = "" }
+    if a is .Wheel { x, y, dx, dy, .. } {
+        if b.page.gpu.predict_wheel(x, y, dx, dy) { b.gpu_panned = true }
+    }
     let out: Vec<Command> = []
     b.page.hands.act(a, mut out)
+    b.page.gpu.pending_wheel = b.page.hands.has_pending_wheel()
     b.send_all(out)
 }
 
 priv fn Browser.send_all(mut b: Browser, out: Vec<Command>) {
-    for c in out { b.tell(c.method, c.params, if c.paced { .Paced } else { .Nothing }) }
+    for c in out {
+        if c.paced && c.method == "Input.dispatchMouseEvent" && c.params.contains("mouseWheel") {
+            b.page.gpu.wheel_sent()
+            b.tell(c.method, c.params, .PacedWheel)
+        } else {
+            b.tell(c.method, c.params, if c.paced { .Paced } else { .Nothing })
+        }
+    }
 }
 
 /// The window shows the picture: the page may send the next.
@@ -213,6 +240,11 @@ pub fn Browser.hear(mut b: Browser, move note: Note) {
             b.gone = why
             b.out = ""
             b.picture = .None
+            b.page.gpu.reset()
+            b.gpu_uploads.clear()
+            b.gpu_acks.clear()
+            b.gpu_clear = true
+            b.gpu_panned = false
             b.going = false
             b.hint = ""
         }
@@ -221,12 +253,75 @@ pub fn Browser.hear(mut b: Browser, move note: Note) {
             if b.gone != "" || session != b.page.session { return }
             if !b.page.accept(mut picture) {
                 b.page.surface = Surface {}
+                b.page.gpu.reset()
                 b.picture = .None
+                b.gpu_uploads.clear()
+                b.gpu_acks.clear()
+                b.gpu_clear = true
                 if b.gone == "" { b.gone = "invalid frame update" }
                 return
             }
+            if b.page.gpu.active { b.page.gpu.reset(); b.gpu_clear = true }
             if b.picture is .Some(old) { b.shown(old.ack) }
             b.picture = .Some(move picture)
+        }
+        .GpuFrame { session, frame } => {
+            if b.gone != "" || session != b.page.session { return }
+            if !b.page.valid_gpu_frame(frame) {
+                b.page.surface = Surface {}
+                b.page.gpu.reset()
+                b.picture = .None
+                b.gpu_uploads.clear()
+                b.gpu_acks.clear()
+                b.gpu_clear = true
+                if b.gone == "" { b.gone = "invalid frame update" }
+                return
+            }
+            let ack = frame.head.ack
+            match frame.head.kind {
+                scrollgpu.KIND_TILE => {
+                    let same_vp = b.page.gpu.active &&
+                        frame.head.wide == b.page.gpu.wide &&
+                        frame.head.high == b.page.gpu.high &&
+                        frame.head.scale == b.page.gpu.scale &&
+                        (frame.head.scroll_y - b.page.gpu.auth_scroll_y).abs() <= b.page.gpu.high.to_f64()
+                    if (frame.head.flags & scrollgpu.FLAG_CLEAR_TILES) != 0 && !same_vp {
+                        b.gpu_clear = true
+                        b.gpu_uploads.clear()
+                    }
+                    if b.page.gpu.put_tile(move frame) is .Some(up) { b.gpu_uploads.push(up) }
+                    if ack != 0 { b.gpu_acks.push(ack) }
+                }
+                scrollgpu.KIND_OVERLAYS => {
+                    b.page.gpu.put_overlays(move frame)
+                    if ack != 0 { b.gpu_acks.push(ack) }
+                }
+                scrollgpu.KIND_SYNC => {
+                    let _ = b.page.gpu.apply_sync(frame)
+                    if ack != 0 { b.gpu_acks.push(ack) }
+                }
+                scrollgpu.KIND_VIEWPORT => {
+                    b.page.gpu.reset()
+                    b.gpu_uploads.clear()
+                    b.gpu_clear = true
+                    b.gpu_panned = false
+                    let .Some(pic) = b.page.accept_gpu_viewport(move frame) else {
+                        b.page.surface = Surface {}
+                        b.picture = .None
+                        b.gpu_acks.clear()
+                        if b.gone == "" { b.gone = "invalid frame update" }
+                        return
+                    }
+                    if b.picture is .Some(old) { b.shown(old.ack) }
+                    b.picture = .Some(move pic)
+                }
+                _ => {
+                    b.page.surface = Surface {}
+                    b.page.gpu.reset()
+                    b.picture = .None
+                    if b.gone == "" { b.gone = "invalid frame update" }
+                }
+            }
         }
         .Reply { id, failed, body } => {
             let at = b.waits.find_index({ w => w.id == id }) ?? return
@@ -251,14 +346,22 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.settle_view()
             b.settle_color_scheme()
             b.tell("Page.enable", "{}", .Nothing)
-            // Older children ignore navitaRows and send ordinary JPEG frames.
-            b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"maxWidth\":5120,\"maxHeight\":3200,\"everyNthFrame\":1,\"navitaRows\":true,\"maxFramesInFlight\":1}", .Casting)
+            // Older children ignore navitaGpu/navitaRows and send ordinary JPEG frames.
+            b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"maxWidth\":5120,\"maxHeight\":3200,\"everyNthFrame\":1,\"navitaRows\":true,\"navitaGpu\":true,\"maxFramesInFlight\":2}", .Casting)
             if b.going { b.set_off() }
         }
         .Resized => { b.page.resizing = false; b.settle_view() }
         .Paced => {
             let out: Vec<Command> = []
             b.page.hands.answered(mut out)
+            b.page.gpu.pending_wheel = b.page.hands.has_pending_wheel()
+            b.send_all(out)
+        }
+        .PacedWheel => {
+            b.page.gpu.wheel_replied()
+            let out: Vec<Command> = []
+            b.page.hands.answered(mut out)
+            b.page.gpu.pending_wheel = b.page.hands.has_pending_wheel()
             b.send_all(out)
         }
         .Casting => if failed { b.hint = "The page can't be shown" }
@@ -315,8 +418,24 @@ priv fn Browser.happened(mut b: Browser, method: str, session: str, params: std.
         "Target.targetInfoChanged" => if params.get_view("targetInfo") is .Some(info) {
             if text_of(info, "targetId") == b.page.target { b.page.title = page_title(info) }
         }
-        "Target.targetCrashed" | "Target.targetDestroyed" => if text_of(params, "targetId") == b.page.target { b.page.state = .Crashed }
-        "Inspector.targetCrashed" => if session == b.page.session { b.page.state = .Crashed }
+        "Target.targetCrashed" | "Target.targetDestroyed" => if text_of(params, "targetId") == b.page.target {
+            b.page.state = .Crashed
+            b.page.gpu.reset()
+            b.gpu_uploads.clear()
+            b.gpu_acks.clear()
+            b.gpu_clear = true
+            b.gpu_panned = false
+            b.stale = true
+        }
+        "Inspector.targetCrashed" => if session == b.page.session {
+            b.page.state = .Crashed
+            b.page.gpu.reset()
+            b.gpu_uploads.clear()
+            b.gpu_acks.clear()
+            b.gpu_clear = true
+            b.gpu_panned = false
+            b.stale = true
+        }
         _ => if session != "" && session == b.page.session { b.page_said(method, params) }
     }
 }

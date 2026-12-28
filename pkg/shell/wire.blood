@@ -15,9 +15,20 @@ pub fn Splitter.new() -> Splitter { Splitter { rx: std.bytes.Bytes.new() } }
 
 pub fn Splitter.feed(mut s: Splitter, bytes: [u8]) { s.rx.push_bytes(bytes) }
 
-/// The next whole message without its zero byte.
+/// The next whole message without its zero byte (or a length-prefixed binary GPU frame).
 pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
     let n = s.rx.len()
+    if n == 0 { return .None }
+    if s.rx.view_range(0, 1)[0] == scrollgpu.WIRE_MAGIC {
+        if n < 5 { return .None }
+        let len = std.bytes.load_u32_le(s.rx, 1).to_u64()
+        if len > scrollgpu.MAX_BIN_MESSAGE { return .None }
+        if n < 5 + len { return .None }
+        let body = std.slice.to_vec(s.rx.view_range(0, 5 + len))
+        s.rx.consume(5 + len)
+        s.scanned = 0
+        return .Some(move body)
+    }
     let end = std.bytes.find_byte(s.rx.view_range(0, n), s.scanned, n, 0)
     if end >= n { s.scanned = n; return .None }
     if end > MAX_MESSAGE { return .None }
@@ -28,7 +39,13 @@ pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
 }
 
 /// Whether the message that is under way is longer than we take.
-pub fn Splitter.overflown(s: Splitter) -> bool { s.rx.len() > MAX_MESSAGE }
+pub fn Splitter.overflown(s: Splitter) -> bool {
+    let n = s.rx.len()
+    if n >= 5 && s.rx.view_range(0, 1)[0] == scrollgpu.WIRE_MAGIC {
+        return std.bytes.load_u32_le(s.rx, 1).to_u64() > scrollgpu.MAX_BIN_MESSAGE
+    }
+    n > MAX_MESSAGE
+}
 
 /// `s` as a JSON string, quotes included.
 pub fn quoted(s: str) -> str {
@@ -67,6 +84,7 @@ pub enum Note {
     Reply { id: u64, failed: bool, body: std.json.Value }
     Event { method: str, session: str, params: std.json.Value }
     Picture { session: str, picture: Picture }
+    GpuFrame { session: str, frame: scrollgpu.GpuFrame }
     /// It closed its end, or said something that isn't DevTools.
     Gone { why: str }
 }
@@ -100,6 +118,15 @@ priv fn too_complex(bytes: [u8]) -> bool {
 pub fn read_note(bytes: [u8]) -> Note { read_note_capped(bytes, MAX_PIXELS) }
 
 fn read_note_capped(bytes: [u8], pixel_cap: u64) -> Note {
+    if !bytes.is_empty() && bytes[0] == scrollgpu.WIRE_MAGIC {
+        if bytes.len() < 5 { return .Gone { why: "it sent a picture that can't be read" } }
+        let len = std.bytes.load_u32_le(bytes, 1).to_u64()
+        if len != bytes.len() - 5 || len > scrollgpu.MAX_BIN_MESSAGE { return .Gone { why: "it sent too large a message" } }
+        if scrollgpu.decode_frame(bytes[5..], pixel_cap) is .Some(frame) {
+            return .GpuFrame { session: frame.head.session.clone(), frame: move frame }
+        }
+        return .Gone { why: "it sent a picture that can't be read" }
+    }
     if bytes.len() > MAX_MESSAGE || too_complex(bytes) { return .Gone { why: "it sent too large a message" } }
     let v = std.json.decode_value_bytes(bytes, 64) catch { std.json.Bad { .. } => return .Gone { why: "it sent a message that isn't JSON" } }
     if v.get_view("id") is .Some(id) {
