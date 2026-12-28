@@ -1,0 +1,114 @@
+/// Frames on the real GPU, read back and looked at.
+namespace compositor
+
+priv struct Shot { w: u32, h: u32, px: Vec<u8> }
+
+/// Red, green, blue, alpha.
+priv fn Shot.at(s: Shot, x: u32, y: u32) -> [i32; 4] {
+    let i = (y.to_u64() * s.w.to_u64() + x.to_u64()) * 4
+    [s.px[i + 2].to_i32(), s.px[i + 1].to_i32(), s.px[i].to_i32(), s.px[i + 3].to_i32()]
+}
+
+priv fn near(a: [i32; 4], b: [i32; 4], by: i32) -> bool {
+    for i in 0u64..4u64 { if (a[i] - b[i]).abs() > by { return false } }
+    true
+}
+
+priv fn shoot(mut s: Screen, w: u32, h: u32, scale: f32, now: u64) -> Shot needs { Metal } {
+    s.state.dirty = true
+    assert s.draw(w, h, scale, now) is .Some(.Turn(_))
+    assert s.gpu.wait() > 0
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    assert s.gpu.read(mut px) == px.len()
+    Shot { w, h, px }
+}
+
+priv fn put_texture(mut s: Screen, id: u32, w: u32, h: u32, px: [u8]) needs { Metal } {
+    assert s.receive(encode_upload(Head {}, Upload.whole(id, w, h), px)) is .Ok(_)
+}
+
+priv fn put_tree(mut s: Screen, t: Tree) needs { Metal } {
+    let sent = s.receive(encode_commit(Head {}, t))
+    assert sent is .Ok(_)
+}
+
+/// Every pixel another colour, premultiplied.
+priv fn noise(w: u32, h: u32, opaque: bool) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let x: u32 = 2463534242
+    for _ in 0..w.to_u64() * h.to_u64() {
+        x = x ^ ((x & 0x7FFFF) << 13)
+        x = x ^ (x >> 17)
+        x = x ^ ((x & 0x7FFFFFF) << 5)
+        let a = if opaque { 255 } else { x >> 24 }
+        px.push(((x & 255) * a / 255).to_u8())
+        px.push((((x >> 8) & 255) * a / 255).to_u8())
+        px.push((((x >> 16) & 255) * a / 255).to_u8())
+        px.push(a.to_u8())
+    }
+    px
+}
+
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> Box4 { Box4 { x, y, w, h } }
+
+test "textures land bit for bit, and opaque ones keep every sRGB value" {
+    if !on_mac() { return }
+    provide { Metal } {
+        let s = Screen.open()
+        defer s.close()
+        assert s.gpu.why == ""
+        let px = noise(64, 64, true)
+        put_texture(mut s, 1, 64, 64, px)
+        put_tree(mut s, Tree { layers: [Layer { id: 1, bounds: box(4.0, 8.0, 32.0, 32.0), content: .Texture { id: 1, part: box(0.0, 0.0, 64.0, 64.0) } }] })
+        let shot = shoot(mut s, 128, 128, 2.0, 1)
+        assert shot.at(0, 0) == [255, 255, 255, 255]
+        for y in 0u32..64u32 {
+            for x in 0u32..64u32 {
+                let i = (y * 64 + x).to_u64() * 4
+                assert shot.at(8 + x, 16 + y) == [px[i].to_i32(), px[i + 1].to_i32(), px[i + 2].to_i32(), 255]
+            }
+        }
+        // Only the part that was sent changes.
+        let up = Upload { id: 1, w: 64, h: 64, part: Part { x: 10, y: 20, w: 2, h: 1 } }
+        assert s.receive(encode_upload(Head {}, up, [1u8, 2, 3, 255, 4, 5, 6, 255])) is .Ok(_)
+        let after = shoot(mut s, 128, 128, 2.0, 1)
+        assert after.at(18, 36) == [1, 2, 3, 255] && after.at(19, 36) == [4, 5, 6, 255]
+        assert after.at(17, 36) == shot.at(17, 36) && after.at(20, 36) == shot.at(20, 36)
+    }
+}
+
+test "see-through layers blend like raster" {
+    if !on_mac() { return }
+    provide { Metal } {
+        let s = Screen.open()
+        defer s.close()
+        let below = noise(64, 64, true)
+        let above = noise(64, 64, false)
+        put_texture(mut s, 1, 64, 64, below)
+        put_texture(mut s, 2, 64, 64, above)
+        let whole_part = box(0.0, 0.0, 64.0, 64.0)
+        let modes: [raster.Blend; 13] = [
+            .SrcOver, .Multiply, .Screen, .Overlay, .Darken, .Lighten, .ColorDodge, .ColorBurn, .HardLight, .SoftLight
+            .Difference, .Exclusion, .Lighter
+        ]
+        for m in 0u64..13u64 {
+            put_tree(mut s, Tree { layers: [
+                Layer { id: 1, bounds: whole_part, content: .Texture { id: 1, part: whole_part } }
+                Layer { id: 2, bounds: whole_part, blend: BLENDS[m], content: .Texture { id: 2, part: whole_part } }
+            ] })
+            let shot = shoot(mut s, 64, 64, 1.0, 1)
+            let c = raster.Canvas.new(64, 64)
+            c.draw_image(raster.Bitmap { w: 64, h: 64, px: below.clone() }, whole_rect(), whole_rect(), .Nearest, 1.0, .SrcOver)
+            c.draw_image(raster.Bitmap { w: 64, h: 64, px: above.clone() }, whole_rect(), whole_rect(), .Nearest, 1.0, modes[m])
+            let want: view Vec<u8> = c.pixels().px
+            for i in 0..64u64 * 64 {
+                let w: [i32; 4] = [want[i * 4].to_i32(), want[i * 4 + 1].to_i32(), want[i * 4 + 2].to_i32(), want[i * 4 + 3].to_i32()]
+                let got = shot.at((i % 64).to_u32(), (i / 64).to_u32())
+                if !near(got, w, 2) { dbg(m); dbg(i); dbg(got); dbg(w) }
+                assert near(got, w, 2)
+            }
+        }
+    }
+}
+
+priv fn whole_rect() -> base.Rect { base.Rect { x: 0.0, y: 0.0, w: 64.0, h: 64.0 } }

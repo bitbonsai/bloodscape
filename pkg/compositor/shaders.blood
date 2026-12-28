@@ -1,0 +1,190 @@
+/// The compositor's Metal shaders. `Quad`, `Clip` and the kinds are those of plan.blood.
+///
+/// Colours are premultiplied and stay sRGB-encoded from texture to frame, as in `raster` and in Chrome: the
+/// textures and targets are plain UNORM, so nothing converts them on the way.
+namespace compositor
+
+pub const MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Quad {
+    float4 m0, m1, m2, rect, place, uv, lim, shape, radii, ink, a, b;
+    uint4 kind, clips;
+};
+struct Clip { float4 i0, i1, i2, rect, radii; };
+
+constant uint SOLID = 0, TEXTURE = 1, LINEAR = 2, SHADOW = 3, INSET = 4, SCREEN = 5;
+constant uint COVER = 1 << 16, NEAREST = 1 << 17, MIRROR = 1 << 18;
+
+struct Edge {
+    float4 pos [[position]];
+    float2 p;
+    float2 uv;
+};
+
+vertex Edge quad_vs(uint vid [[vertex_id]], device const Quad &q [[buffer(0)]]) {
+    float2 k = float2(float(vid & 1), float(vid >> 1));
+    float2 p = mix(q.rect.xy, q.rect.zw, k);
+    float3 v = float3(p, 1);
+    Edge o;
+    // Depth 0 makes the GPU cut at w = 0: what is behind the viewer never shows.
+    o.pos = float4(dot(q.m0.xyz, v), dot(q.m1.xyz, v), 0, dot(q.m2.xyz, v));
+    o.p = p;
+    o.uv = q.uv.xy + (p - q.place.xy) / q.place.zw * (q.uv.zw - q.uv.xy);
+    return o;
+}
+
+// How much of a pixel at p a rounded box covers. jx and jy are how p changes from one pixel to the next.
+static float cover(float2 p, float2 jx, float2 jy, float4 r, float4 radii) {
+    float2 w = max(float2(length(float2(jx.x, jy.x)), length(float2(jx.y, jy.y))), 1e-6);
+    float2 c = saturate((min(p + w * 0.5, r.zw) - max(p - w * 0.5, r.xy)) / w);
+    float cov = c.x * c.y;
+    bool2 low = p < (r.xy + r.zw) * 0.5;
+    float R = low.y ? (low.x ? radii.x : radii.y) : (low.x ? radii.w : radii.z);
+    if (R > 0) {
+        float2 d = select(p - (r.zw - R), (r.xy + R) - p, low);
+        if (d.x > 0 && d.y > 0) {
+            float len = length(d);
+            float2 n = select(d, -d, low) / max(len, 1e-6);
+            float wl = max(length(float2(dot(n, jx), dot(n, jy))), 1e-6);
+            cov = min(cov, saturate(0.5 - (len - R) / wl));
+        }
+    }
+    return cov;
+}
+
+static float clip_cover(float2 at, device const Clip &c) {
+    float3 v = float3(at, 1);
+    float w = dot(c.i2.xyz, v);
+    float2 p = float2(dot(c.i0.xyz, v), dot(c.i1.xyz, v)) / w;
+    float2 jx = (float2(c.i0.x, c.i1.x) - p * c.i2.x) / w;
+    float2 jy = (float2(c.i0.y, c.i1.y) - p * c.i2.y) / w;
+    return cover(p, jx, jy, c.rect, c.radii);
+}
+
+static float2 erf2(float2 x) {
+    float2 s = sign(x), a = abs(x);
+    x = 1 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a;
+    x *= x;
+    return s - s / (x * x);
+}
+
+// A rounded box under a Gaussian: exact across, summed down.
+static float shadow(float2 p, float4 r, float4 radii, float sigma) {
+    float2 mid = (r.xy + r.zw) * 0.5, half_ = max((r.zw - r.xy) * 0.5, 0);
+    if (half_.x <= 0 || half_.y <= 0) return 0;
+    sigma = max(sigma, 0.2);
+    p -= mid;
+    float lo = max(-half_.y, p.y - 3 * sigma), hi = min(half_.y, p.y + 3 * sigma);
+    if (hi <= lo) return 0;
+    const int N = 24;
+    float step = (hi - lo) / N, sum = 0;
+    for (int i = 0; i < N; i++) {
+        float y = lo + (i + 0.5) * step;
+        float2 R = y < 0 ? radii.xy : radii.wz;
+        float2 d = max(abs(y) - (half_.y - R), 0);
+        float2 inset = R - sqrt(max(R * R - d * d, 0));
+        float2 ends = float2(p.x + half_.x - inset.x, p.x - half_.x + inset.y) * (0.70710678 / sigma);
+        float2 e = erf2(ends);
+        float t = (y - p.y) / sigma;
+        sum += max(0.5 * (e.x - e.y), 0) * exp(-0.5 * t * t);
+    }
+    return saturate(sum * step / (sigma * 2.50662827));
+}
+
+constexpr sampler smooth_(coord::pixel, filter::linear, address::clamp_to_edge);
+constexpr sampler exact_(coord::pixel, filter::nearest, address::clamp_to_edge);
+
+static float4 shade(Edge in, device const Quad &q, device const Clip *clips, device const float4 *vals, texture2d<float> tex) {
+    uint kind = q.kind.x & 255;
+    float2 jx = dfdx(in.p), jy = dfdy(in.p);
+    float4 c = q.ink;
+    if (kind == TEXTURE) {
+        float2 uv = clamp(in.uv, q.lim.xy, q.lim.zw);
+        c = (q.kind.x & NEAREST) ? tex.sample(exact_, uv, level(0)) : tex.sample(smooth_, uv, level(0));
+    } else if (kind == SCREEN) {
+        c = tex.sample(smooth_, clamp((in.pos.xy + q.uv.xy) * q.uv.z, q.lim.xy, q.lim.zw), level(0));
+    } else if (kind == LINEAR) {
+        float2 line = q.a.zw - q.a.xy;
+        float n = dot(line, line);
+        // A line without length is all last colour.
+        float t = n > 0 ? dot(in.p - q.a.xy, line) / n : INFINITY;
+        uint first = q.kind.y, count = q.kind.z;
+        c = vals[first];
+        for (uint i = 1; i < count; i++) {
+            float a = vals[first + i * 2 - 1].x, b = vals[first + i * 2 + 1].x;
+            if (t >= a) c = b > a ? mix(vals[first + i * 2 - 2], vals[first + i * 2], saturate((t - a) / (b - a))) : vals[first + i * 2];
+        }
+    } else if (kind == SHADOW) {
+        c *= shadow(in.p, q.shape, q.radii, q.m1.w) * (1 - cover(in.p, jx, jy, q.a, q.b));
+    } else if (kind == INSET) {
+        c *= 1 - shadow(in.p, q.a, q.b, q.m1.w);
+    }
+    float k = q.m0.w;
+    if (q.kind.x & COVER) k *= cover(in.p, jx, jy, q.shape, q.radii);
+    for (uint i = 0; i < 4 && q.clips[i] != 0xffffffff; i++) k *= clip_cover(in.pos.xy, clips[q.clips[i]]);
+    return c * k;
+}
+
+#define INPUTS Edge in [[stage_in]], device const Quad &q [[buffer(0)]], device const Clip *clips [[buffer(1)]], \
+    device const float4 *vals [[buffer(2)]], texture2d<float> tex [[texture(0)]]
+
+fragment float4 over_fs(INPUTS) { return shade(in, q, clips, vals, tex); }
+
+static float soft_light(float s, float d, float sa, float da) {
+    float m = da > 0 ? d / da : 0;
+    if (2 * s <= sa) return d * (sa + (2 * s - sa) * (1 - m));
+    float g = 4 * d <= da ? (16 * m * m + 4 * m) * (m - 1) + 7 * m : sqrt(m) - m;
+    return d * sa + da * (2 * s - sa) * g;
+}
+
+// The formulas of raster's `chan`, one channel at a time.
+static float mixed(uint mode, float s, float d, float sa, float da) {
+    float rest = s * (1 - da) + d * (1 - sa);
+    switch (mode) {
+        case 1: return rest + s * d;
+        case 2: return s + d - s * d;
+        case 3: return rest + (2 * d <= da ? 2 * s * d : sa * da - 2 * (da - d) * (sa - s));
+        case 4: return s + d - max(s * da, d * sa);
+        case 5: return s + d - min(s * da, d * sa);
+        case 6: return d <= 0 ? s * (1 - da) : (s >= sa ? s + d * (1 - sa) : sa * min(da, d * sa / (sa - s)) + rest);
+        case 7: return d >= da ? d + s * (1 - da) : (s <= 0 ? d * (1 - sa) : sa * (da - min(da, (da - d) * sa / s)) + rest);
+        case 8: return rest + (2 * s <= sa ? 2 * s * d : sa * da - 2 * (da - d) * (sa - s));
+        case 9: return rest + soft_light(s, d, sa, da);
+        case 10: return s + d - 2 * min(s * da, d * sa);
+        case 11: return s + d - 2 * s * d;
+        case 12: return min(s + d, 1.0f);
+        default: return s + d * (1 - sa);
+    }
+}
+
+fragment float4 blend_fs(INPUTS, float4 dst [[color(0)]]) {
+    float4 s = shade(in, q, clips, vals, tex);
+    uint mode = (q.kind.x >> 8) & 255;
+    float4 o;
+    for (int i = 0; i < 3; i++) o[i] = mixed(mode, s[i], dst[i], s.a, dst.a);
+    o.a = mode == 12 ? min(s.a + dst.a, 1.0f) : s.a + dst.a * (1 - s.a);
+    return saturate(o);
+}
+
+fragment float4 blur_fs(INPUTS) {
+    float2 lo = q.lim.xy, hi = q.lim.zw, dir = q.a.xy;
+    float4 sum = 0;
+    for (uint i = 0; i < q.kind.z; i++) {
+        float2 tap = vals[q.kind.y + i].xy;
+        for (int side = 0; side < (tap.x > 0 ? 2 : 1); side++) {
+            float2 p = in.uv + dir * (side ? -tap.x : tap.x);
+            if (q.kind.x & MIRROR) {
+                float2 n = (p - lo) / (hi - lo);
+                n -= 2 * floor(n * 0.5);
+                p = lo + (hi - lo) * select(n, 2 - n, n > 1);
+            } else if (any(p <= lo) || any(p >= hi)) {
+                continue;
+            }
+            sum += tex.sample(smooth_, clamp(p, lo + 0.5, max(hi - 0.5, lo + 0.5)), level(0)) * tap.y;
+        }
+    }
+    return sum;
+}
+"#

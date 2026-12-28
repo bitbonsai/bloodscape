@@ -1,0 +1,220 @@
+/// 4x4 transforms, and the 3x3 maps they make of a flat layer.
+namespace compositor
+
+/// Column by column, the order CSS `matrix3d()` writes: x' = m[0]*x + m[4]*y + m[8]*z + m[12].
+@derive(Copy, Eq, Show)
+pub struct Mat4 { pub m: [f64; 16] }
+
+pub fn Mat4.identity() -> Mat4 { Mat4.scale(1.0, 1.0, 1.0) }
+
+pub fn Mat4.scale(x: f64, y: f64, z: f64) -> Mat4 {
+    Mat4 { m: [x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+pub fn Mat4.translate(x: f64, y: f64, z: f64) -> Mat4 {
+    Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0] }
+}
+
+/// CSS `matrix(a, b, c, d, e, f)`.
+pub fn Mat4.affine(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Mat4 {
+    Mat4 { m: [a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0] }
+}
+
+/// CSS `perspective(d)`, given as 1/d so that "none" is 0 and the two interpolate.
+pub fn Mat4.perspective(inv_d: f64) -> Mat4 {
+    let p = Mat4.identity()
+    p.m[11] = 0.0 - inv_d
+    p
+}
+
+priv fn sin_cos_deg(deg: f64) -> (f64, f64) {
+    // Quarter turns are exact, so that a finished flip is pixel-aligned again.
+    let r = std.f64.rem_euclid(deg, 360.0)
+    if r == 0.0 { return (0.0, 1.0) }
+    if r == 90.0 { return (1.0, 0.0) }
+    if r == 180.0 { return (0.0, -1.0) }
+    if r == 270.0 { return (-1.0, 0.0) }
+    let a = r * 0.017453292519943295
+    (std.f64.sin(a), std.f64.cos(a))
+}
+
+pub fn Mat4.rotate_x(deg: f64) -> Mat4 {
+    let (s, c) = sin_cos_deg(deg)
+    let r = Mat4.identity()
+    r.m[5] = c
+    r.m[6] = s
+    r.m[9] = 0.0 - s
+    r.m[10] = c
+    r
+}
+
+pub fn Mat4.rotate_y(deg: f64) -> Mat4 {
+    let (s, c) = sin_cos_deg(deg)
+    let r = Mat4.identity()
+    r.m[0] = c
+    r.m[2] = 0.0 - s
+    r.m[8] = s
+    r.m[10] = c
+    r
+}
+
+pub fn Mat4.rotate_z(deg: f64) -> Mat4 {
+    let (s, c) = sin_cos_deg(deg)
+    Mat4.affine(c, s, 0.0 - s, c, 0.0, 0.0)
+}
+
+pub fn Mat4.skew(x_deg: f64, y_deg: f64) -> Mat4 {
+    let (sx, cx) = sin_cos_deg(x_deg)
+    let (sy, cy) = sin_cos_deg(y_deg)
+    Mat4.affine(1.0, if cy == 0.0 { 0.0 } else { sy / cy }, if cx == 0.0 { 0.0 } else { sx / cx }, 1.0, 0.0, 0.0)
+}
+
+/// The transform that applies `b` first, then `a`.
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out = Mat4 { m: [0.0; 16] }
+    for c in 0u64..4u64 {
+        for r in 0u64..4u64 {
+            out.m[c * 4 + r] = a.m[r] * b.m[c * 4] + a.m[4 + r] * b.m[c * 4 + 1]
+                + a.m[8 + r] * b.m[c * 4 + 2] + a.m[12 + r] * b.m[c * 4 + 3]
+        }
+    }
+    out
+}
+
+/// `m` about the point `(x, y, z)`: what `transform-origin` does.
+pub fn Mat4.about(m: Mat4, x: f64, y: f64, z: f64) -> Mat4 {
+    Mat4.translate(x, y, z).mul(m).mul(Mat4.translate(0.0 - x, 0.0 - y, 0.0 - z))
+}
+
+/// Without depth: what a layer without `preserve-3d` hands its children.
+pub fn Mat4.flat(a: Mat4) -> Mat4 {
+    let f = a
+    f.m[2] = 0.0
+    f.m[6] = 0.0
+    f.m[14] = 0.0
+    f.m[8] = 0.0
+    f.m[9] = 0.0
+    f.m[11] = 0.0
+    f.m[10] = 1.0
+    f
+}
+
+/// What a transform does to the plane z = 0: rows of a 3x3 matrix over (x, y, 1).
+@derive(Copy, Eq, Show)
+pub struct Plane { pub r: [f64; 9] }
+
+/// A device-pixel box, `x1` and `y1` exclusive.
+@derive(Copy, Eq, Show)
+pub struct Area { pub x0: f64 = 0.0, pub y0: f64 = 0.0, pub x1: f64 = 0.0, pub y1: f64 = 0.0 }
+
+pub fn Area.is_empty(a: Area) -> bool { !(a.x1 > a.x0 && a.y1 > a.y0) }
+pub fn Area.w(a: Area) -> f64 { a.x1 - a.x0 }
+pub fn Area.h(a: Area) -> f64 { a.y1 - a.y0 }
+
+pub fn Area.outset(a: Area, d: f64) -> Area {
+    if a.is_empty() { return a }
+    Area { x0: a.x0 - d, y0: a.y0 - d, x1: a.x1 + d, y1: a.y1 + d }
+}
+
+pub fn Area.intersect(a: Area, b: Area) -> Area {
+    let c = Area {
+        x0: std.f64.max(a.x0, b.x0), y0: std.f64.max(a.y0, b.y0)
+        x1: std.f64.min(a.x1, b.x1), y1: std.f64.min(a.y1, b.y1)
+    }
+    if c.is_empty() { Area {} } else { c }
+}
+
+pub fn Area.union(a: Area, b: Area) -> Area {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Area {
+        x0: std.f64.min(a.x0, b.x0), y0: std.f64.min(a.y0, b.y0)
+        x1: std.f64.max(a.x1, b.x1), y1: std.f64.max(a.y1, b.y1)
+    }
+}
+
+/// The whole pixels that hold it. A hair over an edge doesn't count.
+pub fn Area.pixels(a: Area) -> Area {
+    if a.is_empty() { return Area {} }
+    Area { x0: (a.x0 + 0.001).floor(), y0: (a.y0 + 0.001).floor(), x1: (a.x1 - 0.001).ceil(), y1: (a.y1 - 0.001).ceil() }
+}
+
+/// Wider than any screen: what a box that passes behind the viewer is taken for.
+pub const EVERYWHERE: f64 = 1.0e9
+
+pub fn Mat4.plane(a: Mat4) -> Plane {
+    Plane { r: [a.m[0], a.m[4], a.m[12], a.m[1], a.m[5], a.m[13], a.m[3], a.m[7], a.m[15]] }
+}
+
+pub fn Plane.identity() -> Plane { Plane { r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] } }
+
+/// `b` first, then `a`.
+pub fn Plane.mul(a: Plane, b: Plane) -> Plane {
+    let out = Plane { r: [0.0; 9] }
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            out.r[r * 3 + c] = a.r[r * 3] * b.r[c] + a.r[r * 3 + 1] * b.r[3 + c] + a.r[r * 3 + 2] * b.r[6 + c]
+        }
+    }
+    out
+}
+
+pub fn Plane.det(p: Plane) -> f64 {
+    let r = p.r
+    r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6])
+}
+
+pub fn Plane.inverse(p: Plane) -> Option<Plane> {
+    let d = p.det()
+    if !d.is_finite() || d.abs() < 1.0e-12 { return .None }
+    let r = p.r
+    let k = 1.0 / d
+    let out = Plane { r: [
+        (r[4] * r[8] - r[5] * r[7]) * k, (r[2] * r[7] - r[1] * r[8]) * k, (r[1] * r[5] - r[2] * r[4]) * k
+        (r[5] * r[6] - r[3] * r[8]) * k, (r[0] * r[8] - r[2] * r[6]) * k, (r[2] * r[3] - r[0] * r[5]) * k
+        (r[3] * r[7] - r[4] * r[6]) * k, (r[1] * r[6] - r[0] * r[7]) * k, (r[0] * r[4] - r[1] * r[3]) * k
+    ] }
+    for i in 0u64..9u64 { if !out.r[i].is_finite() { return .None } }
+    .Some(out)
+}
+
+/// Homogeneous: divide by the third to get the point.
+pub fn Plane.apply(p: Plane, x: f64, y: f64) -> (f64, f64, f64) {
+    let r = p.r
+    (r[0] * x + r[1] * y + r[2], r[3] * x + r[4] * y + r[5], r[6] * x + r[7] * y + r[8])
+}
+
+/// Whether boxes stay upright boxes.
+pub fn Plane.is_upright(p: Plane) -> bool {
+    p.r[1] == 0.0 && p.r[3] == 0.0 && p.r[6] == 0.0 && p.r[7] == 0.0 && p.r[8] == 1.0
+}
+
+/// The pixels a box lands on. Everything when part of it is behind the viewer.
+pub fn Plane.area(p: Plane, x0: f64, y0: f64, x1: f64, y1: f64) -> Area {
+    if !(x1 > x0 && y1 > y0) { return Area {} }
+    let xs: [f64; 4] = [x0, x1, x1, x0]
+    let ys: [f64; 4] = [y0, y0, y1, y1]
+    let out = Area { x0: EVERYWHERE, y0: EVERYWHERE, x1: 0.0 - EVERYWHERE, y1: 0.0 - EVERYWHERE }
+    let behind: u64 = 0
+    for i in 0u64..4u64 {
+        let (x, y, w) = p.apply(xs[i], ys[i])
+        if !(w > 1.0e-6) { behind += 1; continue }
+        let u = std.f64.clamp(x / w, 0.0 - EVERYWHERE, EVERYWHERE)
+        let v = std.f64.clamp(y / w, 0.0 - EVERYWHERE, EVERYWHERE)
+        out.x0 = std.f64.min(out.x0, u)
+        out.y0 = std.f64.min(out.y0, v)
+        out.x1 = std.f64.max(out.x1, u)
+        out.y1 = std.f64.max(out.y1, v)
+    }
+    if behind == 4 { return Area {} }
+    if behind > 0 { return Area { x0: 0.0 - EVERYWHERE, y0: 0.0 - EVERYWHERE, x1: EVERYWHERE, y1: EVERYWHERE } }
+    out
+}
+
+/// Whether the front of the plane faces the viewer at the middle of a box: `backface-visibility`.
+pub fn Plane.faces_viewer(p: Plane, x: f64, y: f64) -> bool {
+    let (_, _, w) = p.apply(x, y)
+    // The Jacobian of the projection has the sign of det / w^3.
+    if w == 0.0 { return false }
+    if w > 0.0 { p.det() > 0.0 } else { p.det() < 0.0 }
+}
