@@ -34,7 +34,7 @@ priv fn open_target(mut f: Front, ctx: str, url: str, opener: str) -> Option<u32
     start_target(mut f,ctx,url,opener,AddonStart {})
 }
 
-priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart, inspected:str = "", standalone:bool = false) -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart, inspected:str = "", standalone:bool = false, from_page:bool = false) -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     let c = find_context(f, ctx) ?? return .None
     if f.cfg.tool_policy.enabled {
         let tabs:u64 = 0
@@ -89,6 +89,7 @@ priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart
     let stores: Vec<str> = []
     f.contexts[c].storage.for_each { origin, items => stores.push("[${q(origin)},$items]") }
     control(mut f, t, "{\"op\":\"open\"$extra,\"id\":\"$id\",\"context\":\"${f.contexts[c].id}\",\"url\":${q(url)},\"config\":${std.json.encode<CdpPageConfig>(page)},\"cookies\":${f.contexts[c].cookies},\"storage\":[${std.text.join(stores, ",")}],\"downloads\":${f.contexts[c].downloads},\"grants\":${f.contexts[c].grants}}")
+    if from_page || !page.files { f.targets[t].web = true } else { client_opens(mut f, t, url) }
     if inspected == "" && !addon.background && !sole {
         f.tab_serial = f.tab_serial.wrapping_add(1)
         f.targets[t].desktop_window = ClientWindow { t:f.tab_serial,width:page.width,height:page.height }
@@ -203,11 +204,13 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
         }
         "info" => {
             f.targets[t].url = j_str(v, "url")
+            if from_elsewhere(f.targets[t].url) { f.targets[host_of(f, t)].web = true }
             f.targets[t].title = j_str(v, "title")
             inspector_update(mut f,t.to_u32())
             changed(mut f, t.to_u32(), .Tab)
             changed(mut f, t.to_u32(), .Page)
         }
+        "web" => { f.targets[host_of(f, t)].web = true }
         "cookies" => {
             f.contexts[ctx].cookies = j_at(v, "list").encode()
             if ctx == 0 { f.unsaved = true }
@@ -234,10 +237,16 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
         "popup" => {
             let id = f.contexts[ctx].id.clone()
             let opener = if j_bool(v, "alone", false) { "" } else { f.targets[t].id.clone() }
-            let _ = open_target(mut f, id, j_str(v, "url"), opener)
+            let _ = start_target(mut f, id, j_str(v, "url"), opener, AddonStart {}, "", false, true)
         }
-        "worker" => worker_came(mut f, t.to_u32(), v)
-        "worker_info" => if find_worker(f, j_str(v, "id")) is .Some(w) { worker_moved(mut f, w, j_str(v, "url")) }
+        "worker" => {
+            if from_elsewhere(j_str(v, "url")) { f.targets[host_of(f, t)].web = true }
+            worker_came(mut f, t.to_u32(), v)
+        }
+        "worker_info" => {
+            if from_elsewhere(j_str(v, "url")) { f.targets[host_of(f, t)].web = true }
+            if find_worker(f, j_str(v, "id")) is .Some(w) { worker_moved(mut f, w, j_str(v, "url")) }
+        }
         "worker_gone" => if find_worker(f, j_str(v, "id")) is .Some(w) { worker_went(mut f, w) }
         "download" | "downloaded" | "progress" => front_download(mut f, ctx, v)
         "close" => close_target(mut f, t.to_u32())
@@ -356,6 +365,15 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
             }
         }
         f.sessions[s].asked.push(id)
+        if std.os.target() is .MacOs && f.cfg.page.files {
+            if method is "Page.navigate" | "DOM.setFileInputFiles" {
+                if v.is_null() { v = std.json.decode_value_bytes(body, 512) ?? .Null }
+                client_command(mut f, t, method, j_at(v, "params"))
+            } else if method is "Page.setDocumentContent" | "Page.addScriptToEvaluateOnNewDocument" | "DOM.setOuterHTML"
+                | "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.runScript" | "Runtime.compileScript" {
+                client_command(mut f, t, method, .Null)
+            }
+        }
         to_page(mut f, t, FRAME_CDP, s, body)
         return
     }

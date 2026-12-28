@@ -1,0 +1,180 @@
+/// The machine's trusted certificates for processes that may not ask macOS for them.
+///
+/// Asking takes the Keychain services, which a page process must not reach, and about 130 ms. So the
+/// parent asks once, on a thread, when the first page process wants them. Three descriptors are handed
+/// down: a pipe to ask, a pipe whose end of file says the answer is there, and the answer, read-only,
+/// in a file that has no name any more. Nothing a page process does with them changes what another reads.
+namespace sandbox
+
+/// Where the parent keeps the children's ends, so that whoever starts a process needs no more state.
+priv const KEEP: i32 = 100
+/// Where a child finds them: asking, waiting, reading.
+priv const ASK: i32 = 3
+priv const GATE: i32 = 4
+priv const ANSWER: i32 = 5
+/// The descriptors a page process has a use for: the wire, two times /dev/null, and these three.
+pub const DESCRIPTORS: i32 = 6
+
+priv const MAGIC: u32 = 0x5254_5331
+priv const F_SETFD: i32 = 2
+priv const F_DUPFD_CLOEXEC: i32 = 67
+
+/// Certificates as bytes: a mark, whether only authorities count, and two lists.
+pub fn pack(certs: Vec<Vec<u8>>, denied: Vec<Vec<u8>>, ca_only: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(MAGIC)
+    b.push_byte(if ca_only { 1 } else { 0 })
+    b.push_u32_le(certs.len().to_u32())
+    b.push_u32_le(denied.len().to_u32())
+    for c in certs { b.push_u32_le(c.len().to_u32()); b.push_bytes(c) }
+    for c in denied { b.push_u32_le(c.len().to_u32()); b.push_bytes(c) }
+    // Last, so that a file cut short is never taken for a shorter list.
+    b.push_u32_le(MAGIC)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The opposite. `None` unless every byte is accounted for: a list of refused certificates that lost
+/// its end would trust too much.
+pub fn unpack(b: [u8]) -> Option<std.sys.RootSource> {
+    if b.len() < 17 || std.bytes.load_u32_le(b, 0) != MAGIC || std.bytes.load_u32_le(b, b.len() - 4) != MAGIC { return .None }
+    let end = b.len() - 4
+    let first = std.bytes.load_u32_le(b, 5).to_u64()
+    let all = first + std.bytes.load_u32_le(b, 9).to_u64()
+    let certs: Vec<Vec<u8>> = []
+    let denied: Vec<Vec<u8>> = []
+    let at: u64 = 13
+    for i in 0..all {
+        if end - at < 4 { return .None }
+        let n = std.bytes.load_u32_le(b, at).to_u64()
+        at += 4
+        if end - at < n { return .None }
+        let one = std.slice.to_vec(b[at..at + n])
+        if i < first { certs.push(move one) } else { denied.push(move one) }
+        at += n
+    }
+    if at != end { return .None }
+    .Some(std.sys.RootSource.Der { certs: move certs, ca_only: b[4] == 1, denied: move denied })
+}
+
+priv fn put_all(fd: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.os.Libc.write(fd, bytes[at..]) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return false } }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Wait for a byte or the end of the file. False on anything else.
+priv fn wait_byte(fd: i32) -> bool needs { std.os.Libc } {
+    let one = [0u8; 1]
+    loop {
+        let _ = std.os.Libc.read(fd, mut one) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return false } }
+        return true
+    }
+}
+
+/// Move a child's end to its place, where only `hand_down` passes it on.
+priv fn keep(fd: i32, place: i32) -> bool needs { std.os.Libc } {
+    let got = std.os.Libc.fcntl(fd, F_DUPFD_CLOEXEC, place) catch { std.os.Errno { .. } => -1 }
+    std.sys.close_raw(fd)
+    if got >= 0 && got != place { std.sys.close_raw(got) }
+    got == place
+}
+
+/// Neither end of a new pipe may reach a child by itself.
+priv fn private_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut p)?
+    let _ = std.os.Libc.fcntl(p.read, F_SETFD, std.os.FD_CLOEXEC)?
+    let _ = std.os.Libc.fcntl(p.write, F_SETFD, std.os.FD_CLOEXEC)?
+    p
+}
+
+/// The parent's ends.
+@derive(Copy)
+priv struct Desk { asked: i32, gate: i32, file: i32 }
+
+priv fn open_desk(folder: str) -> Option<Desk> needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs } {
+    let (nonce, stamp) = std.sys.Fs.temp_seed("navita-roots")
+    let path = std.os.temp_name(folder, "navita-roots", nonce, stamp)
+    let file = std.sys.Fs.open(path, .CreateNew) ?? return .None
+    let reader = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => {
+        std.sys.Fs.close_quiet(move file)
+        let _ = try std.sys.Fs.remove(path)
+        return .None
+    } }
+    // From here on only descriptors lead to it.
+    let gone = (try std.sys.Fs.remove(path)).is_ok()
+    let answer = std.os.into_raw(move file)
+    if !keep(std.os.into_raw(move reader), KEEP + 2) || !gone { return .None }
+    let ask = private_pipe() ?? return .None
+    let gate = private_pipe() ?? return .None
+    // A page process that asks more often than anybody listens must not hang on it.
+    std.os.fcntl_nonblocking(ask.write, true) ?? return .None
+    if !keep(ask.write, KEEP) || !keep(gate.read, KEEP + 1) { return .None }
+    .Some(Desk { asked: ask.read, gate: gate.write, file: answer })
+}
+
+/// The parent's thread: wait until somebody asks, then ask macOS once.
+priv fn attend(d: Desk, done: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.TlsRoots } {
+    if wait_byte(d.asked) && !done.load(.Acquire) {
+        // When this fails the file stays empty, and page processes trust nobody.
+        let source: Option<std.sys.RootSource> = (try std.sys.TlsRoots.system_roots()).ok()
+        if move source is .Some(roots) {
+            match move roots {
+                .Der { certs, ca_only, denied } => { let _ = put_all(d.file, pack(certs, denied, ca_only)) }
+                .Pem { .. } => {}
+            }
+        }
+    }
+    std.sys.close_raw(d.file)
+    std.sys.close_raw(d.gate)
+}
+
+/// Run `body`, a parent of page processes, with the certificates at hand for them. `None`, without
+/// running it, when the descriptors can't be prepared. `folder` holds a file for a moment.
+@inline
+pub fn with_roots<R>(folder: str, body: () -> R) -> Option<R>
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.TlsRoots, std.tasks.Tasks } {
+    let desk = open_desk(folder) ?? return .None
+    let done = std.sync.Atomic.new(false)
+    let r = scope {
+        let t = fork { attend(desk, done) }
+        let r = body()
+        done.store(true, .Release)
+        let _ = put_all(KEEP, [0u8])
+        std.tasks.Task.join_ok(move t)
+        r
+    }
+    for fd in [desk.asked, KEEP, KEEP + 1, KEEP + 2] { std.sys.close_raw(fd) }
+    .Some(r)
+}
+
+/// Pass the children's ends on to a process about to be started. An error number, or 0.
+pub fn hand_down(mut actions: std.sys.SpawnActions) -> i32 needs { std.sys.ProcSys } {
+    for i in 0..3 {
+        let rc = std.sys.ProcSys.actions_dup(mut actions, KEEP + i.to_i32(), ASK + i.to_i32())
+        if rc != 0 { return rc }
+    }
+    0
+}
+
+/// Certificates in a page process: from the parent, or none at all, which fails every connection.
+pub layer HandedRoots: std.sys.TlsRoots needs { std.os.Libc } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let _ = put_all(ASK, [0u8])
+        if !wait_byte(GATE) { fail std.sys.IoError { kind: .Invalid, path: "trusted certificates" } }
+        let all = std.bytes.Bytes.new()
+        let part = std.bytes.Bytes.zeroed(65_536)
+        loop {
+            let n = std.os.Libc.pread(ANSWER, mut part.slice_mut(0, 65_536), all.len().to_i64()) catch {
+                std.os.Errno { code } => if code == std.os.EINTR { continue } else { -1 }
+            }
+            if n <= 0 { break }
+            all.push_bytes(part.view_range(0, n.to_u64()))
+        }
+        unpack(all.view_range(0, all.len())) ?? fail std.sys.IoError { kind: .Invalid, path: "trusted certificates" }
+    }
+}

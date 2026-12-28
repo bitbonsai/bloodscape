@@ -1,0 +1,87 @@
+namespace app
+
+priv layer Replies.FilesTest: Replies {
+    fn send(bytes: [u8]) -> bool { let _ = bytes; true }
+    fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) { let _ = line; let _ = rest; let _ = wire }
+    fn wait(mut line: Line, rest: std.sync.Channel<Vec<u8>>, io: net.Handle, until: u64, mut wire: Vec<Vec<u8>>) { let _ = line; let _ = rest; let _ = io; let _ = until; let _ = wire }
+    fn take_pass(mut token: Vec<u8>) -> i64 { for i in 0..token.len() { token[i] = 0 }; -1 }
+    fn drop_pass(pass: i64) { let _ = pass }
+}
+
+test "wire buffer wiping clears file and upload pass frames in place" {
+    let data = std.bytes.Bytes.new()
+    push_frame(mut data, FRAME_CDP, 1, "keep-cdp-one")
+    push_frame(mut data, FRAME_FILES, 0, "file-token-secret")
+    push_frame(mut data, FRAME_UPLOAD, 0, "upload-token-secret")
+    push_frame(mut data, FRAME_CDP, 1, "keep-cdp-two")
+    let len = data.len()
+    let wire: Vec<Vec<u8>> = []
+    assert wire_commands(data.view_range(0, len), mut wire) == .Some(len) && wire.len() == 4
+    wipe_pass_frames(mut data.slice_mut(0, len))
+    let wiped = std.text.from_utf8_lossy(data.view_range(0, len))
+    assert wiped.contains("keep-cdp-one") && wiped.contains("keep-cdp-two")
+    assert !wiped.contains("file-token-secret") && !wiped.contains("upload-token-secret")
+
+    let held = Passes {}
+    provide { Replies.FilesTest } {
+        assert take_files(mut held, mut wire[1])
+        assert take_files(mut held, mut wire[2])
+    }
+    for i in 5..wire[1].len() { assert wire[1][i] == 0 }
+    for i in 5..wire[2].len() { assert wire[2][i] == 0 }
+}
+
+test "file to data or web navigation drops passes synchronously inside navigate" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "file:///tmp/a.html" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>local", "file:///tmp/a.html")
+
+    provide { Replies.FilesTest } {
+        // Navigating to another file: URL preserves held passes.
+        c.passes.pages.push(101)
+        c.passes.uploads.push(202)
+        let _ = navigate(mut c, mut p, 0, "file:///tmp/b.html", "", 0, 0)?
+        assert c.passes.pages == [101] && c.passes.uploads == [202]
+
+        // Navigating to data: drops both page and upload passes synchronously before settle/catch_up.
+        let _ = navigate(mut c, mut p, 0, "data:text/html,<p>hi", "", 0, 0)?
+        assert c.passes.pages.is_empty() && c.passes.uploads.is_empty()
+
+        // Navigating to http: drops both page and upload passes synchronously before .Start.
+        c.passes.pages.push(105)
+        c.passes.uploads.push(206)
+        let _ = navigate(mut c, mut p, 0, "http://127.0.0.1:8080/page", "", 0, 0)?
+        assert c.passes.pages.is_empty() && c.passes.uploads.is_empty()
+
+        // Leaving a file: page for about:blank also drops passes synchronously.
+        c.frames[0].url = "file:///tmp/a.html"
+        c.passes.pages.push(107)
+        c.passes.uploads.push(208)
+        let _ = navigate(mut c, mut p, 0, "about:blank", "", 0, 0)?
+        assert c.passes.pages.is_empty() && c.passes.uploads.is_empty()
+    }
+}
+
+test "subframe non-file navigation notifies the front process" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "about:blank" })
+    c.frames.push(FrameRec { doc: 1, id: "sub", parent: 0, loader: "second", url: "https://example.test/" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false })
+    defer p.close()
+    c.started(0, "file:///tmp/a.html", "l1")
+    assert !c.told_web
+    c.started(1, "https://example.test/", "l2")
+    if std.os.target() is .MacOs {
+        assert c.told_web && std.text.from_utf8_lossy(c.tx).contains("\"op\":\"web\"")
+    }
+}

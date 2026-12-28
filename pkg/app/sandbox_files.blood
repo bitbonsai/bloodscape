@@ -1,0 +1,176 @@
+/// Local files for locked page processes. A page process can open no file of the user. When the user
+/// opens a `file:` page or picks a file to upload, the parent makes a pass for just that and sends it
+/// along (`sandbox_extension_issue_file`; WebKit and Chromium do the same). macOS checks the passes, and
+/// a locked process can't make one.
+///
+/// Rules, for a page process that a hostile page has taken over:
+/// - Only what a client asks for makes a pass, never an address that comes from a page.
+/// - A process that has shown a web page gets no pass for a `file:` page any more, and one that goes
+///   from a file to the web gives its passes back first.
+/// - A pass covers the folder of the page, for its styles and pictures, but never the home folder or
+///   one above it: then it is for the page alone.
+namespace app
+
+/// A pass for the page process: for a page, or for a file somebody uploads. The body is a token of the
+/// kernel's, not JSON.
+priv const FRAME_FILES: u8 = 5
+priv const FRAME_UPLOAD: u8 = 6
+
+/// Whether showing `url` puts a page from somewhere else into the process.
+priv fn from_elsewhere(url: str) -> bool { !(scheme_of(url) is "file" | "about" | "javascript" | "devtools" | "") }
+
+/// A kernel token that lets the process that takes it read `path`, and all below it. "" when there is nothing.
+priv fn read_pass(path: str) -> str needs { Sys } {
+    let at = Sys.issue_file(sandbox.c_text(sandbox.READ_PASS), sandbox.c_text(path), 0)
+    if at == 0 { return "" }
+    let room = std.bytes.Bytes.zeroed(4096)
+    let n = Sys.copy_text(mut room.slice_mut(0, 4096), at, 4096)
+    Sys.free(at)
+    if n >= 4096 { return "" }
+    std.text.from_utf8(std.slice.to_vec(room.view_range(0, n))) ?? ""
+}
+
+/// What a page at `path` may read: its folder, unless that holds the user's home folder.
+priv fn page_folder(path: str, home: str) -> str {
+    let end = path.rfind("/") ?? return base.own(path)
+    let folder = base.own(path[..end])
+    let plain = if folder.starts_with("/System/Volumes/Data/") { base.own(folder["/System/Volumes/Data".len()..]) } else { folder.clone() }
+    if folder == "" || plain == "/System/Volumes/Data" || home == "" || home == plain || home.starts_with("$plain/") { return base.own(path) }
+    folder
+}
+
+/// The pass for the `file:` page `url`, "" when it names no file here.
+priv fn page_pass(url: str, home: str) -> str needs { Sys, std.sys.Fs } {
+    let u = std.url.parse(url) ?? return ""
+    if u.scheme != "file" || !(u.host is "" | "localhost") { return "" }
+    let path = real_path(std.bytes.to_str(net.percent_bytes(u.path)) ?? return "")
+    // A directory URL (including /) must never turn into permission for its entire tree.
+    let st = std.sys.Fs.stat(path) ?? return ""
+    if !(st.kind is .File) { return "" }
+    read_pass(page_folder(path, real_path(home)))
+}
+
+priv fn real_path(path: str) -> str needs { Sys } {
+    if !path.starts_with("/") || path.contains("\0") { return "" }
+    let room = std.bytes.Bytes.zeroed(1024)
+    if Sys.realpath(sandbox.c_text(path), mut room.slice_mut(0, 1024)) == 0 { return "" }
+    let end = std.bytes.find_byte(room.view_range(0, 1024), 0, 1024, 0)
+    std.text.from_utf8(std.slice.to_vec(room.view_range(0, end))) ?? ""
+}
+
+priv fn home_of(env: Vec<str>) -> str {
+    for e in env { if e.starts_with("HOME=") { return base.own(e[5..]) } }
+    ""
+}
+
+// ---- One-shot commands
+
+/// Give a one-shot job the pass for its page. The pool starts a new process for each job when any is
+/// for a file (`one_page_each`), so no other page ever has it.
+priv fn job_files(mut job: Job) needs { Sys, std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || !job.allow_file { return }
+    job.file_pass = page_pass(job.url, std.sys.Env.var("HOME") ?? "")
+    job.allow_file = job.file_pass != ""
+}
+
+priv fn one_page_each(urls: Vec<str>) -> bool { std.os.target() is .MacOs && urls.any({ u => scheme_of(u) == "file" }) }
+
+/// The other end. The process ends after this job, so the pass is never given back.
+priv fn take_job_files(job: Job) needs { Sys } {
+    if std.os.target() is .MacOs && job.file_pass != "" { let _ = Sys.take_pass(sandbox.c_text(job.file_pass)) }
+}
+
+// ---- DevTools and WebDriver, in the front process
+
+priv fn send_pass(mut f: Front, t: u64, kind: u8, token: str) needs { std.sys.Poll, Sys } {
+    if token == "" { return }
+    f.targets[host_of(f, t)].filed = true
+    to_page(mut f, t, kind, 0, std.bytes.of_str(token))
+}
+
+/// A client sends the main frame of `t` to `url`.
+priv fn client_opens(mut f: Front, t: u64, url: str) needs { std.sys.Fs, std.sys.Poll, Sys } {
+    if !(std.os.target() is .MacOs) { return }
+    let at = host_of(f, t)
+    if from_elsewhere(url) { f.targets[at].web = true }
+    if scheme_of(url) != "file" || f.targets[at].web || !f.cfg.page.files || f.targets[t].host.is_some() { return }
+    let token = page_pass(url, home_of(f.env))
+    send_pass(mut f, t, FRAME_FILES, token)
+}
+
+/// Look at a command on its way from a client to page `t`: does it open a file or introduce content/script?
+priv fn client_command(mut f: Front, t: u64, op: str, p: std.json.Value) needs { std.sys.Fs, std.sys.Poll, Sys } {
+    if !(std.os.target() is .MacOs) || !f.cfg.page.files { return }
+    match op {
+        "Page.navigate" | "POST url" | "browsingContext.navigate" => {
+            let frame = if op == "Page.navigate" { j_str(p, "frameId") } else { j_str(p, "context") }
+            let url = j_str(p, "url")
+            // A file inside another page stays closed: that page may be anybody's.
+            if frame is "" || frame == f.targets[t].id { client_opens(mut f, t, url) }
+            else if from_elsewhere(url) { f.targets[host_of(f, t)].web = true }
+        }
+        "Page.setDocumentContent" | "Page.addScriptToEvaluateOnNewDocument" | "script.addPreloadScript" | "DOM.setOuterHTML" => {
+            f.targets[host_of(f, t)].web = true
+        }
+        "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.runScript" | "Runtime.compileScript"
+        | "POST execute/sync" | "POST execute/async" | "script.evaluate" | "script.callFunction" => {
+            f.targets[host_of(f, t)].scripted = true
+        }
+        "DOM.setFileInputFiles" | "input.setFiles" => {
+            let l = j_at(p, "files")
+            for i in 0..l.len() { if l.at_view(i) is .Some(x) { upload_pass(mut f, t, x.as_str() ?? "") } }
+        }
+        _ => {}
+    }
+}
+
+/// The user gives this very file, or folder, to the page, whatever page that is.
+priv fn upload_pass(mut f: Front, t: u64, path: str) needs { std.sys.Poll, Sys } {
+    let real = real_path(path)
+    if real != "" { let token = read_pass(real); send_pass(mut f, t, FRAME_UPLOAD, token) }
+}
+
+/// Whether the process of `t` may serve another page later. One that has shown a web page,
+/// received document content or run script may be in untrusted hands, and the next one could be the user's file.
+priv fn may_reuse(f: Front, t: u64) -> bool {
+    !(std.os.target() is .MacOs) || !f.cfg.page.files || !f.targets[t].web && !f.targets[t].filed && !f.targets[t].scripted
+}
+
+// ---- DevTools and WebDriver, in the page process
+
+/// The passes a page process holds, by the kernel's numbers for them.
+priv struct Passes { pages: Vec<i64> = [], uploads: Vec<i64> = [] }
+
+/// Take the pass in `frame`, if that's what it is, and wipe it: the token would work again.
+priv fn take_files(mut held: Passes, mut frame: Vec<u8>) -> bool needs { Replies } {
+    if frame.len() < 5 || !(frame[0] is FRAME_FILES | FRAME_UPLOAD) { return false }
+    let kind = frame[0]
+    let token = std.slice.to_vec(frame[5..])
+    token.push(0)
+    let n = Replies.take_pass(mut token)
+    for i in 5..frame.len() { frame[i] = 0 }
+    if n >= 0 { if kind == FRAME_FILES { held.pages.push(n) } else { held.uploads.push(n) } }
+    true
+}
+
+/// Give passes back synchronously before starting a navigation to a page from elsewhere.
+priv fn give_back_for(mut held: Passes, url: str, uploads: bool) needs { Replies } {
+    if held.pages.is_empty() && held.uploads.is_empty() { return }
+    if !from_elsewhere(url) { return }
+    if uploads { for n in std.mem.take(mut held.uploads) { Replies.drop_pass(n) } }
+    for n in std.mem.take(mut held.pages) { Replies.drop_pass(n) }
+}
+
+/// Release all held passes synchronously (e.g. leaving a `file:` page or ending an assignment).
+priv fn drop_all_passes(mut held: Passes) needs { Replies } {
+    for n in std.mem.take(mut held.uploads) { Replies.drop_pass(n) }
+    for n in std.mem.take(mut held.pages) { Replies.drop_pass(n) }
+}
+
+/// Give passes back when window `c` is on its way to a page from elsewhere, before any of it arrives.
+priv fn give_back(mut held: Passes, c: Cdp) needs { Replies } {
+    if held.pages.is_empty() && held.uploads.is_empty() { return }
+    let going = c.nav is .Some(n) && n.frame == 0 && from_elsewhere(n.url)
+    if going { for n in std.mem.take(mut held.uploads) { Replies.drop_pass(n) } }
+    if going || from_elsewhere(c.frames[0].url) { for n in std.mem.take(mut held.pages) { Replies.drop_pass(n) } }
+}

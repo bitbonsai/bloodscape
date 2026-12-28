@@ -17,6 +17,12 @@ priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
         line.bell.disarm()
         if line.events.any({ e => e.token.raw == LINE_WIRE }) { line_read(mut line, rest, mut wire) }
     }
+    fn take_pass(mut token: Vec<u8>) -> i64 {
+        let pass = if std.os.target() is .MacOs { Sys.take_pass(token) } else { -1 }
+        wipe_vec(mut token)
+        pass
+    }
+    fn drop_pass(pass: i64) { if std.os.target() is .MacOs { let _ = Sys.drop_pass(pass) } }
 }
 
 priv const LINE_WIRE: u64 = 1
@@ -52,30 +58,76 @@ priv fn Line.close(move line: Line) needs { std.sys.Poll } {
 
 priv fn begun_command(rest: std.sync.Channel<Vec<u8>>) -> Vec<u8> { match move rest.try_recv() { .Ok(v) => move v, .Err(_) => [] } }
 
+priv fn wipe_slice(mut data: [u8]) {
+    for i in 0..data.len() { data[i] = 0 }
+}
+
+priv fn wipe_vec(mut data: Vec<u8>) {
+    for i in 0..data.len() { data[i] = 0 }
+}
+
+/// Zero any sandbox extension pass frame payloads already parsed out of `data`.
+priv fn wipe_pass_frames(mut data: [u8]) {
+    let at: u64 = 0
+    while data.len() - at >= 4 {
+        let n = std.bytes.load_u32_le(data, at).to_u64()
+        if n < 5 || n > MAX_FRAME || data.len() - at - 4 < n { break }
+        let end = at + 4 + n
+        if data[at + 4] is FRAME_FILES | FRAME_UPLOAD { wipe_slice(mut data[at + 4..end]) }
+        at = end
+    }
+}
+
 /// Take the commands that have come, without waiting. `rest` holds the beginning of a command whose end
 /// is still on its way: nothing here may block for it, and when a script sends something in between, the
 /// reader thread goes on from there. An empty frame means the front process has gone.
 priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) needs { Sys } {
     let begun = std.bytes.Bytes.from_vec(begun_command(rest))
+    let closed = false
     // One read takes what a client sends at once. Only a long command is worth asking again.
     loop {
         let got = Sys.recv(0, mut line.buf.slice_mut(0, 16384), MSG_DONTWAIT) catch {
             std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { break } else { 0 }
         }
-        if got <= 0 { wire.push([]); return }
+        if got <= 0 { wire.push([]); closed = true; break }
         let n = got.to_u64()
         if begun.is_empty() {
-            let used = wire_commands(line.buf.view_range(0, n), mut wire) ?? { wire.push([]); return }
+            let used = wire_commands(line.buf.view_range(0, n), mut wire) ?? {
+                wipe_slice(mut line.buf.slice_mut(0, n))
+                wire.push([])
+                return
+            }
+            wipe_pass_frames(mut line.buf.slice_mut(0, used))
             if used == n { return }
             begun.push_bytes(line.buf.view_range(used, n))
+            wipe_slice(mut line.buf.slice_mut(used, n))
         } else {
             begun.push_bytes(line.buf.view_range(0, n))
-            let used = wire_commands(begun, mut wire) ?? { wire.push([]); return }
-            if used == begun.len() { return }
-            begun.consume(used)
+            wipe_slice(mut line.buf.slice_mut(0, n))
+            let len = begun.len()
+            let used = wire_commands(begun, mut wire) ?? {
+                wipe_slice(mut begun.slice_mut(0, len))
+                wire.push([])
+                return
+            }
+            wipe_pass_frames(mut begun.slice_mut(0, used))
+            if used == len { return }
+            if used > 0 {
+                let tail = len - used
+                begun.copy_within(0, used, tail)
+                wipe_slice(mut begun.slice_mut(tail, len))
+                begun.truncate(tail)
+            }
         }
     }
-    if !begun.is_empty() { let _ = rest.send(std.bytes.Bytes.into_vec(move begun)) }
+    if !begun.is_empty() {
+        if closed {
+            let len = begun.len()
+            wipe_slice(mut begun.slice_mut(0, len))
+            return
+        }
+        let _ = rest.send(std.bytes.Bytes.into_vec(move begun))
+    }
 }
 
 /// The whole commands at the start of `data`, and where they end. `None` when it can't be right: a bad
@@ -105,7 +157,10 @@ priv fn finish_command(begun: [u8]) -> Option<Vec<u8>> needs { Sys } {
     if n < 5 || n > MAX_FRAME || got >= n { return .None }
     let body = std.bytes.Bytes.zeroed(n)
     body.copy_from_slice(0, begun, have, got)
-    if !read_full(mut body.slice_mut(got, n)) { return .None }
+    if !read_full(mut body.slice_mut(got, n)) {
+        wipe_slice(mut body.slice_mut(0, n))
+        return .None
+    }
     .Some(std.bytes.Bytes.into_vec(move body))
 }
 
@@ -143,15 +198,17 @@ priv fn network_thread(starts: std.sync.Channel<NetworkTurn>, boots: std.sync.Ch
 /// (typically a header and its body, sometimes several commands) in a
 /// single syscall. Complete split frames exactly; reject extra bytes at
 /// the retirement barrier instead of saving them for the next client.
-priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { Sys } {
+priv fn read_commands(to: std.sync.Sink<net.Event>, mut begun: Vec<u8>) -> u64 needs { Sys } {
     if !begun.is_empty() {
         // A ticket comes in one piece, so this is a command.
         let first = finish_command(begun)
+        wipe_vec(mut begun)
         let gone = first.is_none()
         let _ = to.send(.WsMessage { id: net.WIRE, text: false, bytes: first ?? [] })
         if gone { return 0 }
     }
     let buf = std.bytes.Bytes.zeroed(16384)
+    defer { wipe_slice(mut buf.slice_mut(0, 16384)) }
     let at: u64 = 0
     let size: u64 = 0
     loop {
@@ -165,8 +222,10 @@ priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { 
             at = 0
         }
         if size - at < 4 {
-            buf.copy_within(0, at, size - at)
-            if !read_full(mut buf.slice_mut(size - at, 4)) { break }
+            let rem = size - at
+            buf.copy_within(0, at, rem)
+            wipe_slice(mut buf.slice_mut(rem, size))
+            if !read_full(mut buf.slice_mut(rem, 4)) { break }
             at = 0
             size = 4
         }
@@ -177,9 +236,13 @@ priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { 
         let bytes = if have == n { std.slice.to_vec(buf.view_range(at, at + n)) } else {
             let body = std.bytes.Bytes.zeroed(n)
             body.copy_from_slice(0, buf, at, have)
-            if !read_full(mut body.slice_mut(have, n)) { break }
+            if !read_full(mut body.slice_mut(have, n)) {
+                wipe_slice(mut body.slice_mut(0, n))
+                break
+            }
             std.bytes.Bytes.into_vec(move body)
         }
+        if bytes[0] is FRAME_FILES | FRAME_UPLOAD { wipe_slice(mut buf.slice_mut(at, at + have)) }
         at += have
         let end = bytes[0] == FRAME_RETIRE
         if end && (n != 13 || at != size) { break }
@@ -193,7 +256,8 @@ priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { 
 
 priv fn command_thread(sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, done: std.sync.Channel<u64>) needs { Sys } {
     while move (try sinks.recv()) is .Ok(to) {
-        let ticket = read_commands(to, begun_command(rest))
+        let begun = begun_command(rest)
+        let ticket = read_commands(to, mut begun)
         to.release()
         let _ = done.send(ticket)
         if ticket == 0 { return }
@@ -247,6 +311,7 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
     if !(j_str(v, "op") is "open" | "install") { return 0 }
     let config = std.json.decode<CdpPageConfig>(j_at(v, "config").encode()) ?? return 0
     let job = Job { native_depth: NATIVE_DEPTH, allow_private: config.private_networks, allow_file: config.files }
+    if std.os.target() is .MacOs && from_elsewhere(j_str(v, "url")) { job.allow_file = false }
     set_network(mut job, config)
     let settings = net_config(job) ?? return 0
     settings.block_requests = config.block_requests.clone()

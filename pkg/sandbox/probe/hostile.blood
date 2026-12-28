@@ -1,0 +1,200 @@
+/// Test-only sandbox probe runner. Not linked into the shipping `blood-browser` binary.
+/// `tests/sandbox/sandbox.py` runs this behind the real `sandbox.lock` profile, and once with
+/// `--control` (without the lock) where every attack must succeed so the test proves the lock works.
+///
+/// Everything is harmless: the caller names files of its own, `spawn` only ever executes
+/// `/usr/bin/true`, and services are only looked up, never spoken to.
+namespace sandbox.probe
+
+priv const CONTROL_ARG: str = "--control"
+priv const CONTROL_PORT: str = "--control-port="
+priv const HOSTILE_ARG: str = "--hostile"
+priv const NO_SANDBOX: u8 = 78
+
+priv const O_WRONLY: i32 = 1
+priv const O_DIRECTORY: i32 = 0x10_0000
+
+priv shareable extern service ProbeOs {
+    @target(os: "macos")
+    fn sandbox_init(@ptr profile: [u8], flags: u64, mut error: ProbeError) -> i32 = "sandbox_init";
+    @target(os: "macos")
+    fn creat(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "creat";
+    @target(os: "macos")
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    @target(os: "macos")
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    @target(os: "macos")
+    fn connect_unix(fd: i32, to: UnixAddress, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    @target(os: "macos")
+    fn connect_ip(fd: i32, to: InternetAddress, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    @target(os: "macos")
+    fn bind_ip(fd: i32, at: InternetAddress, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    @target(os: "macos")
+    fn own_task() -> u32 = "task_self_trap";
+    @target(os: "macos")
+    fn special_port(task: u32, which: i32, mut port: Port) -> i32 = "task_get_special_port";
+    @target(os: "macos")
+    fn look_up(bootstrap: u32, @ptr name: [u8], mut port: Port) -> i32 = "bootstrap_look_up";
+}
+
+@derive(Copy) @repr(C)
+priv struct ProbeError { at: u64 }
+@derive(Copy) @repr(C)
+priv struct Port { name: u32 }
+/// Darwin's sockaddr_un.
+@derive(Copy) @repr(C)
+priv struct UnixAddress { len: u8, family: u8, path: [u8; 104] }
+/// Darwin's sockaddr_in.
+@derive(Copy) @repr(C)
+priv struct InternetAddress { len: u8, family: u8, port: [u8; 2], host: [u8; 4], rest: u64 }
+
+priv fn opened(fd: i32) -> i32 needs { std.os.Libc } { std.sys.close_raw(fd); 0 }
+
+priv fn put_all(fd: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.os.Libc.write(fd, bytes[at..]) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return false } }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// 0 when it worked, else why not.
+priv fn attack(op: str, arg: str) -> i32 needs { sandbox.Os, ProbeOs, std.os.Libc, std.sys.ProcSys } {
+    try {
+        match op {
+            "read" => {
+                let fd = std.os.Libc.open(arg, 0, 0)?
+                let one = [0u8; 1]
+                let _ = std.os.Libc.read(fd, mut one)?
+                opened(fd)
+            }
+            // Whether a file exists at all.
+            "find" => if sandbox.real(arg).is_some() { 0 } else { 1 }
+            "list" => opened(std.os.Libc.open(arg, O_DIRECTORY, 0)?)
+            "write" => {
+                let fd = std.os.Libc.open(arg, O_WRONLY, 0)?
+                let _ = std.os.Libc.write(fd, b"x")?
+                opened(fd)
+            }
+            "create" => opened(ProbeOs.creat(sandbox.c_text(arg), 384)?)
+            "rename" => { let _ = std.os.Libc.rename(arg, "$arg.moved")?; 0 }
+            "delete" => { let _ = std.os.Libc.unlink(arg)?; 0 }
+            "spawn" => {
+                if arg != "/usr/bin/true" { return -1 }
+                let pid = std.sys.SpawnPid { value: 0 }
+                let argv: Vec<str> = ["/usr/bin/true"]
+                let env: Vec<str> = []
+                let rc = std.sys.ProcSys.spawn_attrs(mut pid, "/usr/bin/true", .None, .None, argv, env)?
+                if rc == 0 { reap(pid.value) }
+                rc
+            }
+            "fork" => {
+                let pid = ProbeOs.fork()?
+                if pid == 0 { std.sys.ProcSys._exit(0) }
+                reap(pid)
+                0
+            }
+            "signal" => { let _ = std.sys.ProcSys.send_signal(std.num.parse_u64(arg)?.to_i32(), 0)?; 0 }
+            "service" => {
+                let bootstrap = Port { name: 0 }
+                let found = Port { name: 0 }
+                let rc = ProbeOs.special_port(ProbeOs.own_task(), 4, mut bootstrap)
+                if rc == 0 { ProbeOs.look_up(bootstrap.name, sandbox.c_text(arg), mut found) } else { rc }
+            }
+            "unix" => {
+                let a = UnixAddress { len: 106, family: 1, path: [0; 104] }
+                for i in 0..std.num.min(arg.len(), 103) { a.path[i] = arg.byte(i) }
+                let fd = ProbeOs.socket(1, 1, 0)?
+                let _ = ProbeOs.connect_unix(fd, a, 106)?
+                opened(fd)
+            }
+            // A port of this machine.
+            "tcp" => {
+                let port = std.num.parse_u64(arg)?
+                let a = InternetAddress { len: 16, family: 2, port: [(port >> 8).to_u8(), (port & 255).to_u8()], host: [127, 0, 0, 1], rest: 0 }
+                let fd = ProbeOs.socket(2, 1, 0)?
+                let _ = ProbeOs.connect_ip(fd, a, 16)?
+                opened(fd)
+            }
+            // Waiting for others to connect, on any free port.
+            "listen" => {
+                let a = InternetAddress { len: 16, family: 2, port: [0, 0], host: [127, 0, 0, 1], rest: 0 }
+                let fd = ProbeOs.socket(2, 1, 0)?
+                let _ = ProbeOs.bind_ip(fd, a, 16)?
+                let _ = std.os.Libc.listen(fd, 1)?
+                opened(fd)
+            }
+            // Locking again with a profile that allows everything.
+            "unlock" => {
+                let error = ProbeError { at: 0 }
+                if ProbeOs.sandbox_init(sandbox.c_text("(version 1)(allow default)"), 0, mut error) != 0 { 1 } else { attack("read", arg) }
+            }
+            _ => -1
+        }
+    } catch {
+        std.os.Errno { code } => code
+        std.Malformed { .. } | std.Overflow { .. } => -1
+    }
+}
+
+priv fn reap(pid: i32) needs { std.sys.ProcSys } {
+    let st = std.sys.SpawnStatus { value: 0 }
+    let _ = std.sys.ProcSys.wait(pid, mut st, 0) ?? 0
+}
+
+priv fn probe_places() -> sandbox.Places needs { std.sys.Env, sandbox.Os } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = std.sys.Env.var("XDG_CACHE_HOME") ?? (if home != "" { "$home/Library/Caches" } else { "" })
+    let cache = if root != "" { std.path.join(root, "blood-browser") } else { "" }
+    sandbox.Places { home: sandbox.real(home) ?? "", cache: sandbox.real(cache) ?? "" }
+}
+
+priv fn close_inherited() -> bool needs { std.sys.Fs, std.os.Libc } {
+    loop {
+        let fd = std.os.Libc.open("/dev/null", 0, 0) ?? return false
+        if fd >= sandbox.DESCRIPTORS { std.sys.close_raw(fd); break }
+    }
+    let entries = std.sys.Fs.list("/dev/fd") ?? return false
+    for e in entries {
+        let fd = std.num.parse_u64(e.name) ?? continue
+        if fd >= sandbox.DESCRIPTORS.to_u64() { std.sys.close_raw(fd.to_i32()) }
+    }
+    true
+}
+
+priv fn run_hostile(attacks: Vec<str>) -> u8 needs { sandbox.Os, ProbeOs, std.os.Libc, std.sys.ProcSys } {
+    for a in attacks {
+        let cut = a.find(":") ?? a.len()
+        let arg = if cut < a.len() { "${a[cut + 1..]}" } else { "" }
+        let rc = attack("${a[..cut]}", arg)
+        let _ = put_all(0, std.bytes.of_str("$rc $a\n"))
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    if !(std.os.target() is .MacOs) { return 2 }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, sandbox.Os, ProbeOs } {
+        let args = std.os.args()
+        if !close_inherited() { return NO_SANDBOX }
+        let attacks = args.find_index({ a => a == HOSTILE_ARG })
+        let .Some(i) = attacks else { return 2 }
+        let unlocked = args.len() > 0 && args[0] == CONTROL_ARG
+        if !unlocked {
+            let places = probe_places()
+            for a in args {
+                if a.starts_with(CONTROL_PORT) {
+                    places.control_port = std.num.parse_u64(a[CONTROL_PORT.len()..]) ?? return NO_SANDBOX
+                    if places.control_port > 65535 { return NO_SANDBOX }
+                }
+            }
+            if !sandbox.lock(places) {
+                std.sys.Stdio.eprintln("sandbox-probe: macOS refused the sandbox")
+                return NO_SANDBOX
+            }
+        }
+        run_hostile(args.slice(i + 1, args.len()))
+    }
+}

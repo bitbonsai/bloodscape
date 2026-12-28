@@ -1,0 +1,61 @@
+/// What a page process may still do once it is locked, as text for macOS's sandbox compiler.
+namespace sandbox
+
+/// The paths a profile names. They come from the parent's environment, never from a page.
+pub struct Places {
+    /// The user's home folder with links resolved. "" leaves its fonts out.
+    pub home: str = ""
+    /// The folder of the font index with links resolved. "" leaves the index out.
+    pub cache: str = ""
+    /// The port on this machine where clients drive this browser, 0 when there is none. Whoever talks to
+    /// it can open files, so a page process must not.
+    pub control_port: u64 = 0
+    /// For the helper that builds the font index and never sees a page: it may write in `cache`.
+    pub builds_index: bool = false
+}
+
+/// The name of the font index within `Places.cache`: `net.FONT_CACHE`.
+pub const INDEX: str = "fonts.idx"
+
+/// The class of the read passes the parent issues for a file the user opened.
+pub const READ_PASS: str = "com.apple.app-sandbox.read"
+
+/// A path as a string of the profile language.
+priv fn quoted(path: str) -> str {
+    "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+/// A path the profile can name: absolute, and without a NUL that would cut the text short.
+priv fn nameable(path: str) -> bool { path.len() > 1 && path.starts_with("/") && !path.contains("\0") }
+
+/// Everything is refused unless a line here allows it. Nothing here allows writing, starting a
+/// program, listening, or any macOS service (`mach-lookup`): clipboard, Keychain, window server.
+pub fn profile(p: Places) -> str {
+    let s = "(version 1)\n(deny default)\n"
+    // Installed fonts. The page process reads them itself, and which ones depends on the page.
+    s.push("(allow file-read*\n  (subpath \"/System/Library/Fonts\")\n  (subpath \"/Library/Fonts\")\n  (subpath \"/Network/Library/Fonts\")")
+    if nameable(p.home) { s.push("\n  (subpath ${quoted("${p.home}/Library/Fonts")})") }
+    s.push(")\n")
+    // What those fonts contain, prepared by the parent, so that not every page reads 300 files.
+    if nameable(p.cache) { s.push("(allow file-read* (literal ${quoted("${p.cache}/$INDEX")}))\n") }
+    // Name servers and the hosts file. They change with the network, so they can't be read ahead.
+    s.push("(allow file-read* (literal \"/private/etc/hosts\") (literal \"/private/var/run/resolv.conf\"))\n")
+    // Traverse system symlinks for DNS, temporary pages and the cache. Targets still need a read grant.
+    s.push("(allow file-read-metadata (literal \"/etc\") (literal \"/var\") (literal \"/tmp\") (literal \"/private/etc/resolv.conf\"))\n")
+    // Time zones by name, for Date and Intl.
+    s.push("(allow file-read* (subpath \"/usr/share/zoneinfo\") (subpath \"/usr/share/zoneinfo.default\") (subpath \"/private/var/db/timezone\"))\n")
+    // The list of its own open descriptors: a process is reused only when it has closed all it opened.
+    s.push("(allow file-read* (literal \"/dev/fd\"))\n")
+    // A file the user opened. Only the parent, which has no lock, can make the pass that this needs.
+    s.push("(allow file-read* (extension \"$READ_PASS\"))\n")
+    // Number of processors, page size and memory, for the thread pool and the allocator.
+    s.push("(allow sysctl-read (sysctl-name-prefix \"hw.\") (sysctl-name \"kern.osproductversion\") (sysctl-name \"kern.osrelease\") (sysctl-name \"vm.loadavg\"))\n")
+    // Its own memory use, and ending itself.
+    s.push("(allow process-info* (target self))\n(allow signal (target self))\n")
+    // TCP for pages, UDP for DNS. Keep Unix sockets closed. On macOS 26, allowing remote ip
+    // before denying one port still lets some ports through. Match TCP explicitly on every address.
+    s.push("(allow system-socket (socket-domain AF_INET) (socket-domain AF_INET6))\n(allow network-outbound (remote tcp) (remote udp))\n")
+    if p.control_port != 0 { s.push("(deny network-outbound (remote tcp \"*:${p.control_port}\"))\n") }
+    if p.builds_index && nameable(p.cache) { s.push("(allow file-read* file-write* (subpath ${quoted(p.cache)}))\n") }
+    s
+}
