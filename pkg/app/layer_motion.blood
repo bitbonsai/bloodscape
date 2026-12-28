@@ -1,0 +1,283 @@
+/// CSS animations the window's compositor can run by itself: opacity, transform and blur, on a clock both sides read.
+/// Anything else is sampled here and comes over as a new tree, with no new pixels as long as only the tree changes.
+namespace app
+
+/// What runs on one element right now.
+priv struct LayerMove {
+    node: u32
+    pseudo: css.Pseudo = .None
+    /// Transforms it goes through, about its origin: how far its pixels reach and how sharp they have to be.
+    poses: Vec<[f32; 16]> = []
+    zoom: f32 = 1.0
+    /// For the window. Empty when only the page can work it out.
+    anims: Vec<compositor.Anim> = []
+}
+
+priv struct LayerMoves {
+    list: Vec<LayerMove> = []
+    /// Everything that moves is with the window, so the page needn't tick for it.
+    all: bool = true
+    /// When the page has to look again: the first of them ends, or an event could be due.
+    until: u64 = std.u64.MAX
+    hash: u64 = 0
+}
+
+/// Animations raise events at their start and at each turn. While the window runs them, the page looks this often.
+priv const MOVE_LOOK: u64 = 250_000_000
+
+priv fn layer_moves(h: web.Host, now: u64) -> LayerMoves {
+    let out = LayerMoves {}
+    for a in 0..h.cssom.anims.len().to_u32() {
+        let x: view web.Anim = h.cssom.anims[a]
+        if x.replaced == 1 || x.effect == web.NO_SLOT || !x.timeline || x.scroll.is_some() { continue }
+        let waits = x.pending is .Play
+        if !waits && !(x.pending is .None && web.play_state(h, a) is .Running) { continue }
+        let e: view web.Effect = h.cssom.effects[x.effect]
+        if x.doc != h.at || !e.target.is_some() { out.all = false; continue }
+        // Without a box nothing shows.
+        if e.target.ix >= h.view.tree.of_node.len() || (e.pseudo is .None && h.view.tree.of_node[e.target.ix] == layout.NONE) { continue }
+        let props = moved_props(e)
+        let light = !props.is_empty() && props.all({ p => p is css.prop.OPACITY | css.prop.TRANSFORM | css.prop.FILTER | css.prop.BACKDROP_FILTER })
+        if !light { out.all = false; continue }
+        let k = out.list.find_index({ m => m.node == e.target.ix && m.pseudo == e.pseudo }) ?? out.list.len()
+        if k == out.list.len() { out.list.push(LayerMove { node: e.target.ix, pseudo: e.pseudo }) }
+        let ok = !waits && x.rate == 1.0 && x.next_rate.is_none() 
+        for p in props {
+            let keys = move_keys(h, e, p)
+            if p == css.prop.TRANSFORM && keys is .Some(ks) {
+                for key in ks {
+                    out.list[k].poses.push(pose_cells(key.value))
+                    out.list[k].zoom = std.f32.max(out.list[k].zoom, std.f32.max(key.value[3].abs(), key.value[4].abs()))
+                }
+            }
+            let what: compositor.Prop = match p {
+                css.prop.OPACITY => .Opacity, css.prop.TRANSFORM => .Transform, css.prop.FILTER => .Blur, _ => .Backdrop
+            }
+            let spec = if ok && move keys is .Some(ks) { move_spec(h, x, e, what, move ks) } else { Option<compositor.Anim>.None }
+            // Two on one property add up in ways only the page knows.
+            let twice = out.list[k].anims.any({ y => y.prop == what })
+            if move spec is .Some(s) && !twice {
+                out.until = std.num.min(out.until, now + MOVE_LOOK)
+                if s.times > 0.0 {
+                    let end = s.start_ns + ((s.delay_ms + s.duration_ms * s.times).to_f64() * 1.0e6).to_u64()
+                    out.until = std.num.min(out.until, std.num.max(end, now))
+                }
+                out.hash = mix_id(out.hash, s.id.to_u64())
+                out.list[k].anims.push(move s)
+            } else {
+                if twice { out.list[k].anims.retain { y => y.prop != what } }
+                out.all = false
+            }
+        }
+        out.hash = mix_id(mix_id(out.hash, e.target.ix.to_u64()), props.len())
+    }
+    out
+}
+
+priv fn mix_id(h: u64, x: u64) -> u64 {
+    let y = (h ^ x ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    y ^ (y >> 31)
+}
+
+/// The longhands an effect has keyframes for.
+priv fn moved_props(e: web.Effect) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for f in e.keys { for d in f.decls.items { if !out.contains(d.id) { out.push(d.id) } } }
+    out
+}
+
+priv fn move_ease(e: css.Easing) -> Option<compositor.Ease> {
+    match e {
+        .Linear => .Some(compositor.LINEAR)
+        .Bezier { x1, y1, x2, y2, .. } => .Some(compositor.Ease { x1: x1.to_f32(), y1: y1.to_f32(), x2: x2.to_f32(), y2: y2.to_f32() })
+        _ => .None
+    }
+}
+
+/// The element's style without its animations.
+priv fn plain_style(h: web.Host, e: web.Effect) -> u32 {
+    if h.view.styles.bases.lookup((e.target.ix, e.pseudo)) is .Some(id) { return id }
+    css.style_id(h.view.styles, e.target, e.pseudo)
+}
+
+/// The keyframes of one property as numbers, or `None` when they aren't plain ones.
+priv fn move_keys(h: web.Host, e: web.Effect, p: u16) -> Option<Vec<compositor.Key>> {
+    if e.composite != 0 || e.accumulate || e.keys.is_empty() || e.keys.len() > 14 { return .None }
+    let id = plain_style(h, e)
+    if id == css.NO_STYLE || id >= h.view.styles.pool.len() { return .None }
+    let size = base.Size { w: -1.0, h: -1.0 }
+    if e.pseudo is .None {
+        let b = h.view.tree.of_node[e.target.ix]
+        if b < h.view.tree.boxes.len() { size = base.Size { w: h.view.tree.boxes[b].w, h: h.view.tree.boxes[b].h } }
+    }
+    if p == css.prop.TRANSFORM {
+        // A pose stands for all of them together.
+        for q in [css.prop.TRANSLATE, css.prop.ROTATE, css.prop.SCALE, css.prop.OFFSET_PATH] {
+            if !(css.computed_value(h.view.styles, id, q) is .Kw(_)) { return .None }
+        }
+    }
+    let em = h.view.styles.texts[h.view.styles.pool[id].text].size.to_f64()
+    let out: Vec<compositor.Key> = []
+    let lists: Vec<u32> = []
+    for f in e.keys {
+        if (f.composite ?? 0) != 0 { return .None }
+        let .Some(i) = f.decls.items.find_index({ d => d.id == p }) else { continue }
+        if f.decls.items[i].short != 0 { return .None }
+        let ease = move_ease(f.easing)?
+        let (v, list) = move_value(p, f.decls.items[i].v, size, em)?
+        lists.push(list)
+        out.push(compositor.Key { at: f.at.to_f32(), ease, value: v })
+    }
+    if out.is_empty() { return .None }
+    if out[0].at > 0.0 || out[out.len() - 1].at < 1.0 {
+        let (v, list) = move_value(p, css.computed_value(h.view.styles, id, p), size, em)?
+        lists.push(list)
+        if out[0].at > 0.0 { let _ = try out.insert(0, compositor.Key { at: 0.0, value: v }) }
+        if out[out.len() - 1].at < 1.0 { out.push(compositor.Key { at: 1.0, value: v }) }
+    }
+    if out.len() < 2 { return .None }
+    // Lists of the same functions mix one by one, and `none` counts as any list. Others go through a matrix, which
+    // is the same thing only without turns.
+    let all: u32 = 0
+    for x in lists { all = all | x }
+    if all & TURNS != 0 { for x in lists { if x != 0 && x != all { return .None } } }
+    // The effect's own easing bends the whole way, which one pair of keys can say.
+    if !(e.easing is .Linear) {
+        if out.len() != 2 || out[0].ease != compositor.LINEAR { return .None }
+        out[0].ease = move_ease(e.easing)?
+    }
+    .Some(move out)
+}
+
+// Functions in a transform list, in the order a `Pose` applies them.
+priv const F_PERSPECTIVE: u32 = 1
+priv const F_MOVE: u32 = 2
+priv const F_ROTATE_X: u32 = 4
+priv const F_ROTATE_Y: u32 = 8
+priv const F_ROTATE_Z: u32 = 16
+priv const F_SKEW: u32 = 32
+priv const F_SCALE: u32 = 64
+priv const TURNS: u32 = 61
+
+priv fn move_value(p: u16, v: css.Val, size: base.Size, em: f64) -> Option<([f32; 12], u32)> {
+    if p == css.prop.OPACITY {
+        let x = match v { .Num(n) => n, .Dim { v: n, u: .Pct } => n / 100.0, _ => return .None }
+        return .Some((compositor.one(std.f64.clamp(x, 0.0, 1.0).to_f32()), 0))
+    }
+    if p != css.prop.TRANSFORM {
+        let s = blur_of(v, em)?
+        return .Some((compositor.one(s), 0))
+    }
+    let pose = compositor.Pose {}
+    let list: u32 = 0
+    if v is .Kw(css.kw.NONE) { return .Some((pose.value(), 0)) }
+    let one: Vec<css.Val> = if v is .Seq(xs) { xs.clone() } else { [v.clone()] }
+    for f in one {
+        let .Fn { name, args } = f else { return .None }
+        let xs: Vec<css.Val> = if args.len() == 1 && args[0] is .Commas(items) { items.clone() } else { args.clone() }
+        xs.retain { x => !(x is .Comma) }
+        if xs.is_empty() || xs.len() > 3 { return .None }
+        let bit: u32 = 0
+        match name {
+            css.kw.TRANSLATE | css.kw.TRANSLATE3D | css.kw.TRANSLATEX => {
+                bit = F_MOVE
+                pose.x += move_length(xs[0], size.w, em)?
+                if xs.len() > 1 { pose.y += move_length(xs[1], size.h, em)? }
+                if xs.len() > 2 { pose.z += move_length(xs[2], -1.0, em)? }
+            }
+            css.kw.TRANSLATEY => { bit = F_MOVE; pose.y += move_length(xs[0], size.h, em)? }
+            css.kw.TRANSLATEZ => { bit = F_MOVE; pose.z += move_length(xs[0], -1.0, em)? }
+            css.kw.PERSPECTIVE => {
+                bit = F_PERSPECTIVE
+                pose.inv_d = 1.0 / std.f32.max(move_length(xs[0], -1.0, em)?, 1.0)
+            }
+            css.kw.ROTATE | css.kw.ROTATEZ => { bit = F_ROTATE_Z; pose.rz = move_angle(xs[0])? }
+            css.kw.ROTATEX => { bit = F_ROTATE_X; pose.rx = move_angle(xs[0])? }
+            css.kw.ROTATEY => { bit = F_ROTATE_Y; pose.ry = move_angle(xs[0])? }
+            css.kw.SKEW | css.kw.SKEWX => { bit = F_SKEW; pose.skx = move_angle(xs[0])?; if xs.len() > 1 { pose.sky = move_angle(xs[1])? } }
+            css.kw.SKEWY => { bit = F_SKEW; pose.sky = move_angle(xs[0])? }
+            css.kw.SCALE | css.kw.SCALE3D => {
+                bit = F_SCALE
+                pose.sx = move_number(xs[0])?
+                pose.sy = if xs.len() > 1 { move_number(xs[1])? } else { pose.sx }
+                if xs.len() > 2 { pose.sz = move_number(xs[2])? }
+            }
+            css.kw.SCALEX => { bit = F_SCALE; pose.sx = move_number(xs[0])? }
+            css.kw.SCALEY => { bit = F_SCALE; pose.sy = move_number(xs[0])? }
+            _ => return .None
+        }
+        // Several moves in a row add up. Everything else comes once, and in this order.
+        if bit < list && !(bit == F_MOVE && list & ~(F_PERSPECTIVE | F_MOVE) == 0) || (bit != F_MOVE && list & bit != 0) { return .None }
+        list = list | bit
+    }
+    .Some((pose.value(), list))
+}
+
+priv fn move_number(v: css.Val) -> Option<f32> {
+    match v { .Num(x) => .Some(x.to_f32()), .Dim { v: x, u: .Pct } => .Some((x / 100.0).to_f32()), _ => .None }
+}
+
+/// `whole` is what a percentage is of, negative when there is no knowing.
+priv fn move_length(v: css.Val, whole: f32, em: f64) -> Option<f32> {
+    match v {
+        .Num(x) if x == 0.0 => .Some(0.0)
+        .Dim { v: x, u: .Px } => .Some(x.to_f32())
+        .Dim { v: x, u: .Em } => .Some((x * em).to_f32())
+        .Dim { v: x, u: .Pct } if whole >= 0.0 => .Some((x / 100.0).to_f32() * whole)
+        _ => .None
+    }
+}
+
+priv fn move_angle(v: css.Val) -> Option<f32> {
+    match v {
+        .Num(x) if x == 0.0 => .Some(0.0)
+        .Dim { v: x, u: .Deg } => .Some(x.to_f32())
+        .Dim { v: x, u: .Turn } => .Some((x * 360.0).to_f32())
+        .Dim { v: x, u: .Rad } => .Some((x * 180.0 / std.f64.PI).to_f32())
+        .Dim { v: x, u: .Grad } => .Some((x * 0.9).to_f32())
+        _ => .None
+    }
+}
+
+/// `none` or a single `blur()`.
+priv fn blur_of(v: css.Val, em: f64) -> Option<f32> {
+    match v {
+        .Kw(css.kw.NONE) => .Some(0.0)
+        .Seq(xs) if xs.len() == 1 => blur_of(xs[0], em)
+        .Fn { name: css.kw.BLUR, args } => {
+            if args.is_empty() { return .Some(0.0) }
+            .Some(std.f32.clamp(move_length(args[0], -1.0, em)?, 0.0, compositor.MAX_BLUR))
+        }
+        _ => .None
+    }
+}
+
+priv fn pose_cells(v: [f32; 12]) -> [f32; 16] {
+    let m = compositor.pose_matrix(v, [0.0, 0.0, 0.0])
+    let out: [f32; 16] = [0.0; 16]
+    for i in 0u64..16u64 { out[i] = m.m[i].to_f32() }
+    out
+}
+
+/// The animation as the window runs it, its id made of all that decides where it is.
+priv fn move_spec(h: web.Host, x: web.Anim, e: web.Effect, prop: compositor.Prop, move keys: Vec<compositor.Key>) -> Option<compositor.Anim> {
+    let begin = x.start?
+    let length = e.duration ?? 0.0
+    if x.hold.is_some() || e.iteration_start != 0.0 || !(length >= 1.0) || !(e.iterations > 0.0) { return .None }
+    if length > 86_400_000.0 || e.delay.abs() > 86_400_000.0 || (e.iterations.is_finite() && e.iterations > 1.0e6) { return .None }
+    let epoch = h.motion_epoch()?
+    let start_ns = if begin >= 0.0 { epoch + (begin * 1.0e6).to_u64() } else { epoch.saturating_sub((0.0 - begin * 1.0e6).to_u64()) }
+    if start_ns == 0 { return .None }
+    let id = mix_id(mix_id(mix_id(x.seq.to_u64(), x.doc.to_u64()), prop.code().to_u64()), start_ns)
+    for k in keys { for n in k.value { id = mix_id(id, n.to_bits().to_u64()) } }
+    .Some(compositor.Anim {
+        id: std.num.max((id & 0x7FFF_FFFF).to_u32(), 1), layer: 0, prop, start_ns
+        delay_ms: e.delay.to_f32(), duration_ms: length.to_f32()
+        times: if e.iterations.is_finite() { e.iterations.to_f32() } else { 0.0 }
+        turn: match e.direction { .Normal => .Normal, .Reverse => .Reverse, .Alternate => .Alternate, .AlternateReverse => .AlternateReverse }
+        fill_before: e.fill is .Backwards | .Both
+        // It stays at its end until the page has seen that it's over, or the value from before would flash.
+        fill_after: true
+        keys
+    })
+}

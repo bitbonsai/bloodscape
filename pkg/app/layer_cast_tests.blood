@@ -1,0 +1,210 @@
+namespace app
+
+priv fn layer_page(move io: net.Handle, html: str, w: f32 = 400.0, h: f32 = 300.0) -> web.Page {
+    let p = web.Page.open(move io, web.PageOptions { width: w, height: h, scripts: true, visuals: true })
+    let _ = p.set_content(html, "https://example.test/")
+    p.host.ensure_layout()
+    p
+}
+
+/// The messages of one look, decoded, with the rules of the window applied to them.
+priv struct Heard { clears: u32 = 0, uploads: Vec<(u32, u64)> = [], drops: Vec<u32> = [], tree: Option<compositor.Tree> = .None, ports: Option<str> = .None, painted: u32 = 0 }
+
+priv fn see(mut l: LayerCast, mut p: web.Page, page: u64 = 1, w: f32 = 400.0, h: f32 = 300.0) -> Heard needs { std.tasks.Tasks } {
+    p.host.ensure_layout()
+    let out = layer_turn(mut l, mut p, "s1", 7, page, base.Size { w, h }, std.perf.now_ns(), false)
+    let got = Heard { ports: out.ports.clone(), painted: out.painted }
+    for m in out.messages {
+        match compositor.decode(m) {
+            .Ok(msg) => {
+                assert msg.head.session == "s1" && msg.head.epoch == l.epoch
+                match move msg.op {
+                    .Clear => got.clears += 1
+                    .Upload { up, .. } => got.uploads.push((up.id, up.byte_len()))
+                    .Drop(ids) => for x in ids { got.drops.push(x) }
+                    .Commit(t) => { assert msg.head.ack == 7; got.tree = .Some(move t) }
+                }
+            }
+            .Err(_) => assert false
+        }
+    }
+    got
+}
+
+priv fn no_tree() -> compositor.Tree { compositor.Tree {} }
+
+priv fn textures(t: compositor.Tree) -> u64 {
+    let n: u64 = 0
+    for l in t.layers { if l.content is .Texture { .. } { n += 1 } }
+    n
+}
+
+test "a long page is tiles in a scroll group, and scrolling on paints only what is new" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><style>body{margin:0}div{height:6000px;background:linear-gradient(red,blue)}</style><div></div>")
+        defer p.close()
+        let l = LayerCast { enabled: true, epoch: 3 }
+        let first = see(mut l, mut p)
+        assert first.clears == 1 && first.painted == 1 && first.uploads.len() == 1
+        let t = first.tree ?? no_tree()
+        assert t.scrolls.len() == 1 && t.scrolls[0].max_y == 5700.0 && t.scrolls[0].force
+        assert textures(t) == 1 && t.layers.all({ x => x.scroll == 1 })
+        assert l.more
+        // The margin comes a little later, then there is nothing left to say.
+        while l.more { let _ = see(mut l, mut p) }
+        let still = see(mut l, mut p)
+        assert still.tree.is_none() && still.uploads.is_empty()
+        // As the window tells it: only the new offset goes back.
+        let _ = web.scroll_to(mut p.host, .Viewport, base.Point { x: 0.0, y: 100.0 })
+        l.seen = 9
+        l.synced = p.host.view.scroll
+        let moved = see(mut l, mut p)
+        let u = moved.tree ?? no_tree()
+        assert moved.uploads.is_empty() && u.scrolls[0].seen == 9 && !u.scrolls[0].force && u.scrolls[0].y == 100.0
+        // `scrollTo` is the page's own doing.
+        let _ = p.evaluate("scrollTo(0, 3000)")?
+        let jumped = see(mut l, mut p)
+        assert (jumped.tree ?? no_tree()).scrolls[0].force && !jumped.uploads.is_empty()
+    }
+}
+
+test "fixed, sticky, faded, blurred and turned boxes are layers with those effects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, """
+            <!doctype html><style>body{margin:0;height:3000px;background:white}div{width:100px;height:40px;background:red}
+            #f{position:fixed;top:0;backdrop-filter:blur(8px);background:rgba(0,0,0,.2)}#s{position:sticky;top:50px;margin-top:200px}
+            #o{opacity:.5}#t{transform:rotate(10deg)}#b{filter:blur(4px)}</style>
+            <div id=s>s</div><div id=o>o</div><div id=t>t</div><div id=b>b</div><div id=f>f</div>
+            """)
+        defer p.close()
+        let l = LayerCast { enabled: true }
+        let t = see(mut l, mut p).tree ?? no_tree()
+        assert !l.flat
+        assert t.layers.any({ x => x.backdrop == 8.0 && x.scroll == 0 })
+        assert t.layers.any({ x => if x.sticky is .Some(s) { s.scroll == 1 && s.y.near && s.y.start == 50.0 } else { false } })
+        assert t.layers.any({ x => x.opacity == 0.5 }) && t.layers.any({ x => x.blur == 4.0 }) && t.layers.any({ x => x.transform.is_some() })
+    }
+}
+
+test "a CSS transition of opacity and transform is handed over and uploads nothing while it runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, """
+            <!doctype html><style>body{margin:0;background:white}#b{width:100px;height:40px;background:red;transition:opacity 5s ease-out,transform 5s ease-out}
+            #b.on{opacity:.2;transform:translateY(-20px) scale(1.5)}</style><div id=b>b</div>
+            """)
+        defer p.close()
+        let l = LayerCast { enabled: true }
+        let _ = see(mut l, mut p)
+        let _ = p.evaluate("getComputedStyle(b).opacity; b.className='on'; getComputedStyle(b).opacity")?
+        // Its start is set in the page's next frame.
+        let _ = p.evaluate("new Promise(r=>requestAnimationFrame(()=>setTimeout(r,20)))")?
+        web.tick(mut p.host, false)
+        let begun = see(mut l, mut p)
+        let t = begun.tree ?? no_tree()
+        assert t.anims.len() == 2 && l.handed && l.until != std.u64.MAX
+        let fade = t.anims.find_index({ a => a.prop is .Opacity }) ?? 99
+        assert t.anims[fade].duration_ms == 5000.0 && t.anims[fade].keys[1].value[0] == 0.2 && t.anims[fade].start_ns > 0
+        let turn = t.anims.find_index({ a => a.prop is .Transform }) ?? 99
+        assert t.anims[turn].keys[1].value[1] == -20.0 && t.anims[turn].keys[1].value[3] == 1.5 && t.anims[turn].layer == t.anims[fade].layer
+        std.time.sleep(std.time.millis(40))
+        web.tick(mut p.host, false)
+        let later = see(mut l, mut p)
+        assert later.uploads.is_empty()
+        if later.tree is .Some(u) { assert u.anims[fade].id == t.anims[fade].id && u.anims[fade].layer == t.anims[fade].layer }
+    }
+}
+
+test "a script that turns a box commits trees, not pixels, and widths stay with the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><style>body{margin:0;background:white}#b{width:100px;height:40px;background:red;will-change:transform}</style><div id=b>b</div>")
+        defer p.close()
+        let l = LayerCast { enabled: true }
+        let _ = see(mut l, mut p)
+        for x in [3u32, 9, 27] {
+            let _ = p.evaluate("b.style.transform='translateX(${x}px) rotate(${x}deg)'")?
+            let got = see(mut l, mut p)
+            assert got.uploads.is_empty() && got.tree.is_some()
+        }
+        let _ = p.evaluate("b.animate({width:['10px','60px']},5000)")?
+        web.tick(mut p.host, false)
+        let got = see(mut l, mut p)
+        assert (got.tree ?? no_tree()).anims.is_empty() && !l.handed
+    }
+}
+
+test "a view transition is an isolated cross-fade of two pictures, with no pixels in between" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><style>body{margin:0;background:white}#a{width:100px;height:40px;background:red;view-transition-name:card}#a.on{margin:100px;width:200px}</style><div id=a></div>")
+        defer p.close()
+        let l = LayerCast { enabled: true }
+        let _ = see(mut l, mut p)
+        let _ = p.evaluate("document.startViewTransition(()=>{a.className='on'})")?
+        let until = std.perf.now_ns() + 2_000_000_000
+        while !(p.host.view_transition.phase is .Animating) && std.perf.now_ns() < until { let _ = p.evaluate("new Promise(r=>setTimeout(r,1))")? }
+        assert p.host.view_transition.phase is .Animating
+        let begun = see(mut l, mut p)
+        let t = begun.tree ?? no_tree()
+        assert t.layers[0].isolate && t.layers.any({ x => x.blend is .PlusLighter && x.isolate })
+        assert t.layers.any({ x => x.blend is .PlusLighter && x.content is .Texture { .. } })
+        assert t.anims.any({ a => a.prop is .Bounds && a.keys[0].value[2] == 100.0 && a.keys[1].value[2] == 200.0 }) && t.anims.any({ a => a.prop is .Opacity })
+        assert l.handed && t.scrolls[0].min_y == t.scrolls[0].max_y
+        while l.more { let _ = see(mut l, mut p) }
+        assert see(mut l, mut p).uploads.is_empty()
+        p.host.view_transition.clear()
+        let done = see(mut l, mut p)
+        assert !done.drops.is_empty() && !(done.tree ?? no_tree()).layers.any({ x => x.blend is .PlusLighter })
+    }
+}
+
+test "textures stay in their budget, ids come back, and another page clears them all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><style>body{margin:0}div{height:60000px;background:linear-gradient(red,blue)}</style><div></div>", 1400.0, 900.0)
+        defer p.close()
+        p.host.o.scale = 2.0
+        let l = LayerCast { enabled: true }
+        let painted: u32 = 0
+        for k in 0..20 {
+            let _ = web.scroll_to(mut p.host, .Viewport, base.Point { x: 0.0, y: k.to_f32() * 2500.0 })
+            let got = see(mut l, mut p, 1, 1400.0, 900.0)
+            painted += got.painted
+            assert !l.flat && l.bytes <= LAYER_BUDGET && l.tiles.len() < 64
+        }
+        // Ids of tiles far behind are used again.
+        assert painted.to_u64() > l.tiles.len() * 2
+        let sum: u64 = 0
+        for t in l.tiles { sum += t.w.to_u64() * t.h.to_u64() * 4 }
+        assert sum == l.bytes
+        let next = see(mut l, mut p, 2, 1400.0, 900.0)
+        assert next.clears == 1 && (next.tree ?? no_tree()).scrolls[0].force
+    }
+}
+
+test "a page that can't be cut is one picture that only the page scrolls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><style>body{margin:0;height:3000px;background:linear-gradient(red,blue) fixed}</style>")
+        defer p.close()
+        let l = LayerCast { enabled: true }
+        let t = see(mut l, mut p).tree ?? no_tree()
+        assert l.flat && textures(t) >= 1 && t.scrolls[0].min_y == t.scrolls[0].max_y
+    }
+}
+
+test "wheel listeners that can say no lock the window's scroll, and scroll boxes are told of" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><style>body{margin:0;height:3000px}div{width:100px;height:80px;overflow:auto}</style><div><p style='height:900px'></div>")
+        defer p.close()
+        let l = LayerCast { enabled: true }
+        let got = see(mut l, mut p)
+        assert (got.tree ?? no_tree()).scrolls[0].max_y > 0.0 && (got.ports ?? "") == "[[0,0,100,80,0]]"
+        let _ = p.evaluate("addEventListener('wheel',e=>e.preventDefault(),{passive:false})")?
+        assert (see(mut l, mut p).tree ?? no_tree()).scrolls[0].max_y == 0.0
+    }
+}
+
+test "messages for the compositor go out behind their own lead byte" {
+    let p = new_peer(3, 10)
+    p.pipe = true
+    queue_binary(mut p, b"abc", compositor.LEAD_BYTE)
+    queue_binary(mut p, b"z")
+    assert p.tx.view_of().eq(b"\x02\x03\0\0\0abc\x01\x01\0\0\0z")
+}
