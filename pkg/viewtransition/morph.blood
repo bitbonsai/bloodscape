@@ -1,0 +1,370 @@
+/// Named element snapshots, group matching, rect interpolation, and premultiplied RGBA8 morph compositing.
+namespace viewtransition
+
+/// Hard cap on participating named elements per transition state.
+pub const MAX_NAMED_ELEMENTS: u64 = 16
+
+/// An isolated named element snapshot in viewport device-pixel coordinates.
+pub struct NamedSnapshot {
+    pub name: str
+    pub rect: base.Rect
+    pub bitmap: raster.Bitmap
+}
+
+/// A matched, exiting, or entering named transition group in deterministic document order.
+pub struct Group {
+    pub name: str
+    pub old_rect: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub old_bm: Option<raster.Bitmap> = .None
+    pub new_rect: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub new_bm: Option<raster.Bitmap> = .None
+}
+
+/// Whether `r` has finite coordinates and strictly positive dimensions.
+pub fn valid_rect(r: base.Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() && r.w > 0.0 && r.h > 0.0
+}
+
+/// Whether a named snapshot has a non-empty name, valid positive rect, and valid RGBA8 bitmap.
+pub fn valid_named(snap: NamedSnapshot) -> bool {
+    !snap.name.is_empty() && valid_rect(snap.rect) && valid_bitmap(snap.bitmap)
+}
+
+/// Overflow-safe combined budget check: whether adding a `w` x `h` RGBA8 bitmap to
+/// `existing_bytes` stays within `MAX_SNAPSHOT_BYTES` (32 MiB).
+pub fn fits_combined_budget(existing_bytes: u64, w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 || existing_bytes > MAX_SNAPSHOT_BYTES { return false }
+    let pixels = w.to_u64() * h.to_u64()
+    pixels <= (MAX_SNAPSHOT_BYTES - existing_bytes) / 4
+}
+
+/// Whether any two non-empty names in `names` are identical (spec duplicate-name rule).
+pub fn has_duplicate_names(names: [str]) -> bool {
+    let seen: Set<str> = Set.new()
+    for i in 0..names.len() {
+        let name: view str = names[i]
+        if name.is_empty() { continue }
+        if !seen.insert(base.own(name)) { return true }
+    }
+    false
+}
+
+/// Validate a list of named snapshots against count cap, duplicate names, valid rects/bitmaps,
+/// and the combined `MAX_SNAPSHOT_BYTES` budget starting from `base_bytes`.
+/// Returns the total combined bytes on success, or `.None` on any violation.
+pub fn validate_named_batch(base_bytes: u64, snaps: [NamedSnapshot]) -> Option<u64> {
+    if base_bytes > MAX_SNAPSHOT_BYTES || snaps.len() > MAX_NAMED_ELEMENTS { return .None }
+    let seen: Set<str> = Set.new()
+    let total = base_bytes
+    for i in 0..snaps.len() {
+        let s: view NamedSnapshot = snaps[i]
+        if !valid_named(s) { return .None }
+        if !seen.insert(base.own(s.name)) { return .None }
+        if !fits_combined_budget(total, s.bitmap.w, s.bitmap.h) { return .None }
+        total += s.bitmap.px.len()
+    }
+    .Some(total)
+}
+
+/// Linearly interpolate two rectangles by clamped `t` in `[0, 1]`.
+pub fn lerp_rect(a: base.Rect, b: base.Rect, t: f32) -> base.Rect {
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    let inv = 1.0 - u
+    base.Rect {
+        x: a.x * inv + b.x * u
+        y: a.y * inv + b.y * u
+        w: a.w * inv + b.w * u
+        h: a.h * inv + b.h * u
+    }
+}
+
+/// Match old and new named snapshots by `view-transition-name` in deterministic document order:
+/// old elements in old document order (matched with new if present, otherwise exit-only),
+/// followed by remaining enter-only new elements in new document order.
+pub fn build_groups(move old_snaps: Vec<NamedSnapshot>, move new_snaps: Vec<NamedSnapshot>) -> Vec<Group> {
+    let new_opts: Vec<Option<NamedSnapshot>> = Vec.with_capacity(new_snaps.len())
+    for s in move new_snaps { new_opts.push(.Some(move s)) }
+    let groups: Vec<Group> = Vec.with_capacity(old_snaps.len() + new_opts.len())
+    for o in move old_snaps {
+        let matched_ix: Option<u64> = .None
+        for j in 0..new_opts.len() {
+            if new_opts[j] is .Some(n) && n.name == o.name {
+                matched_ix = .Some(j)
+                break
+            }
+        }
+        if matched_ix is .Some(j) {
+            if std.mem.replace(mut new_opts[j], .None) is .Some(n) {
+                groups.push(Group {
+                    name: move o.name
+                    old_rect: o.rect
+                    old_bm: .Some(move o.bitmap)
+                    new_rect: n.rect
+                    new_bm: .Some(move n.bitmap)
+                })
+            }
+        } else {
+            groups.push(Group {
+                name: move o.name
+                old_rect: o.rect
+                old_bm: .Some(move o.bitmap)
+            })
+        }
+    }
+    for j in 0..new_opts.len() {
+        if std.mem.replace(mut new_opts[j], .None) is .Some(n) {
+            groups.push(Group {
+                name: move n.name
+                new_rect: n.rect
+                new_bm: .Some(move n.bitmap)
+            })
+        }
+    }
+    groups
+}
+
+/// Exact division by 255 for `x * y` where `x, y in 0..=255`.
+@inline
+priv fn mul_div255(x: u32, y: u32) -> u32 {
+    let t = x * y + 128
+    (t + (t >> 8)) >> 8
+}
+
+/// Bilinearly sample a premultiplied RGBA8 bitmap at precomputed coordinates and 8-bit fractions `[0..256]`.
+@inline
+priv fn sample_bilinear(bm: raster.Bitmap, x0: u32, x1: u32, fx: u32, y0: u32, y1: u32, fy: u32) -> (u32, u32, u32, u32) {
+    let stride = bm.w.to_u64() * 4
+    let r0 = y0.to_u64() * stride
+    let r1 = y1.to_u64() * stride
+    let c0 = x0.to_u64() * 4
+    let c1 = x1.to_u64() * 4
+    if fx == 0 && fy == 0 {
+        let i = r0 + c0
+        return (bm.px[i].to_u32(), bm.px[i + 1].to_u32(), bm.px[i + 2].to_u32(), bm.px[i + 3].to_u32())
+    }
+    let inv_fx = 256u32 - fx
+    let inv_fy = 256u32 - fy
+    let w00 = inv_fx * inv_fy
+    let w10 = fx * inv_fy
+    let w01 = inv_fx * fy
+    let w11 = fx * fy
+    let i00 = r0 + c0
+    let i10 = r0 + c1
+    let i01 = r1 + c0
+    let i11 = r1 + c1
+    let pr = (bm.px[i00].to_u32() * w00 + bm.px[i10].to_u32() * w10 + bm.px[i01].to_u32() * w01 + bm.px[i11].to_u32() * w11 + 32768) >> 16
+    let pg = (bm.px[i00 + 1].to_u32() * w00 + bm.px[i10 + 1].to_u32() * w10 + bm.px[i01 + 1].to_u32() * w01 + bm.px[i11 + 1].to_u32() * w11 + 32768) >> 16
+    let pb = (bm.px[i00 + 2].to_u32() * w00 + bm.px[i10 + 2].to_u32() * w10 + bm.px[i01 + 2].to_u32() * w01 + bm.px[i11 + 2].to_u32() * w11 + 32768) >> 16
+    let pa = (bm.px[i00 + 3].to_u32() * w00 + bm.px[i10 + 3].to_u32() * w10 + bm.px[i01 + 3].to_u32() * w01 + bm.px[i11 + 3].to_u32() * w11 + 32768) >> 16
+    (pr, pg, pb, pa)
+}
+
+/// Precompute 1D bilinear sample indices and `[0..256]` weights along one axis.
+priv fn build_axis_samples(p0: u32, p1: u32, origin: f32, span: f32, src_len: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let n = (p1 - p0).to_u64()
+    let i0s: Vec<u32> = Vec.with_capacity(n)
+    let i1s: Vec<u32> = Vec.with_capacity(n)
+    let fracs: Vec<u32> = Vec.with_capacity(n)
+    let inv_span = 1.0 / span
+    let max_i = src_len - 1
+    let src_f = src_len.to_f32()
+    for p in p0..p1 {
+        let u = (p.to_f32() + 0.5 - origin) * inv_span
+        let s = u * src_f - 0.5
+        if s <= 0.0 {
+            i0s.push(0)
+            i1s.push(0)
+            fracs.push(0)
+        } else if s >= max_i.to_f32() {
+            i0s.push(max_i)
+            i1s.push(max_i)
+            fracs.push(0)
+        } else {
+            let f0 = std.f32.floor(s)
+            let a = f0.to_u32()
+            let b = if a < max_i { a + 1 } else { max_i }
+            let frac = ((s - f0) * 256.0 + 0.5).to_u32()
+            if frac >= 256 {
+                i0s.push(b)
+                i1s.push(b)
+                fracs.push(0)
+            } else {
+                i0s.push(a)
+                i1s.push(b)
+                fracs.push(frac)
+            }
+        }
+    }
+    (move i0s, move i1s, move fracs)
+}
+
+/// Fractional 1D pixel coverage in `[0..256]` for pixel `[p, p+1]` against `[origin, origin+span]`.
+@inline
+priv fn axis_cov(p: u32, origin: f32, end: f32) -> u32 {
+    let pf = p.to_f32()
+    let lo = std.f32.max(pf, origin)
+    let hi = std.f32.min(pf + 1.0, end)
+    let c = hi - lo
+    if c <= 0.0 { return 0 }
+    if c >= 1.0 { return 256 }
+    (c * 256.0 + 0.5).to_u32()
+}
+
+/// Blend premultiplied `(pr, pg, pb, pa)` over destination pixel at byte offset `di` (`SrcOver`).
+@inline
+priv fn blend_src_over(mut dst: raster.Bitmap, di: u64, pr: u32, pg: u32, pb: u32, pa: u32) {
+    if pa == 0 { return }
+    if pa >= 255 {
+        dst.px[di] = std.num.min(pr, 255u32).to_u8()
+        dst.px[di + 1] = std.num.min(pg, 255u32).to_u8()
+        dst.px[di + 2] = std.num.min(pb, 255u32).to_u8()
+        dst.px[di + 3] = 255
+        return
+    }
+    let inv_a = 255u32 - pa
+    let or = pr + mul_div255(dst.px[di].to_u32(), inv_a)
+    let og = pg + mul_div255(dst.px[di + 1].to_u32(), inv_a)
+    let ob = pb + mul_div255(dst.px[di + 2].to_u32(), inv_a)
+    let oa = pa + mul_div255(dst.px[di + 3].to_u32(), inv_a)
+    dst.px[di] = std.num.min(or, 255u32).to_u8()
+    dst.px[di + 1] = std.num.min(og, 255u32).to_u8()
+    dst.px[di + 2] = std.num.min(ob, 255u32).to_u8()
+    dst.px[di + 3] = std.num.min(oa, 255u32).to_u8()
+}
+
+/// Composite a single premultiplied RGBA8 bitmap scaled into `rect` over `dst` with opacity `alpha` in `[0, 1]`.
+pub fn composite_single(mut dst: raster.Bitmap, src: raster.Bitmap, rect: base.Rect, alpha: f32) {
+    if !valid_bitmap(dst) || !valid_bitmap(src) || !valid_rect(rect) { return }
+    let a = (std.f32.clamp(alpha, 0.0, 1.0) * 256.0 + 0.5).to_u32()
+    if a == 0 { return }
+    let fx0 = std.f32.floor(rect.x)
+    let fy0 = std.f32.floor(rect.y)
+    let fx1 = std.f32.ceil(rect.x + rect.w)
+    let fy1 = std.f32.ceil(rect.y + rect.h)
+    let dw = dst.w.to_f32()
+    let dh = dst.h.to_f32()
+    if fx1 <= 0.0 || fy1 <= 0.0 || fx0 >= dw || fy0 >= dh { return }
+    let x0 = std.f32.max(fx0, 0.0).to_u32()
+    let y0 = std.f32.max(fy0, 0.0).to_u32()
+    let x1 = std.f32.min(fx1, dw).to_u32()
+    let y1 = std.f32.min(fy1, dh).to_u32()
+    if x0 >= x1 || y0 >= y1 { return }
+
+    let (sx0, sx1, sfx) = build_axis_samples(x0, x1, rect.x, rect.w, src.w)
+    let (sy0, sy1, sfy) = build_axis_samples(y0, y1, rect.y, rect.h, src.h)
+    let x_end = rect.x + rect.w
+    let y_end = rect.y + rect.h
+    let x_cov: Vec<u32> = Vec.with_capacity((x1 - x0).to_u64())
+    for x in x0..x1 { x_cov.push(axis_cov(x, rect.x, x_end)) }
+    let dst_stride = dst.w.to_u64() * 4
+
+    for y in y0..y1 {
+        let yi = (y - y0).to_u64()
+        let yc = axis_cov(y, rect.y, y_end)
+        if yc == 0 { continue }
+        let ry0 = sy0[yi]
+        let ry1 = sy1[yi]
+        let rfy = sfy[yi]
+        let row_base = y.to_u64() * dst_stride
+        for x in x0..x1 {
+            let xi = (x - x0).to_u64()
+            let cov = (x_cov[xi] * yc + 128) >> 8
+            if cov == 0 { continue }
+            let w_eff = (a * cov + 128) >> 8
+            if w_eff == 0 { continue }
+            let (sr, sg, sb, sa) = sample_bilinear(src, sx0[xi], sx1[xi], sfx[xi], ry0, ry1, rfy)
+            let pr = if w_eff >= 256 { sr } else { (sr * w_eff + 128) >> 8 }
+            let pg = if w_eff >= 256 { sg } else { (sg * w_eff + 128) >> 8 }
+            let pb = if w_eff >= 256 { sb } else { (sb * w_eff + 128) >> 8 }
+            let pa = if w_eff >= 256 { sa } else { (sa * w_eff + 128) >> 8 }
+            blend_src_over(mut dst, row_base + x.to_u64() * 4, pr, pg, pb, pa)
+        }
+    }
+}
+
+/// Composite a matched `(old_bm, new_bm)` pair crossfaded with plus-lighter isolation inside `rect`
+/// (`old` weight `1 - t`, `new` weight `t`) and `SrcOver`-blended onto `dst` in one pass.
+pub fn composite_pair(mut dst: raster.Bitmap, old_bm: raster.Bitmap, new_bm: raster.Bitmap, rect: base.Rect, t: f32) {
+    if !valid_bitmap(dst) || !valid_bitmap(old_bm) || !valid_bitmap(new_bm) || !valid_rect(rect) { return }
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    let wi_new = (u * 256.0 + 0.5).to_u32()
+    if wi_new == 0 { composite_single(mut dst, old_bm, rect, 1.0); return }
+    if wi_new >= 256 { composite_single(mut dst, new_bm, rect, 1.0); return }
+    let wi_old = 256u32 - wi_new
+
+    let fx0 = std.f32.floor(rect.x)
+    let fy0 = std.f32.floor(rect.y)
+    let fx1 = std.f32.ceil(rect.x + rect.w)
+    let fy1 = std.f32.ceil(rect.y + rect.h)
+    let dw = dst.w.to_f32()
+    let dh = dst.h.to_f32()
+    if fx1 <= 0.0 || fy1 <= 0.0 || fx0 >= dw || fy0 >= dh { return }
+    let x0 = std.f32.max(fx0, 0.0).to_u32()
+    let y0 = std.f32.max(fy0, 0.0).to_u32()
+    let x1 = std.f32.min(fx1, dw).to_u32()
+    let y1 = std.f32.min(fy1, dh).to_u32()
+    if x0 >= x1 || y0 >= y1 { return }
+
+    let (ox0, ox1, ofx) = build_axis_samples(x0, x1, rect.x, rect.w, old_bm.w)
+    let (oy0, oy1, ofy) = build_axis_samples(y0, y1, rect.y, rect.h, old_bm.h)
+    let (nx0, nx1, nfx) = build_axis_samples(x0, x1, rect.x, rect.w, new_bm.w)
+    let (ny0, ny1, nfy) = build_axis_samples(y0, y1, rect.y, rect.h, new_bm.h)
+    let x_end = rect.x + rect.w
+    let y_end = rect.y + rect.h
+    let x_cov: Vec<u32> = Vec.with_capacity((x1 - x0).to_u64())
+    for x in x0..x1 { x_cov.push(axis_cov(x, rect.x, x_end)) }
+    let dst_stride = dst.w.to_u64() * 4
+
+    for y in y0..y1 {
+        let yi = (y - y0).to_u64()
+        let yc = axis_cov(y, rect.y, y_end)
+        if yc == 0 { continue }
+        let ory0 = oy0[yi]
+        let ory1 = oy1[yi]
+        let orfy = ofy[yi]
+        let nry0 = ny0[yi]
+        let nry1 = ny1[yi]
+        let nrfy = nfy[yi]
+        let row_base = y.to_u64() * dst_stride
+        for x in x0..x1 {
+            let xi = (x - x0).to_u64()
+            let cov = (x_cov[xi] * yc + 128) >> 8
+            if cov == 0 { continue }
+            let (or, og, ob, oa) = sample_bilinear(old_bm, ox0[xi], ox1[xi], ofx[xi], ory0, ory1, orfy)
+            let (nr, ng, nb, na) = sample_bilinear(new_bm, nx0[xi], nx1[xi], nfx[xi], nry0, nry1, nrfy)
+            let pr = (or * wi_old + nr * wi_new + 128) >> 8
+            let pg = (og * wi_old + ng * wi_new + 128) >> 8
+            let pb = (ob * wi_old + nb * wi_new + 128) >> 8
+            let pa = (oa * wi_old + na * wi_new + 128) >> 8
+            if cov < 256 {
+                pr = (pr * cov + 128) >> 8
+                pg = (pg * cov + 128) >> 8
+                pb = (pb * cov + 128) >> 8
+                pa = (pa * cov + 128) >> 8
+            }
+            blend_src_over(mut dst, row_base + x.to_u64() * 4, pr, pg, pb, pa)
+        }
+    }
+}
+
+/// Composite one named transition group (matched, exit-only, or enter-only) onto `dst` at progress `t`.
+pub fn composite_group(mut dst: raster.Bitmap, g: Group, t: f32) {
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    match g.old_bm {
+        .Some(ob) => match g.new_bm {
+            .Some(nb) => {
+                let rect = lerp_rect(g.old_rect, g.new_rect, u)
+                composite_pair(mut dst, ob, nb, rect, u)
+            }
+            .None => {
+                if u < 1.0 { composite_single(mut dst, ob, g.old_rect, 1.0 - u) }
+            }
+        }
+        .None => match g.new_bm {
+            .Some(nb) => {
+                if u > 0.0 { composite_single(mut dst, nb, g.new_rect, u) }
+            }
+            .None => {}
+        }
+    }
+}

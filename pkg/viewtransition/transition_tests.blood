@@ -12,6 +12,11 @@ priv fn solid(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> raster.Bitmap {
     raster.Bitmap { w, h, px: move px }
 }
 
+priv fn px_at(bm: raster.Bitmap, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let i = (y.to_u64() * bm.w.to_u64() + x.to_u64()) * 4
+    (bm.px[i], bm.px[i + 1], bm.px[i + 2], bm.px[i + 3])
+}
+
 test "ease_in_out and progress produce smooth monotonic curve" {
     assert ease_in_out(-0.5) == 0.0
     assert ease_in_out(0.0) == 0.0
@@ -112,17 +117,21 @@ test "skip and size mismatch immediately abort and release snapshot" {
     assert s.snapshot_bytes() == 0
     assert !s.is_active_at(1_050_000_000)
 
-    // Size mismatch fallback leaves destination pixels untouched and drops snapshot.
-    let tok2 = s.capture_same_doc(solid(8, 8, 255, 0, 0, 255))
-    assert s.start_same_doc(tok2, 1_000_000_000)
+    // Size mismatch fallback leaves destination pixels untouched and drops all root + named snapshots.
+    let old_n: Vec<NamedSnapshot> = [NamedSnapshot { name: "hero", rect: base.Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 }, bitmap: solid(4, 4, 255, 0, 0, 255) }]
+    let new_n: Vec<NamedSnapshot> = [NamedSnapshot { name: "hero", rect: base.Rect { x: 4.0, y: 0.0, w: 4.0, h: 4.0 }, bitmap: solid(4, 4, 0, 255, 0, 255) }]
+    let tok2 = s.capture_same_doc_named(solid(8, 8, 255, 255, 255, 255), move old_n)
+    assert s.start_same_doc_named(tok2, move new_n, 1_000_000_000)
+    assert s.snapshot_bytes() == 8 * 8 * 4 + 4 * 4 * 4 * 2
     let resized = solid(12, 8, 0, 0, 255, 255)
     assert !s.composite(mut resized, 1_100_000_000, 12, 8)
     assert resized.px[0] == 0 && resized.px[2] == 255
     assert s.phase is .Idle
     assert s.snapshot_bytes() == 0
+    assert s.group_count() == 0
 }
 
-test "memory cap rejects snapshots larger than 32 MiB" {
+test "memory cap rejects snapshots larger than 32 MiB and enforces combined root + named budget" {
     assert fits_budget(1280, 720)
     assert fits_budget(2560, 1440)
     // 4096 * 2049 * 4 > 32 MiB
@@ -131,16 +140,139 @@ test "memory cap rejects snapshots larger than 32 MiB" {
     // Huge u32 dimensions must return false without u64 multiplication overflow.
     assert !fits_budget(std.u32.MAX, std.u32.MAX)
     assert !fits_budget(0x8000_0000u32, 0x8000_0000u32)
+    assert !fits_combined_budget(0, std.u32.MAX, std.u32.MAX)
+    assert !fits_combined_budget(MAX_SNAPSHOT_BYTES, 1, 1)
+    assert fits_combined_budget(MAX_SNAPSHOT_BYTES - 16, 2, 2)
+    assert !fits_combined_budget(MAX_SNAPSHOT_BYTES - 12, 2, 2)
     assert !valid_bitmap(raster.Bitmap { w: std.u32.MAX, h: std.u32.MAX, px: [] })
+
     let s = State.new()
     // Malformed / oversized bitmap header rejected cleanly.
     let fake_big = raster.Bitmap { w: 4096, h: 2049, px: [] }
     assert s.capture_same_doc(move fake_big) == 0
     assert s.capture_same_doc(raster.Bitmap { w: std.u32.MAX, h: std.u32.MAX, px: [] }) == 0
     assert s.phase is .Idle
+
+    // Combined root + named snapshots exceeding 32 MiB are rejected cleanly.
+    // 2048 * 2048 * 4 = 16 MiB for root; adding two 12 MiB named snapshots (total 40 MiB > 32 MiB) must fail.
+    let root16 = solid(2048, 2048, 255, 255, 255, 255)
+    let named_a = solid(2048, 1536, 255, 0, 0, 255) // 12 MiB
+    let named_b = solid(2048, 1536, 0, 255, 0, 255) // 12 MiB
+    let batch: Vec<NamedSnapshot> = [
+        NamedSnapshot { name: "a", rect: base.Rect { x: 0.0, y: 0.0, w: 2048.0, h: 1536.0 }, bitmap: move named_a },
+        NamedSnapshot { name: "b", rect: base.Rect { x: 0.0, y: 0.0, w: 2048.0, h: 1536.0 }, bitmap: move named_b },
+    ]
+    assert s.capture_same_doc_named(move root16, move batch) == 0
+    assert s.phase is .Idle
+    assert s.snapshot_bytes() == 0
+
+    // Root (16 MiB) + old named (12 MiB) = 28 MiB fits, then adding new named (8 MiB -> 36 MiB > 32 MiB) aborts cleanly.
+    let root16b = solid(2048, 2048, 255, 255, 255, 255)
+    let old12: Vec<NamedSnapshot> = [NamedSnapshot { name: "hero", rect: base.Rect { x: 0.0, y: 0.0, w: 2048.0, h: 1536.0 }, bitmap: solid(2048, 1536, 255, 0, 0, 255) }]
+    let tok = s.capture_same_doc_named(move root16b, move old12)
+    assert tok != 0
+    assert s.snapshot_bytes() == 28 * 1024 * 1024
+    let new8: Vec<NamedSnapshot> = [NamedSnapshot { name: "hero", rect: base.Rect { x: 0.0, y: 0.0, w: 2048.0, h: 1024.0 }, bitmap: solid(2048, 1024, 0, 0, 255, 255) }]
+    assert !s.start_same_doc_named(tok, move new8, 1_000_000_000)
+    assert s.phase is .Idle
+    assert s.snapshot_bytes() == 0
 }
 
-test "origin security rules for cross-document transitions" {
+test "duplicate view-transition-name skips cleanly in old and new states" {
+    assert !has_duplicate_names(["logo", "article"])
+    assert has_duplicate_names(["logo", "article", "logo"])
+
+    // Duplicate in old state rejected on capture.
+    let s = State.new()
+    let dup_old: Vec<NamedSnapshot> = [
+        NamedSnapshot { name: "card", rect: base.Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }, bitmap: solid(8, 8, 255, 0, 0, 255) },
+        NamedSnapshot { name: "card", rect: base.Rect { x: 10.0, y: 0.0, w: 8.0, h: 8.0 }, bitmap: solid(8, 8, 0, 255, 0, 255) },
+    ]
+    assert s.capture_same_doc_named(solid(32, 32, 255, 255, 255, 255), move dup_old) == 0
+    assert s.phase is .Idle && s.snapshot_bytes() == 0
+
+    // Duplicate in new state aborts pending transition cleanly.
+    let ok_old: Vec<NamedSnapshot> = [NamedSnapshot { name: "card", rect: base.Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }, bitmap: solid(8, 8, 255, 0, 0, 255) }]
+    let tok = s.capture_same_doc_named(solid(32, 32, 255, 255, 255, 255), move ok_old)
+    assert tok != 0
+    let dup_new: Vec<NamedSnapshot> = [
+        NamedSnapshot { name: "card", rect: base.Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }, bitmap: solid(8, 8, 0, 0, 255, 255) },
+        NamedSnapshot { name: "card", rect: base.Rect { x: 16.0, y: 0.0, w: 8.0, h: 8.0 }, bitmap: solid(8, 8, 0, 255, 0, 255) },
+    ]
+    assert !s.start_same_doc_named(tok, move dup_new, 1_000_000_000)
+    assert s.phase is .Idle && s.snapshot_bytes() == 0
+
+    // Over MAX_NAMED_ELEMENTS (17 > 16) rejected cleanly.
+    let too_many: Vec<NamedSnapshot> = []
+    for i in 0u64..17 {
+        too_many.push(NamedSnapshot { name: "n$i", rect: base.Rect { x: 0.0, y: 0.0, w: 2.0, h: 2.0 }, bitmap: solid(2, 2, 255, 0, 0, 255) })
+    }
+    assert s.capture_same_doc_named(solid(16, 16, 255, 255, 255, 255), move too_many) == 0
+    assert s.phase is .Idle
+}
+
+test "matched group morphs rect and crossfades without background bleed, plus exit-only and enter-only" {
+    let a = base.Rect { x: 0.0, y: 10.0, w: 20.0, h: 20.0 }
+    let b = base.Rect { x: 40.0, y: 30.0, w: 40.0, h: 10.0 }
+    let mid_r = lerp_rect(a, b, 0.5)
+    assert mid_r.x == 20.0 && mid_r.y == 20.0 && mid_r.w == 30.0 && mid_r.h == 15.0
+
+    // Canvas 64x32 white background; three groups:
+    // - "mover": matched (0,0,16,16) red -> (32,0,16,16) blue. At t=0.5, rect is (16,0,16,16) purple (128,0,128,255) with NO white bleed!
+    // - "gone": exit-only (0,16,16,16) green. At t=0.5, fades out to 50% green over white -> ~(128,255,128,255).
+    // - "born": enter-only (48,16,16,16) red. At t=0.5, fades in to 50% red over white -> ~(255,128,128,255).
+    let s = State.new()
+    let old_snaps: Vec<NamedSnapshot> = [
+        NamedSnapshot { name: "mover", rect: base.Rect { x: 0.0, y: 0.0, w: 16.0, h: 16.0 }, bitmap: solid(16, 16, 255, 0, 0, 255) },
+        NamedSnapshot { name: "gone", rect: base.Rect { x: 0.0, y: 16.0, w: 16.0, h: 16.0 }, bitmap: solid(16, 16, 0, 255, 0, 255) },
+    ]
+    let new_snaps: Vec<NamedSnapshot> = [
+        NamedSnapshot { name: "mover", rect: base.Rect { x: 32.0, y: 0.0, w: 16.0, h: 16.0 }, bitmap: solid(16, 16, 0, 0, 255, 255) },
+        NamedSnapshot { name: "born", rect: base.Rect { x: 48.0, y: 16.0, w: 16.0, h: 16.0 }, bitmap: solid(16, 16, 255, 0, 0, 255) },
+    ]
+    let tok = s.capture_same_doc_named(solid(64, 32, 255, 255, 255, 255), move old_snaps)
+    assert tok != 0
+    // During PendingSameDoc, old named elements are drawn over old root at t=0.
+    let pending = solid(64, 32, 0, 0, 0, 255)
+    assert s.composite(mut pending, 1_000_000_000, 64, 32)
+    let p_old = px_at(pending, 8, 8)
+    assert p_old.0 == 255 && p_old.1 == 0 && p_old.2 == 0
+    let p_bg = px_at(pending, 24, 8)
+    assert p_bg.0 == 255 && p_bg.1 == 255 && p_bg.2 == 255
+
+    assert s.start_same_doc_named(tok, move new_snaps, 1_000_000_000)
+    assert s.group_count() == 3
+    assert s.should_exclude_new(64, 32)
+    assert s.excluded_new_names().len() == 2
+
+    let mid = solid(64, 32, 255, 255, 255, 255)
+    assert s.composite(mut mid, 1_125_000_000, 64, 32)
+    // Old position (8, 8) and new position (40, 8) are clear white background (no ghosting!).
+    let at_old = px_at(mid, 8, 8)
+    let at_new = px_at(mid, 40, 8)
+    assert at_old.0 == 255 && at_old.1 == 255 && at_old.2 == 255
+    assert at_new.0 == 255 && at_new.1 == 255 && at_new.2 == 255
+    // Midpoint (24, 8) is opaque purple (128, 0, 128, 255) — zero white bleed-through!
+    let at_mid = px_at(mid, 24, 8)
+    assert at_mid.0 >= 127 && at_mid.0 <= 128
+    assert at_mid.1 == 0
+    assert at_mid.2 >= 127 && at_mid.2 <= 128
+    assert at_mid.3 == 255
+
+    // Exit-only "gone" at (8, 24) is 50% green over white.
+    let at_gone = px_at(mid, 8, 24)
+    assert at_gone.0 >= 125 && at_gone.0 <= 130
+    assert at_gone.1 == 255
+    assert at_gone.2 >= 125 && at_gone.2 <= 130
+
+    // Enter-only "born" at (56, 24) is 50% red over white.
+    let at_born = px_at(mid, 56, 24)
+    assert at_born.0 == 255
+    assert at_born.1 >= 125 && at_born.1 <= 130
+    assert at_born.2 >= 125 && at_born.2 <= 130
+}
+
+test "origin security rules for cross-document transitions apply to named snapshots too" {
     assert eligible_url("https://example.com/a")
     assert eligible_url("http://localhost:8080/a")
     assert !eligible_url("file:///tmp/a.html")
@@ -156,24 +288,27 @@ test "origin security rules for cross-document transitions" {
     assert !same_origin("file:///tmp/a.html", "file:///tmp/b.html")
     assert !same_origin("file:///tmp/a.html", "https://example.com/b")
 
-    // Cross-origin capture refused outright.
+    // Cross-origin capture refused outright (root + named).
     let s = State.new()
-    assert !s.capture_cross_doc(solid(4, 4, 255, 0, 0, 255), "https://a.test/1", "https://b.test/2")
-    assert s.phase is .Idle
+    let n0: Vec<NamedSnapshot> = [NamedSnapshot { name: "logo", rect: base.Rect { x: 0.0, y: 0.0, w: 2.0, h: 2.0 }, bitmap: solid(2, 2, 255, 0, 0, 255) }]
+    assert !s.capture_cross_doc_named(solid(4, 4, 255, 0, 0, 255), move n0, "https://a.test/1", "https://b.test/2")
+    assert s.phase is .Idle && s.snapshot_bytes() == 0
 
     // Same-origin capture stays PendingCrossDoc and never blends before opt-in activation.
-    assert s.capture_cross_doc(solid(4, 4, 255, 0, 0, 255), "https://a.test/1", "https://a.test/2")
+    let n1: Vec<NamedSnapshot> = [NamedSnapshot { name: "logo", rect: base.Rect { x: 0.0, y: 0.0, w: 2.0, h: 2.0 }, bitmap: solid(2, 2, 255, 0, 0, 255) }]
+    assert s.capture_cross_doc_named(solid(4, 4, 255, 0, 0, 255), move n1, "https://a.test/1", "https://a.test/2")
     assert s.is_pending_cross_doc()
     let pre = solid(4, 4, 0, 0, 255, 255)
     assert !s.composite(mut pre, 1_000_000_000, 4, 4)
     assert pre.px[2] == 255
 
-    // Redirect to cross-origin drops snapshot immediately.
+    // Redirect to cross-origin drops root AND named snapshots immediately.
     assert !s.validate_incoming_origin("https://evil.test/2", false)
     assert s.phase is .Idle && s.snapshot_bytes() == 0
 
-    // Missing opt-in or reduced motion drops snapshot immediately.
-    assert s.capture_cross_doc(solid(4, 4, 255, 0, 0, 255), "https://a.test/1", "https://a.test/2")
+    // Missing opt-in or reduced motion drops root AND named snapshots immediately.
+    let n2: Vec<NamedSnapshot> = [NamedSnapshot { name: "logo", rect: base.Rect { x: 0.0, y: 0.0, w: 2.0, h: 2.0 }, bitmap: solid(2, 2, 255, 0, 0, 255) }]
+    assert s.capture_cross_doc_named(solid(4, 4, 255, 0, 0, 255), move n2, "https://a.test/1", "https://a.test/2")
     assert !s.activate_cross_doc("https://a.test/2", false, false, false, 4, 4, 1_000_000_000)
     assert s.phase is .Idle && s.snapshot_bytes() == 0
 
@@ -188,4 +323,46 @@ test "origin security rules for cross-document transitions" {
     let mid = solid(4, 4, 0, 0, 255, 255)
     assert s.composite(mut mid, 1_125_000_000, 4, 4)
     assert mid.px[0] >= 127 && mid.px[0] <= 128 && mid.px[2] >= 127 && mid.px[2] <= 128
+
+    // PendingCrossDoc expires cleanly after timeout so slow loads never hang presentation.
+    assert s.capture_cross_doc_named(solid(4, 4, 255, 0, 0, 255), [], "https://a.test/1", "https://a.test/2", 1_000_000_000)
+    assert !s.pending_cross_doc_expired(1_500_000_000)
+    assert s.is_pending_cross_doc()
+    assert s.pending_cross_doc_expired(1_000_000_000 + PENDING_CROSS_DOC_TIMEOUT_NS)
+    assert s.phase is .Idle && s.snapshot_bytes() == 0
+}
+
+test "morph scaling, deterministic document paint order, and off-canvas / overflow rect safety" {
+    // Later group in document order paints on top of earlier group when overlapping.
+    let s = State.new()
+    let old_snaps: Vec<NamedSnapshot> = [
+        NamedSnapshot { name: "back", rect: base.Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }, bitmap: solid(8, 8, 255, 0, 0, 255) },
+        NamedSnapshot { name: "front", rect: base.Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }, bitmap: solid(8, 8, 0, 255, 0, 255) },
+    ]
+    let new_snaps: Vec<NamedSnapshot> = [
+        NamedSnapshot { name: "back", rect: base.Rect { x: 0.0, y: 0.0, w: 24.0, h: 16.0 }, bitmap: solid(24, 16, 255, 0, 0, 255) },
+        NamedSnapshot { name: "front", rect: base.Rect { x: 0.0, y: 0.0, w: 12.0, h: 12.0 }, bitmap: solid(12, 12, 0, 255, 0, 255) },
+    ]
+    let tok = s.capture_same_doc_named(solid(32, 32, 0, 0, 0, 255), move old_snaps)
+    assert tok != 0
+    assert s.start_same_doc_named(tok, move new_snaps, 1_000_000_000)
+
+    let mid = solid(32, 32, 0, 0, 0, 255)
+    assert s.composite(mut mid, 1_125_000_000, 32, 32)
+    // At t=0.5: "back" scales to 16x12, "front" scales to 10x10 on top.
+    let overlap = px_at(mid, 5, 5)
+    assert overlap.0 == 0 && overlap.1 == 255 && overlap.2 == 0
+    let back_only = px_at(mid, 14, 5)
+    assert back_only.0 == 255 && back_only.1 == 0 && back_only.2 == 0
+    let outside = px_at(mid, 28, 28)
+    assert outside.0 == 0 && outside.1 == 0 && outside.2 == 0
+
+    // Off-canvas, huge, and NaN rects never panic or corrupt destination pixels.
+    let dst = solid(8, 8, 10, 20, 30, 255)
+    let src = solid(4, 4, 255, 0, 0, 255)
+    composite_single(mut dst, src, base.Rect { x: -1000.0, y: -1000.0, w: 10.0, h: 10.0 }, 0.5)
+    composite_single(mut dst, src, base.Rect { x: 1.0e20, y: 1.0e20, w: 1.0e20, h: 1.0e20 }, 0.5)
+    composite_single(mut dst, src, base.Rect { x: 0.0 / 0.0, y: 0.0, w: 4.0, h: 4.0 }, 0.5)
+    let p0 = px_at(dst, 0, 0)
+    assert p0.0 == 10 && p0.1 == 20 && p0.2 == 30 && p0.3 == 255
 }
