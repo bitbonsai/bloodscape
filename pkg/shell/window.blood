@@ -33,6 +33,11 @@ pub enum Msg {
     /// Enter and Escape in the bar.
     Open
     Restore
+    /// Toolbar and keyboard navigation controls.
+    Back
+    Forward
+    Reload { hard: bool }
+    Stop
     /// The keyboard went to the page.
     PageFocus
     /// Periodic check for OS Dark / Light Mode changes.
@@ -154,15 +159,41 @@ pub fn act_of(e: ui.InputEvent) -> Option<Act> {
 }
 
 const CMD: ui.Mods = ui.Mods { cmd: true }
+const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
 
 /// What a key means to the window itself, wherever the keyboard is, none for one the page gets.
 pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
-    if mods != CMD { return .None }
-    match key {
-        .Char { ch: 'w' } | .Char { ch: 'q' } => .Some(.Close)
-        .Char { ch: 'l' } => .Some(.Locate)
-        _ => .None
+    if mods == CMD {
+        return match key {
+            .Char { ch: 'w' } | .Char { ch: 'q' } => .Some(.Close)
+            .Char { ch: 'l' } => .Some(.Locate)
+            .Char { ch: '[' } => .Some(.Back)
+            .Char { ch: ']' } => .Some(.Forward)
+            .Char { ch: 'r' } => .Some(.Reload { hard: false })
+            _ => .None
+        }
     }
+    if mods == CMD_SHIFT {
+        return match key {
+            .Char { ch: 'r' } | .Char { ch: 'R' } => .Some(.Reload { hard: true })
+            _ => .None
+        }
+    }
+    .None
+}
+
+/// Window and navigation shortcuts, respecting text editing in the location bar.
+/// While `editing` is true, `Cmd+Left` and `Cmd+Right` stay text-field line-start/line-end moves.
+pub fn shortcut_key(key: ui.KeyIn, mods: ui.Mods, editing: bool) -> Option<Msg> {
+    if window_key(key, mods) is .Some(m) { return .Some(move m) }
+    if !editing && mods == CMD {
+        return match key {
+            .Left => .Some(.Back)
+            .Right => .Some(.Forward)
+            _ => .None
+        }
+    }
+    .None
 }
 
 priv fn page_id() -> ui.Id { ui.key("root").child("page") }
@@ -171,12 +202,56 @@ priv fn field_id() -> ui.Id { ui.key("root").child("bar").child("address") }
 priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
     let t = palette_of(s.theme)
     let bar = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 12.0, right: 12.0, bottom: 6.0 } })
+    let nav_on = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        text_align: .Some(.Center)
+        color: .Some(t.text)
+        hover_color: .Some(t.text)
+        pressed_color: .Some(t.accent)
+        bg: .Some(t.bg)
+        hover_bg: .Some(t.surface)
+        pressed_bg: .Some(t.border)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        hover_border: .Some(t.border)
+        pressed_border: .Some(t.border)
+    })
+    let off_ink = t.subtle.with_alpha(0.45)
+    let nav_off = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        text_align: .Some(.Center)
+        color: .Some(off_ink)
+        hover_color: .Some(off_ink)
+        pressed_color: .Some(off_ink)
+        bg: .Some(t.bg)
+        hover_bg: .Some(t.bg)
+        pressed_bg: .Some(t.bg)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        hover_border: .Some(ui.Color.clear())
+        pressed_border: .Some(ui.Color.clear())
+    })
     let whose = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let field = v.style(ui.Style {
         font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), bg: .Some(t.surface)
         radius: 6.0, border_w: 1.0, border: .Some(t.border), pressed_border: .Some(t.accent), pad: ui.Insets { left: 8.0, right: 8.0 }
     })
+    let can_back = s.browser.can_back()
+    let can_fwd = s.browser.can_forward()
+    let can_reload = s.browser.can_reload()
+    let loading = s.browser.is_loading()
     v.row("bar", ui.Box { h: .Fixed(BAR), align: .Center, gap: 10.0, style: bar }) { mut v =>
+        v.row("nav", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            v.button_box("back", "←", .Fixed(28.0), .Fixed(28.0), if can_back { nav_on } else { nav_off }, .Back)
+            v.button_box("forward", "→", .Fixed(28.0), .Fixed(28.0), if can_fwd { nav_on } else { nav_off }, .Forward)
+            if loading {
+                v.button_box("reload", "×", .Fixed(28.0), .Fixed(28.0), nav_on, .Stop)
+            } else {
+                v.button_box("reload", "↻", .Fixed(28.0), .Fixed(28.0), if can_reload { nav_on } else { nav_off }, .Reload { hard: false })
+            }
+        }
         v.text("place", s.place(), whose)
         v.text_field("address", "Address", s.bar, ui.FieldSpec { h: .Fixed(28.0), style: field }, { move c => .Edit(c) })
         v.on_key(.Enter, ui.Mods {}, .Open)
@@ -230,14 +305,20 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
         }
         v.on_input { move e =>
             if e.kind is .Key { key, .. } {
-                if window_key(key, e.mods) is .Some(m) { return .Send(move m) }
+                if shortcut_key(key, e.mods, false) is .Some(m) { return .Send(move m) }
                 if key is .Escape && s.browser.failure.is_some() { return .Send(.Restore) }
             }
             if e.kind is .Focus { return .Send(.PageFocus) }
             if act_of(e) is .Some(a) { .Send(.Did(a)) } else { .Pass }
         }
-        // l, w and q, for when the keyboard isn't with the page.
-        for ch in [108u32, 119, 113] { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
+        // Window shortcuts when the keyboard isn't with the page.
+        for ch in [108u32, 119, 113, 91, 93, 114] { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
+        v.key(.Char { ch: 'r' }, CMD_SHIFT, .Reload { hard: true })
+        v.key(.Char { ch: 'R' }, CMD_SHIFT, .Reload { hard: true })
+        if !s.editing {
+            v.key(.Left, CMD, .Back)
+            v.key(.Right, CMD, .Forward)
+        }
     }
 }
 
@@ -289,6 +370,34 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.browser.failure = .None
             s.leave_bar()
             cmds.focus(page_id())
+        }
+        .Back => {
+            if s.browser.can_back() {
+                s.leave_bar()
+                s.browser.back()
+                cmds.focus(page_id())
+            }
+        }
+        .Forward => {
+            if s.browser.can_forward() {
+                s.leave_bar()
+                s.browser.forward()
+                cmds.focus(page_id())
+            }
+        }
+        .Reload { hard } => {
+            if s.browser.can_reload() {
+                s.leave_bar()
+                s.browser.reload(hard)
+                cmds.focus(page_id())
+            }
+        }
+        .Stop => {
+            if s.browser.is_loading() {
+                s.leave_bar()
+                s.browser.stop()
+                cmds.focus(page_id())
+            }
         }
         .PageFocus => s.leave_bar()
     }
@@ -371,6 +480,10 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     let was_msg = w.scene.message()
     let was_place = w.scene.place()
     let had_trouble = w.scene.trouble()
+    let was_back = w.scene.browser.can_back()
+    let was_fwd = w.scene.browser.can_forward()
+    let was_reload = w.scene.browser.can_reload()
+    let was_load = w.scene.browser.is_loading()
     let changed = false
     for n in move notes {
         if note_needs_redraw(n) { changed = true }
@@ -392,7 +505,9 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         return open && !w.scene.closing
     }
     w.scene.follow()
-    if w.scene.bar.value != was_bar || w.scene.message() != was_msg || w.scene.place() != was_place || w.scene.trouble() != had_trouble { changed = true }
+    if w.scene.bar.value != was_bar || w.scene.message() != was_msg || w.scene.place() != was_place || w.scene.trouble() != had_trouble ||
+        w.scene.browser.can_back() != was_back || w.scene.browser.can_forward() != was_fwd ||
+        w.scene.browser.can_reload() != was_reload || w.scene.browser.is_loading() != was_load { changed = true }
     let cleared_page = std.mem.replace(mut w.scene.browser.stale, false)
     if cleared_page {
         w.scene.shown = .None
