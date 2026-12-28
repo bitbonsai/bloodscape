@@ -662,3 +662,96 @@ test "single vt_now timestamp prevents 250ms TOCTOU blank hole and advance relea
     assert q.host.view_transition.phase is .Idle
     assert q.host.view_transition.snapshot_bytes() == 0
 }
+
+test "view transition: cross-doc waits for loading logo image, hides broken icon while loading, and never suppresses settled frame" {
+    // 1. Cross-doc readiness & loading image regression (t018b):
+    // When returning to a page whose named logo <img> is still loading, maybe_activate_cross_doc
+    // holds PendingCrossDoc within CROSS_DOC_READY_WAIT_NS, paint never draws a broken-image icon
+    // while loading, and once the SVG arrives the transition activates with the real logo pixels.
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: false, visuals: true, width: 120.0, height: 80.0 })
+    defer p.close()
+    let blog = """
+        <!doctype html>
+        <style>
+            @view-transition { navigation: auto; }
+            html, body { margin: 0; width: 100%; height: 100%; background: #16181b; }
+            .header { width: 40px; height: 40px; background: #16181b; view-transition-name: logo; }
+        </style>
+        <div class="header"></div>
+    """
+    let _ = p.set_content(blog, "https://mw-repro.test/blog")
+    let _ = p.screenshot(ShotOptions {})?
+    let _ = p.pause_time()
+    let vt = capture_cross_doc_transition(mut p.host, "https://mw-repro.test/")
+    assert vt.is_pending_cross_doc()
+
+    // Incoming homepage with an in-flight <img src="/mw-logo.svg" alt="MW Logo"> inside .header.
+    let home = """
+        <!doctype html>
+        <style>
+            @view-transition { navigation: auto; }
+            html, body { margin: 0; width: 100%; height: 100%; background: #3d5d94; }
+            .header { width: 40px; height: 40px; view-transition-name: logo; }
+            .header img { display: block; width: 40px; height: 40px; }
+        </style>
+        <div class="header"><img src="/mw-logo.svg" alt="MW Logo" width="40" height="40"></div>
+    """
+    let _ = p.set_content(home, "https://mw-repro.test/")
+    let _ = p.pause_time()
+    // Simulate the SVG fetch still in flight (as on live HTTP/2 navigation).
+    let img_node = p.host.doc.find(p.host.doc.root, base.atom.IMG)
+    assert img_node.is_some()
+    let logo_ix = p.host.images.len().to_u32()
+    p.host.images.push(ImageSlot { url: "https://mw-repro.test/mw-logo.svg", state: .Loading, w: 0.0, h: 0.0, ratio: 0.0, svg: false, element_use: true, users: [p.host.at] })
+    p.host.image_ix.insert("https://mw-repro.test/mw-logo.svg", logo_ix)
+    p.host.view.images.insert(img_node.ix, ImageUse { ix: logo_ix, density: 1.0 })
+    p.host.view_transition = move vt
+
+    // While loading and within CROSS_DOC_READY_WAIT_NS, transition stays PendingCrossDoc.
+    p.host.maybe_activate_cross_doc()
+    assert p.host.view_transition.is_pending_cross_doc()
+
+    // Painting while the image is still .Loading must NOT draw a broken-image icon (pure #3d5d94 background).
+    let clip = base.Rect { x: 0.0, y: 0.0, w: 120.0, h: 80.0 }
+    p.host.prepare_pictures(clip)
+    assert p.host.pictures.loading.contains(img_node.ix)
+    let loading_bm = p.host.paint(clip, base.WHITE)
+    let lpx = shot_px(loading_bm, 8, 8)
+    assert lpx.0 == 0x3d && lpx.1 == 0x5d && lpx.2 == 0x94
+
+    // Deliver a solid bright-green SVG for /mw-logo.svg; transition now activates cleanly with real logo pixels.
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 40 40'><rect width='40' height='40' fill='#00ff00'/></svg>"
+    let svg_bytes: Vec<u8> = []
+    svg_bytes.push_bytes(std.bytes.of_str(svg))
+    image_arrived(mut p.host, logo_ix, .Some(move svg_bytes), "image/svg+xml")
+    p.host.maybe_activate_cross_doc()
+    assert p.host.view_transition.phase is .Animating
+
+    // 2. Straddling-deadline mark collision regression (t018b):
+    // Paint at 245 ms (< 250 ms, stays .Animating), then advance clock past 250 ms before reading
+    // window_marks (as cast_one / cast_gpu_viewport do). That mark MUST differ from the post-advance .Idle mark.
+    p.host.scheduler.virtual_ns += 245_000_000
+    let (excl, vt_now) = p.host.view_transition_exclusions(clip)
+    p.host.prepare_pictures(clip)
+    let mid_bm = paint.render_with_excluding_vt(
+        mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles,
+        mut p.host.db, p.host.pictures, screen_paint(clip, p.host.o.scale, base.WHITE, false, false), excl,
+    )
+    p.host.scheduler.virtual_ns += 15_000_000
+    p.host.apply_view_transition(mut mid_bm, vt_now)
+    assert p.host.view_transition.phase is .Animating
+    let m_before = std.bytes.Bytes.new()
+    p.window_marks(mut m_before)
+
+    // Next cast_tick advances & clears to .Idle; window_marks must change so the crisp settled frame is emitted.
+    let _ = p.host.view_transition.advance(p.host.page_now())
+    assert p.host.view_transition.phase is .Idle
+    let m_after = std.bytes.Bytes.new()
+    p.window_marks(mut m_after)
+    assert std.bytes.load_u64_le(std.hash.blake3(m_before), 0) != std.bytes.load_u64_le(std.hash.blake3(m_after), 0)
+
+    // Settled frame shows the real green SVG logo (0, 255, 0) at (10, 10).
+    let settled = p.screenshot(ShotOptions {})?
+    let spx = shot_px(settled, 10, 10)
+    assert spx.1 > 200 && spx.0 < 20 && spx.2 < 20
+}
