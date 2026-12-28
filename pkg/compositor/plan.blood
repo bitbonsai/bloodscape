@@ -1,0 +1,629 @@
+/// Turns a tree into one frame: render passes, and in them quads. Everything the GPU has to know is decided
+/// here, so the Metal side only walks a list.
+///
+/// Numbers a quad uses are relative to its own corner. A page can be millions of pixels long, and the GPU's
+/// 32-bit floats can't place a pixel that far down.
+namespace compositor
+
+/// Where a pass draws and a quad samples. 0 is the frame itself, 1 to `MAX_TEXTURES` the page's textures, and
+/// the rest from `FIRST_TARGET` the compositor's own, for groups and blurs.
+pub const FRAME_SLOT: u32 = 0
+pub const FIRST_TARGET: u32 = 1025
+pub const MAX_TARGETS: u64 = 32
+/// What groups and blurs may take, unless four whole frames are more.
+pub const MAX_TARGET_BYTES: u64 = 134_217_728
+/// Pixels that may be blurred in a frame, in whole frames. A page past it loses blurs, not the frame rate.
+pub const MAX_BLUR_FRAMES: f64 = 8.0
+/// Pixels that may be drawn in a frame, in whole frames. A shadow's count `SHADOW_COST` times. A page past it loses
+/// what it drew last: it can make itself look wrong, but not hold up the GPU the window's own controls need.
+pub const MAX_FILL_FRAMES: f64 = 64.0
+priv const SHADOW_COST: f64 = 6.0
+/// The frame's own size.
+pub const MAX_FRAME_PIXELS: u64 = 67_108_864
+
+pub const PIPE_OVER: u32 = 0
+/// Reads the pixel below, for the other blend modes.
+pub const PIPE_BLEND: u32 = 1
+/// Blurs and halves. Replaces what was there.
+pub const PIPE_BLUR: u32 = 2
+
+pub const K_SOLID: u32 = 0
+pub const K_TEXTURE: u32 = 1
+pub const K_LINEAR: u32 = 2
+pub const K_SHADOW: u32 = 3
+pub const K_INSET: u32 = 4
+/// A texture placed by the pixel's own position: a blurred backdrop.
+pub const K_SCREEN: u32 = 5
+pub const K_BLUR: u32 = 6
+
+pub const F_COVER: u32 = 65_536
+pub const F_NEAREST: u32 = 131_072
+/// A blur's edge mirrors, as a backdrop's does. Without it nothing is outside.
+pub const F_MIRROR: u32 = 262_144
+
+/// After the blend modes: what is there goes as far as the quad covers it.
+priv const REPLACE: u32 = 13
+
+pub const NO_CLIP: u32 = 0xFFFF_FFFF
+
+/// `Quad` in shaders.blood. 224 bytes.
+@derive(Copy) @repr(C)
+pub struct Quad {
+    /// Rows that take a local point to clip space. The spare fourths are opacity, sigma and nothing.
+    pub m0: [f32; 4] = [0.0; 4]
+    pub m1: [f32; 4] = [0.0; 4]
+    pub m2: [f32; 4] = [0.0; 4]
+    /// The corners drawn: the box, and room for soft edges.
+    pub rect: [f32; 4] = [0.0; 4]
+    /// The box `uv` belongs to: x, y, w, h.
+    pub place: [f32; 4] = [0.0; 4]
+    /// Texture pixels at the box's corners. For `K_SCREEN` an offset and a factor.
+    pub uv: [f32; 4] = [0.0; 4]
+    /// Texture pixels it may read.
+    pub lim: [f32; 4] = [0.0; 4]
+    /// What the quad covers, with `radii`.
+    pub shape: [f32; 4] = [0.0; 4]
+    pub radii: [f32; 4] = [0.0; 4]
+    pub ink: [f32; 4] = [0.0; 4]
+    /// The line of a gradient, the hole of a shadow, the direction of a blur.
+    pub a: [f32; 4] = [0.0; 4]
+    /// The hole's radii.
+    pub b: [f32; 4] = [0.0; 4]
+    /// Kind, blend mode << 8 and `F_*`; the first of its `vals`; how many.
+    pub kind: [u32; 4] = [0; 4]
+    pub clips: [u32; 4] = [NO_CLIP, NO_CLIP, NO_CLIP, NO_CLIP]
+}
+
+/// `Clip` in shaders.blood: takes a pixel of the target to the clip's own space. 80 bytes.
+@derive(Copy) @repr(C)
+pub struct ClipShape {
+    pub i0: [f32; 4]
+    pub i1: [f32; 4]
+    pub i2: [f32; 4]
+    pub rect: [f32; 4]
+    pub radii: [f32; 4]
+}
+
+@derive(Copy) @repr(C)
+pub struct Val { pub v: [f32; 4] }
+
+/// `Cmd` in metal_mac.m: one quad through one pipeline. 32 bytes.
+@derive(Copy) @repr(C)
+pub struct Cmd {
+    pub pipe: u32
+    pub source: u32
+    pub quad: u32
+    pub pad: u32 = 0
+    /// Pixels of the target it may touch: x, y, w, h.
+    pub cut: [u32; 4]
+}
+
+/// `Pass` in metal_mac.m. 32 bytes.
+@derive(Copy) @repr(C)
+pub struct Pass {
+    pub slot: u32
+    /// 1 starts from `ink`, 0 from what is there.
+    pub clear: u32
+    pub first: u32
+    pub count: u32
+    pub ink: [f32; 4] = [0.0; 4]
+}
+
+pub struct Frame {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub passes: Vec<Pass> = []
+    pub cmds: Vec<Cmd> = []
+    pub quads: Vec<Quad> = []
+    pub clips: Vec<ClipShape> = []
+    pub vals: Vec<Val> = []
+    /// Sizes of the targets from `FIRST_TARGET` on. 0 by 0 is one to free.
+    pub targets: Vec<(u32, u32)> = []
+}
+
+/// A layer as it is now: animated, scrolled and placed.
+@derive(Copy)
+struct Live {
+    bounds: Box4
+    ink: Ink = Ink {}
+    opacity: f32
+    /// In device pixels.
+    blur: f64 = 0.0
+    backdrop: f64 = 0.0
+    world: Mat4
+    plane: Plane
+    /// Paints nothing of its own.
+    bare: bool = false
+    /// Not there, nor its children.
+    hidden: bool = false
+    /// Pixels the subtree reaches before and after its blur.
+    inner: Area = Area {}
+    outer: Area = Area {}
+    /// Things painted in the subtree.
+    items: u32 = 0
+    /// The first layer after the subtree.
+    end: u64 = 0
+    up: u64 = 0
+}
+
+@derive(Copy)
+struct Target { w: u32 = 0, h: u32 = 0, busy: bool = false, used: bool = false, idle: u32 = 0 }
+
+struct Planner {
+    frame: Frame = Frame {}
+    pool: Vec<Target> = []
+    pool_max: u64 = MAX_TARGET_BYTES
+    blur_left: f64 = 0.0
+    fill_left: f64 = 0.0
+}
+
+/// What is being drawn on, and how.
+@derive(Copy)
+struct Spot {
+    slot: u32
+    /// The device pixel at its corner.
+    ox: f64
+    oy: f64
+    /// The pixels in it that mean something.
+    span: Area
+    /// The device pixels that may change.
+    cut: Area
+    clips: [u32; 4] = [NO_CLIP, NO_CLIP, NO_CLIP, NO_CLIP]
+    n: u64 = 0
+    fade: f64 = 1.0
+}
+
+/// A blurred copy. A pixel is `f` source pixels wide.
+@derive(Copy)
+struct Soft { slot: u32, f: f64, w: f64, h: f64 }
+
+@derive(Copy)
+struct Draw {
+    kind: u32
+    place: Box4
+    radii: Corners = Corners {}
+    hard: u8 = 0
+    /// Drawn this far outside the box, in local units.
+    grow: f64 = 0.0
+    source: u32 = FRAME_SLOT
+    uv: [f32; 4] = [0.0; 4]
+    lim: [f32; 4] = [0.0; 4]
+    ink: Ink = Ink { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    a: [f64; 4] = [0.0; 4]
+    b: [f32; 4] = [0.0; 4]
+    sigma: f64 = 0.0
+    first: u32 = 0
+    count: u32 = 0
+    blend: Blend = .SrcOver
+    /// Takes the place of what is below instead of lying over it.
+    replace: bool = false
+}
+
+priv fn whole(x: f64) -> bool { (x - x.round()).abs() < 0.002 }
+
+priv fn f4(a: f64, b: f64, c: f64, d: f64) -> [f32; 4] { [a.to_f32(), b.to_f32(), c.to_f32(), d.to_f32()] }
+
+fn Planner.start(mut p: Planner, w: u32, h: u32) {
+    p.frame.w = w
+    p.frame.h = h
+    p.frame.passes.clear()
+    p.frame.cmds.clear()
+    p.frame.quads.clear()
+    p.frame.clips.clear()
+    p.frame.vals.clear()
+    p.frame.targets.clear()
+    let pixels = w.to_u64() * h.to_u64()
+    p.pool_max = std.num.max(MAX_TARGET_BYTES, pixels * 16)
+    p.blur_left = pixels.to_f64() * MAX_BLUR_FRAMES
+    p.fill_left = pixels.to_f64() * MAX_FILL_FRAMES
+    for i in 0..p.pool.len() {
+        let t = p.pool[i]
+        t.idle = if t.used { 0 } else { std.num.min(t.idle + 1, 1000) }
+        // Two seconds at 120 Hz.
+        if t.idle > 240 { t.w = 0; t.h = 0 }
+        t.busy = false
+        t.used = false
+        p.pool[i] = t
+    }
+}
+
+fn Planner.finish(mut p: Planner) { for i in 0..p.pool.len() { p.frame.targets.push((p.pool[i].w, p.pool[i].h)) } }
+
+/// A target of at least `w` by `h`, or none when the budget is spent.
+fn Planner.grab(mut p: Planner, w: f64, h: f64) -> Option<u32> {
+    if !(w >= 1.0 && h >= 1.0 && w <= 16384.0 && h <= 16384.0) { return .None }
+    // Rounded up, so that a growing box doesn't need a new texture each frame.
+    let tw = (w.ceil().to_u32() + 63) / 64 * 64
+    let th = (h.ceil().to_u32() + 63) / 64 * 64
+    let need = tw.to_u64() * th.to_u64()
+    let best: Option<u64> = .None
+    let best_area: u64 = need * 4 + 1
+    let total: u64 = 0
+    for i in 0..p.pool.len() {
+        let t = p.pool[i]
+        let area = t.w.to_u64() * t.h.to_u64()
+        total += area
+        if !t.busy && t.w >= tw && t.h >= th && area < best_area { best = .Some(i); best_area = area }
+    }
+    if best is .None {
+        // Make one, first out of those this frame hasn't touched: a texture has one size for the whole frame.
+        for i in 0..p.pool.len() {
+            let t = p.pool[i]
+            if t.busy || t.used { continue }
+            if best is .None { best = .Some(i) }
+            if (total + need) * 4 > p.pool_max {
+                total -= t.w.to_u64() * t.h.to_u64()
+                p.pool[i] = Target {}
+            }
+        }
+        if best is .Some(i) { total -= p.pool[i].w.to_u64() * p.pool[i].h.to_u64() }
+        if (total + need) * 4 > p.pool_max { return .None }
+        if best is .None {
+            if p.pool.len() >= MAX_TARGETS { return .None }
+            p.pool.push(Target {})
+            best = .Some(p.pool.len() - 1)
+        }
+        if best is .Some(i) { p.pool[i] = Target { w: tw, h: th } }
+    }
+    let i = best ?? return .None
+    p.pool[i].busy = true
+    p.pool[i].used = true
+    .Some(FIRST_TARGET + i.to_u32())
+}
+
+/// Later quads may draw over it again: the GPU runs the passes in order.
+fn Planner.release(mut p: Planner, slot: u32) { if slot >= FIRST_TARGET { p.pool[(slot - FIRST_TARGET).to_u64()].busy = false } }
+
+priv fn Planner.size(p: Planner, slot: u32) -> (f64, f64) {
+    if slot == FRAME_SLOT { return (p.frame.w.to_f64(), p.frame.h.to_f64()) }
+    let t = p.pool[(slot - FIRST_TARGET).to_u64()]
+    (t.w.to_f64(), t.h.to_f64())
+}
+
+fn Planner.begin(mut p: Planner, slot: u32, ink: Ink) {
+    p.frame.passes.push(Pass { slot, clear: 1, first: p.frame.cmds.len().to_u32(), count: 0, ink: [ink.r, ink.g, ink.b, ink.a] })
+}
+
+priv fn Planner.push(mut p: Planner, slot: u32, cmd: Cmd) {
+    let n = p.frame.passes.len()
+    if n == 0 || p.frame.passes[n - 1].slot != slot {
+        p.frame.passes.push(Pass { slot, clear: 0, first: p.frame.cmds.len().to_u32(), count: 0 })
+    }
+    let last = p.frame.passes.len() - 1
+    p.frame.passes[last].count += 1
+    p.frame.cmds.push(cmd)
+}
+
+/// One more clip for everything drawn after. Upright boxes on whole pixels only cut; others take one of the four
+/// places a quad has.
+fn Planner.clip(mut p: Planner, spot: Spot, plane: Plane, r: Round) -> Spot {
+    let s = spot
+    let (x0, y0) = (r.rect.x.to_f64(), r.rect.y.to_f64())
+    let (x1, y1) = (x0 + r.rect.w.to_f64(), y0 + r.rect.h.to_f64())
+    let area = plane.area(x0, y0, x1, y1)
+    s.cut = s.cut.intersect(area.pixels())
+    if s.cut.is_empty() || !needs_shape(plane, area, r) || s.n >= 4 { return s }
+    // The pixel's place in the target, to the device, to the clip's corner.
+    let .Some(back) = plane.mul(Mat4.translate(x0, y0, 0.0).plane()).inverse() else { s.cut = Area {}; return s }
+    let i = back.mul(Mat4.translate(s.ox, s.oy, 0.0).plane()).r
+    let c = r.radii.fit(r.rect.w, r.rect.h)
+    s.clips[s.n] = p.frame.clips.len().to_u32()
+    s.n += 1
+    p.frame.clips.push(ClipShape {
+        i0: f4(i[0], i[1], i[2], 0.0), i1: f4(i[3], i[4], i[5], 0.0), i2: f4(i[6], i[7], i[8], 0.0)
+        rect: [0.0, 0.0, r.rect.w, r.rect.h], radii: [c.tl, c.tr, c.br, c.bl]
+    })
+    s
+}
+
+fn needs_shape(plane: Plane, area: Area, r: Round) -> bool {
+    !(plane.is_upright() && r.radii.is_square() && whole(area.x0) && whole(area.y0) && whole(area.x1) && whole(area.y1))
+}
+
+/// How long a device pixel is in local units along x and y, at its longest on the box.
+priv fn pixel_size(p: Plane, w: f64, h: f64) -> (f64, f64) {
+    let r = p.r
+    let xs: [f64; 4] = [0.0, w, w, 0.0]
+    let ys: [f64; 4] = [0.0, 0.0, h, h]
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    for i in 0u64..4u64 {
+        let (x, y, k) = p.apply(xs[i], ys[i])
+        if !(k > 1.0e-6) { continue }
+        let (u, v) = (x / k, y / k)
+        let a = std.f64.hypot((r[0] - u * r[6]) / k, (r[3] - v * r[6]) / k)
+        let b = std.f64.hypot((r[1] - u * r[7]) / k, (r[4] - v * r[7]) / k)
+        dx = std.f64.max(dx, 1.0 / std.f64.max(a, 1.0e-6))
+        dy = std.f64.max(dy, 1.0 / std.f64.max(b, 1.0e-6))
+    }
+    (std.f64.min(dx, w + 64.0), std.f64.min(dy, h + 64.0))
+}
+
+fn Planner.draw(mut p: Planner, s: Spot, world: Plane, d: Draw) {
+    if d.place.w <= 0.0 || d.place.h <= 0.0 { return }
+    let place = d.place
+    // A long plain box is cut to the screen, for the sake of the floats.
+    if d.kind == K_SOLID && world.is_upright() && d.radii.is_square() && world.r[0] > 0.0 && world.r[4] > 0.0 {
+        let kx = world.r[0]
+        let ky = world.r[4]
+        let x0 = std.f64.max(place.x.to_f64(), (s.cut.x0 - 2.0 - world.r[2]) / kx)
+        let y0 = std.f64.max(place.y.to_f64(), (s.cut.y0 - 2.0 - world.r[5]) / ky)
+        let x1 = std.f64.min(place.x.to_f64() + place.w.to_f64(), (s.cut.x1 + 2.0 - world.r[2]) / kx)
+        let y1 = std.f64.min(place.y.to_f64() + place.h.to_f64(), (s.cut.y1 + 2.0 - world.r[5]) / ky)
+        if !(x1 > x0 && y1 > y0) { return }
+        place = Box4 { x: x0.to_f32(), y: y0.to_f32(), w: (x1 - x0).to_f32(), h: (y1 - y0).to_f32() }
+    }
+    let (bx, by) = (place.x.to_f64(), place.y.to_f64())
+    let (w, h) = (place.w.to_f64(), place.h.to_f64())
+    let plane = world.mul(Mat4.translate(bx, by, 0.0).plane())
+    let g = d.grow
+    let cut = plane.area(0.0 - g, 0.0 - g, w + g, h + g).pixels().intersect(s.cut)
+    if cut.is_empty() { return }
+    let fill = cut.w() * cut.h() * (if d.kind == K_SHADOW || d.kind == K_INSET { SHADOW_COST } else { 1.0 })
+    if fill > p.fill_left { return }
+    p.fill_left -= fill
+    let box = plane.area(0.0, 0.0, w, h)
+    let aligned = plane.is_upright() && plane.r[0] > 0.0 && plane.r[4] > 0.0
+        && whole(box.x0) && whole(box.y0) && whole(box.x1) && whole(box.y1)
+    let cover = d.kind != K_SHADOW && !(aligned && d.radii.is_square())
+    let q = Quad { ink: [d.ink.r, d.ink.g, d.ink.b, d.ink.a], uv: d.uv, lim: d.lim, b: d.b, clips: s.clips }
+    let (l, t, r, b) = (0.0 - g, 0.0 - g, w + g, h + g)
+    let far: f64 = 1.0e9
+    let shape: [f64; 4] = [0.0, 0.0, w, h]
+    if cover {
+        let (px, py) = pixel_size(plane, w, h)
+        if (d.hard & EDGE_LEFT) == 0 { l -= px } else { shape[0] = 0.0 - far }
+        if (d.hard & EDGE_TOP) == 0 { t -= py } else { shape[1] = 0.0 - far }
+        if (d.hard & EDGE_RIGHT) == 0 { r += px } else { shape[2] = far }
+        if (d.hard & EDGE_BOTTOM) == 0 { b += py } else { shape[3] = far }
+    }
+    q.rect = f4(l, t, r, b)
+    q.place = [0.0, 0.0, place.w, place.h]
+    q.shape = f4(shape[0], shape[1], shape[2], shape[3])
+    let c = d.radii.fit(place.w, place.h)
+    q.radii = [c.tl, c.tr, c.br, c.bl]
+    q.a = if d.kind == K_BLUR { f4(d.a[0], d.a[1], 0.0, 0.0) } else { f4(d.a[0] - bx, d.a[1] - by, d.a[2] - bx, d.a[3] - by) }
+    let (tw, th) = p.size(s.slot)
+    let m = plane.r
+    let row0: [f64; 3] = [0.0; 3]
+    let row1: [f64; 3] = [0.0; 3]
+    for i in 0u64..3u64 {
+        row0[i] = 2.0 / tw * (m[i] - s.ox * m[6 + i]) - m[6 + i]
+        row1[i] = m[6 + i] - 2.0 / th * (m[3 + i] - s.oy * m[6 + i])
+    }
+    q.m0 = f4(row0[0], row0[1], row0[2], s.fade)
+    q.m1 = f4(row1[0], row1[1], row1[2], d.sigma)
+    q.m2 = f4(m[6], m[7], m[8], 0.0)
+    let flags = d.kind & 0xFFFF_00FF
+    if cover { flags = flags | F_COVER }
+    // One texture pixel on one screen pixel is a copy, bit for bit.
+    if d.kind == K_TEXTURE && aligned && (box.w() - (d.uv[2] - d.uv[0]).to_f64()).abs() < 0.01
+        && (box.h() - (d.uv[3] - d.uv[1]).to_f64()).abs() < 0.01 && whole(d.uv[0].to_f64()) && whole(d.uv[1].to_f64()) {
+        flags = flags | F_NEAREST
+    }
+    let mode = if d.replace { REPLACE } else { d.blend.code().to_u32() }
+    q.kind = [flags | (mode << 8), d.first, d.count, 0]
+    let pipe = if (d.kind & 255) == K_BLUR { PIPE_BLUR } else if mode == 0 { PIPE_OVER } else { PIPE_BLEND }
+    p.frame.quads.push(q)
+    p.push(s.slot, Cmd {
+        pipe, source: d.source, quad: (p.frame.quads.len() - 1).to_u32()
+        cut: [(cut.x0 - s.ox).to_u32(), (cut.y0 - s.oy).to_u32(), cut.w().to_u32(), cut.h().to_u32()]
+    })
+}
+
+/// One pass that fills the first `w` by `h` pixels of `to` from the box at `x`, `y` of `from`.
+priv fn Planner.filter(mut p: Planner, to: u32, w: f64, h: f64, from: u32, src: Area, step: f64, d: Draw) {
+    let all = Area { x1: w, y1: h }
+    p.begin(to, Ink {})
+    p.draw(Spot { slot: to, ox: 0.0, oy: 0.0, span: all, cut: all }, Plane.identity(), Draw {
+        place: Box4 { w: w.to_f32(), h: h.to_f32() }
+        source: from
+        uv: f4(src.x0, src.y0, src.x0 + w * step, src.y0 + h * step)
+        lim: f4(src.x0, src.y0, src.x1, src.y1)
+        ..d
+    })
+}
+
+/// A Gaussian blur of `src`, a box of whole pixels in `slot`. Wide ones are done small: halve until sigma is
+/// at most 4, blur across, blur down. `None` when the budget is spent.
+fn Planner.blur(mut p: Planner, slot: u32, src: Area, sigma: f64, mirror: bool) -> Option<Soft> {
+    let cost = src.w() * src.h()
+    if cost > p.blur_left { return .None }
+    p.blur_left -= cost
+    let kind = if mirror { K_BLUR | F_MIRROR } else { K_BLUR }
+    let from = slot
+    let box = src
+    let f: f64 = 1.0
+    while sigma / f > 4.0 && f < 256.0 && (box.w() > 1.0 || box.h() > 1.0) {
+        let w = (box.w() * 0.5).ceil()
+        let h = (box.h() * 0.5).ceil()
+        let to = p.grab(w, h) ?? { if from != slot { p.release(from) }; return .None }
+        let first = p.frame.vals.len().to_u32()
+        p.frame.vals.push(Val { v: [0.0, 1.0, 0.0, 0.0] })
+        p.filter(to, w, h, from, box, 2.0, Draw { kind, place: Box4 {}, first, count: 1 })
+        if from != slot { p.release(from) }
+        from = to
+        box = Area { x1: w, y1: h }
+        f *= 2.0
+    }
+    // Halving and the smooth enlargement at the end blur a little by themselves.
+    let own = (1.0 - 1.0 / (f * f)) / 12.0 + (if f > 1.0 { 1.0 / 6.0 } else { 0.0 })
+    let s = std.f64.max((sigma / f) * (sigma / f) - own, 0.01).sqrt()
+    let (first, count) = p.taps(s)
+    let (w, h) = (box.w(), box.h())
+    let across = p.grab(w, h) ?? { if from != slot { p.release(from) }; return .None }
+    p.filter(across, w, h, from, box, 1.0, Draw { kind, place: Box4 {}, first, count, a: [1.0, 0.0, 0.0, 0.0] })
+    if from != slot { p.release(from) }
+    let down = p.grab(w, h) ?? { p.release(across); return .None }
+    p.filter(down, w, h, across, Area { x1: w, y1: h }, 1.0, Draw { kind, place: Box4 {}, first, count, a: [0.0, 1.0, 0.0, 0.0] })
+    p.release(across)
+    .Some(Soft { slot: down, f, w, h })
+}
+
+/// The Gaussian as an offset and a weight for each pair of pixels, read together from between them.
+priv fn Planner.taps(mut p: Planner, s: f64) -> (u32, u32) {
+    let first = p.frame.vals.len().to_u32()
+    let r = std.f64.clamp((s * 3.0).ceil(), 1.0, 14.0).to_u64()
+    let g: [f64; 17] = [0.0; 17]
+    let sum: f64 = 0.0
+    for i in 0..=r {
+        let x = i.to_f64() / s
+        g[i] = std.f64.exp(-0.5 * x * x)
+        sum += if i == 0 { g[i] } else { 2.0 * g[i] }
+    }
+    p.frame.vals.push(Val { v: f4(0.0, g[0] / sum, 0.0, 0.0) })
+    let i: u64 = 1
+    while i <= r {
+        let both = g[i] + g[i + 1]
+        if both > 0.0 {
+            p.frame.vals.push(Val { v: f4(i.to_f64() + g[i + 1] / both, both / sum, 0.0, 0.0) })
+        }
+        i += 2
+    }
+    (first, p.frame.vals.len().to_u32() - first)
+}
+
+/// Draws the layer `i` and its children.
+fn Planner.layer(mut p: Planner, t: Tree, live: [Live], textures: [Texture], i: u64, spot: Spot) {
+    let v = live[i]
+    if v.hidden || v.outer.intersect(spot.cut).is_empty() { return }
+    let l: view Layer = t.layers[i]
+    let leaf = v.end == i + 1
+    let full = if l.clip is .Some(c) {
+        let r = c.rect
+        spot.n >= 4 && needs_shape(v.plane, v.plane.area(r.x.to_f64(), r.y.to_f64(), r.x.to_f64() + r.w.to_f64(), r.y.to_f64() + r.h.to_f64()), c)
+    } else { false }
+    // One thing can fade or blend by itself. Several have to be put together first.
+    let group = v.blur > 0.0 || l.isolate || full || (v.opacity < 1.0 && v.items > 1)
+        || (!(l.blend is .SrcOver) && !(leaf && v.items <= 1))
+    let s = spot
+    s.fade *= v.opacity.to_f64()
+    let halo = v.blur * 3.0
+    // Room for the blur to spread, and what lies off screen but spreads into it.
+    let span = v.inner.outset(halo).intersect(spot.cut.outset(halo)).pixels()
+    if span.is_empty() { return }
+    let slot = if group { p.grab(span.w(), span.h()) } else { Option<u32>.None }
+    let back: Option<(Soft, Area)> = .None
+    if v.backdrop > 0.0 {
+        let b = l_area(v)
+        // Whole pixels as the CPU painter rounds them, and only those that exist.
+        let r = Area { x0: (b.x0 + 0.5).floor(), y0: (b.y0 + 0.5).floor(), x1: (b.x1 + 0.5).floor(), y1: (b.y1 + 0.5).floor() }.intersect(spot.span)
+        if !r.is_empty() {
+            let from = Area { x0: r.x0 - spot.ox, y0: r.y0 - spot.oy, x1: r.x1 - spot.ox, y1: r.y1 - spot.oy }
+            if p.blur(spot.slot, from, v.backdrop, true) is .Some(soft) { back = .Some((soft, r)) }
+        }
+    }
+    if slot is .Some(made) {
+        let to = made
+        p.begin(to, Ink {})
+        p.body(t, live, textures, i, Spot { slot: to, ox: span.x0, oy: span.y0, span, cut: span }, back, .SrcOver)
+        if back is .Some((soft, _)) { p.release(soft.slot) }
+        let out = Draw {
+            kind: K_TEXTURE, source: to, blend: l.blend
+            place: Box4 { x: span.x0.to_f32(), y: span.y0.to_f32(), w: span.w().to_f32(), h: span.h().to_f32() }
+            uv: f4(0.0, 0.0, span.w(), span.h())
+            lim: f4(0.5, 0.5, span.w() - 0.5, span.h() - 0.5)
+        }
+        if v.blur > 0.0 {
+            // Without room for the blur the group shows sharp.
+            if p.blur(to, Area { x1: span.w(), y1: span.h() }, v.blur, false) is .Some(soft) {
+                p.release(to)
+                to = soft.slot
+                out.source = to
+                out.uv = f4(0.0, 0.0, span.w() / soft.f, span.h() / soft.f)
+                out.lim = f4(0.5, 0.5, soft.w - 0.5, soft.h - 0.5)
+            }
+        }
+        p.draw(s, Plane.identity(), out)
+        p.release(to)
+    } else {
+        p.body(t, live, textures, i, s, back, if leaf { l.blend } else { .SrcOver })
+        if back is .Some((soft, _)) { p.release(soft.slot) }
+    }
+}
+
+priv fn l_area(v: Live) -> Area {
+    let b = v.bounds
+    v.plane.area(b.x.to_f64(), b.y.to_f64(), b.x.to_f64() + b.w.to_f64(), b.y.to_f64() + b.h.to_f64())
+}
+
+priv fn Planner.body(mut p: Planner, t: Tree, live: [Live], textures: [Texture], i: u64, spot: Spot, back: Option<(Soft, Area)>, blend: Blend) {
+    let v = live[i]
+    let l: view Layer = t.layers[i]
+    let s = spot
+    if l.clip is .Some(c) { s = p.clip(s, v.plane, c) }
+    if s.cut.is_empty() { return }
+    if back is .Some((soft, from)) {
+        p.draw(s, v.plane, Draw {
+            kind: K_SCREEN, place: v.bounds, radii: l.radii, source: soft.slot
+            uv: f4(s.ox - from.x0, s.oy - from.y0, 1.0 / soft.f, 0.0)
+            lim: f4(0.5, 0.5, soft.w - 0.5, soft.h - 0.5)
+            // A group is clear where nothing was drawn. Laid over it, the blur would let the sharp original
+            // through. The frame has no clear pixels.
+            replace: s.slot != FRAME_SLOT
+        })
+    }
+    if !v.bare { p.content(s, v, l, textures, blend) }
+    let j = i + 1
+    while j < v.end {
+        p.layer(t, live, textures, j, s)
+        j = live[j].end
+    }
+}
+
+priv fn Planner.content(mut p: Planner, s: Spot, v: Live, l: Layer, textures: [Texture], blend: Blend) {
+    let d = Draw { kind: K_SOLID, place: v.bounds, radii: l.radii, hard: l.hard_edges, blend }
+    match l.content {
+        .None => return
+        .Texture { id, part } => {
+            let tex = textures[id.to_u64()]
+            if tex.w == 0 { return }
+            let (w, h) = (tex.w.to_f32(), tex.h.to_f32())
+            if part.x >= w || part.y >= h { return }
+            d.kind = K_TEXTURE
+            d.source = id
+            d.uv = [part.x, part.y, part.x + part.w, part.y + part.h]
+            let right = std.f32.min(part.x + part.w, w)
+            let bottom = std.f32.min(part.y + part.h, h)
+            d.lim = [
+                std.f32.min(part.x + 0.5, w - 0.5), std.f32.min(part.y + 0.5, h - 0.5)
+                std.f32.max(right - 0.5, 0.5), std.f32.max(bottom - 0.5, 0.5)
+            ]
+        }
+        .Solid(_) => {
+            if v.ink.a == 0.0 && v.ink.r == 0.0 && v.ink.g == 0.0 && v.ink.b == 0.0 { return }
+            d.ink = v.ink
+        }
+        .Linear { x0, y0, x1, y1, stops } => {
+            d.kind = K_LINEAR
+            d.a = [x0.to_f64(), y0.to_f64(), x1.to_f64(), y1.to_f64()]
+            d.first = p.frame.vals.len().to_u32()
+            d.count = stops.len().to_u32()
+            for k in stops {
+                p.frame.vals.push(Val { v: [k.ink.r, k.ink.g, k.ink.b, k.ink.a] })
+                p.frame.vals.push(Val { v: [k.at, 0.0, 0.0, 0.0] })
+            }
+        }
+        .Shadow { ink, sigma, hole } => {
+            d.kind = K_SHADOW
+            d.sigma = sigma.to_f64()
+            d.grow = sigma.to_f64() * 3.0 + 1.0
+            d.ink = ink
+            hole_of(mut d, hole)
+        }
+        .InsetShadow { ink, sigma, hole } => {
+            d.kind = K_INSET
+            d.sigma = sigma.to_f64()
+            d.ink = ink
+            hole_of(mut d, hole)
+        }
+    }
+    p.draw(s, v.plane, d)
+}
+
+priv fn hole_of(mut d: Draw, hole: Round) {
+    let r = hole.rect
+    let c = hole.radii.fit(r.w, r.h)
+    d.a = [r.x.to_f64(), r.y.to_f64(), r.x.to_f64() + r.w.to_f64(), r.y.to_f64() + r.h.to_f64()]
+    d.b = [c.tl, c.tr, c.br, c.bl]
+}

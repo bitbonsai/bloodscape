@@ -1,0 +1,292 @@
+/// What the window keeps for a page: its tree, textures, scroll offsets and running animations. Pure: it says
+/// what the GPU has to do and never does it. `Screen` in screen.blood puts the two together.
+namespace compositor
+
+/// A texture the page has sent. No width: nothing there.
+@derive(Copy, Eq, Show)
+pub struct Texture { pub w: u32 = 0, pub h: u32 = 0, pub order: Order = .Rgba }
+
+pub fn Texture.byte_len(t: Texture) -> u64 { t.w.to_u64() * t.h.to_u64() * 4 }
+
+/// Where a scroll group is now.
+@derive(Copy, Eq, Show)
+pub struct Offset {
+    pub id: u8
+    pub x: f64
+    pub y: f64
+    /// Counts the window's own scrolls. The window sends it to the page with the wheel event, and the page
+    /// answers with it in `Scroll.seen`.
+    pub seq: u32 = 0
+}
+
+/// An animation that has been shown.
+@derive(Copy, Eq, Show)
+priv struct Running { id: u32, start: u64, over: bool = false }
+
+pub struct Compositor {
+    pub tree: Tree = Tree {}
+    /// False until the first commit after a start or `clear`: there is nothing to show yet.
+    pub ready: bool = false
+    pub epoch: u32 = 0
+    pub offsets: Vec<Offset> = []
+    pub textures: Vec<Texture> = []
+    pub texture_bytes: u64 = 0
+    /// Something has changed since the last frame.
+    pub dirty: bool = false
+    /// The last frame had an animation in it that isn't over.
+    pub moving: bool = false
+    /// Ids of animations that have ended since this was last emptied, for the page's `finish` events.
+    pub finished: Vec<u32> = []
+    priv running: Vec<Running> = []
+    planner: Planner = Planner {}
+    priv live: Vec<Live> = []
+    priv scale: f32 = 0.0
+}
+
+pub fn Compositor.new() -> Compositor { Compositor { textures: Vec.filled(MAX_TEXTURES.to_u64() + 1, Texture {}) } }
+
+/// Nothing of the page is left. For a cross-site navigation, a crash, or a page that broke the protocol.
+/// The caller frees the GPU's textures: `Screen.clear` does both.
+pub fn Compositor.clear(mut c: Compositor) {
+    c.tree = Tree {}
+    c.ready = false
+    c.offsets.clear()
+    for i in 0..c.textures.len() { c.textures[i] = Texture {} }
+    c.texture_bytes = 0
+    c.dirty = true
+    c.moving = false
+    c.finished.clear()
+    c.running.clear()
+}
+
+/// Notes an upload. True when the texture has to be made anew first. The pixels are the caller's to send on.
+pub fn Compositor.upload(mut c: Compositor, up: Upload) -> Result<bool, Bad> {
+    let old = c.textures[up.id.to_u64()]
+    let next = Texture { w: up.w, h: up.h, order: up.order }
+    c.dirty = true
+    if old == next { return .Ok(false) }
+    if up.part != (Part { w: up.w, h: up.h }) { return .Err(.Partial) }
+    let bytes = c.texture_bytes - old.byte_len() + next.byte_len()
+    if bytes > MAX_TEXTURE_BYTES { return .Err(.Memory) }
+    c.texture_bytes = bytes
+    c.textures[up.id.to_u64()] = next
+    .Ok(true)
+}
+
+pub fn Compositor.drop_texture(mut c: Compositor, id: u32) {
+    if id == 0 || id > MAX_TEXTURES { return }
+    c.texture_bytes -= c.textures[id.to_u64()].byte_len()
+    c.textures[id.to_u64()] = Texture {}
+    c.dirty = true
+}
+
+/// Takes a tree in. It must have passed `Tree.check`, as every decoded one has.
+pub fn Compositor.commit(mut c: Compositor, move t: Tree) {
+    let offsets: Vec<Offset> = []
+    for s in t.scrolls {
+        let o = Offset { id: s.id, x: s.x, y: s.y, seq: s.seen }
+        if c.offset(s.id) is .Some(old) {
+            o.seq = old.seq
+            if !s.force && s.seen < old.seq { o.x = old.x; o.y = old.y }
+        }
+        offsets.push(clamped(o, s))
+    }
+    c.offsets = move offsets
+    c.running.retain { r => {
+        let kept = false
+        for i in 0..t.anims.len() { if t.anims[i].id == r.id { kept = true } }
+        kept
+    } }
+    c.tree = move t
+    c.ready = true
+    c.dirty = true
+}
+
+priv fn clamped(o: Offset, s: Scroll) -> Offset {
+    Offset {
+        x: std.f64.clamp(o.x, s.min_x.to_f64(), s.max_x.to_f64()), y: std.f64.clamp(o.y, s.min_y.to_f64(), s.max_y.to_f64()), ..o
+    }
+}
+
+pub fn Compositor.offset(c: Compositor, id: u8) -> Option<Offset> {
+    for o in c.offsets { if o.id == id { return .Some(o) } }
+    .None
+}
+
+/// Scrolls a group right away, without the page. Gives the offset to tell the page about, or `None` when the
+/// group isn't there or is already as far as it goes, and the scroll is for the one around it.
+pub fn Compositor.scroll_by(mut c: Compositor, id: u8, dx: f64, dy: f64) -> Option<Offset> {
+    if !dx.is_finite() || !dy.is_finite() { return .None }
+    let o = c.offset(id)?
+    c.scroll_to(id, o.x + dx, o.y + dy)
+}
+
+pub fn Compositor.scroll_to(mut c: Compositor, id: u8, x: f64, y: f64) -> Option<Offset> {
+    if !x.is_finite() || !y.is_finite() { return .None }
+    for i in 0..c.offsets.len() {
+        let o = c.offsets[i]
+        if o.id != id { continue }
+        for s in c.tree.scrolls {
+            if s.id != id { continue }
+            let next = clamped(Offset { x, y, ..o }, s)
+            if next.x == o.x && next.y == o.y { return .None }
+            next.seq = o.seq + 1
+            c.offsets[i] = next
+            c.dirty = true
+            return .Some(next)
+        }
+    }
+    .None
+}
+
+/// Whether `plan` would show anything new.
+pub fn Compositor.wants_frame(c: Compositor, w: u32, h: u32, scale: f32) -> bool {
+    c.ready && (c.dirty || c.moving || c.planner.frame.w != w || c.planner.frame.h != h || c.scale != scale)
+}
+
+/// Plans the frame of `w` by `h` device pixels at `now` (`std.perf.now_ns()`). False when there is none to show.
+pub fn Compositor.plan(mut c: Compositor, w: u32, h: u32, scale: f32, now: u64) -> bool {
+    if !c.ready || w == 0 || h == 0 || w > 16384 || h > 16384 || w.to_u64() * h.to_u64() > MAX_FRAME_PIXELS
+        || !(scale > 0.0 && scale <= 16.0) { return false }
+    c.scale = scale
+    c.planner.start(w, h)
+    c.settle(scale.to_f64(), now)
+    c.planner.begin(FRAME_SLOT, c.tree.background)
+    let all = Area { x1: w.to_f64(), y1: h.to_f64() }
+    let spot = Spot { slot: FRAME_SLOT, ox: 0.0, oy: 0.0, span: all, cut: all }
+    let i: u64 = 0
+    while i < c.live.len() {
+        c.planner.layer(c.tree, c.live, c.textures, i, spot)
+        i = c.live[i].end
+    }
+    c.planner.finish()
+    c.dirty = false
+    true
+}
+
+/// The last planned frame.
+pub fn Compositor.frame(c: Compositor) -> view Frame { c.planner.frame }
+
+/// Works out every layer as it is at `now`.
+priv fn Compositor.settle(mut c: Compositor, scale: f64, now: u64) {
+    c.live.clear()
+    let n = c.tree.layers.len()
+    let values: Vec<Option<[f32; 12]>> = Vec.filled(n * 6, .None)
+    c.sample(mut values, now)
+    let open: Vec<u64> = []
+    for i in 0..n {
+        let l: view Layer = c.tree.layers[i]
+        while !open.is_empty() && c.tree.layers[open[open.len() - 1]].id != l.parent { let _ = open.pop() ?? 0 }
+        let top = open.is_empty()
+        let up = if top { 0 } else { open[open.len() - 1] }
+        open.push(i)
+        let base = if top { Mat4.scale(scale, scale, scale) } else {
+            if c.tree.layers[up].preserve_3d { c.live[up].world } else { c.live[up].world.flat() }
+        }
+        let (dx, dy) = c.shift(l, scale)
+        if dx != 0.0 || dy != 0.0 { base = base.mul(Mat4.translate(dx, dy, 0.0)) }
+        if values[i * 6 + 5] is .Some(v) { base = base.mul(pose_matrix(v, l.origin)) }
+        else if l.transform is .Some(m) { base = base.mul(m) }
+        let plane = base.plane()
+        let r = plane.r
+        // How much larger a length gets, for a blur's radius.
+        let grown = ((r[0] * r[4] - r[1] * r[3]).abs()).sqrt() / std.f64.max(r[8].abs(), 1.0e-6)
+        let v = Live { bounds: l.bounds, opacity: l.opacity, world: base, plane, up, end: i + 1 }
+        v.blur = l.blur.to_f64()
+        v.backdrop = l.backdrop.to_f64()
+        if l.content is .Solid(ink) { v.ink = ink }
+        if values[i * 6] is .Some(x) { v.opacity = x[0] }
+        if values[i * 6 + 1] is .Some(x) { v.blur = x[0].to_f64() }
+        if values[i * 6 + 2] is .Some(x) { v.backdrop = x[0].to_f64() }
+        if values[i * 6 + 3] is .Some(x) { v.bounds = Box4 { x: x[0], y: x[1], w: x[2], h: x[3] } }
+        if values[i * 6 + 4] is .Some(x) { v.ink = Ink { r: x[0], g: x[1], b: x[2], a: x[3] } }
+        // Below a tenth of a pixel nothing shows.
+        v.blur = if v.blur * grown > 0.1 { std.f64.min(v.blur * grown, 2048.0) } else { 0.0 }
+        v.backdrop = if v.backdrop * grown > 0.1 { std.f64.min(v.backdrop * grown, 2048.0) } else { 0.0 }
+        v.hidden = v.opacity <= 0.0 || plane.det().abs() < 1.0e-9 || (!top && c.live[up].hidden)
+        v.bare = l.content is .None
+        if l.backface_hidden {
+            let b = v.bounds
+            if !plane.faces_viewer(b.x.to_f64() + b.w.to_f64() * 0.5, b.y.to_f64() + b.h.to_f64() * 0.5) {
+                if l.preserve_3d { v.bare = true; v.backdrop = 0.0 } else { v.hidden = true }
+            }
+        }
+        c.live.push(v)
+    }
+    // From the last to the first, so that children are done before their parent.
+    let i = n
+    while i > 0 {
+        i -= 1
+        let v = c.live[i]
+        let l: view Layer = c.tree.layers[i]
+        if v.hidden {
+            v.inner = Area {}
+        } else {
+            let b = v.bounds
+            if !v.bare || v.backdrop > 0.0 {
+                let g: f64 = if l.content is .Shadow { sigma, .. } { sigma.to_f64() * 3.0 + 1.0 } else { 0.0 }
+                if b.w > 0.0 && b.h > 0.0 {
+                    v.inner = v.inner.union(v.plane.area(b.x.to_f64() - g, b.y.to_f64() - g, b.x.to_f64() + b.w.to_f64() + g, b.y.to_f64() + b.h.to_f64() + g))
+                    v.items += (if v.bare { 0u32 } else { 1u32 }) + (if v.backdrop > 0.0 { 1u32 } else { 0u32 })
+                }
+            }
+            if l.clip is .Some(k) {
+                let r = k.rect
+                v.inner = v.inner.intersect(v.plane.area(r.x.to_f64(), r.y.to_f64(), r.x.to_f64() + r.w.to_f64(), r.y.to_f64() + r.h.to_f64()))
+            }
+            v.outer = v.inner.outset(v.blur * 3.0)
+        }
+        c.live[i] = v
+        if l.parent != 0 {
+            let u = c.live[v.up]
+            u.end = std.num.max(u.end, v.end)
+            u.inner = u.inner.union(v.outer)
+            u.items += v.items
+            c.live[v.up] = u
+        }
+    }
+}
+
+/// How far a layer is moved by its scroll group and by sticking.
+priv fn Compositor.shift(c: Compositor, l: Layer, scale: f64) -> (f64, f64) {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    if l.scroll != 0 {
+        if c.offset(l.scroll) is .Some(o) {
+            x -= snap(o.x, scale)
+            y -= snap(o.y, scale)
+        }
+    }
+    if l.sticky is .Some(s) {
+        if c.offset(s.scroll) is .Some(o) {
+            for g in c.tree.scrolls {
+                if g.id != s.scroll { continue }
+                x += snap(s.x.shift(snap(o.x, scale), g.view_w), scale)
+                y += snap(s.y.shift(snap(o.y, scale), g.view_h), scale)
+            }
+        }
+    }
+    (x, y)
+}
+
+/// Puts the animated values of layer `i` at `out[i * 6 + property]`.
+priv fn Compositor.sample(mut c: Compositor, mut out: Vec<Option<[f32; 12]>>, now: u64) {
+    c.moving = false
+    for k in 0..c.tree.anims.len() {
+        let a: view Anim = c.tree.anims[k]
+        let at: Option<u64> = .None
+        for j in 0..c.running.len() { if c.running[j].id == a.id { at = .Some(j) } }
+        let j = at ?? {
+            c.running.push(Running { id: a.id, start: if a.start_ns == 0 { now } else { a.start_ns } })
+            c.running.len() - 1
+        }
+        let s = a.sample(c.running[j].start, now)
+        if s.live { c.moving = true } else if !c.running[j].over {
+            c.running[j].over = true
+            c.finished.push(a.id)
+        }
+        if s.value is .Some(v) {
+            if c.tree.find(a.layer) is .Some(i) { out[i * 6 + a.prop.code().to_u64()] = .Some(v) }
+        }
+    }
+}

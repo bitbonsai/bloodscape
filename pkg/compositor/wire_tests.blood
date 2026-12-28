@@ -1,0 +1,204 @@
+/// The page process is hostile here: every message is one it could send.
+namespace compositor
+
+fn b4(x: f32, y: f32, w: f32, h: f32) -> Box4 { Box4 { x, y, w, h } }
+
+/// One of everything.
+fn full_tree() -> Tree {
+    Tree {
+        background: Ink.rgba(10, 20, 30, 255)
+        scrolls: [
+            Scroll { id: 1, view_w: 800.0, view_h: 600.0, max_y: 4000.0, x: 0.0, y: 120.5, seen: 7 }
+            Scroll { id: 2, view_w: 200.0, view_h: 100.0, min_x: -50.0, max_x: 0.0, max_y: 10.0, x: -3.0, force: true }
+        ]
+        layers: [
+            Layer { id: 1, scroll: 1, clip: .Some(Round { rect: b4(0.0, 0.0, 800.0, 600.0), radii: Corners.all(8.0) }) }
+            Layer { id: 2, parent: 1, bounds: b4(0.0, 0.0, 800.0, 256.0), content: .Texture { id: 3, part: b4(0.0, 0.0, 1600.0, 512.0) } }
+            Layer { id: 5, parent: 2, bounds: b4(1.0, 2.0, 3.0, 4.0), transform: .Some(Mat4.affine(1.0, 0.5, 0.25, 1.0, 3.0, 4.0)), content: .Solid(Ink.rgba(1, 2, 3, 128)), hard_edges: 5 }
+            Layer { id: 6, parent: 1, bounds: b4(0.0, 0.0, 800.0, 60.0), radii: Corners { tl: 1.0, tr: 2.0, br: 3.0, bl: 4.0 }, backdrop: 12.0, opacity: 0.5
+                sticky: .Some(Sticky { scroll: 1, y: Stick { near: true, start: 0.0, at: 100.0, size: 60.0, min: 100.0, max: 900.0 } }) }
+            Layer { id: 7, origin: [1.0, 2.0, 3.0], blur: 4.0, blend: .Multiply, preserve_3d: true, backface_hidden: true, isolate: true, content: .Linear {
+                x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0, stops: [Stop { at: 0.0, ink: Ink {} }, Stop { at: 1.0, ink: Ink.rgba(9, 9, 9, 9) }] } }
+            Layer { id: 8, bounds: b4(0.0, 0.0, 9.0, 9.0), content: .Shadow { ink: Ink.rgba(0, 0, 0, 90), sigma: 5.0, hole: Round { rect: b4(1.0, 1.0, 7.0, 7.0), radii: Corners.all(2.0) } } }
+            Layer { id: 9, bounds: b4(0.0, 0.0, 9.0, 9.0), content: .InsetShadow { ink: Ink.rgba(0, 0, 0, 90), sigma: 5.0, hole: Round { rect: b4(1.0, 1.0, 7.0, 7.0) } } }
+        ]
+        anims: [
+            Anim { id: 4, layer: 6, prop: .Opacity, start_ns: 99, delay_ms: -5.0, duration_ms: 200.0, turn: .Alternate, fill_before: false, keys: [Key { at: 0.0, ease: EASE, value: one(0.0) }, Key { at: 0.5, value: one(0.2) }, Key { at: 1.0, value: one(1.0) }] }
+            Anim { id: 5, layer: 5, prop: .Transform, duration_ms: 1.0, times: 0.0, keys: [Key { at: 0.0, value: Pose { x: 3.0, ry: 90.0 }.value() }, Key { at: 1.0, value: Pose {}.value() }] }
+        ]
+    }
+}
+
+test "a commit comes out as it went in" {
+    let h = Head { session: "S1", epoch: 3, ack: 77 }
+    let sent = encode_commit(h, full_tree())
+    // Metadata only: a whole screen of layers is a few kilobytes.
+    assert sent.len() < 1200
+    let .Ok(m) = decode(sent) else { assert false; return }
+    assert m.head.session == "S1" && m.head.epoch == 3 && m.head.ack == 77
+    let .Commit(t) = m.op else { assert false; return }
+    // Every field is in the message, so an equal message is an equal tree.
+    assert encode_commit(h, t) == sent
+    assert t.layers.len() == 7 && t.layers[3].sticky.is_some() && t.layers[4].blend == .Multiply && t.layers[4].isolate
+    assert t.scrolls[1].force && t.scrolls[0].y == 120.5 && t.anims[0].keys.len() == 3 && !t.anims[0].fill_before
+}
+
+test "uploads, drops and clears come out as they went in" {
+    let up = Upload { id: 9, w: 100, h: 50, order: .Bgra, part: Part { x: 97, y: 48, w: 3, h: 2 } }
+    let px: Vec<u8> = Vec.filled(24, 7u8)
+    let sent = encode_upload(Head {}, up, px)
+    let .Ok(m) = decode(sent) else { assert false; return }
+    let .Upload { up: got, from } = m.op else { assert false; return }
+    assert got == up && sent.len() - from == 24
+    let .Ok(d) = decode(encode_drop(Head {}, [1u32, 1024])) else { assert false; return }
+    assert d.op is .Drop(ids) && ids == [1u32, 1024]
+    let .Ok(c) = decode(encode_clear(Head {})) else { assert false; return }
+    assert c.op is .Clear
+}
+
+priv fn refused(m: [u8]) -> Option<Bad> { match decode(m) { .Ok(_) => .None, .Err(why) => .Some(why) } }
+
+test "a message cut short anywhere, or one byte too long, is refused" {
+    let up = Upload.whole(1, 2, 2)
+    for whole in [encode_commit(Head { session: "S" }, full_tree()), encode_upload(Head {}, up, Vec.filled(16, 1u8)), encode_drop(Head {}, [1u32, 2]), encode_clear(Head {})] {
+        for n in 0..whole.len() { assert refused(whole[0..n]).is_some() }
+        let long = whole.clone()
+        long.push(0)
+        assert refused(long).is_some()
+    }
+}
+
+test "uploads can't name a size, place or length that isn't so" {
+    let px: Vec<u8> = Vec.filled(16, 1u8)
+    let ok = Upload.whole(1, 2, 2)
+    assert refused(encode_upload(Head {}, ok, px)).is_none()
+    assert refused(encode_upload(Head {}, Upload { id: 0, ..ok }, px)) == .Some(.Id)
+    assert refused(encode_upload(Head {}, Upload { id: MAX_TEXTURES + 1, ..ok }, px)) == .Some(.Id)
+    assert refused(encode_upload(Head {}, Upload { w: 0, ..ok }, px)) == .Some(.Range)
+    assert refused(encode_upload(Head {}, Upload { w: MAX_SIDE + 1, ..ok }, px)) == .Some(.Range)
+    let top = std.u32.MAX
+    for part in [
+        Part { x: 1, y: 0, w: 2, h: 2 }, Part { x: 0, y: top, w: 2, h: 2 }, Part { x: top - 1, y: 0, w: 2, h: 2 }
+        Part { x: 0, y: 0, w: top, h: top }, Part { x: 0, y: 0, w: 0, h: 2 }, Part { x: 0, y: 0, w: 65536, h: 65536 }
+    ] { assert refused(encode_upload(Head {}, Upload { part, ..ok }, px)) == .Some(.Range) }
+    assert refused(encode_upload(Head {}, Upload.whole(1, 4, 4), px)) == .Some(.Form)
+    assert refused(encode_upload(Head {}, Upload.whole(1, 1, 1), px)) == .Some(.Form)
+}
+
+priv fn why(f: (mut Tree) -> ()) -> Option<Bad> {
+    let t = full_tree()
+    f(mut t)
+    // The check itself, and the same tree over the wire.
+    let a = t.check()
+    assert refused(encode_commit(Head {}, t)).is_some() == a.is_some()
+    a
+}
+
+test "trees that break a rule are refused" {
+    let nan = std.f32.from_bits(0x7FC0_0000)
+    let inf = std.f32.from_bits(0x7F80_0000)
+    assert why({ mut t => t.background = t.background }).is_none()
+    for x in [nan, inf, 0.0 - inf, 16_777_218.0, -16_777_218.0] {
+        assert why({ mut t => t.layers[1].bounds.x = x }) == .Some(.Range)
+        assert why({ mut t => t.layers[1].bounds.w = x }) == .Some(.Range)
+        assert why({ mut t => t.layers[3].radii.tl = x }) == .Some(.Range)
+        assert why({ mut t => t.layers[4].blur = x }) == .Some(.Range)
+        assert why({ mut t => t.layers[4].origin[2] = x }) == .Some(.Range)
+        assert why({ mut t => t.layers[3].opacity = x }) == .Some(.Range)
+        assert why({ mut t => t.background.g = x }) == .Some(.Range)
+        assert why({ mut t => t.scrolls[0].max_y = x }) == .Some(.Range)
+        assert why({ mut t => t.scrolls[0].y = x.to_f64() }) == .Some(.Range)
+        assert why({ mut t => t.anims[0].duration_ms = x * 100.0 }) == .Some(.Range)
+        assert why({ mut t => t.anims[1].keys[0].value[0] = x }) == .Some(.Range)
+        assert why({ mut t => t.anims[0].keys[0].ease.x1 = x }) == .Some(.Range)
+        assert why({ mut t => {
+            let m = Mat4.identity()
+            m.m[12] = x.to_f64()
+            t.layers[2].transform = .Some(m)
+        } }) == .Some(.Range)
+    }
+    assert why({ mut t => t.layers[1].bounds.w = -1.0 }) == .Some(.Range)
+    assert why({ mut t => t.layers[1].id = 0 }) == .Some(.Id)
+    assert why({ mut t => t.layers[1].id = 1 }) == .Some(.Id)
+    assert why({ mut t => t.layers[0].scroll = 3 }) == .Some(.Id)
+    assert why({ mut t => t.layers[0].scroll = 255 }) == .Some(.Id)
+    assert why({ mut t => t.scrolls[1].id = 1 }) == .Some(.Id)
+    assert why({ mut t => t.scrolls[1].id = 65 }) == .Some(.Id)
+    assert why({ mut t => t.scrolls[0].min_y = 5000.0 }) == .Some(.Range)
+    assert why({ mut t => t.anims[0].layer = 99 }) == .Some(.Id)
+    assert why({ mut t => t.anims[0].id = 5 }) == .Some(.Id)
+    assert why({ mut t => t.anims[0].keys[1].at = 2.0 }) == .Some(.Range)
+    assert why({ mut t => t.anims[0].keys.truncate(1) }) == .Some(.Count)
+    assert why({ mut t => t.anims[1].duration_ms = 0.0 }) == .Some(.Range)
+    // A parent that comes later, is the layer itself, or was closed already.
+    assert why({ mut t => t.layers[0].parent = 2 }) == .Some(.Order)
+    assert why({ mut t => t.layers[1].parent = 2 }) == .Some(.Order)
+    assert why({ mut t => t.layers[4].parent = 5 }) == .Some(.Order)
+}
+
+test "too many or too deep is refused" {
+    let wide = Tree {}
+    for i in 1..=MAX_LAYERS.to_u32() { wide.layers.push(Layer { id: i }) }
+    assert refused(encode_commit(Head {}, wide)).is_none()
+    wide.layers.push(Layer { id: 9999 })
+    assert refused(encode_commit(Head {}, wide)) == .Some(.Count)
+    let deep = Tree {}
+    for i in 1..=MAX_DEPTH.to_u32() { deep.layers.push(Layer { id: i, parent: i - 1 }) }
+    assert refused(encode_commit(Head {}, deep)).is_none()
+    deep.layers.push(Layer { id: 99, parent: MAX_DEPTH.to_u32() })
+    assert refused(encode_commit(Head {}, deep)) == .Some(.Order)
+    // Counts are read before anything is made for them.
+    let lie = encode_commit(Head {}, Tree {})
+    let n = lie.len()
+    lie[n - 4] = 255
+    lie[n - 3] = 255
+    assert refused(lie) == .Some(.Count)
+    assert refused(Vec.filled(MAX_MESSAGE + 1, 1u8)) == .Some(.Count)
+}
+
+/// Whatever comes, `decode` answers, and what it lets through can be planned.
+test "bent messages never trap" (seed: u64) {
+    let x = seed * 0x9E37_79B9 + 88172645463325252
+    let good = encode_commit(Head { session: "S" }, full_tree())
+    let c = Compositor.new()
+    let passed: u64 = 0
+    for _ in 0..600u64 {
+        let bent = good.clone()
+        for _ in 0..1 + x % 4 {
+            x = x ^ ((x & 0x7_FFFF_FFFF_FFFF) << 13)
+            x = x ^ (x >> 7)
+            x = x ^ ((x & 0x7FFF_FFFF_FFFF) << 17)
+            let at = (x >> 8) % bent.len()
+            bent[at] = if x % 5 == 0 { 255 } else if x % 5 == 1 { 0 } else { (x >> 40).to_u8() }
+        }
+        if decode(bent) is .Ok(m) {
+            if m.op is .Commit(t) {
+                passed += 1
+                c.commit(t.clone())
+                assert c.plan(300, 200, 2.0, x % 1_000_000_000)
+                let f: view Frame = c.frame()
+                for k in f.cmds { assert k.quad.to_u64() < f.quads.len() && k.cut[2] > 0 && k.cut[3] > 0 }
+            }
+        }
+    }
+    assert passed > 0
+}
+
+test "texture memory is counted, and the page can't have more" {
+    let c = Compositor.new()
+    // 8192 by 2048 is 64 MiB. Two fit.
+    assert c.upload(Upload.whole(1, 8192, 2048)) is .Ok(true)
+    assert c.upload(Upload.whole(2, 8192, 2048)) is .Ok(true)
+    assert c.texture_bytes == MAX_TEXTURE_BYTES
+    assert c.upload(Upload.whole(3, 1, 1)) is .Err(.Memory)
+    // Another size in the same place counts once.
+    assert c.upload(Upload.whole(2, 8192, 1024)) is .Ok(true) && c.upload(Upload.whole(3, 8192, 1024)) is .Ok(true)
+    assert c.upload(Upload { part: Part { x: 5, y: 5, w: 1, h: 1 }, ..Upload.whole(3, 8192, 1024) }) is .Ok(false)
+    // The first pixels must cover the texture, or old memory would show.
+    c.drop_texture(3)
+    c.drop_texture(3)
+    assert c.texture_bytes == 100_663_296
+    assert c.upload(Upload { part: Part { w: 1, h: 1 }, ..Upload.whole(3, 2, 2) }) is .Err(.Partial)
+    c.clear()
+    assert c.texture_bytes == 0 && c.textures[1].w == 0
+}

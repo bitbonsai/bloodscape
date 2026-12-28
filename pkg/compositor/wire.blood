@@ -1,0 +1,454 @@
+/// The binary messages between a page process and the window. Little-endian, one operation each.
+///
+/// Every message starts with `Head`: version u8, operation u8, session length u16, session, epoch u32, ack u64.
+/// The page process isn't trusted. `decode` returns a message whose every id, number, count and byte length has
+/// been checked, or the reason it was refused. It never allocates by a count or size it hasn't checked first,
+/// and it leaves pixels where they are.
+namespace compositor
+
+/// What comes before the length on the pipe, next to `scrollgpu.WIRE_MAGIC` (1) and JSON (`{`).
+pub const LEAD_BYTE: u8 = 2
+pub const WIRE_VERSION: u8 = 1
+/// The longest message, without the lead byte and length. Bigger textures go up in parts.
+pub const MAX_MESSAGE: u64 = 33_554_432
+/// The longest message without pixels.
+pub const MAX_COMMIT: u64 = 1_048_576
+pub const MAX_SESSION: u64 = 128
+
+pub const OP_UPLOAD: u8 = 1
+pub const OP_DROP: u8 = 2
+pub const OP_CLEAR: u8 = 3
+pub const OP_COMMIT: u8 = 4
+
+pub struct Head {
+    /// The DevTools session of the page.
+    pub session: str = ""
+    /// One higher after each cross-site navigation. A message of an older epoch is dropped, and a newer one
+    /// clears everything first, so that a late message never shows one site's pixels under another's address.
+    /// The page writes this number, so it's no proof of who sent it: the window tells pages apart by their pipes.
+    pub epoch: u32 = 0
+    /// For the page's own bookkeeping, passed through.
+    pub ack: u64 = 0
+}
+
+/// Premultiplied, four bytes a pixel.
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum Order { Rgba, Bgra }
+
+@derive(Copy, Eq, Show)
+pub struct Part { pub x: u32 = 0, pub y: u32 = 0, pub w: u32 = 0, pub h: u32 = 0 }
+
+/// New pixels for `part` of texture `id`, which is `w` by `h`. The first upload of an id, or one with another
+/// size or order, makes the texture anew and must cover it.
+@derive(Copy, Eq, Show)
+pub struct Upload { pub id: u32, pub w: u32, pub h: u32, pub order: Order = .Rgba, pub part: Part }
+
+pub fn Upload.whole(id: u32, w: u32, h: u32) -> Upload { Upload { id, w, h, part: Part { w, h } } }
+
+pub fn Upload.byte_len(u: Upload) -> u64 { u.part.w.to_u64() * u.part.h.to_u64() * 4 }
+
+pub enum Op {
+    /// The pixels are `message[from..from + up.byte_len()]`, rows without gaps.
+    Upload { up: Upload, from: u64 }
+    /// Texture ids that are free again. Layers that still name one draw nothing.
+    Drop(Vec<u32>)
+    /// Forget the tree and all textures.
+    Clear
+    /// Take the place of the whole tree.
+    Commit(Tree)
+}
+
+pub struct Message { pub head: Head, pub op: Op }
+
+// What a layer has, in its flags.
+priv const L_RADII: u32 = 1
+priv const L_CLIP: u32 = 2
+priv const L_TRANSFORM: u32 = 4
+priv const L_ORIGIN: u32 = 8
+priv const L_OPACITY: u32 = 16
+priv const L_BLUR: u32 = 32
+priv const L_BACKDROP: u32 = 64
+priv const L_STICKY: u32 = 128
+priv const L_PRESERVE: u32 = 256
+priv const L_BACKFACE: u32 = 512
+priv const L_ISOLATE: u32 = 1024
+priv const L_KNOWN: u32 = 2047
+
+priv fn put(mut b: std.bytes.Bytes, x: f32) { b.push_u32_le(x.to_bits()) }
+
+priv fn put_box(mut b: std.bytes.Bytes, r: Box4) {
+    put(mut b, r.x)
+    put(mut b, r.y)
+    put(mut b, r.w)
+    put(mut b, r.h)
+}
+
+priv fn put_corners(mut b: std.bytes.Bytes, c: Corners) { put_box(mut b, Box4 { x: c.tl, y: c.tr, w: c.br, h: c.bl }) }
+priv fn put_ink(mut b: std.bytes.Bytes, c: Ink) { put_box(mut b, Box4 { x: c.r, y: c.g, w: c.b, h: c.a }) }
+
+priv fn put_stick(mut b: std.bytes.Bytes, s: Stick) {
+    b.push_byte((if s.near { 1u8 } else { 0u8 }) | (if s.far { 2u8 } else { 0u8 }))
+    for x in [s.start, s.end, s.at, s.size, s.min, s.max] { put(mut b, x) }
+}
+
+priv fn start(h: Head, op: u8, room: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(room + 160)
+    let s = std.bytes.of_str(h.session)
+    let n = std.num.min(s.len(), MAX_SESSION)
+    b.push_byte(WIRE_VERSION)
+    b.push_byte(op)
+    b.push_u16_le(n.to_u16())
+    b.push_bytes(s[0..n])
+    b.push_u32_le(h.epoch)
+    b.push_u64_le(h.ack)
+    b
+}
+
+/// `pixels` holds `up.byte_len()` bytes.
+pub fn encode_upload(h: Head, up: Upload, pixels: [u8]) -> Vec<u8> {
+    let b = start(h, OP_UPLOAD, pixels.len())
+    for x in [up.id, up.w, up.h, up.part.x, up.part.y, up.part.w, up.part.h] { b.push_u32_le(x) }
+    b.push_byte(match up.order { .Rgba => 0, .Bgra => 1 })
+    b.push_bytes(pixels)
+    b.into_vec()
+}
+
+pub fn encode_drop(h: Head, ids: [u32]) -> Vec<u8> {
+    let b = start(h, OP_DROP, ids.len() * 4)
+    b.push_u16_le(ids.len().to_u16())
+    for id in ids { b.push_u32_le(id) }
+    b.into_vec()
+}
+
+pub fn encode_clear(h: Head) -> Vec<u8> { start(h, OP_CLEAR, 0).into_vec() }
+
+pub fn encode_commit(h: Head, t: Tree) -> Vec<u8> {
+    let b = start(h, OP_COMMIT, 64 + t.scrolls.len() * 64 + t.layers.len() * 160 + t.anims.len() * 200)
+    put_ink(mut b, t.background)
+    b.push_byte(t.scrolls.len().to_u8())
+    b.push_u16_le(t.layers.len().to_u16())
+    b.push_u16_le(t.anims.len().to_u16())
+    for s in t.scrolls {
+        b.push_byte(s.id)
+        b.push_byte(if s.force { 1 } else { 0 })
+        b.push_u32_le(s.seen)
+        for x in [s.view_w, s.view_h, s.min_x, s.min_y, s.max_x, s.max_y] { put(mut b, x) }
+        b.push_u64_le(s.x.to_bits())
+        b.push_u64_le(s.y.to_bits())
+    }
+    for i in 0..t.layers.len() { put_layer(mut b, t.layers[i]) }
+    for i in 0..t.anims.len() { put_anim(mut b, t.anims[i]) }
+    b.into_vec()
+}
+
+priv fn put_layer(mut b: std.bytes.Bytes, l: Layer) {
+    let f: u32 = 0
+    if !l.radii.is_square() { f = f | L_RADII }
+    if l.clip.is_some() { f = f | L_CLIP }
+    if l.transform.is_some() { f = f | L_TRANSFORM }
+    if l.origin[0] != 0.0 || l.origin[1] != 0.0 || l.origin[2] != 0.0 { f = f | L_ORIGIN }
+    if l.opacity != 1.0 { f = f | L_OPACITY }
+    if l.blur != 0.0 { f = f | L_BLUR }
+    if l.backdrop != 0.0 { f = f | L_BACKDROP }
+    if l.sticky.is_some() { f = f | L_STICKY }
+    if l.preserve_3d { f = f | L_PRESERVE }
+    if l.backface_hidden { f = f | L_BACKFACE }
+    if l.isolate { f = f | L_ISOLATE }
+    b.push_u32_le(l.id)
+    b.push_u32_le(l.parent)
+    b.push_u32_le(f)
+    b.push_byte(l.blend.code())
+    b.push_byte(l.scroll)
+    b.push_byte(l.hard_edges)
+    b.push_byte(match l.content { .None => 0, .Texture { .. } => 1, .Solid(_) => 2, .Linear { .. } => 3, .Shadow { .. } => 4, .InsetShadow { .. } => 5 })
+    put_box(mut b, l.bounds)
+    if (f & L_RADII) != 0 { put_corners(mut b, l.radii) }
+    if l.clip is .Some(c) {
+        put_box(mut b, c.rect)
+        put_corners(mut b, c.radii)
+    }
+    if l.transform is .Some(m) { for i in 0u64..16u64 { put(mut b, m.m[i].to_f32()) } }
+    if (f & L_ORIGIN) != 0 { for i in 0u64..3u64 { put(mut b, l.origin[i]) } }
+    if (f & L_OPACITY) != 0 { put(mut b, l.opacity) }
+    if (f & L_BLUR) != 0 { put(mut b, l.blur) }
+    if (f & L_BACKDROP) != 0 { put(mut b, l.backdrop) }
+    if l.sticky is .Some(s) {
+        b.push_byte(s.scroll)
+        put_stick(mut b, s.x)
+        put_stick(mut b, s.y)
+    }
+    match l.content {
+        .None => {}
+        .Texture { id, part } => {
+            b.push_u32_le(id)
+            put_box(mut b, part)
+        }
+        .Solid(ink) => put_ink(mut b, ink)
+        .Linear { x0, y0, x1, y1, stops } => {
+            put_box(mut b, Box4 { x: x0, y: y0, w: x1, h: y1 })
+            b.push_byte(stops.len().to_u8())
+            for s in stops {
+                put(mut b, s.at)
+                put_ink(mut b, s.ink)
+            }
+        }
+        .Shadow { ink, sigma, hole } | .InsetShadow { ink, sigma, hole } => {
+            put_ink(mut b, ink)
+            put(mut b, sigma)
+            put_box(mut b, hole.rect)
+            put_corners(mut b, hole.radii)
+        }
+    }
+}
+
+priv fn put_anim(mut b: std.bytes.Bytes, a: Anim) {
+    b.push_u32_le(a.id)
+    b.push_u32_le(a.layer)
+    b.push_byte(a.prop.code())
+    b.push_byte((if a.fill_before { 1u8 } else { 0u8 }) | (if a.fill_after { 2u8 } else { 0u8 }))
+    b.push_byte(a.turn.code())
+    b.push_byte(a.keys.len().to_u8())
+    b.push_u64_le(a.start_ns)
+    put(mut b, a.delay_ms)
+    put(mut b, a.duration_ms)
+    put(mut b, a.times)
+    for k in a.keys {
+        for x in [k.at, k.ease.x1, k.ease.y1, k.ease.x2, k.ease.y2] { put(mut b, x) }
+        for j in 0..a.prop.len() { put(mut b, k.value[j]) }
+    }
+}
+
+/// Reads on until something is missing. `bad` stays set, and every later read gives 0, so a caller checks once
+/// per item and before it trusts a count.
+priv struct Reader { at: u64 = 0, bad: bool = false }
+
+priv fn u8_of(d: [u8], mut r: Reader) -> u8 {
+    if r.bad || d.len() - r.at < 1 { r.bad = true; return 0 }
+    r.at += 1
+    d[r.at - 1]
+}
+
+priv fn u16_of(d: [u8], mut r: Reader) -> u16 {
+    if r.bad || d.len() - r.at < 2 { r.bad = true; return 0 }
+    r.at += 2
+    std.bytes.load_u16_le(d, r.at - 2)
+}
+
+priv fn u32_of(d: [u8], mut r: Reader) -> u32 {
+    if r.bad || d.len() - r.at < 4 { r.bad = true; return 0 }
+    r.at += 4
+    std.bytes.load_u32_le(d, r.at - 4)
+}
+
+priv fn u64_of(d: [u8], mut r: Reader) -> u64 {
+    if r.bad || d.len() - r.at < 8 { r.bad = true; return 0 }
+    r.at += 8
+    std.bytes.load_u64_le(d, r.at - 8)
+}
+
+/// NaN and infinity pass here and fail the range check every number gets later.
+priv fn f32_of(d: [u8], mut r: Reader) -> f32 { std.f32.from_bits(u32_of(d, mut r)) }
+
+priv fn box_of(d: [u8], mut r: Reader) -> Box4 {
+    let x = f32_of(d, mut r)
+    let y = f32_of(d, mut r)
+    let w = f32_of(d, mut r)
+    let h = f32_of(d, mut r)
+    Box4 { x, y, w, h }
+}
+
+priv fn corners_of(d: [u8], mut r: Reader) -> Corners {
+    let b = box_of(d, mut r)
+    Corners { tl: b.x, tr: b.y, br: b.w, bl: b.h }
+}
+
+priv fn ink_of(d: [u8], mut r: Reader) -> Ink {
+    let b = box_of(d, mut r)
+    Ink { r: b.x, g: b.y, b: b.w, a: b.h }
+}
+
+priv fn stick_of(d: [u8], mut r: Reader) -> Stick {
+    let f = u8_of(d, mut r)
+    if f > 3 { r.bad = true }
+    let v: [f32; 6] = [0.0; 6]
+    for i in 0u64..6u64 { v[i] = f32_of(d, mut r) }
+    Stick { near: (f & 1) != 0, far: (f & 2) != 0, start: v[0], end: v[1], at: v[2], size: v[3], min: v[4], max: v[5] }
+}
+
+/// One whole message. `Err` is a page process that is broken or hostile: treat it as crashed.
+pub fn decode(d: [u8]) -> Result<Message, Bad> {
+    if d.len() > MAX_MESSAGE { return .Err(.Count) }
+    let r = Reader {}
+    if u8_of(d, mut r) != WIRE_VERSION { return .Err(.Form) }
+    let op = u8_of(d, mut r)
+    let n = u16_of(d, mut r).to_u64()
+    if r.bad || n > MAX_SESSION || d.len() - r.at < n { return .Err(.Form) }
+    let session = std.text.from_utf8(std.slice.to_vec(d[r.at..r.at + n])) catch { std.Malformed { .. } => return .Err(.Form) }
+    r.at += n
+    let epoch = u32_of(d, mut r)
+    let ack = u64_of(d, mut r)
+    if r.bad { return .Err(.Form) }
+    let head = Head { session, epoch, ack }
+    if op != OP_UPLOAD && d.len() > MAX_COMMIT { return .Err(.Count) }
+    match op {
+        OP_UPLOAD => {
+            let v: [u32; 7] = [0; 7]
+            for i in 0u64..7u64 { v[i] = u32_of(d, mut r) }
+            let order = u8_of(d, mut r)
+            if r.bad || order > 1 { return .Err(.Form) }
+            if v[0] == 0 || v[0] > MAX_TEXTURES { return .Err(.Id) }
+            let (w, h) = (v[1], v[2])
+            if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { return .Err(.Range) }
+            let part = Part { x: v[3], y: v[4], w: v[5], h: v[6] }
+            if part.w == 0 || part.h == 0 || part.w > w || part.h > h || part.x > w - part.w || part.y > h - part.h { return .Err(.Range) }
+            let up = Upload { id: v[0], w, h, order: if order == 1 { .Bgra } else { .Rgba }, part }
+            if d.len() - r.at != up.byte_len() { return .Err(.Form) }
+            .Ok(Message { head, op: .Upload { up, from: r.at } })
+        }
+        OP_DROP => {
+            let n = u16_of(d, mut r).to_u64()
+            if n > MAX_TEXTURES.to_u64() { return .Err(.Count) }
+            if r.bad || d.len() - r.at != n * 4 { return .Err(.Form) }
+            let ids: Vec<u32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                let id = u32_of(d, mut r)
+                if id == 0 || id > MAX_TEXTURES { return .Err(.Id) }
+                ids.push(id)
+            }
+            .Ok(Message { head, op: .Drop(move ids) })
+        }
+        OP_CLEAR => if r.at == d.len() { .Ok(Message { head, op: .Clear }) } else { .Err(.Form) }
+        OP_COMMIT => {
+            let t = tree_of(d, mut r)?
+            if r.bad || r.at != d.len() { return .Err(.Form) }
+            if t.check() is .Some(why) { return .Err(why) }
+            .Ok(Message { head, op: .Commit(move t) })
+        }
+        _ => .Err(.Form)
+    }
+}
+
+priv fn tree_of(d: [u8], mut r: Reader) -> Result<Tree, Bad> {
+    let t = Tree { background: ink_of(d, mut r) }
+    let scrolls = u8_of(d, mut r).to_u64()
+    let layers = u16_of(d, mut r).to_u64()
+    let anims = u16_of(d, mut r).to_u64()
+    if r.bad { return .Err(.Form) }
+    if scrolls > MAX_SCROLLS.to_u64() || layers > MAX_LAYERS || anims > MAX_ANIMS { return .Err(.Count) }
+    for _ in 0..scrolls {
+        let id = u8_of(d, mut r)
+        let force = u8_of(d, mut r)
+        let seen = u32_of(d, mut r)
+        let port = box_of(d, mut r)
+        let max_x = f32_of(d, mut r)
+        let max_y = f32_of(d, mut r)
+        let x = std.f64.from_bits(u64_of(d, mut r))
+        let y = std.f64.from_bits(u64_of(d, mut r))
+        if r.bad || force > 1 { return .Err(.Form) }
+        t.scrolls.push(Scroll { id, view_w: port.x, view_h: port.y, min_x: port.w, min_y: port.h, max_x, max_y, x, y, seen, force: force == 1 })
+    }
+    for _ in 0..layers {
+        let l = layer_of(d, mut r)
+        if r.bad { return .Err(.Form) }
+        t.layers.push(move l)
+    }
+    for _ in 0..anims {
+        let a = anim_of(d, mut r)
+        if r.bad { return .Err(.Form) }
+        t.anims.push(move a)
+    }
+    .Ok(move t)
+}
+
+priv fn layer_of(d: [u8], mut r: Reader) -> Layer {
+    let l = Layer { id: u32_of(d, mut r) }
+    l.parent = u32_of(d, mut r)
+    let f = u32_of(d, mut r)
+    let blend = u8_of(d, mut r)
+    l.scroll = u8_of(d, mut r)
+    l.hard_edges = u8_of(d, mut r)
+    let kind = u8_of(d, mut r)
+    if f > L_KNOWN || blend >= 13 || kind > 5 { r.bad = true }
+    if r.bad { return l }
+    l.blend = BLENDS[blend.to_u64()]
+    l.bounds = box_of(d, mut r)
+    if (f & L_RADII) != 0 { l.radii = corners_of(d, mut r) }
+    if (f & L_CLIP) != 0 {
+        let rect = box_of(d, mut r)
+        l.clip = .Some(Round { rect, radii: corners_of(d, mut r) })
+    }
+    if (f & L_TRANSFORM) != 0 {
+        let m = Mat4 { m: [0.0; 16] }
+        for i in 0u64..16u64 { m.m[i] = f32_of(d, mut r).to_f64() }
+        l.transform = .Some(m)
+    }
+    if (f & L_ORIGIN) != 0 { for i in 0u64..3u64 { l.origin[i] = f32_of(d, mut r) } }
+    if (f & L_OPACITY) != 0 { l.opacity = f32_of(d, mut r) }
+    if (f & L_BLUR) != 0 { l.blur = f32_of(d, mut r) }
+    if (f & L_BACKDROP) != 0 { l.backdrop = f32_of(d, mut r) }
+    if (f & L_STICKY) != 0 {
+        let scroll = u8_of(d, mut r)
+        let x = stick_of(d, mut r)
+        l.sticky = .Some(Sticky { scroll, x, y: stick_of(d, mut r) })
+    }
+    l.preserve_3d = (f & L_PRESERVE) != 0
+    l.backface_hidden = (f & L_BACKFACE) != 0
+    l.isolate = (f & L_ISOLATE) != 0
+    match kind {
+        1 => {
+            let id = u32_of(d, mut r)
+            l.content = .Texture { id, part: box_of(d, mut r) }
+        }
+        2 => l.content = .Solid(ink_of(d, mut r))
+        3 => {
+            let line = box_of(d, mut r)
+            let n = u8_of(d, mut r).to_u64()
+            if n > MAX_STOPS { r.bad = true }
+            let stops: Vec<Stop> = []
+            if !r.bad {
+                for _ in 0..n {
+                    let at = f32_of(d, mut r)
+                    stops.push(Stop { at, ink: ink_of(d, mut r) })
+                }
+            }
+            l.content = .Linear { x0: line.x, y0: line.y, x1: line.w, y1: line.h, stops: move stops }
+        }
+        4 | 5 => {
+            let ink = ink_of(d, mut r)
+            let sigma = f32_of(d, mut r)
+            let rect = box_of(d, mut r)
+            let hole = Round { rect, radii: corners_of(d, mut r) }
+            l.content = if kind == 4 { .Shadow { ink, sigma, hole } } else { .InsetShadow { ink, sigma, hole } }
+        }
+        _ => {}
+    }
+    l
+}
+
+priv fn anim_of(d: [u8], mut r: Reader) -> Anim {
+    let a = Anim { id: u32_of(d, mut r) }
+    a.layer = u32_of(d, mut r)
+    let prop = u8_of(d, mut r)
+    let fill = u8_of(d, mut r)
+    let turn = u8_of(d, mut r)
+    let n = u8_of(d, mut r).to_u64()
+    if prop >= 6 || fill > 3 || turn > 3 || n > MAX_KEYS { r.bad = true }
+    if r.bad { return a }
+    a.prop = PROPS[prop.to_u64()]
+    a.turn = TURNS[turn.to_u64()]
+    a.fill_before = (fill & 1) != 0
+    a.fill_after = (fill & 2) != 0
+    a.start_ns = u64_of(d, mut r)
+    a.delay_ms = f32_of(d, mut r)
+    a.duration_ms = f32_of(d, mut r)
+    a.times = f32_of(d, mut r)
+    for _ in 0..n {
+        let at = f32_of(d, mut r)
+        let e = box_of(d, mut r)
+        let k = Key { at, ease: Ease { x1: e.x, y1: e.y, x2: e.w, y2: e.h }, value: [0.0; 12] }
+        for j in 0..a.prop.len() { k.value[j] = f32_of(d, mut r) }
+        if r.bad { return a }
+        a.keys.push(k)
+    }
+    a
+}

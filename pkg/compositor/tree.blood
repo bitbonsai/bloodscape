@@ -1,0 +1,321 @@
+/// The layer tree a page process commits. Lengths are CSS pixels, colours are premultiplied sRGB.
+///
+/// Layers come in paint order, parents before children, each subtree in one piece. A layer paints its
+/// backdrop blur, then its content, then its children. Its box, clip and children are in the layer's own
+/// space, and `transform` takes that space to its parent's. A box doesn't move the children, so a page
+/// can give every layer document coordinates and leave `transform` alone.
+namespace compositor
+
+pub const MAX_LAYERS: u64 = 256
+/// Layers inside layers.
+pub const MAX_DEPTH: u64 = 32
+/// Texture ids are 1 to this. The page hands them out and reuses them.
+pub const MAX_TEXTURES: u32 = 1024
+pub const MAX_SIDE: u32 = 8192
+/// All textures of a page together.
+pub const MAX_TEXTURE_BYTES: u64 = 134_217_728
+/// Scroll group ids are 1 to this.
+pub const MAX_SCROLLS: u8 = 64
+pub const MAX_STOPS: u64 = 16
+pub const MAX_ANIMS: u64 = 256
+pub const MAX_KEYS: u64 = 16
+/// Every coordinate and length.
+pub const MAX_COORD: f32 = 16_777_216.0
+/// Every number in a matrix.
+pub const MAX_CELL: f32 = 16_777_216.0
+/// CSS `blur()` radius, which is the standard deviation.
+pub const MAX_BLUR: f32 = 512.0
+
+/// `a`, `b`, `c`, `d` are premultiplied red, green, blue and alpha, 0 to 1.
+@derive(Copy, Eq, Show, Default)
+pub struct Ink { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 0.0 }
+
+/// From straight 8-bit sRGB.
+pub fn Ink.rgba(r: u8, g: u8, b: u8, a: u8) -> Ink {
+    let k = a.to_f32() / 255.0
+    Ink { r: r.to_f32() / 255.0 * k, g: g.to_f32() / 255.0 * k, b: b.to_f32() / 255.0 * k, a: k }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct Box4 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// Circular corners. Radii that don't fit the box shrink together, as CSS says.
+@derive(Copy, Eq, Show, Default)
+pub struct Corners { pub tl: f32 = 0.0, pub tr: f32 = 0.0, pub br: f32 = 0.0, pub bl: f32 = 0.0 }
+
+pub fn Corners.all(r: f32) -> Corners { Corners { tl: r, tr: r, br: r, bl: r } }
+
+@derive(Copy, Eq, Show, Default)
+pub struct Round { pub rect: Box4 = Box4 {}, pub radii: Corners = Corners {} }
+
+@derive(Copy, Eq, Show)
+pub struct Stop { pub at: f32, pub ink: Ink }
+
+pub enum Content {
+    /// A container, or a layer that is only a backdrop blur.
+    None
+    /// A part of a texture, in texture pixels, stretched over the box.
+    /// A texture that isn't there yet draws nothing.
+    Texture { id: u32, part: Box4 }
+    Solid(Ink)
+    /// CSS `linear-gradient`: 2 to 16 stops in order, colours interpolated premultiplied.
+    Linear { x0: f32, y0: f32, x1: f32, y1: f32, stops: Vec<Stop> }
+    /// `box-shadow`. The layer's box and radii are the shadow's shape, offset and spread included;
+    /// `sigma` is half the CSS blur radius. Nothing is drawn inside `hole`, the element's border box.
+    Shadow { ink: Ink, sigma: f32, hole: Round }
+    /// `box-shadow: inset`. The layer's box and radii are the padding box, `hole` the lit part.
+    InsetShadow { ink: Ink, sigma: f32, hole: Round }
+}
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum Blend {
+    SrcOver, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight
+    Difference, Exclusion, PlusLighter
+}
+pub const BLENDS: [Blend; 13] = [
+    .SrcOver, .Multiply, .Screen, .Overlay, .Darken, .Lighten, .ColorDodge, .ColorBurn, .HardLight, .SoftLight
+    .Difference, .Exclusion, .PlusLighter
+]
+
+pub fn Blend.code(b: Blend) -> u8 {
+    for i in 0u64..13u64 { if BLENDS[i] == b { return i.to_u8() } }
+    0
+}
+
+/// One axis of `position: sticky`, in the space the scroll group scrolls. The box moves from `at` so that it
+/// stays `start` from the near edge of the scroll port and `end` from the far one, but never leaves `min..=max`.
+@derive(Copy, Eq, Show, Default)
+pub struct Stick {
+    pub near: bool = false
+    pub far: bool = false
+    pub start: f32 = 0.0
+    pub end: f32 = 0.0
+    /// Where the box is without sticking, and its size.
+    pub at: f32 = 0.0
+    pub size: f32 = 0.0
+    /// The box's first and last allowed position.
+    pub min: f32 = 0.0
+    pub max: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct Sticky { pub scroll: u8 = 0, pub x: Stick = Stick {}, pub y: Stick = Stick {} }
+
+/// Edges of a texture or colour that meet another layer's. They stay hard under a transform, so no seam shows.
+pub const EDGE_LEFT: u8 = 1
+pub const EDGE_TOP: u8 = 2
+pub const EDGE_RIGHT: u8 = 4
+pub const EDGE_BOTTOM: u8 = 8
+
+pub struct Layer {
+    /// Not 0, and one of a kind in the tree. Animations name it, and the same id in the next tree is the same layer.
+    pub id: u32 = 0
+    /// 0 for the top level.
+    pub parent: u32 = 0
+    pub bounds: Box4 = Box4 {}
+    /// Corners of the box: of the content and of the backdrop blur, not of the children.
+    pub radii: Corners = Corners {}
+    /// Cuts the content and the children, before `blur`.
+    pub clip: Option<Round> = .None
+    pub transform: Option<Mat4> = .None
+    /// Where an animated `Pose` turns and scales. `transform` has its origin worked in already.
+    pub origin: [f32; 3] = [0.0, 0.0, 0.0]
+    pub opacity: f32 = 1.0
+    /// `filter: blur()` on content and children together.
+    pub blur: f32 = 0.0
+    /// `backdrop-filter: blur()`: what is already painted behind the box, in the nearest group.
+    pub backdrop: f32 = 0.0
+    pub blend: Blend = .SrcOver
+    /// This layer and its children move with a scroll group. Zero moves with the parent, so a fixed layer is
+    /// one outside every scrolling layer.
+    pub scroll: u8 = 0
+    pub sticky: Option<Sticky> = .None
+    /// Children keep their depth: `transform-style: preserve-3d`. They still paint in order.
+    pub preserve_3d: bool = false
+    /// `backface-visibility: hidden`.
+    pub backface_hidden: bool = false
+    /// Blend the children among themselves first: `isolation: isolate`.
+    pub isolate: bool = false
+    pub hard_edges: u8 = 0
+    pub content: Content = .None
+}
+
+/// Something that scrolls: the page itself or a scroll container.
+@derive(Copy, Eq, Show, Default)
+pub struct Scroll {
+    pub id: u8 = 0
+    /// The size of the scroll port.
+    pub view_w: f32 = 0.0
+    pub view_h: f32 = 0.0
+    /// Offsets run from here to here. Negative for right-to-left.
+    pub min_x: f32 = 0.0
+    pub min_y: f32 = 0.0
+    pub max_x: f32 = 0.0
+    pub max_y: f32 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// The last scroll by the window (`Offset.seq`) that `x` and `y` know of. While the window is ahead it keeps
+    /// its own offset, so a late page never pulls the scroll back.
+    pub seen: u32 = 0
+    /// The page set the offset itself, with `scrollTo` say: take it whatever `seen` is.
+    pub force: bool = false
+}
+
+pub struct Tree {
+    pub background: Ink = Ink { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    pub scrolls: Vec<Scroll> = []
+    pub layers: Vec<Layer> = []
+    pub anims: Vec<Anim> = []
+}
+
+/// Why something from a page process was refused.
+@derive(Copy, Eq, Show)
+pub enum Bad {
+    /// Not a message this version knows, cut short, or with bytes left over.
+    Form
+    /// A number out of its range, or not a number.
+    Range
+    /// Too many of something.
+    Count
+    /// An id that is 0, out of range, used twice or not there.
+    Id
+    /// Layers out of order or too deep.
+    Order
+    /// More texture memory than a page gets.
+    Memory
+    /// A texture whose first pixels don't cover it.
+    Partial
+}
+
+fn coord(x: f32) -> bool { x >= 0.0 - MAX_COORD && x <= MAX_COORD }
+fn length(x: f32) -> bool { x >= 0.0 && x <= MAX_COORD }
+fn unit(x: f32) -> bool { x >= 0.0 && x <= 1.0 }
+
+fn Box4.ok(b: Box4) -> bool { coord(b.x) && coord(b.y) && length(b.w) && length(b.h) }
+fn Corners.ok(c: Corners) -> bool { length(c.tl) && length(c.tr) && length(c.br) && length(c.bl) }
+fn Round.ok(r: Round) -> bool { r.rect.ok() && r.radii.ok() }
+fn Ink.ok(c: Ink) -> bool { unit(c.r) && unit(c.g) && unit(c.b) && unit(c.a) }
+
+fn Stick.ok(s: Stick) -> bool {
+    coord(s.start) && coord(s.end) && coord(s.at) && length(s.size) && coord(s.min) && coord(s.max) && s.min <= s.max
+}
+
+fn Mat4.ok(m: Mat4) -> bool {
+    let top = MAX_CELL.to_f64()
+    for i in 0u64..16u64 { if !(m.m[i] >= 0.0 - top && m.m[i] <= top) { return false } }
+    true
+}
+
+fn Content.check(c: Content) -> Option<Bad> {
+    match c {
+        .None => .None
+        .Texture { id, part } => {
+            if id == 0 || id > MAX_TEXTURES { return .Some(.Id) }
+            if !part.ok() || part.x < 0.0 || part.y < 0.0 || part.w <= 0.0 || part.h <= 0.0 { return .Some(.Range) }
+            .None
+        }
+        .Solid(ink) => if ink.ok() { .None } else { .Some(.Range) }
+        .Linear { x0, y0, x1, y1, stops } => {
+            if stops.len() < 2 || stops.len() > MAX_STOPS { return .Some(.Count) }
+            if !coord(x0) || !coord(y0) || !coord(x1) || !coord(y1) { return .Some(.Range) }
+            let last: f32 = 0.0 - MAX_COORD
+            for s in stops {
+                if !s.ink.ok() || !coord(s.at) || s.at < last { return .Some(.Range) }
+                last = s.at
+            }
+            .None
+        }
+        .Shadow { ink, sigma, hole } | .InsetShadow { ink, sigma, hole } =>
+            if ink.ok() && sigma >= 0.0 && sigma <= MAX_BLUR && hole.ok() { .None } else { .Some(.Range) }
+    }
+}
+
+fn Layer.check(l: Layer) -> Option<Bad> {
+    if !l.bounds.ok() || !l.radii.ok() || !unit(l.opacity) { return .Some(.Range) }
+    if l.clip is .Some(c) { if !c.ok() { return .Some(.Range) } }
+    if l.transform is .Some(m) { if !m.ok() { return .Some(.Range) } }
+    if !coord(l.origin[0]) || !coord(l.origin[1]) || !coord(l.origin[2]) { return .Some(.Range) }
+    if !(l.blur >= 0.0 && l.blur <= MAX_BLUR && l.backdrop >= 0.0 && l.backdrop <= MAX_BLUR) { return .Some(.Range) }
+    if l.hard_edges > 15 { return .Some(.Range) }
+    if l.sticky is .Some(s) { if !s.x.ok() || !s.y.ok() { return .Some(.Range) } }
+    l.content.check()
+}
+
+fn Scroll.check(s: Scroll) -> Option<Bad> {
+    if s.id == 0 || s.id > MAX_SCROLLS { return .Some(.Id) }
+    let lim = MAX_COORD.to_f64()
+    if !length(s.view_w) || !length(s.view_h) || !coord(s.min_x) || !coord(s.min_y) || !coord(s.max_x) || !coord(s.max_y)
+        || s.min_x > s.max_x || s.min_y > s.max_y
+        || !(s.x >= 0.0 - lim && s.x <= lim && s.y >= 0.0 - lim && s.y <= lim) { return .Some(.Range) }
+    .None
+}
+
+/// Everything a tree must be before the window looks at it. The page process isn't trusted, so this is
+/// the only way in: `None` means every later index, size and sum is safe.
+pub fn Tree.check(t: Tree) -> Option<Bad> {
+    if t.layers.len() > MAX_LAYERS || t.scrolls.len() > MAX_SCROLLS.to_u64() || t.anims.len() > MAX_ANIMS { return .Some(.Count) }
+    if !t.background.ok() { return .Some(.Range) }
+    let groups: u64 = 0
+    for s in t.scrolls {
+        if s.check() is .Some(why) { return .Some(why) }
+        let bit = 1u64 << (s.id - 1).to_u64()
+        if (groups & bit) != 0 { return .Some(.Id) }
+        groups = groups | bit
+    }
+    // The layers a next one may be put in: the last one and those around it.
+    let open: Vec<u32> = []
+    for i in 0..t.layers.len() {
+        let l: view Layer = t.layers[i]
+        if l.id == 0 { return .Some(.Id) }
+        for j in 0..i { if t.layers[j].id == l.id { return .Some(.Id) } }
+        while !open.is_empty() && open[open.len() - 1] != l.parent { let _ = open.pop() ?? 0 }
+        if open.is_empty() && l.parent != 0 { return .Some(.Order) }
+        open.push(l.id)
+        if open.len() > MAX_DEPTH { return .Some(.Order) }
+        if l.scroll != 0 && !has_group(groups, l.scroll) { return .Some(.Id) }
+        if l.sticky is .Some(s) { if !has_group(groups, s.scroll) { return .Some(.Id) } }
+        if l.check() is .Some(why) { return .Some(why) }
+    }
+    for i in 0..t.anims.len() {
+        let a: view Anim = t.anims[i]
+        if a.check() is .Some(why) { return .Some(why) }
+        for j in 0..i { if t.anims[j].id == a.id { return .Some(.Id) } }
+        if t.find(a.layer).is_none() { return .Some(.Id) }
+    }
+    .None
+}
+
+priv fn has_group(groups: u64, id: u8) -> bool {
+    id != 0 && id <= MAX_SCROLLS && (groups & (1u64 << (id - 1).to_u64())) != 0
+}
+
+pub fn Tree.find(t: Tree, id: u32) -> Option<u64> {
+    for i in 0..t.layers.len() { if t.layers[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// How far a sticky box has moved at `offset` in a port `view` long. The far edge gives way to the near one,
+/// and both to the container: `layout.Tree.repin`.
+pub fn Stick.shift(s: Stick, offset: f64, view: f32) -> f64 {
+    let at = s.at.to_f64()
+    let p = at
+    if s.far { p = std.f64.min(p, offset + view.to_f64() - s.end.to_f64() - s.size.to_f64()) }
+    if s.near { p = std.f64.max(p, offset + s.start.to_f64()) }
+    if s.near || s.far { p = std.f64.min(std.f64.max(p, s.min.to_f64()), s.max.to_f64()) }
+    p - at
+}
+
+/// To the nearest device pixel, so that scrolled text stays sharp.
+pub fn snap(x: f64, scale: f64) -> f64 { if scale > 0.0 { (x * scale).round() / scale } else { x } }
+
+/// Shrinks radii that don't fit `w` by `h`.
+pub fn Corners.fit(c: Corners, w: f32, h: f32) -> Corners {
+    let k: f32 = 1.0
+    if c.tl + c.tr > w { k = std.f32.min(k, w / (c.tl + c.tr)) }
+    if c.bl + c.br > w { k = std.f32.min(k, w / (c.bl + c.br)) }
+    if c.tl + c.bl > h { k = std.f32.min(k, h / (c.tl + c.bl)) }
+    if c.tr + c.br > h { k = std.f32.min(k, h / (c.tr + c.br)) }
+    if k < 1.0 { Corners { tl: c.tl * k, tr: c.tr * k, br: c.br * k, bl: c.bl * k } } else { c }
+}
+
+pub fn Corners.is_square(c: Corners) -> bool { c.tl == 0.0 && c.tr == 0.0 && c.br == 0.0 && c.bl == 0.0 }

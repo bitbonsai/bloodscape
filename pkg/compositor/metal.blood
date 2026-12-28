@@ -1,0 +1,118 @@
+/// The calls into metal_mac.m, and the GPU objects of one window. Off macOS nothing opens and every call says no.
+namespace compositor
+
+pub shareable extern service Metal {
+    @target(os: "macos")
+    fn open(msl: [u8], mut why: [u8]) -> u64 = "navita_gpu_open"
+    @target(os: "macos")
+    fn close(gpu: u64) = "navita_gpu_close"
+    @target(os: "macos")
+    fn texture(gpu: u64, slot: u32, w: u32, h: u32, kind: u32) -> u64 = "navita_gpu_texture"
+    @target(os: "macos")
+    fn upload(gpu: u64, slot: u32, x: u32, y: u32, w: u32, h: u32, pixels: [u8]) -> u64 = "navita_gpu_upload"
+    @target(os: "macos")
+    fn render(gpu: u64, w: u32, h: u32, passes: [Pass], cmds: [Cmd], quads: [Quad], clips: [ClipShape], vals: [Val]) -> u64 = "navita_gpu_render"
+    @target(os: "macos")
+    fn wait(gpu: u64) -> u64 = "navita_gpu_wait"
+    @target(os: "macos")
+    fn surface(gpu: u64, mut turn: Turned) -> u64 = "navita_gpu_surface"
+    @target(os: "macos")
+    fn time(gpu: u64) -> u64 = "navita_gpu_time"
+    @target(os: "macos")
+    fn read(gpu: u64, mut into: [u8]) -> u64 = "navita_gpu_read"
+}
+
+@derive(Copy) @repr(C)
+pub struct Turned { pub turn: u64 = 0 }
+
+/// The device, its textures and the ring of frames. Close it: nothing else frees them.
+pub struct Gpu {
+    priv handle: u64 = 0
+    /// The size of each target the GPU has.
+    priv targets: Vec<(u32, u32)> = []
+    /// Why it didn't open.
+    pub why: str = ""
+}
+
+/// What became of a frame.
+@derive(Copy, Eq, Show)
+pub enum Sent {
+    /// On its way. A higher turn is a newer frame.
+    Turn(u64)
+    /// All surfaces are on screen or being drawn. Try again at the next tick.
+    Busy
+    Failed
+}
+
+/// An `IOSurfaceRef` for `ui.Window.bind_external(slot, .Surface, surface.object, true)`.
+@derive(Copy, Eq, Show)
+pub struct Surface { pub object: u64, pub turn: u64 }
+
+// Each function asks for the system itself: only a check in the same body takes the call out of other builds.
+
+/// Compiles the shaders, so once per window and early.
+pub fn Gpu.open() -> Gpu needs { Metal } {
+    if !(std.os.target() is .MacOs) { return Gpu { why: "no Metal on this system" } }
+    let why: Vec<u8> = Vec.filled(1024, 0u8)
+    let handle = Metal.open(std.bytes.of_str(MSL), mut why)
+    if handle != 0 { return Gpu { handle } }
+    let n: u64 = 0
+    while n < why.len() && why[n] != 0 { n += 1 }
+    Gpu { why: std.text.from_utf8(why.slice(0, n)) catch { std.Malformed { .. } => "the shaders don't compile" } }
+}
+
+pub fn Gpu.is_open(g: Gpu) -> bool { g.handle != 0 }
+
+pub fn Gpu.close(mut g: Gpu) needs { Metal } {
+    if std.os.target() is .MacOs && g.handle != 0 { Metal.close(g.handle) }
+    g.handle = 0
+    g.targets.clear()
+}
+
+/// The texture for `up`, without its pixels.
+pub fn Gpu.make_texture(g: Gpu, up: Upload) -> bool needs { Metal } {
+    std.os.target() is .MacOs && g.handle != 0 && Metal.texture(g.handle, up.id, up.w, up.h, match up.order { .Rgba => 0, .Bgra => 1 }) == 1
+}
+
+pub fn Gpu.free_texture(g: Gpu, id: u32) needs { Metal } {
+    if std.os.target() is .MacOs && g.handle != 0 { let _ = Metal.texture(g.handle, id, 0, 0, 0) }
+}
+
+/// `pixels` holds `up.byte_len()` bytes. They are copied before it returns.
+pub fn Gpu.upload(g: Gpu, up: Upload, pixels: [u8]) -> bool needs { Metal } {
+    std.os.target() is .MacOs && g.handle != 0 && Metal.upload(g.handle, up.id, up.part.x, up.part.y, up.part.w, up.part.h, pixels) == 1
+}
+
+/// Sends a planned frame. It doesn't wait for the GPU.
+pub fn Gpu.render(mut g: Gpu, f: Frame) -> Sent needs { Metal } {
+    if !(std.os.target() is .MacOs) || g.handle == 0 { return .Failed }
+    for i in 0..f.targets.len() {
+        while g.targets.len() <= i { g.targets.push((0, 0)) }
+        let (w, h) = f.targets[i]
+        if g.targets[i] == (w, h) { continue }
+        if Metal.texture(g.handle, FIRST_TARGET + i.to_u32(), w, h, 2) != 1 { g.targets[i] = (0, 0); return .Failed }
+        g.targets[i] = (w, h)
+    }
+    match Metal.render(g.handle, f.w, f.h, f.passes, f.cmds, f.quads, f.clips, f.vals) {
+        0 => .Busy
+        std.u64.MAX => .Failed
+        turn => .Turn(turn)
+    }
+}
+
+/// Waits until the GPU has done all frames sent.
+pub fn Gpu.wait(g: Gpu) -> u64 needs { Metal } { if std.os.target() is .MacOs && g.handle != 0 { Metal.wait(g.handle) } else { 0 } }
+
+/// The newest finished frame. It stays as it is until a newer one is finished and the window has let go of it.
+pub fn Gpu.surface(g: Gpu) -> Option<Surface> needs { Metal } {
+    if !(std.os.target() is .MacOs) || g.handle == 0 { return .None }
+    let t = Turned {}
+    let object = Metal.surface(g.handle, mut t)
+    if object == 0 { .None } else { .Some(Surface { object, turn: t.turn }) }
+}
+
+/// Nanoseconds of GPU time of the last finished frame.
+pub fn Gpu.time(g: Gpu) -> u64 needs { Metal } { if std.os.target() is .MacOs && g.handle != 0 { Metal.time(g.handle) } else { 0 } }
+
+/// The newest finished frame as BGRA, for tests and captures only. Live frames never come back to the CPU.
+pub fn Gpu.read(g: Gpu, mut into: [u8]) -> u64 needs { Metal } { if std.os.target() is .MacOs && g.handle != 0 { Metal.read(g.handle, mut into) } else { 0 } }

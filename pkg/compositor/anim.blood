@@ -1,0 +1,234 @@
+/// Animations the window runs by itself, at the display's rate, without waking the page.
+namespace compositor
+
+/// How many numbers a value holds.
+pub const VALUE_LEN: u64 = 12
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum Prop {
+    /// 1 number.
+    Opacity
+    /// 1 number, as `Layer.blur`.
+    Blur
+    /// 1 number, as `Layer.backdrop`.
+    Backdrop
+    /// x, y, w, h: a view transition's morph.
+    Bounds
+    /// r, g, b, a of a `Solid`, premultiplied.
+    Color
+    /// The 12 numbers of a `Pose`. It takes the place of `transform`.
+    Transform
+}
+pub const PROPS: [Prop; 6] = [.Opacity, .Blur, .Backdrop, .Bounds, .Color, .Transform]
+
+pub fn Prop.code(p: Prop) -> u8 {
+    for i in 0u64..6u64 { if PROPS[i] == p { return i.to_u8() } }
+    0
+}
+
+/// How many of a value's numbers the property uses. The rest are 0.
+pub fn Prop.len(p: Prop) -> u64 {
+    match p { .Opacity | .Blur | .Backdrop => 1, .Bounds | .Color => 4, .Transform => VALUE_LEN }
+}
+
+/// A transform in parts that interpolate one by one, as CSS does for lists of the same functions. It means
+/// `perspective(1/inv_d) translate3d() rotateX() rotateY() rotateZ() skew() scale3d()` about `Layer.origin`.
+/// Degrees. A CSS list in another order has to be sent as a new `transform` for each frame.
+@derive(Copy, Eq, Show)
+pub struct Pose {
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0
+    pub sx: f32 = 1.0, pub sy: f32 = 1.0, pub sz: f32 = 1.0
+    pub rx: f32 = 0.0, pub ry: f32 = 0.0, pub rz: f32 = 0.0
+    pub skx: f32 = 0.0, pub sky: f32 = 0.0
+    pub inv_d: f32 = 0.0
+}
+
+pub fn Pose.value(p: Pose) -> [f32; 12] { [p.x, p.y, p.z, p.sx, p.sy, p.sz, p.rx, p.ry, p.rz, p.skx, p.sky, p.inv_d] }
+
+/// A property with one number, such as opacity.
+pub fn one(x: f32) -> [f32; 12] {
+    let v: [f32; 12] = [0.0; 12]
+    v[0] = x
+    v
+}
+
+pub fn Box4.value(b: Box4) -> [f32; 12] {
+    let v: [f32; 12] = [0.0; 12]
+    v[0] = b.x
+    v[1] = b.y
+    v[2] = b.w
+    v[3] = b.h
+    v
+}
+
+pub fn Ink.value(c: Ink) -> [f32; 12] { Box4 { x: c.r, y: c.g, w: c.b, h: c.a }.value() }
+
+pub fn pose_matrix(v: [f32; 12], origin: [f32; 3]) -> Mat4 {
+    let m = Mat4.translate(v[0].to_f64(), v[1].to_f64(), v[2].to_f64())
+    if v[11] != 0.0 { m = Mat4.perspective(v[11].to_f64()).mul(m) }
+    if v[6] != 0.0 { m = m.mul(Mat4.rotate_x(v[6].to_f64())) }
+    if v[7] != 0.0 { m = m.mul(Mat4.rotate_y(v[7].to_f64())) }
+    if v[8] != 0.0 { m = m.mul(Mat4.rotate_z(v[8].to_f64())) }
+    if v[9] != 0.0 || v[10] != 0.0 { m = m.mul(Mat4.skew(v[9].to_f64(), v[10].to_f64())) }
+    m = m.mul(Mat4.scale(v[3].to_f64(), v[4].to_f64(), v[5].to_f64()))
+    m.about(origin[0].to_f64(), origin[1].to_f64(), origin[2].to_f64())
+}
+
+/// CSS `cubic-bezier()`.
+@derive(Copy, Eq, Show)
+pub struct Ease { pub x1: f32 = 0.0, pub y1: f32 = 0.0, pub x2: f32 = 1.0, pub y2: f32 = 1.0 }
+
+pub const LINEAR: Ease = Ease { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }
+pub const EASE: Ease = Ease { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
+pub const EASE_IN: Ease = Ease { x1: 0.42, y1: 0.0, x2: 1.0, y2: 1.0 }
+pub const EASE_OUT: Ease = Ease { x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0 }
+pub const EASE_IN_OUT: Ease = Ease { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }
+
+priv fn curve(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+
+/// The output for input `x` in 0..=1. The ends are exact.
+pub fn Ease.at(e: Ease, x: f64) -> f64 {
+    if !(x > 0.0) { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let x1 = e.x1.to_f64()
+    let y1 = e.y1.to_f64()
+    let x2 = e.x2.to_f64()
+    let y2 = e.y2.to_f64()
+    if x1 == y1 && x2 == y2 { return x }
+    // The input never runs backwards while x1 and x2 are in 0..=1, so halving always finds it.
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for _ in 0u64..40u64 {
+        let mid = (lo + hi) * 0.5
+        if curve(x1, x2, mid) < x { lo = mid } else { hi = mid }
+    }
+    curve(y1, y2, (lo + hi) * 0.5)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Key {
+    /// 0 to 1. The first key is at 0 and the last at 1.
+    pub at: f32
+    /// From this key to the next.
+    pub ease: Ease = LINEAR
+    pub value: [f32; 12]
+}
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum Turn { Normal, Reverse, Alternate, AlternateReverse }
+pub const TURNS: [Turn; 4] = [.Normal, .Reverse, .Alternate, .AlternateReverse]
+
+pub fn Turn.code(t: Turn) -> u8 { match t { .Normal => 0, .Reverse => 1, .Alternate => 2, .AlternateReverse => 3 } }
+
+pub struct Anim {
+    /// Not 0. The same id in the next tree is the same animation and keeps its start.
+    pub id: u32 = 0
+    pub layer: u32 = 0
+    pub prop: Prop = .Opacity
+    /// `std.perf.now_ns()` time, or 0 to start with the first frame that shows it.
+    pub start_ns: u64 = 0
+    /// Negative starts part of the way in.
+    pub delay_ms: f32 = 0.0
+    pub duration_ms: f32 = 0.0
+    /// 0 repeats for ever.
+    pub times: f32 = 1.0
+    pub turn: Turn = .Normal
+    /// Hold the first key during the delay, and the last one after the end. Without it the layer's own value shows.
+    pub fill_before: bool = true
+    pub fill_after: bool = true
+    pub keys: Vec<Key> = []
+}
+
+/// Delay and duration: 24 hours.
+pub const MAX_MS: f32 = 86_400_000.0
+
+fn value_ok(p: Prop, v: [f32; 12]) -> bool {
+    for i in 0..VALUE_LEN {
+        if i >= p.len() { if v[i] != 0.0 { return false } } else if !coord(v[i]) { return false }
+    }
+    match p {
+        .Opacity => unit(v[0])
+        .Blur | .Backdrop => v[0] >= 0.0 && v[0] <= MAX_BLUR
+        .Bounds => v[2] >= 0.0 && v[3] >= 0.0
+        .Color => unit(v[0]) && unit(v[1]) && unit(v[2]) && unit(v[3])
+        .Transform => true
+    }
+}
+
+fn Anim.check(a: Anim) -> Option<Bad> {
+    if a.id == 0 { return .Some(.Id) }
+    if a.keys.len() < 2 || a.keys.len() > MAX_KEYS { return .Some(.Count) }
+    if !(a.delay_ms >= 0.0 - MAX_MS && a.delay_ms <= MAX_MS && a.duration_ms >= 0.0 && a.duration_ms <= MAX_MS) { return .Some(.Range) }
+    if !(a.times >= 0.0 && a.times <= 1.0e6) { return .Some(.Range) }
+    // For ever takes a length.
+    if a.times == 0.0 && a.duration_ms < 1.0 { return .Some(.Range) }
+    let last: f32 = 0.0
+    for i in 0..a.keys.len() {
+        let k = a.keys[i]
+        if !(k.at >= last && k.at <= 1.0) || !value_ok(a.prop, k.value) { return .Some(.Range) }
+        if !unit(k.ease.x1) || !unit(k.ease.x2) || !(k.ease.y1.abs() <= 64.0 && k.ease.y2.abs() <= 64.0) { return .Some(.Range) }
+        last = k.at
+    }
+    if a.keys[0].at != 0.0 || last != 1.0 { return .Some(.Range) }
+    .None
+}
+
+/// Where an animation is. `value` is `None` while the layer's own value shows; `live` while another frame
+/// will look different.
+@derive(Copy, Eq)
+pub struct Sample { pub value: Option<[f32; 12]> = .None, pub live: bool = false }
+
+/// The value at `now`, for an animation that started at `start`. Both are nanoseconds.
+pub fn Anim.sample(a: Anim, start: u64, now: u64) -> Sample {
+    let since = if now >= start { (now - start).to_f64() } else { 0.0 - (start - now).to_f64() }
+    let t = since / 1.0e6 - a.delay_ms.to_f64()
+    if t < 0.0 {
+        return Sample { value: if a.fill_before { .Some(a.value_at(a.directed(0.0, 0.0))) } else { .None }, live: true }
+    }
+    let dur = a.duration_ms.to_f64()
+    let times = a.times.to_f64()
+    if times > 0.0 && t >= dur * times {
+        if !a.fill_after { return Sample {} }
+        let whole = times.floor()
+        // A last run that is cut short stops part of the way.
+        let part = times - whole
+        return Sample { value: .Some(a.value_at(if part > 0.0 { a.directed(whole, part) } else { a.directed(whole - 1.0, 1.0) })), live: false }
+    }
+    let run = (t / dur).floor()
+    Sample { value: .Some(a.value_at(a.directed(run, std.f64.clamp(t / dur - run, 0.0, 1.0)))), live: true }
+}
+
+priv fn Anim.directed(a: Anim, run: f64, p: f64) -> f64 {
+    let odd = run - 2.0 * (run * 0.5).floor() == 1.0
+    let back = match a.turn { .Normal => false, .Reverse => true, .Alternate => odd, .AlternateReverse => !odd }
+    if back { 1.0 - p } else { p }
+}
+
+priv fn Anim.value_at(a: Anim, p: f64) -> [f32; 12] {
+    let n = a.keys.len()
+    let i: u64 = 0
+    while i + 2 < n && a.keys[i + 1].at.to_f64() <= p { i += 1 }
+    let k0 = a.keys[i]
+    let k1 = a.keys[i + 1]
+    let gap = k1.at.to_f64() - k0.at.to_f64()
+    let u = if gap > 0.0 { k0.ease.at((p - k0.at.to_f64()) / gap) } else { 1.0 }
+    if u == 0.0 { return k0.value }
+    if u == 1.0 { return k1.value }
+    let out: [f32; 12] = [0.0; 12]
+    for j in 0..VALUE_LEN {
+        let x = k0.value[j].to_f64()
+        out[j] = (x + (k1.value[j].to_f64() - x) * u).to_f32()
+    }
+    // A bezier may overshoot; these may not.
+    match a.prop {
+        .Opacity => out[0] = std.f32.clamp(out[0], 0.0, 1.0)
+        .Blur | .Backdrop => out[0] = std.f32.clamp(out[0], 0.0, MAX_BLUR)
+        .Bounds => { out[2] = std.f32.max(out[2], 0.0); out[3] = std.f32.max(out[3], 0.0) }
+        .Color => for j in 0u64..4u64 { out[j] = std.f32.clamp(out[j], 0.0, 1.0) }
+        .Transform => {}
+    }
+    out
+}

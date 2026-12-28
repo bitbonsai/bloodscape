@@ -1,0 +1,63 @@
+/// A page's compositor with its GPU: what the window holds and calls.
+namespace compositor
+
+pub struct Screen {
+    pub state: Compositor
+    pub gpu: Gpu
+}
+
+pub fn Screen.open() -> Screen needs { Metal } { Screen { state: Compositor.new(), gpu: Gpu.open() } }
+
+pub fn Screen.close(mut s: Screen) needs { Metal } { s.gpu.close() }
+
+/// Forgets the page: tree, textures, scrolls and animations. The last frame stays on screen until the window
+/// unbinds it or shows a new one.
+pub fn Screen.clear(mut s: Screen) needs { Metal } {
+    for id in 1..=MAX_TEXTURES { if s.state.textures[id.to_u64()].w != 0 { s.gpu.free_texture(id) } }
+    s.state.clear()
+}
+
+/// The window has gone to another site. Messages of older epochs do nothing from here on.
+pub fn Screen.begin(mut s: Screen, epoch: u32) needs { Metal } {
+    s.clear()
+    s.state.epoch = epoch
+}
+
+/// Takes one message from a page process, without its lead byte and length. `Err` is a page that broke the
+/// protocol: everything of it is gone already, and the window should treat it as crashed. An older epoch's message is
+/// read, checked and then ignored.
+pub fn Screen.receive(mut s: Screen, message: [u8]) -> Result<Head, Bad> needs { Metal } {
+    let m = match decode(message) {
+        .Ok(m) => m
+        .Err(why) => { s.clear(); return .Err(why) }
+    }
+    if m.head.epoch < s.state.epoch { return .Ok(move m.head) }
+    if m.head.epoch > s.state.epoch { s.begin(m.head.epoch) }
+    match move m.op {
+        .Upload { up, from } => {
+            match s.state.upload(up) {
+                .Ok(fresh) => {
+                    if fresh && !s.gpu.make_texture(up) { s.clear(); return .Err(.Memory) }
+                    if !s.gpu.upload(up, message[from..from + up.byte_len()]) { s.clear(); return .Err(.Memory) }
+                }
+                .Err(why) => { s.clear(); return .Err(why) }
+            }
+        }
+        .Drop(ids) => for id in ids {
+            s.state.drop_texture(id)
+            s.gpu.free_texture(id)
+        }
+        .Clear => s.clear()
+        .Commit(t) => s.state.commit(move t)
+    }
+    .Ok(move m.head)
+}
+
+/// Draws a frame if there is something new to show. `None` means the one on screen is still right, and the
+/// window can sleep once `state.moving` is false too.
+pub fn Screen.draw(mut s: Screen, w: u32, h: u32, scale: f32, now: u64) -> Option<Sent> needs { Metal } {
+    if !s.state.wants_frame(w, h, scale) || !s.state.plan(w, h, scale, now) { return .None }
+    let sent = s.gpu.render(s.state.frame())
+    if !(sent is .Turn(_)) { s.state.dirty = true }
+    .Some(sent)
+}

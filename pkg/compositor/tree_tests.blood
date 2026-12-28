@@ -1,0 +1,235 @@
+/// Where layers end up: hierarchy, scrolling, sticking, clips, animation. No GPU.
+namespace compositor
+
+priv fn solid(id: u32, parent: u32, b: Box4) -> Layer { Layer { id, parent, bounds: b, content: .Solid(Ink.rgba(255, 0, 0, 255)) } }
+
+/// The pixels each quad of the frame itself may touch, in order: x, y, w, h.
+priv fn cuts(c: Compositor) -> Vec<[u32; 4]> {
+    let out: Vec<[u32; 4]> = []
+    for p in c.frame().passes {
+        if p.slot != FRAME_SLOT { continue }
+        for i in p.first..p.first + p.count { out.push(c.frame().cmds[i.to_u64()].cut) }
+    }
+    out
+}
+
+priv fn planned(mut c: Compositor, now: u64) -> Vec<[u32; 4]> {
+    assert c.plan(200, 200, 1.0, now)
+    cuts(c)
+}
+
+test "children move, clip and hide with their parents" {
+    let c = Compositor.new()
+    let t = Tree { layers: [
+        Layer { id: 1, transform: .Some(Mat4.translate(10.0, 20.0, 0.0)), clip: .Some(Round { rect: b4(0.0, 0.0, 50.0, 50.0) }) }
+        solid(2, 1, b4(0.0, 0.0, 100.0, 10.0))
+        Layer { id: 3, parent: 1, transform: .Some(Mat4.scale(2.0, 2.0, 1.0)) }
+        solid(4, 3, b4(5.0, 5.0, 10.0, 10.0))
+        solid(5, 0, b4(1.0, 1.0, 2.0, 2.0))
+    ] }
+    assert t.check().is_none()
+    c.commit(move t)
+    assert planned(mut c, 1) == [[10u32, 20, 50, 10], [20u32, 30, 20, 20], [1u32, 1, 2, 2]]
+    c.tree.layers[0].opacity = 0.0
+    assert planned(mut c, 1) == [[1u32, 1, 2, 2]]
+}
+
+test "scrolling moves what is in the group, at once and no further than it goes" {
+    let c = Compositor.new()
+    c.commit(Tree {
+        scrolls: [Scroll { id: 1, view_w: 200.0, view_h: 200.0, max_y: 100.0 }, Scroll { id: 2, view_w: 200.0, view_h: 50.0, max_y: 30.0 }]
+        layers: [
+            Layer { id: 1, scroll: 1 }
+            solid(2, 1, b4(0.0, 100.0, 10.0, 10.0))
+            Layer { id: 3, parent: 1, clip: .Some(Round { rect: b4(0.0, 120.0, 200.0, 50.0) }) }
+            Layer { id: 4, parent: 3, scroll: 2 }
+            solid(5, 4, b4(0.0, 125.0, 10.0, 10.0))
+            solid(6, 0, b4(50.0, 0.0, 10.0, 10.0))
+        ]
+    })
+    assert planned(mut c, 1) == [[0u32, 100, 10, 10], [0u32, 125, 10, 10], [50u32, 0, 10, 10]]
+    let .Some(o) = c.scroll_by(1, 0.0, 30.0) else { assert false; return }
+    assert o.y == 30.0 && o.seq == 1 && c.wants_frame(200, 200, 1.0)
+    assert planned(mut c, 1) == [[0u32, 70, 10, 10], [0u32, 95, 10, 10], [50u32, 0, 10, 10]]
+    // The inner one scrolls inside its clip, on top of the outer one.
+    assert c.scroll_by(2, 0.0, 10.0).is_some()
+    assert planned(mut c, 1) == [[0u32, 70, 10, 10], [0u32, 90, 10, 5], [50u32, 0, 10, 10]]
+    // At the end the scroll is for the group around it.
+    assert c.scroll_by(2, 0.0, 999.0) is .Some(e) && e.y == 30.0
+    assert c.scroll_by(2, 0.0, 1.0).is_none() && c.scroll_by(9, 0.0, 1.0).is_none() && c.scroll_by(1, 0.0, std.f64.NAN).is_none()
+    let _ = planned(mut c, 1)
+    assert !c.wants_frame(200, 200, 1.0) && c.wants_frame(200, 201, 1.0) && c.wants_frame(200, 200, 2.0)
+}
+
+priv fn page(y: f64, seen: u32, force: bool) -> Tree { Tree { scrolls: [Scroll { id: 1, view_h: 200.0, max_y: 1000.0, y, seen, force }] } }
+
+test "a late page doesn't pull the scroll back, and one that sets it does" {
+    let c = Compositor.new()
+    c.commit(page(0.0, 0, false))
+    let _ = c.scroll_by(1, 0.0, 40.0)
+    let _ = c.scroll_by(1, 0.0, 40.0)
+    c.commit(page(40.0, 1, false))
+    assert c.offset(1) is .Some(a) && a.y == 80.0 && a.seq == 2
+    // The page has caught up, and has clamped it say.
+    c.commit(page(75.0, 2, false))
+    assert c.offset(1) is .Some(b) && b.y == 75.0
+    let _ = c.scroll_by(1, 0.0, 10.0)
+    c.commit(page(500.0, 2, true))
+    assert c.offset(1) is .Some(d) && d.y == 500.0 && d.seq == 3
+    // A shorter page clamps.
+    c.commit(Tree { scrolls: [Scroll { id: 1, view_h: 200.0, max_y: 100.0, seen: 0 }] })
+    assert c.offset(1) is .Some(e) && e.y == 100.0
+}
+
+test "sticky boxes stick, and stay in their container" {
+    let s = Stick { near: true, start: 10.0, at: 100.0, size: 20.0, min: 100.0, max: 180.0 }
+    assert s.shift(0.0, 200.0) == 0.0 && s.shift(90.0, 200.0) == 0.0 && s.shift(120.0, 200.0) == 30.0
+    assert s.shift(500.0, 200.0) == 80.0
+    let f = Stick { far: true, end: 5.0, at: 400.0, size: 20.0, min: 50.0, max: 400.0 }
+    assert f.shift(0.0, 200.0) == -225.0 && f.shift(1000.0, 200.0) == 0.0
+    assert Stick { at: 7.0, min: 50.0, max: 60.0 }.shift(100.0, 10.0) == 0.0
+    let c = Compositor.new()
+    c.commit(Tree {
+        scrolls: [Scroll { id: 1, view_w: 200.0, view_h: 200.0, max_y: 1000.0, y: 120.0 }]
+        layers: [Layer { id: 1, scroll: 1 }, Layer { sticky: .Some(Sticky { scroll: 1, y: s }), ..solid(2, 1, b4(0.0, 100.0, 50.0, 20.0)) }]
+    })
+    assert planned(mut c, 1) == [[0u32, 10, 50, 20]]
+}
+
+test "scrolled layers land on whole device pixels" {
+    let c = Compositor.new()
+    c.commit(Tree {
+        scrolls: [Scroll { id: 1, view_h: 100.0, max_y: 100.0, y: 10.3 }]
+        layers: [Layer { id: 1, scroll: 1 }, solid(2, 1, b4(0.0, 20.0, 10.0, 10.0))]
+    })
+    assert c.plan(200, 200, 2.0, 1)
+    assert cuts(c) == [[0u32, 19, 20, 20]]
+    // Cut by the scissor alone: nothing soft, no clip shape.
+    assert (c.frame().quads[0].kind[0] & F_COVER) == 0 && c.frame().clips.is_empty()
+}
+
+test "bezier easing hits its ends and CSS's own values" {
+    for e in [LINEAR, EASE, EASE_IN, EASE_OUT, EASE_IN_OUT] {
+        assert e.at(0.0) == 0.0 && e.at(1.0) == 1.0 && e.at(-1.0) == 0.0 && e.at(2.0) == 1.0
+        let last = 0.0
+        for i in 1u32..100u32 {
+            let y = e.at(i.to_f64() / 100.0)
+            assert y >= last
+            last = y
+        }
+    }
+    assert LINEAR.at(0.3) == 0.3
+    assert (EASE.at(0.5) - 0.8024).abs() < 0.0005 && (EASE_IN_OUT.at(0.5) - 0.5).abs() < 0.0001 && (EASE_IN.at(0.5) - 0.3154).abs() < 0.0005
+}
+
+const MS: u64 = 1_000_000
+
+priv fn fade() -> Anim {
+    Anim { id: 1, layer: 1, duration_ms: 100.0, delay_ms: 50.0, keys: [Key { at: 0.0, value: one(0.2) }, Key { at: 1.0, value: one(0.8) }] }
+}
+
+priv fn seen(a: Anim, ms: u64) -> f32 {
+    match a.sample(1000 * MS, (1000 + ms) * MS).value { .Some(v) => v[0], .None => -1.0 }
+}
+
+test "animations wait, run, repeat, turn and end" {
+    let a = fade()
+    assert seen(a, 0) == 0.2 && seen(a, 50) == 0.2 && (seen(a, 100) - 0.5).abs() < 0.001 && seen(a, 150) == 0.8 && seen(a, 9000) == 0.8
+    assert a.sample(1000 * MS, 1149 * MS).live && !a.sample(1000 * MS, 1150 * MS).live
+    // A clock before the start is the delay.
+    assert a.sample(1000 * MS, 1).value is .Some(v) && v[0] == 0.2
+    a.fill_before = false
+    a.fill_after = false
+    assert seen(a, 0) == -1.0 && seen(a, 150) == -1.0
+    let b = fade()
+    b.delay_ms = 0.0
+    b.times = 2.5
+    b.turn = .Alternate
+    assert (seen(b, 25) - 0.35).abs() < 0.001 && (seen(b, 125) - 0.65).abs() < 0.001 && (seen(b, 225) - 0.35).abs() < 0.001
+    // Half a run more ends half way.
+    assert (seen(b, 250) - 0.5).abs() < 0.001 && !b.sample(0, 251 * MS).live
+    b.times = 0.0
+    assert b.sample(0, 1_000_000_000 * MS).live
+    // An overshooting curve can't make an opacity of more than 1.
+    let c = fade()
+    c.keys = [Key { at: 0.0, ease: Ease { x1: 0.3, y1: 3.0, x2: 0.6, y2: 3.0 }, value: one(0.5) }, Key { at: 1.0, value: one(1.0) }]
+    assert c.check().is_none() && seen(c, 100) == 1.0
+    // No length: at the end from the start on.
+    let z = Anim { duration_ms: 0.0, delay_ms: 0.0, ..fade() }
+    assert seen(z, 0) == 0.8 && !z.sample(0, 0).live
+}
+
+priv fn morph() -> Tree {
+    Tree {
+        layers: [solid(1, 0, b4(0.0, 0.0, 10.0, 10.0))]
+        anims: [Anim { id: 7, layer: 1, prop: .Bounds, duration_ms: 100.0, keys: [Key { at: 0.0, value: b4(0.0, 0.0, 10.0, 10.0).value() }, Key { at: 1.0, value: b4(100.0, 50.0, 50.0, 30.0).value() }] }]
+    }
+}
+
+test "a morph runs without the page, survives a commit and lets the window sleep" {
+    let c = Compositor.new()
+    c.commit(morph())
+    assert planned(mut c, 500 * MS) == [[0u32, 0, 10, 10]] && c.moving && c.wants_frame(200, 200, 1.0)
+    assert planned(mut c, 550 * MS) == [[50u32, 25, 30, 20]]
+    // The same id goes on where it was.
+    c.commit(morph())
+    assert planned(mut c, 550 * MS) == [[50u32, 25, 30, 20]] && c.finished.is_empty()
+    assert planned(mut c, 600 * MS) == [[100u32, 50, 50, 30]]
+    assert !c.moving && c.finished == [7u32] && !c.wants_frame(200, 200, 1.0)
+    let _ = planned(mut c, 700 * MS)
+    assert c.finished == [7u32]
+}
+
+test "transforms: order, flattening and the way back" {
+    let m = pose_matrix(Pose { x: 10.0, rz: 90.0, sx: 2.0 }.value(), [0.0, 0.0, 0.0])
+    let (x, y, w) = m.plane().apply(1.0, 0.0)
+    assert (x - 10.0).abs() < 1.0e-9 && (y - 2.0).abs() < 1.0e-9 && w == 1.0
+    let p = Mat4.perspective(0.002).mul(Mat4.rotate_y(40.0)).about(50.0, 20.0, 0.0).plane()
+    let .Some(back) = p.inverse() else { assert false; return }
+    let (u, v, k) = p.apply(13.0, 37.0)
+    let (a, b, d) = back.apply(u / k, v / k)
+    assert (a / d - 13.0).abs() < 1.0e-6 && (b / d - 37.0).abs() < 1.0e-6
+    assert Mat4.rotate_y(180.0).plane().faces_viewer(0.0, 0.0) == false && Mat4.rotate_z(180.0).plane().faces_viewer(0.0, 0.0)
+    // Edge on there is nothing to draw, and behind the viewer nothing either.
+    assert Mat4.rotate_x(90.0).plane().inverse().is_none()
+    assert Mat4.perspective(0.01).mul(Mat4.translate(0.0, 0.0, 200.0)).plane().area(0.0, 0.0, 10.0, 10.0).is_empty()
+}
+
+test "groups and blurs stay in their memory and time budgets" {
+    let c = Compositor.new()
+    let t = Tree {}
+    for i in 1..=30u32 { t.layers.push(Layer { opacity: 0.9, blur: 3.0, ..solid(i * 2 - 1, if i == 1 { 0 } else { i * 2 - 3 }, b4(0.0, 0.0, 4000.0, 3000.0)) }) }
+    assert t.check().is_none()
+    c.commit(move t)
+    assert c.plan(4000, 3000, 1.0, 1)
+    let bytes: u64 = 0
+    for (w, h) in c.frame().targets { bytes += w.to_u64() * h.to_u64() * 4 }
+    assert bytes > 0 && bytes <= 4000 * 3000 * 16
+    // 256 full-screen backdrop blurs: only some are done.
+    let many = Tree {}
+    for i in 1..=256u32 { many.layers.push(Layer { id: i, bounds: b4(0.0, 0.0, 1000.0, 1000.0), backdrop: 20.0 }) }
+    c.commit(move many)
+    assert c.plan(1000, 1000, 1.0, 1)
+    let blurs: u32 = 0
+    for q in c.frame().quads { if (q.kind[0] & 255) == K_SCREEN { blurs += 1 } }
+    assert blurs == 8
+}
+
+priv fn at(epoch: u32) -> Head { Head { session: "S", epoch } }
+
+test "an older epoch is ignored and a newer one starts clean" {
+    provide { Metal } {
+        let s = Screen.open()
+        defer s.close()
+        if !s.gpu.is_open() { return }
+        let px: Vec<u8> = Vec.filled(16, 200u8)
+        assert s.receive(encode_upload(at(1), Upload.whole(1, 2, 2), px)) is .Ok(_) && s.state.textures[1].w == 2
+        assert s.receive(encode_commit(at(1), Tree { layers: [solid(1, 0, b4(0.0, 0.0, 5.0, 5.0))] })) is .Ok(_) && s.state.ready
+        s.begin(2)
+        assert !s.state.ready && s.state.texture_bytes == 0 && s.draw(100, 100, 1.0, 1) is .None
+        assert s.receive(encode_commit(at(1), Tree {})) is .Ok(_) && !s.state.ready
+        assert s.receive(encode_commit(at(2), Tree {})) is .Ok(_) && s.state.ready
+        // A broken message takes everything of the page with it.
+        assert s.receive([1u8, 2, 3]) is .Err(_) && !s.state.ready
+    }
+}
