@@ -29,10 +29,16 @@ priv fn viewport_pixels(h: Host) -> (u32, u32) {
     (w, rows)
 }
 
+/// Whether the currently entered document is the live top-level main window document
+/// (including after `Page.fresh_document` allocates `doc >= 1` while a popup is open).
+pub fn is_main_view_transition_doc(h: Host) -> bool {
+    h.view.parent == NO_SLOT && !h.view.retired && h.window_of(h.at) == 0
+}
+
 /// Capture the current main-frame viewport bitmap for a root crossfade, if painting is active
 /// and the viewport fits within the snapshot memory cap.
 priv fn capture_viewport_snapshot(mut h: Host) -> Option<raster.Bitmap> {
-    if h.at != 0 || h.view.parent != NO_SLOT || !h.o.visuals || h.o.reduced_motion || h.o.print || h.o.reader { return .None }
+    if !is_main_view_transition_doc(h) || !h.o.visuals || h.o.reduced_motion || h.o.print || h.o.reader { return .None }
     if h.view.phase is .Empty | .Requested | .Failed || h.view.error.is_some() || h.view.barred { return .None }
     let (w0, h0) = viewport_pixels(h)
     if !viewtransition.fits_budget(w0, h0) { return .None }
@@ -51,7 +57,7 @@ priv fn capture_viewport_snapshot(mut h: Host) -> Option<raster.Bitmap> {
 /// only if the outgoing document opted into `@view-transition { navigation: auto }` and shares
 /// an eligible HTTP(S) origin with `target_url`.
 pub fn capture_cross_doc_transition(mut h: Host, target_url: str) -> viewtransition.State {
-    if h.at != 0 || h.view.parent != NO_SLOT || !h.o.visuals || h.o.reduced_motion || h.o.print || h.o.reader {
+    if !is_main_view_transition_doc(h) || !h.o.visuals || h.o.reduced_motion || h.o.print || h.o.reader {
         return viewtransition.State.new()
     }
     if !(h.view.phase is .Interactive | .Complete) || h.view.error.is_some() || h.view.blank || h.view.opaque_origin || h.view.barred {
@@ -71,7 +77,7 @@ pub fn capture_cross_doc_transition(mut h: Host, target_url: str) -> viewtransit
 /// Activate or immediately drop a pending cross-document transition once the incoming document
 /// has committed and finished initial style resolution.
 pub fn Host.maybe_activate_cross_doc(mut h: Host) {
-    if h.at != 0 || !h.view_transition.is_pending_cross_doc() || h.view_transition.capturing { return }
+    if !is_main_view_transition_doc(h) || !h.view_transition.is_pending_cross_doc() || h.view_transition.capturing { return }
     if h.view.phase is .Failed || h.view.error.is_some() || h.view.barred || h.view.blank || h.view.opaque_origin {
         h.view_transition.clear()
         return
@@ -94,7 +100,7 @@ pub fn Host.maybe_activate_cross_doc(mut h: Host) {
 
 /// Composite an active root view transition crossfade onto a newly painted main-frame bitmap.
 pub fn Host.apply_view_transition(mut h: Host, mut bm: raster.Bitmap) {
-    if h.at != 0 || h.o.print || h.view_transition.capturing { return }
+    if !is_main_view_transition_doc(h) || h.o.print || h.view_transition.capturing { return }
     if h.o.reduced_motion { h.view_transition.clear(); return }
     if h.cssom.at_rest || !(h.cssom.motion is .Run) { return }
     if h.view_transition.is_pending_cross_doc() { h.maybe_activate_cross_doc() }
@@ -132,7 +138,7 @@ priv fn transition_start(mut rt: js.Runtime, callee: js.Value) {
     let h = Handle { ix: unwrap(rt, me).ix }
     if h.ix < rt.host.slots.view_transition.at.len() {
         let v = rt.host.slots.view_transition.at[h.ix]
-        if v.active && v.doc == rt.host.doc.root && rt.host.at == 0 && rt.host.o.visuals && !rt.host.o.reduced_motion && !rt.host.o.print {
+        if v.active && v.doc == rt.host.doc.root && is_main_view_transition_doc(rt.host) && rt.host.o.visuals && !rt.host.o.reduced_motion && !rt.host.o.print {
             if capture_viewport_snapshot(mut rt.host) is .Some(bm) {
                 rt.host.slots.view_transition.at[h.ix].visual_token = rt.host.view_transition.capture_same_doc(move bm)
             }
@@ -169,11 +175,11 @@ priv fn transition_done(mut rt: js.Runtime, h: Handle) {
             rt.reject(v.ready, transition_error(mut rt))
             rt.mark_promise_handled(v.ready)
         }
-        rt.host.view_transition.skip(v.visual_token)
+        if v.visual_token != 0 { rt.host.view_transition.skip(v.visual_token) }
         rt.resolve(v.finished, js.UNDEFINED)
         return
     }
-    if v.visual_token != 0 && rt.host.o.visuals && !rt.host.o.reduced_motion && !rt.host.o.print && rt.host.at == 0 {
+    if v.visual_token != 0 && rt.host.o.visuals && !rt.host.o.reduced_motion && !rt.host.o.print && is_main_view_transition_doc(rt.host) {
         rt.host.layout_for("output")
         if rt.host.view_transition.start_same_doc(v.visual_token, rt.host.page_now()) {
             rt.host.slots.view_transition.at[h.ix].animating = true
@@ -185,7 +191,7 @@ priv fn transition_done(mut rt: js.Runtime, h: Handle) {
             return
         }
     }
-    rt.host.view_transition.skip(v.visual_token)
+    if v.visual_token != 0 { rt.host.view_transition.skip(v.visual_token) }
     rt.host.slots.view_transition.at[h.ix].ready_settled = true
     rt.host.slots.view_transition.at[h.ix].active = false
     rt.resolve(v.ready, js.UNDEFINED)
@@ -200,13 +206,13 @@ priv fn transition_finish(mut rt: js.Runtime, callee: js.Value) {
     if !v.active || !v.animating { return }
     rt.host.slots.view_transition.at[h.ix].active = false
     rt.host.slots.view_transition.at[h.ix].animating = false
-    rt.host.view_transition.skip(v.visual_token)
+    if v.visual_token != 0 { rt.host.view_transition.skip(v.visual_token) }
     rt.resolve(v.finished, js.UNDEFINED)
 }
 
 priv fn transition_fail(mut rt: js.Runtime, h: Handle, error: js.Value) {
     let v = rt.host.slots.view_transition.at[h.ix]
-    rt.host.view_transition.skip(v.visual_token)
+    if v.visual_token != 0 { rt.host.view_transition.skip(v.visual_token) }
     rt.reject(v.update, error)
     rt.reject(v.ready, error)
     rt.reject(v.finished, error)
@@ -224,7 +230,7 @@ pub fn ViewTransition_skip_transition(mut rt: js.Runtime, this: Handle) {
     let v = rt.host.slots.view_transition.at[this.ix]
     if !v.active { return }
     rt.host.slots.view_transition.at[this.ix].active = false
-    rt.host.view_transition.skip(v.visual_token)
+    if v.visual_token != 0 { rt.host.view_transition.skip(v.visual_token) }
     if v.animating {
         rt.host.slots.view_transition.at[this.ix].animating = false
         rt.resolve(v.finished, js.UNDEFINED)

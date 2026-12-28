@@ -265,3 +265,78 @@ test "cross-document @view-transition crossfades same-origin and never leaks cro
     let no_opt = p.screenshot(ShotOptions {})?
     assert no_opt.px[0] == 0 && no_opt.px[1] == 255 && no_opt.px[2] == 0
 }
+
+test "detached and superseded token-zero transitions never abort an active visual transition" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true, width: 64.0, height: 64.0 })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><style>html,body{margin:0;width:100%;height:100%;background:#ff0000}</style>", "https://vt.test/")
+    let _ = p.screenshot(ShotOptions {})?
+    let _ = p.pause_time()
+    p.execute("""
+        globalThis.releaseFirst = null;
+        globalThis.first = document.startViewTransition(() => new Promise((r) => { releaseFirst = r; }));
+        // Supersede before first runs its update, so first never captures a visual token (visual_token == 0).
+        globalThis.second = document.startViewTransition(() => {
+            document.documentElement.style.background = '#0000ff';
+            document.body.style.background = '#0000ff';
+        });
+    """)?
+    assert p.step_time(20_000_000)
+    assert p.host.has_active_motion()
+
+    // Trigger detached-document transition (visual_token == 0) and settle superseded first (visual_token == 0).
+    p.execute("""
+        const detached = document.implementation.createHTMLDocument('detached');
+        detached.startViewTransition(() => {});
+        if (releaseFirst) releaseFirst();
+    """)?
+    assert p.step_time(105_000_000)
+    // The main page's visual transition must still be animating and blending at ~125 ms.
+    assert p.host.has_active_motion()
+    let mid = p.screenshot(ShotOptions {})?
+    assert mid.px[0] > 40 && mid.px[0] < 215
+    assert mid.px[2] > 40 && mid.px[2] < 215
+}
+
+test "main-window view transitions keep working after fresh_document with an open popup" {
+    let page_a = "<!doctype html><style>@view-transition{navigation:auto}html,body{margin:0;width:100%;height:100%;background:#ff0000}</style>"
+    let page_b = "<!doctype html><style>@view-transition{navigation:auto}html,body{margin:0;width:100%;height:100%;background:#0000ff}</style>"
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true, width: 64.0, height: 64.0 })
+    defer p.close()
+    let _ = p.set_content(page_a, "https://popup-vt.test/a")
+    let _ = p.screenshot(ShotOptions {})?
+    // Open a popup so Page.fresh_document allocates a new doc index >= 1 instead of resetting to 0.
+    p.execute("globalThis.pop = window.open('about:blank');")?
+    assert p.host.tops.len() >= 2
+
+    // Cross-document same-origin navigation on main window with p.top >= 1 while popup stays open.
+    p.fresh_document("https://popup-vt.test/b")
+    p.top = p.host.at
+    assert p.top >= 1
+    p.host.set_content(page_b, "https://popup-vt.test/b")
+    assert p.host.has_active_motion()
+    p.host.view_transition.shift_back(125_000_000)
+    let mid = p.screenshot(ShotOptions {})?
+    assert mid.px[0] > 40 && mid.px[0] < 215
+    assert mid.px[2] > 40 && mid.px[2] < 215
+    p.host.view_transition.shift_back(150_000_000)
+    assert !p.host.has_active_motion()
+    let settled = p.screenshot(ShotOptions {})?
+    assert settled.px[0] == 0 && settled.px[1] == 0 && settled.px[2] == 255
+
+    // Same-document startViewTransition on the p.top >= 1 main document also crossfades.
+    p.execute("""
+        globalThis.vtReady = false;
+        const t = document.startViewTransition(() => {
+            document.documentElement.style.background = '#00ff00';
+            document.body.style.background = '#00ff00';
+        });
+        t.ready.then(() => { vtReady = true; });
+    """)?
+    p.wait(.Function("vtReady"), 1000)?
+    assert p.host.has_active_motion()
+    p.host.view_transition.shift_back(125_000_000)
+    let same_mid = p.screenshot(ShotOptions {})?
+    assert same_mid.px[1] > 40 && same_mid.px[1] < 215
+    assert same_mid.px[2] > 40 && same_mid.px[2] < 215
+}
