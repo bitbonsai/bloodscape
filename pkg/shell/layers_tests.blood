@@ -265,7 +265,7 @@ test "a drop after its tree doesn't hold up the frame, and then the window sleep
         let _ = draw_layers(mut s, mut k, 100, 100, 1.0, t)
         assert k.sent > 0
         assert s.gpu.wait() == k.sent
-        k.bound = k.sent
+        k.took(mut LayerFed {}, k.sent)
         assert rest_layers(mut s, mut k, false, t) == 0
         // One that takes away what shows waits for the next tree.
         let sent = k.sent
@@ -278,7 +278,60 @@ test "a drop after its tree doesn't hold up the frame, and then the window sleep
         let _ = draw_layers(mut s, mut k, 100, 100, 1.0, end)
         assert k.batch == 0 && k.sent > sent
         assert s.gpu.wait() == k.sent
-        k.bound = k.sent
+        k.took(mut LayerFed {}, k.sent)
         assert rest_layers(mut s, mut k, false, end) == 0
+    }
+}
+
+test "a frame that was late is still shown, and never on the next site" {
+    // Frame 10 shows and 11 took too long. The GPU has finished it by the time the window asks.
+    let fresh = LayerClock { sent: 11, bound: 10, waits: true }
+    let k = fresh
+    assert !k.lost(11) && k.sent == 11 && k.waits && k.takes(11)
+    // The next thing to come is another site, before 11 was bound.
+    provide { compositor.Metal } {
+        let s = compositor.Screen { state: compositor.Compositor.new(), gpu: closed_gpu() }
+        let fed = feed_layers(mut s, mut k, .Some(2), [], 1_000_000_000)
+        if k.takes(11) { k.took(mut fed, 11) }
+        assert fed.unbind && k.bound == 11 && k.frames == 0 && !k.waits && !k.takes(10) && k.takes(12)
+        // The same for one the GPU had given up on: it may still come.
+        let gone = fresh
+        assert gone.lost(10) && gone.sent == 11 && !gone.waits
+        let after = feed_layers(mut s, mut gone, .Some(3), [], 1_000_000_000)
+        if gone.takes(11) { gone.took(mut after, 11) }
+        assert after.unbind && gone.frames == 0
+    }
+    // Without another site it is bound at the next look, and then nothing is waited for.
+    let same = fresh
+    let fed = LayerFed {}
+    assert !same.lost(11) && same.takes(11)
+    same.took(mut fed, 11)
+    assert same.bound == 11 && !same.waits && !same.takes(11)
+}
+
+test "the GPU's own late frame is fenced off too" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { compositor.Metal } {
+        let s = compositor.Screen.open()
+        defer s.close()
+        let k = LayerClock {}
+        let t: u64 = 1_000_000_000
+        let _ = feed_layers(mut s, mut k, .None, [pixels(1), note_of(compositor.encode_commit(layer_head(1), long_tree()))], t)
+        let _ = draw_layers(mut s, mut k, 100, 100, 1.0, t)
+        assert s.gpu.wait() == k.sent
+        k.took(mut LayerFed {}, k.sent)
+        let _ = s.state.scroll_by(1, 0.0, 10.0)
+        let _ = draw_layers(mut s, mut k, 100, 100, 1.0, t + 10_000_000)
+        let late = k.sent
+        assert late > k.bound && k.waits
+        // The window looks once it is overdue: `wait` finishes it, and the window comes back for it.
+        let now = t + 11_000_000 + LAYER_LOST
+        let next = rest_layers(mut s, mut k, false, now)
+        assert next > now && next <= now + LAYER_FRAME && k.sent == late && k.waits
+        // Another site gets there first.
+        let fed = feed_layers(mut s, mut k, .Some(2), [], now + 1_000_000)
+        let f = s.gpu.surface() ?? compositor.Surface { object: 0, turn: 0 }
+        assert f.turn == late && !k.takes(f.turn) && fed.unbind
+        assert rest_layers(mut s, mut k, false, now + 1_000_000) == 0
     }
 }
