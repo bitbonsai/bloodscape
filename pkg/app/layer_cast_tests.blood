@@ -208,3 +208,300 @@ test "messages for the compositor go out behind their own lead byte" {
     queue_binary(mut p, b"z")
     assert p.tx.view_of().eq(b"\x02\x03\0\0\0abc\x01\x01\0\0\0z")
 }
+
+/// The window's side of the pipe, without a GPU: it keeps what it was sent, turn after turn, and holds the page to
+/// the same limits as the real one.
+priv struct Receiver { c: compositor.Compositor, uploads: u32 = 0, commits: u32 = 0 }
+
+priv fn receiver() -> Receiver { Receiver { c: compositor.Compositor.new() } }
+
+priv fn Receiver.take(mut r: Receiver, messages: Vec<Vec<u8>>) {
+    for m in messages {
+        match compositor.decode(m) {
+            .Ok(msg) => match move msg.op {
+                .Clear => r.c.clear()
+                .Upload { up, .. } => { r.uploads += 1; assert r.c.upload(up) is .Ok(_) }
+                .Drop(ids) => for id in ids { r.c.drop_texture(id) }
+                .Commit(t) => {
+                    r.commits += 1
+                    for l in t.layers { if l.content is .Texture { id, .. } { assert r.c.textures[id].w != 0 } }
+                    r.c.commit(move t)
+                }
+            }
+            .Err(_) => assert false
+        }
+        assert r.c.texture_bytes <= compositor.MAX_TEXTURE_BYTES
+    }
+}
+
+/// One look, given to the receiver. Both sides must agree on what the window holds.
+priv fn told(mut l: LayerCast, mut p: web.Page, mut r: Receiver, w: f32 = 400.0, h: f32 = 300.0) -> LayerOut needs { std.tasks.Tasks } {
+    p.host.ensure_layout()
+    let out = layer_turn(mut l, mut p, "s1", 7, 1, base.Size { w, h }, std.perf.now_ns(), false)
+    r.take(out.messages)
+    assert r.c.texture_bytes == l.bytes
+    out
+}
+
+test "a page whose layers don't fit is a whole flat picture in the same turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 3840 by 2160 pixels: the page and three sheets over it need 127 MiB.
+        let p = layer_page(net.Handle.offline()?, """
+            <!doctype html><style>body{margin:0;height:3000px;background:white}.f{position:fixed;inset:0}</style>
+            <div class=f style="background:rgba(255,0,0,.2)"></div><div class=f style="background:rgba(0,255,0,.2)"></div><div class=f id=c style="background:rgba(0,0,255,.2)"></div>
+            """, 1920.0, 1080.0)
+        defer p.close()
+        p.host.o.scale = 2.0
+        let l = LayerCast { enabled: true }
+        let r = receiver()
+        let out = told(mut l, mut p, mut r, 1920.0, 1080.0)
+        assert out.committed && l.flat && !l.failed && r.commits == 1
+        assert r.c.tree.layers.len() == 5 && textures(r.c.tree) == 5 && l.tiles.len() == 5
+        // The next tree only takes back the `force` of the first. From then on there is nothing to say or to paint.
+        let sent = r.uploads
+        let _ = told(mut l, mut p, mut r, 1920.0, 1080.0)
+        let still = told(mut l, mut p, mut r, 1920.0, 1080.0)
+        assert r.uploads == sent && still.messages.is_empty() && still.painted == 0
+        let commits = r.commits
+        // Later changes still get through.
+        let _ = p.evaluate("c.style.background='rgba(0,0,0,.9)'")?
+        assert told(mut l, mut p, mut r, 1920.0, 1080.0).committed && r.commits == commits + 1 && r.uploads > sent
+    }
+}
+
+test "drops go out before the uploads that need the room, so the window never holds too much" {
+    let l = LayerCast { enabled: true, scale: 1.0, pass: 1 }
+    let r = receiver()
+    let head = compositor.Head { session: "s1" }
+    let out = LayerOut {}
+    let gone: Vec<u32> = []
+    // 110 MiB of small tiles.
+    let small = raster.Bitmap { w: 256, h: 256, px: Vec.filled(262_144, 9u8) }
+    for i in 0..440 {
+        assert layer_room(mut l, 262_144, mut gone)
+        let c = LayerCell { slice: 0, node: 1, pseudo: .None, order: i.to_u32(), tx: 0, ty: 0, x: 0, y: 0, w: 256, h: 256, scale: 1.0, shows: true, far: 0.0 }
+        assert layer_put(mut l, c, small, 0, head, mut out, mut gone)
+        r.take(std.mem.take(mut out.messages))
+    }
+    assert r.c.texture_bytes == 115_343_360 && l.bytes == r.c.texture_bytes
+    // The picture of a view transition: 30 MiB in four strips.
+    l.pass = 2
+    let wide = raster.Bitmap { w: 3840, h: 2048, px: Vec.filled(31_457_280, 7u8) }
+    let shot = layer_shot(mut l, wide, head, mut out, mut gone) ?? LayerShot { w: 0, h: 0 }
+    assert shot.strips.len() == 4 && gone.is_empty()
+    r.take(std.mem.take(mut out.messages))
+    assert l.bytes == r.c.texture_bytes && l.bytes <= LAYER_BUDGET
+    // And going away leaves both sides with nothing of it.
+    layer_unshot(mut l, shot, mut gone)
+    flush_drops(mut out, head, mut gone)
+    r.take(std.mem.take(mut out.messages))
+    assert l.bytes == r.c.texture_bytes
+}
+
+test "groups nested deeper than the window allows still show, in the same turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // With the page's own pixels in the innermost one, 32 groups are one level too many. Above that the plan drops
+        // groups the page can do without by itself, but not those that need what is below them.
+        for (style, count, flat) in [("opacity:.99", 32u32, false), ("backdrop-filter:blur(1px)", 33, true)] {
+            let html = "<!doctype html><style>body{margin:0;background:white}div{$style}</style>"
+            for _ in 0..count { html.push("<div>") }
+            html.push("deep")
+            let p = layer_page(net.Handle.offline()?, html)
+            defer p.close()
+            let l = LayerCast { enabled: true }
+            let r = receiver()
+            let out = told(mut l, mut p, mut r)
+            assert out.committed && l.few && l.flat == flat && !l.failed && r.commits == 1 && textures(r.c.tree) >= 1
+            // Nothing is left to do on a page that stays as it is.
+            for _ in 0..3 { let _ = told(mut l, mut p, mut r) }
+            assert told(mut l, mut p, mut r).messages.is_empty()
+        }
+    }
+}
+
+test "a page that can't be sent at all says nothing half, and is tried again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><style>body{margin:0;background:linear-gradient(red,blue) fixed}</style>x")
+        defer p.close()
+        let l = LayerCast { enabled: true }
+        // A page that can't be cut, in a window wider than any texture.
+        let out = layer_turn(mut l, mut p, "s1", 7, 1, base.Size { w: 9000.0, h: 10.0 }, std.perf.now_ns(), false)
+        assert l.failed && !out.committed && out.messages.len() == 1 && l.tiles.is_empty() && l.bytes == 0
+        let r = receiver()
+        r.take(out.messages)
+        let next = told(mut l, mut p, mut r)
+        assert next.committed && !l.failed && l.flat && r.c.tree.scrolls[0].force
+    }
+}
+
+/// What the window's GPU makes of the page at `now`, as RGBA.
+priv fn on_screen(mut s: compositor.Screen, messages: Vec<Vec<u8>>, w: u32, h: u32, now: u64) -> Vec<u8> needs { compositor.Metal } {
+    for m in messages { assert s.receive(m) is .Ok(_) }
+    s.state.dirty = true
+    assert s.draw(w, h, 1.0, now) is .Some(.Turn(_))
+    assert s.gpu.wait() > 0
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    assert s.gpu.read(mut px) == px.len()
+    let i: u64 = 0
+    while i < px.len() { let b = px[i]; px[i] = px[i + 2]; px[i + 2] = b; i += 4 }
+    px
+}
+
+/// Pixels that are further apart than `by`.
+priv fn apart(a: [u8], b: [u8], by: i32) -> u64 {
+    if a.len() != b.len() { return std.u64.MAX }
+    let n: u64 = 0
+    for i in 0..a.len() { if (a[i].to_i32() - b[i].to_i32()).abs() > by { n += 1 } }
+    n
+}
+
+test "backdrop filters look on Metal as they do in the painter, also those Metal can't do" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        for (filter, flat) in [("brightness(.5)", true), ("saturate(1.8) blur(6px)", true), ("blur(6px) invert(1)", true), ("blur(6px)", false)] {
+            let p = layer_page(net.Handle.offline()?, """
+                <!doctype html><style>body{margin:0;height:900px;background:linear-gradient(90deg,#d42,#fc6 50%,#28c)}
+                #g{position:fixed;left:50px;top:40px;width:200px;height:100px;background:rgba(255,255,255,.2);backdrop-filter:$filter}</style><div id=g></div>
+                """)
+            defer p.close()
+            let l = LayerCast { enabled: true }
+            p.host.ensure_layout()
+            let out = layer_turn(mut l, mut p, "s1", 7, 1, base.Size { w: 400.0, h: 300.0 }, std.perf.now_ns(), false)
+            assert l.flat == flat && out.committed
+            let s = compositor.Screen.open()
+            let got = on_screen(mut s, out.messages, 400, 300, 1_000_000_000)
+            s.close()
+            let want = match try screenshot(mut p, base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, false) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+            assert apart(got, want.px, if flat { 1 } else { 6 }) == 0
+        }
+    }
+}
+
+test "a flat page's view transition runs in the window, from pixels sent once" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        let p = layer_page(net.Handle.offline()?, """
+            <!doctype html><style>body{margin:0;height:900px;background:linear-gradient(#f00,#f00) fixed}body.on{background-image:linear-gradient(#00f,#00f)}
+            #a{width:40px;height:40px;background:#0f0;view-transition-name:card}.on #a{margin-left:100px}</style><div id=a></div>
+            """)
+        defer p.close()
+        let l = LayerCast { enabled: true }
+        let s = compositor.Screen.open()
+        defer s.close()
+        let first = layer_turn(mut l, mut p, "s1", 7, 1, base.Size { w: 400.0, h: 300.0 }, std.perf.now_ns(), false)
+        assert l.flat
+        let _ = on_screen(mut s, first.messages, 400, 300, 1)
+        let _ = p.evaluate("document.startViewTransition(()=>{document.body.className='on'})")?
+        let until = std.perf.now_ns() + 2_000_000_000
+        while !(p.host.view_transition.phase is .Animating) && std.perf.now_ns() < until { let _ = p.evaluate("new Promise(r=>setTimeout(r,1))")? }
+        assert p.host.view_transition.phase is .Animating
+        let began = p.host.view_transition.began_ns()
+        p.host.ensure_layout()
+        let begun = layer_turn(mut l, mut p, "s1", 7, 1, base.Size { w: 400.0, h: 300.0 }, std.perf.now_ns(), false)
+        assert l.flat && l.handed && l.until == began + p.host.view_transition.lasts_ns() && begun.painted == 1
+        let t = begun.committed
+        assert t && !begun.messages.is_empty()
+        // An early and a late look, neither of which sends or paints anything.
+        let early = on_screen(mut s, begun.messages, 400, 300, began + 75_000_000)
+        assert s.state.tree.anims.any({ a => a.prop is .Bounds }) && s.state.moving
+        let quiet = layer_turn(mut l, mut p, "s1", 7, 1, base.Size { w: 400.0, h: 300.0 }, std.perf.now_ns(), false)
+        assert p.host.view_transition.phase is .Animating
+        assert quiet.messages.is_empty() && quiet.painted == 0 && l.handed
+        let late = on_screen(mut s, quiet.messages, 400, 300, began + 175_000_000)
+        // A corner nothing else covers goes from red to blue, unmixed with the page's own idea of the time.
+        let at: u64 = (250 * 400 + 350) * 4
+        let a = viewtransition.ease_in_out(0.3)
+        let b = viewtransition.ease_in_out(0.7)
+        for (px, k) in [(early.clone(), a), (late.clone(), b)] {
+            assert (px[at].to_f32() - 255.0 * (1.0 - k)).abs() < 4.0 && (px[at + 2].to_f32() - 255.0 * k).abs() < 4.0
+        }
+        // The card is on its way, and isn't in the page's picture as well.
+        let end: u64 = (20 * 400 + 135) * 4
+        assert early[end + 1] < 8 && late[end + 1] < 8
+        p.host.view_transition.clear()
+        let done = layer_turn(mut l, mut p, "s1", 7, 1, base.Size { w: 400.0, h: 300.0 }, std.perf.now_ns(), false)
+        let last = on_screen(mut s, done.messages, 400, 300, began + 300_000_000)
+        assert last[at + 2] == 255 && last[end + 1] == 255 && s.state.tree.anims.is_empty()
+    }
+}
+
+priv fn layer_cdp() -> Cdp {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://example.test/" })
+    c.frames[0].seen = Steps { commit: true, dom: true, load: true }
+    c.sess.push(PageSess { ix: 1, sid: "s1" })
+    c.casts.push(Cast { session: 1, jpeg: false, quality: 80, most: 3, layers: LayerCast { enabled: true } })
+    c
+}
+
+/// Lets the page look until it has nothing more to say, as its loop does. Gives what the window heard.
+priv fn idle(mut c: Cdp, mut p: web.Page, mut r: Receiver) -> u32 needs { std.sys.Clock, std.tasks.Tasks } {
+    let before = r.commits
+    for _ in 0..40 {
+        std.time.sleep(std.time.millis(9))
+        let _ = layer_tick(mut c, mut p, std.perf.now_ns())
+        let rx = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+        let messages: Vec<Vec<u8>> = []
+        while take_frame(mut rx) is .Some(f) { if f.kind == FRAME_LAYERS { messages.push(f.body.clone()) } }
+        let quiet = messages.is_empty() && !c.casts[0].layers.more
+        r.take(messages)
+        c.casts[0].waiting = 0
+        if quiet { break }
+    }
+    r.commits - before
+}
+
+priv fn wheel_event(o: compositor.Offset, dy: f64) -> std.json.Value {
+    std.json.Value.parse("{\"type\":\"mouseWheel\",\"x\":50,\"y\":50,\"deltaX\":0,\"deltaY\":${num(dy)},\"navitaScroll\":{\"x\":${num(o.x)},\"y\":${num(o.y)},\"seq\":${o.seq}}}") ?? .Null
+}
+
+test "a wheel listener added to an idle page reaches the window, and one that says no brings it back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><style>body{margin:0;height:3000px;background:white}</style>")
+        defer p.close()
+        let c = layer_cdp()
+        let r = receiver()
+        assert idle(mut c, mut p, mut r) > 0 && idle(mut c, mut p, mut r) == 0
+        let free = r.c.tree.scrolls[0]
+        assert free.max_y == 2700.0
+        // Nobody says no: the page follows the window.
+        let o = r.c.scroll_by(1, 0.0, 40.0) ?? compositor.Offset { id: 9, x: 0.0, y: 0.0 }
+        mouse_command(mut c, mut p, wheel_event(o, 40.0))?
+        let _ = idle(mut c, mut p, mut r)
+        assert p.host.view.scroll.y == 40.0 && r.c.tree.scrolls[0].seen == 1 && !r.c.tree.scrolls[0].force
+        // The window has scrolled on before it can know of the listener.
+        let _ = p.evaluate("window.n=0;addEventListener('wheel',e=>{n++;e.preventDefault()},{passive:false})")?
+        o = r.c.scroll_by(1, 0.0, 60.0) ?? o
+        assert o.y == 100.0
+        mouse_command(mut c, mut p, wheel_event(o, 60.0))?
+        assert p.host.view.scroll.y == 40.0
+        assert idle(mut c, mut p, mut r) > 0
+        let back = r.c.offset(1) ?? o
+        assert back.y == 40.0 && r.c.tree.scrolls[0].min_y == 40.0 && r.c.tree.scrolls[0].max_y == 40.0
+        assert (p.evaluate("String(n)")?).contains("1")
+    }
+}
+
+test "only the listener changes, and the window still hears of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><style>body{margin:0;height:3000px;background:white}</style>")
+        defer p.close()
+        let c = layer_cdp()
+        let r = receiver()
+        let _ = idle(mut c, mut p, mut r)
+        let _ = p.evaluate("window.no=e=>e.preventDefault();addEventListener('wheel',no,{passive:false})")?
+        assert idle(mut c, mut p, mut r) == 1 && r.c.tree.scrolls[0].max_y == 0.0
+        let _ = p.evaluate("removeEventListener('wheel',no)")?
+        assert idle(mut c, mut p, mut r) == 1 && r.c.tree.scrolls[0].max_y == 2700.0
+        // One that goes away as it says no.
+        let _ = p.evaluate("addEventListener('wheel',no,{passive:false,once:true})")?
+        let o = r.c.scroll_by(1, 0.0, 50.0) ?? compositor.Offset { id: 9, x: 0.0, y: 0.0 }
+        mouse_command(mut c, mut p, wheel_event(o, 50.0))?
+        assert idle(mut c, mut p, mut r) > 0 && p.host.view.scroll.y == 0.0
+        assert (r.c.offset(1) ?? o).y == 0.0 && r.c.tree.scrolls[0].max_y == 2700.0
+    }
+}
