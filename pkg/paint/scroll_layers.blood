@@ -391,3 +391,89 @@ pub fn render_scroll_overlay(mut cache: Cache, tree: layout.Tree, doc: dom.Docum
     put_tile_scene(mut cache, key, move scene)
     .Some((clip, p.c.canvas.finish()))
 }
+
+priv fn box_visual_reach(tree: layout.Tree, sc: Scene, b: u32) -> Option<base.Rect> {
+    if b == NONE || b == 0 || b >= tree.boxes.len() || b == sc.canvas_bg || b >= sc.layer.len() { return .None }
+    let layer = sc.layer[b]
+    if layer == NONE || layer >= sc.items.len() { return .None }
+    // If any strict ancestor establishes a transform/filter/projection canvas change, fall back to full refresh.
+    let anc = tree.boxes[b].origin
+    let steps: u32 = 0
+    while anc != NONE && anc != 0 && steps < MAX_DEPTH {
+        if anc < sc.layer.len() {
+            let al = sc.layer[anc]
+            if al != NONE && al < sc.items.len() && sc.items[al].box == anc && sc.items[al].changes_canvas {
+                return .None
+            }
+        }
+        anc = tree.boxes[anc].origin
+        steps += 1
+    }
+    let reach = if sc.items[layer].box == b {
+        sc.items[layer].reach
+    } else {
+        let out = sc.ink[b]
+        let stack: Vec<u32> = []
+        let c = tree.boxes[b].first
+        while c != NONE { stack.push(c); c = tree.boxes[c].next }
+        let seen: u64 = 0
+        while (try stack.pop()).ok() is .Some(d) {
+            seen += 1
+            if seen > tree.boxes.len() || d >= tree.boxes.len() { return .None }
+            let dl = if d < sc.layer.len() { sc.layer[d] } else { NONE }
+            if dl != NONE && dl != layer && dl < sc.items.len() && sc.items[dl].box == d {
+                out = out.union(sc.items[dl].reach)
+            } else {
+                if d < sc.ink.len() { out = out.union(sc.ink[d]) }
+                let ch = tree.boxes[d].first
+                while ch != NONE { stack.push(ch); ch = tree.boxes[ch].next }
+            }
+        }
+        out
+    }
+    if !reach.x.is_finite() || !reach.y.is_finite() || !reach.w.is_finite() || !reach.h.is_finite() { return .None }
+    .Some(reach)
+}
+
+/// Computes the exact vertical document CSS Y range `[y0, y1]` of all animated DOM nodes using
+/// `paint.Scene` ink and transformed/filtered stacking-item reach (covering `.Inline` fragments,
+/// transforms, shadows, filters, and overflowing/positioned DOM descendants).
+/// Returns `.None` for root/canvas targets or any node whose visual reach cannot be safely bounded,
+/// or `.Some((0.0, -1.0))` when `nodes` is empty.
+pub fn motion_dirty_y_range(mut cache: Cache, tree: layout.Tree, doc: dom.Document, styles: css.Styles, nodes: [u32]) -> Option<(f32, f32)> {
+    if nodes.is_empty() { return .Some((0.0, -1.0)) }
+    if tree.boxes.is_empty() || !valid_links(tree, doc, styles) { return .None }
+    let (scene, key) = take_tile_scene(mut cache, tree, doc, styles)
+    defer { put_tile_scene(mut cache, key, move scene) }
+    let min_y: f32 = 0.0
+    let max_y: f32 = -1.0
+    let have = false
+    for nix in nodes {
+        if nix >= doc.nodes.len() || nix >= tree.of_node.len() { return .None }
+        let dom_stack: Vec<u32> = [nix]
+        let visited: u64 = 0
+        while (try dom_stack.pop()).ok() is .Some(dn) {
+            visited += 1
+            if visited > 64 || dn >= doc.nodes.len() { return .None }
+            if dn < tree.of_node.len() {
+                let b = tree.of_node[dn]
+                if b == NONE {
+                    if dn == nix { return .None }
+                } else {
+                    let r = box_visual_reach(tree, scene, b)?
+                    if r.w > 0.0 && r.h > 0.0 {
+                        let y0 = std.f32.max(0.0, r.y - 2.0)
+                        let y1 = std.f32.max(y0, r.y + r.h + 2.0)
+                        if !have { min_y = y0; max_y = y1; have = true }
+                        else { min_y = std.f32.min(min_y, y0); max_y = std.f32.max(max_y, y1) }
+                    } else if dn == nix && (tree.boxes[b].w > 0.0 || tree.boxes[b].h > 0.0) {
+                        return .None
+                    }
+                }
+            }
+            let ch = doc.nodes[dn].first
+            while ch.is_some() { dom_stack.push(ch.ix); ch = doc.nodes[ch.ix].next }
+        }
+    }
+    .Some((min_y, max_y))
+}

@@ -123,8 +123,39 @@ pub fn Host.viewport_scroll_limits(h: Host) -> (f32, f32, bool) {
     (mx, my, back)
 }
 
-/// Layout-and-DOM dirty fingerprint matching `content_marks` except omitting `style_pass`,
-/// so paint-only CSS transition/animation steps (`sample_motion` + `rebind`) keep the same hash.
+/// Whether the current document is a truly empty `about:blank` in Dark Mode (no body children,
+/// no author stylesheets or adopted sheets, and no inline style on html/body), safe to paint with
+/// a dark canvas backdrop instead of white.
+pub fn Host.is_empty_dark_blank(h: Host) -> bool {
+    if !h.o.dark || h.doc.url != "about:blank" { return false }
+    if !h.view.sheets.is_empty() { return false }
+    for key in h.cssom.adopted.keys_view() {
+        if key.0 == h.at {
+            if h.cssom.adopted.get_view(key) is .Some(a) && !a.sheets.is_empty() { return false }
+        }
+    }
+    let root = root_element(h.doc)
+    if root.is_none() { return true }
+    if !h.doc.is_element(root, base.atom.HTML) { return false }
+    if h.doc.attr(root, base.atom.STYLE).is_some() { return false }
+    let child = h.doc.nodes[root.ix].first
+    while child.is_some() {
+        if h.doc.is_element(child, base.atom.HEAD) {
+            if h.doc.nodes[child.ix].first.is_some() { return false }
+        } else if h.doc.is_element(child, base.atom.BODY) {
+            if h.doc.attr(child, base.atom.STYLE).is_some() { return false }
+            if h.doc.nodes[child.ix].first.is_some() { return false }
+        } else {
+            return false
+        }
+        child = h.doc.nodes[child.ix].next
+    }
+    true
+}
+
+/// Layout-and-DOM dirty fingerprint matching `content_marks` except using `base_style_pass`
+/// instead of `style_pass`, so paint-only CSS animation steps (`sample_motion`) keep the same
+/// hash while stylesheet/CSSOM/DOM restyles always invalidate it.
 pub fn Page.layout_marks(mut p: Page, mut bytes: std.bytes.Bytes) {
     let back = p.host.at
     bytes.push_u32_le(p.host.at)
@@ -146,6 +177,7 @@ pub fn Page.layout_marks(mut p: Page, mut bytes: std.bytes.Bytes) {
         p.host.enter(d)
         if p.host.view.retired { continue }
         bytes.push_u64_le(p.host.doc.version)
+        bytes.push_u64_le(p.host.view.base_style_pass)
         bytes.push_byte(if p.host.view.sheets_dirty { 1 } else { 0 })
         bytes.push_byte(if p.host.view.layout_dirty { 1 } else { 0 })
         bytes.push_u32_le(p.host.view.size.w.to_bits())
@@ -176,41 +208,32 @@ pub fn Page.layout_marks(mut p: Page, mut bytes: std.bytes.Bytes) {
     p.host.enter(back)
 }
 
-/// Vertical document CSS Y range `[y0, y1]` covered by active/sampled CSS animations on the current
-/// document (expanded by a 32 px margin for transforms/shadows). Returns `.None` if any animated
-/// target lives in another document or has no layout box (caller falls back to full refresh), or
-/// `.Some((0.0, -1.0))` when no targets are currently animating.
-pub fn Host.motion_dirty_y_range(h: Host) -> Option<(f32, f32)> {
-    let min_y: f32 = 0.0
-    let max_y: f32 = -1.0
-    let have = false
-    let margin: f32 = 32.0
+/// Collects the target DOM node indices of active/sampled CSS animations on the current document
+/// when their visual reach can be bounded in `paint.motion_dirty_y_range`. Returns `.None` if any
+/// animation targets another document, `<html>`/`<body>` (canvas background), a top-layer pseudo,
+/// or a missing node so the caller falls back to a full visible-tile refresh.
+pub fn Host.active_motion_nodes(h: Host) -> Option<Vec<u32>> {
+    let nodes: Vec<u32> = []
     for a in 0..h.cssom.anims.len().to_u32() {
         if !anim_active(h, a) { continue }
         let x: view Anim = h.cssom.anims[a]
         if x.doc != h.at { return .None }
-        let target = h.cssom.effects[x.effect].target
-        if !target.is_some() || target.ix >= h.view.tree.of_node.len() { return .None }
-        let b = h.view.tree.of_node[target.ix]
-        if b == layout.NONE || b >= h.view.tree.boxes.len() { return .None }
-        let r = h.view.tree.page_rect(b)
-        let y0 = std.f32.max(0.0, r.y - margin)
-        let y1 = std.f32.max(y0, r.y + r.h + margin)
-        if !have { min_y = y0; max_y = y1; have = true }
-        else { min_y = std.f32.min(min_y, y0); max_y = std.f32.max(max_y, y1) }
+        let ef: view Effect = h.cssom.effects[x.effect]
+        if !(ef.pseudo is .None | .Before | .After) { return .None }
+        let target = ef.target
+        if !target.is_some() || target.ix >= h.doc.nodes.len() { return .None }
+        if h.doc.is_element(target, base.atom.HTML) || h.doc.is_element(target, base.atom.BODY) { return .None }
+        if !nodes.contains(target.ix) { nodes.push(target.ix) }
     }
     for m in h.cssom.moving {
         if m.0 != h.at { return .None }
-        if m.1 >= h.view.tree.of_node.len() { return .None }
-        let b = h.view.tree.of_node[m.1]
-        if b == layout.NONE || b >= h.view.tree.boxes.len() { return .None }
-        let r = h.view.tree.page_rect(b)
-        let y0 = std.f32.max(0.0, r.y - margin)
-        let y1 = std.f32.max(y0, r.y + r.h + margin)
-        if !have { min_y = y0; max_y = y1; have = true }
-        else { min_y = std.f32.min(min_y, y0); max_y = std.f32.max(max_y, y1) }
+        if !(m.2 is .None | .Before | .After) { return .None }
+        if m.1 >= h.doc.nodes.len() { return .None }
+        let target = base.NodeId { ix: m.1 }
+        if h.doc.is_element(target, base.atom.HTML) || h.doc.is_element(target, base.atom.BODY) { return .None }
+        if !nodes.contains(m.1) { nodes.push(m.1) }
     }
-    .Some((min_y, max_y))
+    .Some(move nodes)
 }
 
 /// Content-only dirty fingerprint: changes on DOM, style, layout, theme, image, selection, focus,

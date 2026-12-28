@@ -349,3 +349,50 @@ test "dark-mode startup hides transient about:blank frames and enables hidden sc
     s.browser.hear(.GpuFrame { session: "S", frame: move real_vp })
     assert s.browser.picture.is_some()
 }
+
+test "partial generation tile bursts stay staged without redrawing or mixing old and new generation tiles" {
+    let s = at("https://mauriciowolff.com/blog")
+    let v = View { w: 100, h: 512, scale: 1.0 }
+    s.browser.page.told = .Some(v)
+    // Verify note_needs_redraw does NOT unconditionally invalidate on .GpuFrame or .Reply.
+    let sync_note = Note.GpuFrame { session: "S", frame: scrollgpu.GpuFrame {} }
+    assert !note_needs_redraw(sync_note)
+    assert !note_needs_redraw(.Reply { id: 1, failed: false, body: .Null })
+    assert note_needs_redraw(.Event { method: "Page.loadEventFired", session: "S", params: .Null })
+
+    // 1. Seed gen 1 (tiles 0 and 1 at scroll_y = 128).
+    let h1 = scrollgpu.FrameHead {
+        kind: scrollgpu.KIND_TILE, session: "S", ack: 0, gen: 1, flags: scrollgpu.FLAG_CAN_GPU_SCROLL
+        wide: 100.0, high: 512.0, scale: 1.0, doc_scroll_h: 1024.0, scroll_y: 128.0
+    }
+    for t in 0u32..3u32 {
+        s.browser.hear(.GpuFrame { session: "S", frame: scrollgpu.GpuFrame { head: h1.clone(), tile_index: t, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 11u8) } })
+    }
+    assert gpu_gen_ready(s.browser.page.gpu)
+    assert s.browser.page.gpu.drawn_scroll_y == 128.0
+    s.browser.gpu_uploads.clear()
+
+    // 2. Same-site nav to /blog/52 starts gen 2 at scroll_y = 0, delivering only tile 0 first.
+    // gpu_gen_ready must be false, drawn_scroll_y must hold at 128.0, and tile 0 stays staged in gpu_uploads.
+    let h2 = scrollgpu.FrameHead {
+        kind: scrollgpu.KIND_TILE, session: "S", ack: 0, gen: 2, flags: scrollgpu.FLAG_CAN_GPU_SCROLL | scrollgpu.FLAG_CLEAR_TILES
+        wide: 100.0, high: 512.0, scale: 1.0, doc_scroll_h: 1024.0, scroll_y: 0.0
+    }
+    s.browser.hear(.GpuFrame { session: "S", frame: scrollgpu.GpuFrame { head: h2.clone(), tile_index: 0, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 22u8) } })
+    assert !gpu_gen_ready(s.browser.page.gpu)
+    assert s.browser.page.gpu.drawn_scroll_y == 128.0
+    assert s.browser.gpu_uploads.len() == 1
+
+    // Re-delivering tile 0 while staged deduplicates gpu_uploads by slot.
+    s.browser.hear(.GpuFrame { session: "S", frame: scrollgpu.GpuFrame { head: h2.clone(), tile_index: 0, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 23u8) } })
+    assert s.browser.gpu_uploads.len() == 1 && !gpu_gen_ready(s.browser.page.gpu)
+
+    // 3. Delivering tile 1 completes gen 2 for scroll_y = 0: gpu_gen_ready flips true,
+    // drawn_scroll_y advances atomically to 0.0, and both slots are ready to flush together.
+    let h2b = h2.clone()
+    h2b.flags = scrollgpu.FLAG_CAN_GPU_SCROLL
+    s.browser.hear(.GpuFrame { session: "S", frame: scrollgpu.GpuFrame { head: h2b, tile_index: 1, tile_css_h: 256, w: 100, h: 256, rgba: Vec.filled(100 * 256 * 4, 24u8) } })
+    assert gpu_gen_ready(s.browser.page.gpu)
+    assert s.browser.page.gpu.drawn_scroll_y == 0.0
+    assert s.browser.gpu_uploads.len() == 2
+}

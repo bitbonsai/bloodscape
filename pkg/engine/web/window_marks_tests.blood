@@ -125,3 +125,69 @@ test "viewport_scroll_limits respects overflow-y hidden and clip" {
     let (_, my_auto, _) = rt3.host.viewport_scroll_limits()
     assert my_auto > 1000.0
 }
+
+priv fn layout_marks_hash(mut p: Page) -> u64 {
+    let b = std.bytes.Bytes.new()
+    p.layout_marks(mut b)
+    std.bytes.load_u64_le(std.hash.blake3(b), 0)
+}
+
+test "layout_marks stays invariant on sample_motion but changes on non-motion CSSOM/stylesheet restyles" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><style id=st>#a{width:40px;height:40px;background:red}#b{width:40px;height:40px;background:blue}</style><div id=a></div><div id=b></div>", "https://example.test/")
+    p.host.ensure_layout()
+    let _ = p.evaluate("a.animate({ opacity: [1, 0.2] }, 500); 1")?
+    p.host.cssom.clock = 100.0
+    begin_pending(mut p.host)
+    p.host.ensure_layout()
+    let base_before = p.host.view.base_style_pass
+    let style_before = p.host.view.style_pass
+    let lm_before = layout_marks_hash(mut p)
+
+    // Pure animation step advances style_pass via sample_motion without bumping base_style_pass or layout_marks.
+    p.host.cssom.clock = 250.0
+    p.host.ensure_layout()
+    assert p.host.view.style_pass > style_before
+    assert p.host.view.base_style_pass == base_before
+    assert layout_marks_hash(mut p) == lm_before
+
+    // A CSSOM rule edit while the animation is active bumps base_style_pass and invalidates layout_marks.
+    let _ = p.evaluate("document.styleSheets[0].insertRule('#b { background: green !important; }', 2); 1")?
+    p.host.ensure_layout()
+    assert p.host.view.base_style_pass > base_before
+    assert layout_marks_hash(mut p) != lm_before
+}
+
+test "active_motion_nodes returns None for html/body canvas animations and collects element targets" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    run_frame(mut rt, [], 100.0)
+    let _ = run(mut rt, "var a1 = a.animate({ opacity: [1, 0.5] }, 500); 1")
+    let nodes = rt.host.active_motion_nodes() ?? { assert false; return }
+    assert nodes.len() == 1
+    let _ = run(mut rt, "var b1 = document.body.animate({ backgroundColor: ['red', 'blue'] }, 500); 1")
+    assert rt.host.active_motion_nodes().is_none()
+}
+
+test "is_empty_dark_blank is true only for untouched empty about:blank in dark mode" {
+    let p_dark = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true, dark: true })
+    defer p_dark.close()
+    let _ = p_dark.set_content("", "about:blank")
+    assert p_dark.host.is_empty_dark_blank()
+
+    // Non-empty body content on about:blank must NOT get dark backdrop.
+    let _ = p_dark.set_content("<p>hello</p>", "about:blank")
+    assert !p_dark.host.is_empty_dark_blank()
+
+    // Author stylesheet on about:blank must NOT get dark backdrop.
+    let _ = p_dark.set_content("<style>body{color:black}</style>", "about:blank")
+    assert !p_dark.host.is_empty_dark_blank()
+
+    // Light mode about:blank must NOT get dark backdrop.
+    let p_light = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true, dark: false })
+    defer p_light.close()
+    let _ = p_light.set_content("", "about:blank")
+    assert !p_light.host.is_empty_dark_blank()
+}
