@@ -1,0 +1,202 @@
+/// The page's layers in the window: what comes from the page process goes to the Metal compositor, wheels scroll it
+/// at once, and its frames are bound to the window as they are, without a copy.
+///
+/// The window counts epochs. Each time another site takes over the page area the epoch goes up, the compositor
+/// forgets everything and the page is asked to begin again under the new number. Whatever still comes with another
+/// one is dropped here, before the compositor sees it, so no page can speak for the next.
+namespace shell
+
+/// The texture slot of the compositor's frames, next to those of `scrollgpu`.
+const LAYER_SLOT: u32 = 14
+/// A frame of a 120 Hz screen.
+const LAYER_FRAME: u64 = 8_333_333
+/// Uploads come before the tree that uses them. The window waits for that this long before it draws anyway.
+const LAYER_BATCH: u64 = 100_000_000
+/// A frame the GPU hasn't finished by then is lost.
+const LAYER_LOST: u64 = 250_000_000
+
+/// One message for the compositor, checked by the reading thread.
+pub struct LayerNote {
+    pub session: str = ""
+    pub epoch: u32 = 0
+    /// The page waits for this one to be answered, 0 for none.
+    pub ack: u64 = 0
+    pub commits: bool = false
+    /// It broke the protocol.
+    pub bad: bool = false
+    pub bytes: Vec<u8> = []
+}
+
+/// Something in the page that scrolls by itself, so that wheels over it are the page's.
+@derive(Copy, Eq)
+pub struct LayerPort { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub fixed: bool }
+
+fn read_layers(bytes: [u8]) -> LayerNote {
+    match compositor.decode(bytes[5..]) {
+        .Ok(m) => LayerNote { session: m.head.session.clone(), epoch: m.head.epoch, ack: m.head.ack, commits: m.op is .Commit(_), bytes: std.slice.to_vec(bytes) }
+        .Err(_) => LayerNote { bad: true }
+    }
+}
+
+/// Ask for the page, as layers when there is a compositor to take them.
+fn Browser.start_cast(mut b: Browser) {
+    let layers = if b.screen.is_some() { ",\"navitaLayers\":true,\"navitaEpoch\":${b.epoch}" } else { "" }
+    // Older children ignore the navita names and send ordinary JPEG frames.
+    b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"maxWidth\":5120,\"maxHeight\":3200,\"everyNthFrame\":1,\"navitaRows\":true,\"navitaGpu\":true,\"maxFramesInFlight\":3$layers}", .Casting)
+}
+
+/// Nothing the page sent so far may show from here on.
+fn Browser.drop_layers(mut b: Browser) {
+    b.layer_notes.clear()
+    b.layer_ports.clear()
+    b.epoch = b.epoch.saturating_add(1)
+    b.layer_begin = true
+}
+
+fn Browser.crash_page(mut b: Browser) {
+    b.page.state = .Crashed
+    b.page.history_moving = false
+    b.trip += 1
+    b.history_gen += 1
+    b.history_move_gen += 1
+    b.page.gpu.reset()
+    b.gpu_uploads.clear()
+    b.gpu_acks.clear()
+    b.gpu_clear = true
+    b.gpu_panned = false
+    b.stale = true
+    b.drop_layers()
+}
+
+fn Browser.hear_layers(mut b: Browser, move n: LayerNote) {
+    if b.screen.is_none() || !(b.page.state is .Live) { return }
+    if n.bad { b.crash_page(); return }
+    if n.session != b.page.session || n.epoch != b.epoch { return }
+    // The document that follows the startup page begins with a clear of its own.
+    if b.hiding_blank_startup() { if n.ack != 0 { b.shown(n.ack) }; return }
+    b.layer_notes.push(move n)
+}
+
+/// `Page.navitaPorts`.
+fn Browser.hear_ports(mut b: Browser, params: std.json.Value) {
+    if number_of(params, "epoch") != b.epoch.to_f64() { return }
+    let rects = part_of(params, "rects")
+    b.layer_ports.clear()
+    for i in 0..std.num.min(rects.len(), 64) {
+        let .Some(r) = rects.at_view(i) else { continue }
+        let v: [f64; 5] = [0.0; 5]
+        for k in 0u64..5u64 { if r.at_view(k) is .Some(x) { v[k] = x.as_f64() ?? 0.0 } }
+        b.layer_ports.push(LayerPort { x: v[0], y: v[1], w: v[2], h: v[3], fixed: v[4] == 1.0 })
+    }
+}
+
+/// Scrolls the compositor's page by a turn of the wheel, and gives the offset to tell the page. `None` when only
+/// the page can know what the wheel does.
+fn Browser.scroll_layers(mut b: Browser, x: f32, y: f32, dx: f32, dy: f32) -> Option<compositor.Offset> {
+    let .Some(s) = std.mem.replace(mut b.screen, .None) else { return .None }
+    let out = scroll_state(mut s.state, b.layer_ports, x.to_f64(), y.to_f64(), dx.to_f64(), dy.to_f64())
+    b.screen = .Some(move s)
+    out
+}
+
+fn scroll_state(mut c: compositor.Compositor, ports: [LayerPort], x: f64, y: f64, dx: f64, dy: f64) -> Option<compositor.Offset> {
+    let at = c.offset(1)?
+    let range = c.tree.scrolls.find_index({ s => s.id == 1 })?
+    let r = c.tree.scrolls[range]
+    // The page keeps the scroll to itself.
+    if r.min_x == r.max_x && r.min_y == r.max_y { return .None }
+    for p in ports {
+        let px = if p.fixed { x } else { x + at.x }
+        let py = if p.fixed { y } else { y + at.y }
+        if px >= p.x && px < p.x + p.w && py >= p.y && py < p.y + p.h { return .None }
+    }
+    .Some(c.scroll_by(1, dx, dy) ?? at)
+}
+
+/// What the window knows of the compositor's frames.
+@derive(Copy)
+pub struct LayerClock {
+    /// Newest frame sent, and the one bound to the window.
+    sent: u64 = 0
+    bound: u64 = 0
+    /// Frames up to this one are of another site.
+    floor: u64 = 0
+    sent_at: u64 = 0
+    /// Where the page was scrolled to in it.
+    sent_y: f64 = 0.0
+    /// Since when textures have come in without their tree, 0 for no such thing.
+    batch: u64 = 0
+    /// Frames bound so far, for the probe.
+    pub frames: u64 = 0
+}
+
+/// Feeds the compositor, draws what is due and shows what the GPU has finished. True when the window must redraw.
+fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compositor.Metal, ui.WindowHost, ui.MacUnsafeHost } {
+    let .Some(s) = std.mem.replace(mut w.scene.browser.screen, .None) else { return false }
+    let changed = false
+    let k = w.scene.layer_clock
+    let now = std.perf.now_ns()
+    if std.mem.replace(mut w.scene.browser.layer_begin, false) {
+        s.begin(w.scene.browser.epoch)
+        k.floor = k.sent
+        k.bound = k.sent
+        k.batch = 0
+        if w.scene.layers_live {
+            let _ = w.runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { sh.clear_external(slot) } })
+            w.scene.layers_live = false
+            w.scene.shown = .None
+            changed = true
+        }
+    }
+    let acks: Vec<u64> = []
+    let broken = false
+    for n in std.mem.take(mut w.scene.browser.layer_notes) {
+        if s.receive(n.bytes[5..]) is .Err(_) { broken = true; break }
+        if n.commits { k.batch = 0 } else if k.batch == 0 { k.batch = now }
+        if n.commits && n.ack != 0 { acks.push(n.ack) }
+    }
+    let v = w.scene.browser.view
+    let pw = (v.w.to_f32() * v.scale).round().to_u32()
+    let ph = (v.h.to_f32() * v.scale).round().to_u32()
+    let again = false
+    if !broken && (k.batch == 0 || now > k.batch + LAYER_BATCH) {
+        match s.draw(pw, ph, v.scale, now) {
+            .Some(.Turn(t)) => {
+                k.sent = t
+                k.sent_at = now
+                k.sent_y = if s.state.offset(1) is .Some(o) { o.y } else { 0.0 }
+            }
+            .Some(_) => again = true
+            .None => {}
+        }
+    }
+    if s.gpu.surface() is .Some(f) && f.turn > k.floor && f.turn != k.bound {
+        let ok = false
+        let _ = w.runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { ok = sh.bind_external(slot, .Surface, f.object, true) } })
+        if ok {
+            k.bound = f.turn
+            k.frames += 1
+            w.scene.layers_live = true
+            w.scene.shown = .Some((v.w.to_f32(), v.h.to_f32()))
+            w.scene.scroll_y = k.sent_y
+            took = .Some(k.sent_y)
+            changed = true
+        }
+    }
+    let flying = k.sent > k.bound
+    if flying && now > k.sent_at + LAYER_LOST {
+        // The GPU gave up on it. Whatever it showed is drawn again.
+        if s.gpu.wait() < k.sent { s.state.dirty = true; again = true }
+        k.sent = k.bound
+        flying = false
+    }
+    // The page has a clock of its own for the ends of its animations.
+    s.state.finished.clear()
+    w.scene.layer_at = if flying { now + 1_000_000 } else if again || s.state.moving { std.num.max(k.sent_at + LAYER_FRAME, now + 500_000) }
+        else if k.batch != 0 { k.batch + LAYER_BATCH + 1 } else { 0 }
+    w.scene.layer_clock = k
+    w.scene.browser.screen = .Some(move s)
+    for a in acks { w.scene.browser.shown(a) }
+    if broken { w.scene.browser.crash_page(); changed = true }
+    changed
+}

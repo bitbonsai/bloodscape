@@ -87,6 +87,14 @@ pub struct Browser {
     pub picture: Option<Picture> = .None
     /// Pending GPU tile uploads and acks for the window thread.
     pub gpu_uploads: Vec<scrollgpu.TileUpload> = []
+    /// The Metal compositor. Without one, pictures come the way they do on other systems.
+    pub screen: Option<compositor.Screen> = .None
+    /// Messages for it, and the number they must carry.
+    pub layer_notes: Vec<LayerNote> = []
+    pub epoch: u32 = 1
+    /// It has to forget everything before it hears the next message.
+    pub layer_begin: bool = false
+    pub layer_ports: Vec<LayerPort> = []
     pub gpu_acks: Vec<u64> = []
     pub gpu_clear: bool = false
     pub gpu_panned: bool = false
@@ -134,7 +142,7 @@ priv fn Browser.ask(mut b: Browser, session: str, method: str, params: str, ask:
     if !(ask is .Nothing) { b.waits.push(Wait { id, ask }) }
 }
 
-priv fn Browser.tell(mut b: Browser, method: str, params: str, ask: Ask) {
+fn Browser.tell(mut b: Browser, method: str, params: str, ask: Ask) {
     let to = b.page.session.clone()
     b.ask(to, method, params, ask)
 }
@@ -195,6 +203,7 @@ pub fn Browser.go(mut b: Browser, url: str) {
             b.gpu_clear = true
             b.gpu_panned = false
             b.stale = true
+            b.drop_layers()
             if old != "" { b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(old)}}", .Nothing) }
             b.ask("", "Target.createTarget", "{\"url\":\"about:blank\"}", .Create)
         }
@@ -242,6 +251,8 @@ priv fn Browser.clear_surface(mut b: Browser) {
     b.gpu_panned = false
     for ack in std.mem.take(mut b.gpu_acks) { b.shown(ack) }
     if std.mem.replace(mut b.picture, .None) is .Some(old) { b.shown(old.ack) }
+    b.drop_layers()
+    if b.screen.is_some() && b.page.state is .Live && b.page.session != "" { b.start_cast() }
 }
 
 pub fn Browser.can_back(b: Browser) -> bool {
@@ -351,7 +362,14 @@ pub fn Browser.act(mut b: Browser, a: Act) {
     if b.gone != "" || !(b.page.state is .Live) { return }
     if !(a is .Blur) && (b.failure.is_some() || b.page.url == "") { return }
     if a is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = "" }
-    if a is .Wheel { x, y, dx, dy, .. } {
+    if a is .Wheel { x, y, mods, dx, dy } {
+        if b.screen.is_some() && !b.page.gpu.active {
+            let to = b.scroll_layers(x, y, dx, dy)
+            let out: Vec<Command> = []
+            b.page.hands.scrolled(x, y, mods, dx, dy, to, mut out)
+            b.send_all(out)
+            return
+        }
         b.wheel_activity = true
         if b.page.gpu.predict_wheel(x, y, dx, dy) { b.gpu_panned = true }
     }
@@ -374,7 +392,7 @@ priv fn Browser.send_all(mut b: Browser, out: Vec<Command>) {
 
 /// Whether an initial navigation away from `about:blank` is still in flight, so transient
 /// `about:blank` frames should be acknowledged and hidden behind the native themed backdrop.
-priv fn Browser.hiding_blank_startup(b: Browser) -> bool {
+fn Browser.hiding_blank_startup(b: Browser) -> bool {
     b.going && b.page.url == "about:blank" && b.asked != "" && !b.asked.starts_with("about:")
 }
 
@@ -395,7 +413,9 @@ pub fn Browser.hear(mut b: Browser, move note: Note) {
             b.gpu_panned = false
             b.going = false
             b.hint = ""
+            b.drop_layers()
         }
+        .Layers(n) => b.hear_layers(move n)
         // One that was drawn over before the window took it still needs its answer, or the page stops at two.
         .Picture { session, picture } => {
             if b.gone != "" || session != b.page.session { return }
@@ -513,8 +533,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.tell("Page.enable", "{}", .Nothing)
             // Start any initial navigation before screencast so the child does not paint a transient about:blank.
             if b.going { b.set_off() }
-            // Older children ignore navitaGpu/navitaRows and send ordinary JPEG frames.
-            b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"maxWidth\":5120,\"maxHeight\":3200,\"everyNthFrame\":1,\"navitaRows\":true,\"navitaGpu\":true,\"maxFramesInFlight\":3}", .Casting)
+            b.start_cast()
             b.request_history()
         }
         .Resized => { b.page.resizing = false; b.settle_view() }
@@ -607,30 +626,10 @@ priv fn Browser.happened(mut b: Browser, method: str, session: str, params: std.
             if text_of(info, "targetId") == b.page.target { b.page.title = page_title(info) }
         }
         "Target.targetCrashed" | "Target.targetDestroyed" => if text_of(params, "targetId") == b.page.target {
-            b.page.state = .Crashed
-            b.page.history_moving = false
-            b.trip += 1
-            b.history_gen += 1
-            b.history_move_gen += 1
-            b.page.gpu.reset()
-            b.gpu_uploads.clear()
-            b.gpu_acks.clear()
-            b.gpu_clear = true
-            b.gpu_panned = false
-            b.stale = true
+            b.crash_page()
         }
         "Inspector.targetCrashed" => if session == b.page.session {
-            b.page.state = .Crashed
-            b.page.history_moving = false
-            b.trip += 1
-            b.history_gen += 1
-            b.history_move_gen += 1
-            b.page.gpu.reset()
-            b.gpu_uploads.clear()
-            b.gpu_acks.clear()
-            b.gpu_clear = true
-            b.gpu_panned = false
-            b.stale = true
+            b.crash_page()
         }
         _ => if session != "" && session == b.page.session { b.page_said(method, params) }
     }
@@ -644,6 +643,7 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
         b.tell("Page.handleJavaScriptDialog", "{\"accept\":${text_of(params, "type") == "beforeunload"}}", .Nothing)
         return
     }
+    if method == "Page.navitaPorts" { b.hear_ports(params); return }
     if method == "Page.frameNavigated" {
         let .Some(frame) = params.get_view("frame") else { return }
         if text_of(frame, "id") == b.page.target { b.arrived(frame_address(frame)) }

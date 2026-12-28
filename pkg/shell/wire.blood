@@ -15,14 +15,19 @@ pub fn Splitter.new() -> Splitter { Splitter { rx: std.bytes.Bytes.new() } }
 
 pub fn Splitter.feed(mut s: Splitter, bytes: [u8]) { s.rx.push_bytes(bytes) }
 
+/// The longest binary message that begins with `lead`, none when it begins JSON.
+priv fn binary_limit(lead: u8) -> Option<u64> {
+    if lead == scrollgpu.WIRE_MAGIC { .Some(scrollgpu.MAX_BIN_MESSAGE) } else if lead == compositor.LEAD_BYTE { .Some(compositor.MAX_MESSAGE) } else { .None }
+}
+
 /// The next whole message without its zero byte (or a length-prefixed binary GPU frame).
 pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
     let n = s.rx.len()
     if n == 0 { return .None }
-    if s.rx.view_range(0, 1)[0] == scrollgpu.WIRE_MAGIC {
+    if binary_limit(s.rx.view_range(0, 1)[0]) is .Some(most) {
         if n < 5 { return .None }
         let len = std.bytes.load_u32_le(s.rx, 1).to_u64()
-        if len > scrollgpu.MAX_BIN_MESSAGE { return .None }
+        if len > most { return .None }
         if n < 5 + len { return .None }
         let body = std.slice.to_vec(s.rx.view_range(0, 5 + len))
         s.rx.consume(5 + len)
@@ -41,8 +46,8 @@ pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
 /// Whether the message that is under way is longer than we take.
 pub fn Splitter.overflown(s: Splitter) -> bool {
     let n = s.rx.len()
-    if n >= 5 && s.rx.view_range(0, 1)[0] == scrollgpu.WIRE_MAGIC {
-        return std.bytes.load_u32_le(s.rx, 1).to_u64() > scrollgpu.MAX_BIN_MESSAGE
+    if n > 0 && binary_limit(s.rx.view_range(0, 1)[0]) is .Some(most) {
+        return n >= 5 && std.bytes.load_u32_le(s.rx, 1).to_u64() > most
     }
     n > MAX_MESSAGE
 }
@@ -85,6 +90,7 @@ pub enum Note {
     Event { method: str, session: str, params: std.json.Value }
     Picture { session: str, picture: Picture }
     GpuFrame { session: str, frame: scrollgpu.GpuFrame }
+    Layers(LayerNote)
     /// It closed its end, or said something that isn't DevTools.
     Gone { why: str }
 }
@@ -118,6 +124,10 @@ priv fn too_complex(bytes: [u8]) -> bool {
 pub fn read_note(bytes: [u8]) -> Note { read_note_capped(bytes, MAX_PIXELS) }
 
 fn read_note_capped(bytes: [u8], pixel_cap: u64) -> Note {
+    if !bytes.is_empty() && bytes[0] == compositor.LEAD_BYTE {
+        if bytes.len() < 5 || std.bytes.load_u32_le(bytes, 1).to_u64() != bytes.len() - 5 { return .Layers(LayerNote { bad: true }) }
+        return .Layers(read_layers(bytes))
+    }
     if !bytes.is_empty() && bytes[0] == scrollgpu.WIRE_MAGIC {
         if bytes.len() < 5 { return .Gone { why: "it sent a picture that can't be read" } }
         let len = std.bytes.load_u32_le(bytes, 1).to_u64()
