@@ -1,0 +1,421 @@
+/// View Transitions Step 2 paint hooks: named-element discovery, isolated element capture,
+/// and excluded-root rendering without duplicating stacking-context logic.
+namespace paint
+
+/// A visible element with a non-`none` `view-transition-name`, sized in viewport device pixels.
+pub struct VtCandidate {
+    pub name: str
+    pub item_ix: u32
+    /// Viewport device-pixel bounding box `[0..vp_w] x [0..vp_h]`.
+    pub rect: base.Rect
+    pub w: u32
+    pub h: u32
+}
+
+/// Result of discovering participating named elements in deterministic document pre-order.
+pub struct VtDiscovery {
+    /// True if two or more visible participating elements share the same `view-transition-name`.
+    pub duplicate: bool = false
+    /// Total `Scene.items` count (used to size `skip_items` arrays cleanly).
+    pub item_count: u64 = 0
+    pub items: Vec<VtCandidate> = []
+}
+
+priv fn take_vt_scene(mut cache: Cache, tree: layout.Tree, doc: dom.Document, styles: css.Styles) -> (Scene, u64) {
+    let key = if cache.scene_armed { scene_cache_key(tree, doc, styles) } else { 0 }
+    if key != 0 && key == cache.scene_key && cache.cached_scene.is_some() {
+        match std.mem.replace(mut cache.cached_scene, .None) {
+            .Some(sc) => return (move sc, key)
+            .None => {}
+        }
+    }
+    cache.cached_scene = .None
+    (build(tree, doc, styles), key)
+}
+
+priv fn put_vt_scene(mut cache: Cache, key: u64, move scene: Scene) {
+    if key != 0 {
+        cache.scene_key = key
+        cache.cached_scene = .Some(move scene)
+    }
+}
+
+priv fn build_parent_items(sc: Scene) -> Vec<u32> {
+    let parents = Vec.filled(sc.items.len(), NONE)
+    for p in 0..sc.items.len() {
+        for kid in sc.items[p].kids {
+            if kid < parents.len() { parents[kid] = p.to_u32() }
+        }
+    }
+    parents
+}
+
+priv fn item_ancestor_chain(parents: [u32], ix: u32) -> Vec<u32> {
+    let chain: Vec<u32> = []
+    let at = if ix < parents.len() { parents[ix] } else { NONE }
+    let steps: u32 = 0
+    while at != NONE && at != 0 && steps < MAX_DEPTH {
+        chain.push(at)
+        at = if at < parents.len() { parents[at] } else { NONE }
+        steps += 1
+    }
+    let i: u64 = 0
+    let j = chain.len()
+    while i + 1 < j {
+        j -= 1
+        let t = chain[i]
+        chain[i] = chain[j]
+        chain[j] = t
+        i += 1
+    }
+    chain
+}
+
+priv fn item_affine(tree: layout.Tree, styles: css.Styles, sc: Scene, ix: u32) -> Option<base.Affine> {
+    if !sc.items[ix].changes_canvas { return .None }
+    let b = sc.items[ix].box
+    let s: view css.ComputedStyle = used_style(sc, styles, tree.boxes[b].style)
+    let inline = tree.boxes[b].kind is .Inline
+    if sc.projections.lookup(ix) is .Some(q) {
+        if q.m[6] == 0.0 && q.m[7] == 0.0 && q.m[8] > 0.0 {
+            let k = 1.0f32 / q.m[8]
+            return .Some(base.Affine { a: q.m[0] * k, b: q.m[3] * k, c: q.m[1] * k, d: q.m[4] * k, e: q.m[2] * k, f: q.m[5] * k })
+        }
+        return .None
+    }
+    if !s.transform.is_empty() && !inline {
+        let r = base.Rect { x: sc.at[b].x, y: sc.at[b].y, w: tree.boxes[b].w, h: tree.boxes[b].h }
+        return .Some(box_transform(styles, s, r))
+    }
+    .None
+}
+
+priv fn box_clips_overflow(tree: layout.Tree, styles: css.Styles, sc: Scene, b: u32) -> bool {
+    if b == sc.viewport_overflow || b == 0 { return false }
+    if tree.boxes[b].node.is_none() && tree.boxes[b].pseudo is .None { return false }
+    if tree.boxes[b].kind is .Inline | .Text | .Table | .TableRow | .TableGroup | .TableColumn { return false }
+    clips_overflow(used_style(sc, styles, tree.boxes[b].style))
+}
+
+priv fn item_viewport_rect(tree: layout.Tree, styles: css.Styles, sc: Scene, parents: [u32], ix: u32, clip: base.Rect) -> Option<base.Rect> {
+    let b = sc.items[ix].box
+    let inline = tree.boxes[b].kind is .Inline
+    let raw = if inline {
+        let r = EMPTY
+        for f in sc.items[ix].frags {
+            let fr = tree.frags[f.frag]
+            let ox = sc.at[f.block].x - tree.boxes[f.block].scroll_x
+            let oy = sc.at[f.block].y - tree.boxes[f.block].scroll_y
+            r = r.union(base.Rect { x: ox + fr.x, y: oy + fr.y, w: fr.w, h: fr.h })
+        }
+        r
+    } else {
+        base.Rect { x: sc.at[b].x, y: sc.at[b].y, w: tree.boxes[b].w, h: tree.boxes[b].h }
+    }
+    if !(raw.w > 0.0 && raw.h > 0.0) { return .None }
+    let s: view css.ComputedStyle = used_style(sc, styles, tree.boxes[b].style)
+    let mapped = if inline { raw } else { own_ink(s, raw) }
+    if sc.projections.lookup(ix) is .Some(q) && (q.m[6] != 0.0 || q.m[7] != 0.0) {
+        mapped = plane_bounds(q)
+    } else if item_affine(tree, styles, sc, ix) is .Some(m) {
+        mapped = map_rect(m, mapped)
+    }
+    // Check untransformed ancestor overflow clips so elements hidden inside a collapsed/scrolled
+    // overflow container are not treated as visible participating elements.
+    let chain = item_ancestor_chain(parents, ix)
+    let has_anc_transform = false
+    for anc in chain {
+        if sc.projections.lookup(anc).is_some() || item_affine(tree, styles, sc, anc).is_some() {
+            has_anc_transform = true
+            break
+        }
+    }
+    if !has_anc_transform {
+        let at = tree.boxes[b].origin
+        let steps: u32 = 0
+        while at != NONE && at != 0 && steps < MAX_DEPTH {
+            if box_clips_overflow(tree, styles, sc, at) {
+                let ab = base.Rect { x: sc.at[at].x, y: sc.at[at].y, w: tree.boxes[at].w, h: tree.boxes[at].h }
+                let pad = inset(ab, tree.boxes[at].border)
+                let as_: view css.ComputedStyle = used_style(sc, styles, tree.boxes[at].style)
+                mapped = clip_axes(as_, mapped, pad)
+                if mapped.w <= 0.0 || mapped.h <= 0.0 { return .None }
+            }
+            at = tree.boxes[at].origin
+            steps += 1
+        }
+    } else {
+        let k = chain.len()
+        while k > 0 {
+            k -= 1
+            let anc = chain[k]
+            if item_affine(tree, styles, sc, anc) is .Some(m) { mapped = map_rect(m, mapped) }
+        }
+    }
+    let vp = mapped.offset(0.0 - sane(clip.x), 0.0 - sane(clip.y))
+    let vis = vp.intersect(base.Rect { x: 0.0, y: 0.0, w: clip.w, h: clip.h })
+    if !(vis.w > 0.0 && vis.h > 0.0) { return .None }
+    .Some(vis)
+}
+
+/// Discover visible participating named elements in deterministic document pre-order.
+/// Checks ALL visible elements for duplicate `view-transition-name`s (spec rule) while capping
+/// returned candidates at `max_items`.
+pub fn discover_view_transition_elements(
+    mut cache: Cache,
+    tree: layout.Tree,
+    doc: dom.Document,
+    styles: css.Styles,
+    clip: base.Rect,
+    scale_in: f32,
+    max_items: u64,
+) -> VtDiscovery {
+    let out = VtDiscovery {}
+    if tree.boxes.is_empty() || !valid_links(tree, doc, styles) { return out }
+    let scale = if scale_in > 0.01 && scale_in < 100.0 { scale_in } else { 1.0 }
+    let vp_w = clamp3(std.f32.ceil(clip.w * scale - 0.01), 1.0, 65_535.0).to_u32()
+    let vp_h = clamp3(std.f32.ceil(clip.h * scale - 0.01), 1.0, 131_072.0).to_u32()
+    let (scene, key) = take_vt_scene(mut cache, tree, doc, styles)
+    defer { put_vt_scene(mut cache, key, move scene) }
+    out.item_count = scene.items.len()
+    let parents = build_parent_items(scene)
+    let seen: Set<str> = Set.new()
+    for b in scene.order {
+        if b == 0 || b >= tree.boxes.len() { continue }
+        let bx: view layout.LBox = tree.boxes[b]
+        if bx.node.is_none() && bx.pseudo is .None { continue }
+        if bx.kind is .Text | .Marker | .Break | .WordBreak | .TableGroup | .TableRow | .TableColumn { continue }
+        if bx.pseudo is .None && (bx.node.ix >= tree.of_node.len() || tree.of_node[bx.node.ix] != b) { continue }
+        let s: view css.ComputedStyle = used_style(scene, styles, bx.style)
+        if s.view_transition_name.is_empty() { continue }
+        if s.view_transition_name == "root" && bx.node.is_some() && doc.is_element(bx.node, base.atom.HTML) { continue }
+        if !(used_text(scene, styles, s.text).visibility is .Visible) { continue }
+        let ix = scene.layer[b]
+        if ix == NONE || ix == 0 || ix >= scene.items.len() || scene.items[ix].box != b { continue }
+        let .Some(vis) = item_viewport_rect(tree, styles, scene, parents, ix, clip) else { continue }
+        let x0 = clamp3(std.f32.floor(vis.x * scale), 0.0, vp_w.to_f32()).to_u32()
+        let y0 = clamp3(std.f32.floor(vis.y * scale), 0.0, vp_h.to_f32()).to_u32()
+        let x1 = clamp3(std.f32.ceil(vis.right() * scale), 0.0, vp_w.to_f32()).to_u32()
+        let y1 = clamp3(std.f32.ceil(vis.bottom() * scale), 0.0, vp_h.to_f32()).to_u32()
+        if x1 <= x0 || y1 <= y0 { continue }
+        if !seen.insert(base.own(s.view_transition_name)) {
+            out.duplicate = true
+            out.items.clear()
+            return out
+        }
+        if out.items.len() < max_items {
+            let w = x1 - x0
+            let h = y1 - y0
+            out.items.push(VtCandidate {
+                name: base.own(s.view_transition_name)
+                item_ix: ix
+                rect: base.Rect { x: x0.to_f32(), y: y0.to_f32(), w: w.to_f32(), h: h.to_f32() }
+                w, h
+            })
+        }
+    }
+    out
+}
+
+/// Paint one named element (`target_item`) in isolation onto a transparent premultiplied RGBA8 bitmap
+/// aligned to `rect` in viewport device pixels, excluding any nested participating items in `exclude_items`.
+pub fn render_view_transition_element(
+    mut cache: Cache,
+    tree: layout.Tree,
+    doc: dom.Document,
+    styles: css.Styles,
+    mut db: fonts.FontDb,
+    images: Images,
+    clip: base.Rect,
+    scale_in: f32,
+    target_item: u32,
+    exclude_items: [bool],
+    target_rect: base.Rect,
+) -> raster.Bitmap {
+    let w = clamp3(std.f32.round(target_rect.w), 0.0, 65_535.0).to_u32()
+    let h = clamp3(std.f32.round(target_rect.h), 0.0, 131_072.0).to_u32()
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > MAX_PIXELS || tree.boxes.is_empty() || !valid_links(tree, doc, styles) {
+        return raster.Bitmap { w: 0, h: 0, px: [] }
+    }
+    let scale = if scale_in > 0.01 && scale_in < 100.0 { scale_in } else { 1.0 }
+    let (scene, key) = take_vt_scene(mut cache, tree, doc, styles)
+    if target_item == 0 || target_item >= scene.items.len() {
+        put_vt_scene(mut cache, key, move scene)
+        return raster.Bitmap { w: 0, h: 0, px: [] }
+    }
+    let skip: Vec<bool> = Vec.with_capacity(exclude_items.len())
+    for i in 0..exclude_items.len() { skip.push(exclude_items[i]) }
+    if target_item < skip.len() { skip[target_item] = false }
+    let parents = build_parent_items(scene)
+    let chain = item_ancestor_chain(parents, target_item)
+    let canvas = raster.Canvas.new(w, h)
+    canvas.bound_work()
+    let v = View { tree, doc, css: styles, images, scene, scale }
+    let p = Painter {
+        c: Device { canvas: move canvas }, cache: std.mem.replace(mut cache, Cache.new()), m: base.IDENTITY
+        cull: base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }, states: [], depth: 0, text_mask: false, lcd: false
+        skip_items: move skip
+    }
+    concat(mut p, translate(0.0 - target_rect.x, 0.0 - target_rect.y).mul(scaling(scale, scale)).mul(translate(0.0 - sane(clip.x), 0.0 - sane(clip.y))))
+    let cur_base: u32 = 0
+    for anc in chain {
+        let ab = scene.items[anc].box
+        clip_chain(mut p, v, ab, cur_base)
+        if scene.items[anc].changes_canvas {
+            if item_affine(tree, styles, scene, anc) is .Some(m) {
+                if invert(m).is_some() { concat(mut p, m) }
+            }
+            let _ = positioned_clip(mut p, v, ab)
+            let as_: view css.ComputedStyle = used_style(scene, styles, tree.boxes[ab].style)
+            if !as_.clip_path.is_empty() {
+                let ar = if tree.boxes[ab].kind is .Inline { scene.ink[ab] } else { border_box(v, ab) }
+                clip_to_shape(mut p, v, ab, ar)
+            }
+            cur_base = ab
+        } else if ab != 0 && resolved(styles, tree.boxes[ab].style, css.prop.CLIP).is_some() {
+            let _ = positioned_clip(mut p, v, ab)
+        }
+        if clips(v, ab) { clip_box(mut p, overflow_box(v, ab)) }
+    }
+    if !p.cull.is_empty() {
+        paint_item(mut p, mut db, v, target_item, cur_base)
+    }
+    p.cache.pending.clear()
+    cache = move p.cache
+    put_vt_scene(mut cache, key, move scene)
+    p.c.canvas.finish()
+}
+
+priv fn skip_mask_for_names(tree: layout.Tree, doc: dom.Document, styles: css.Styles, sc: Scene, exclude_names: [str]) -> Vec<bool> {
+    if exclude_names.is_empty() { return [] }
+    let skip = Vec.filled(sc.items.len(), false)
+    for ix in 1..sc.items.len() {
+        let b = sc.items[ix].box
+        if b >= tree.boxes.len() { continue }
+        let s: view css.ComputedStyle = used_style(sc, styles, tree.boxes[b].style)
+        if s.view_transition_name.is_empty() { continue }
+        if s.view_transition_name == "root" && tree.boxes[b].node.is_some() && doc.is_element(tree.boxes[b].node, base.atom.HTML) { continue }
+        for j in 0..exclude_names.len() {
+            if s.view_transition_name == exclude_names[j] {
+                skip[ix] = true
+                break
+            }
+        }
+    }
+    skip
+}
+
+priv fn render_jobs_skip(
+    mut cache: Cache,
+    tree: layout.Tree,
+    doc: dom.Document,
+    styles: css.Styles,
+    mut db: fonts.FontDb,
+    images: Images,
+    o: Options,
+    parallel: bool,
+    move skip_items: Vec<bool>,
+    schedule: (Images, Vec<DecodeJob>, mut Vec<Decoded>) -> (),
+) -> raster.Bitmap {
+    let scale = if o.scale > 0.01 && o.scale < 100.0 { o.scale } else { 1.0 }
+    let w = clamp3(std.f32.ceil(o.clip.w * scale - 0.01), 1.0, 65_535.0).to_u32()
+    let h = clamp3(std.f32.ceil(o.clip.h * scale - 0.01), 1.0, 131_072.0).to_u32()
+    if w.to_u64() * h.to_u64() > MAX_PIXELS { h = (MAX_PIXELS / w.to_u64()).to_u32() }
+    if !valid_links(tree, doc, styles) {
+        let c = raster.Canvas.new(w, h)
+        c.fill_rect(rect(0.0, 0.0, w.to_f32(), h.to_f32()), o.backdrop)
+        return c.finish()
+    }
+    let white = o.backdrop == base.WHITE
+    let canvas = if white {
+        raster.Canvas.over(raster.Bitmap { w, h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 255) })
+    } else { raster.Canvas.new(w, h) }
+    canvas.bound_work()
+    let (scene, key) = take_vt_scene(mut cache, tree, doc, styles)
+    let v = View { tree, doc, css: styles, images, scene, scale }
+    let p = Painter {
+        c: Device { canvas: move canvas }, cache: std.mem.replace(mut cache, Cache.new()), m: base.IDENTITY
+        cull: rect(0.0, 0.0, w.to_f32(), h.to_f32()), states: [], depth: 0, text_mask: false, lcd: o.lcd && o.backdrop.a == 255
+        skip_items: move skip_items
+    }
+    concat(mut p, scaling(scale, scale).mul(translate(0.0 - sane(o.clip.x), 0.0 - sane(o.clip.y))))
+    let page = p.cull
+    if parallel && !images.items.is_empty() {
+        let jobs = plan_decodes(p.cache, v, page)
+        if !jobs.is_empty() {
+            let ready: Vec<Decoded> = []
+            schedule(images, jobs, mut ready)
+            for item in move ready {
+                let k = item.job.index
+                p.cache.pending.insert(k, move item)
+            }
+        }
+    }
+    let backdrop = if scene.dark_canvas && o.backdrop == base.WHITE {
+        css.resolve_color(.Kw(css.kw.CANVAS), css.ColorCtx { dark: true }).c
+    } else { o.backdrop }
+    if !white || scene.dark_canvas { p.c.fill_rect(grow(page, 1.0), backdrop) }
+    if tree.boxes.len() > 0 {
+        paint_canvas(mut p, mut db, v, page)
+        paint_item(mut p, mut db, v, 0, 0)
+    }
+    p.cache.pending.clear()
+    cache = move p.cache
+    put_vt_scene(mut cache, key, move scene)
+    p.c.canvas.finish()
+}
+
+/// Render a viewport root bitmap while omitting explicit `skip_items` stacking indices.
+pub fn render_with_skip_items(
+    mut cache: Cache,
+    tree: layout.Tree,
+    doc: dom.Document,
+    styles: css.Styles,
+    mut db: fonts.FontDb,
+    images: Images,
+    o: Options,
+    skip_items: [bool],
+) -> raster.Bitmap {
+    let copy: Vec<bool> = Vec.with_capacity(skip_items.len())
+    for i in 0..skip_items.len() { copy.push(skip_items[i]) }
+    render_jobs_skip(mut cache, tree, doc, styles, mut db, images, o, false, move copy, { _, _, mut _out => () })
+}
+
+/// Like `render_jobs`, omitting any stacking item whose `view-transition-name` is in `exclude_names`.
+pub fn render_jobs_excluding_vt(
+    mut cache: Cache,
+    tree: layout.Tree,
+    doc: dom.Document,
+    styles: css.Styles,
+    mut db: fonts.FontDb,
+    images: Images,
+    o: Options,
+    parallel: bool,
+    exclude_names: [str],
+    schedule: (Images, Vec<DecodeJob>, mut Vec<Decoded>) -> (),
+) -> raster.Bitmap {
+    if exclude_names.is_empty() {
+        return render_jobs(mut cache, tree, doc, styles, mut db, images, o, parallel, schedule)
+    }
+    if tree.boxes.is_empty() || !valid_links(tree, doc, styles) {
+        return render_jobs(mut cache, tree, doc, styles, mut db, images, o, parallel, schedule)
+    }
+    let (scene, key) = take_vt_scene(mut cache, tree, doc, styles)
+    let skip = skip_mask_for_names(tree, doc, styles, scene, exclude_names)
+    put_vt_scene(mut cache, key, move scene)
+    render_jobs_skip(mut cache, tree, doc, styles, mut db, images, o, parallel, move skip, schedule)
+}
+
+/// Like `render_with`, omitting any stacking item whose `view-transition-name` is in `exclude_names`.
+pub fn render_with_excluding_vt(
+    mut cache: Cache,
+    tree: layout.Tree,
+    doc: dom.Document,
+    styles: css.Styles,
+    mut db: fonts.FontDb,
+    images: Images,
+    o: Options,
+    exclude_names: [str],
+) -> raster.Bitmap {
+    render_jobs_excluding_vt(mut cache, tree, doc, styles, mut db, images, o, false, exclude_names, { _, _, mut _out => () })
+}

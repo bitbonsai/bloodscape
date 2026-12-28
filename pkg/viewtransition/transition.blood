@@ -1,24 +1,31 @@
-/// Root crossfade state, snapshot memory bounds, origin security checks, and premultiplied RGBA8 blending.
+/// Root crossfade + Step 2 named-element morph state, snapshot memory bounds, origin security checks, and blending.
 namespace viewtransition
 
-/// Default root crossfade duration (~250 ms).
+/// Default transition duration (~250 ms).
 pub const DEFAULT_DURATION_NS: u64 = 250_000_000
 
-/// Hard ceiling on a stored viewport snapshot (32 MiB, matching `pkg/framecache`).
+/// Hard ceiling on total stored snapshot bytes across root + all named snapshots combined (32 MiB).
 pub const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024
+
+/// Maximum time a cross-document transition may hold presentation waiting for the incoming document.
+pub const PENDING_CROSS_DOC_TIMEOUT_NS: u64 = 1_500_000_000
 
 @derive(Copy, Eq, Show)
 pub enum Phase { Idle, PendingSameDoc, PendingCrossDoc, Animating }
 
-/// Per-page View Transitions Step 1 state.
+/// Per-page View Transitions state (Step 1 root crossfade + Step 2 named element morphing).
 pub struct State {
     pub phase: Phase = .Idle
     pub token: u64 = 0
     pub cross_document: bool = false
-    /// Guard set while painting the old snapshot itself to prevent recursive blending.
+    /// Guard set while painting snapshots to prevent recursive blending or exclusions.
     pub capturing: bool = false
     priv old: raster.Bitmap = raster.Bitmap { w: 0, h: 0, px: [] }
+    priv old_named: Vec<NamedSnapshot> = []
+    priv groups: Vec<Group> = []
+    priv active_new_names: Vec<str> = []
     priv origin_url: str = ""
+    priv captured_ns: u64 = 0
     priv start_ns: u64 = 0
     priv duration_ns: u64 = DEFAULT_DURATION_NS
     priv next_token: u64 = 1
@@ -61,7 +68,7 @@ pub fn ease_in_out(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Eased crossfade progress in `[0, 1]` for `elapsed_ns` out of `duration_ns`.
+/// Eased progress in `[0, 1]` for `elapsed_ns` out of `duration_ns`.
 pub fn progress(elapsed_ns: u64, duration_ns: u64) -> f32 {
     if duration_ns == 0 || elapsed_ns >= duration_ns { return 1.0 }
     let raw = (elapsed_ns.to_f64() / duration_ns.to_f64()).to_f32()
@@ -91,10 +98,14 @@ pub fn blend_in_place(old: raster.Bitmap, mut dst: raster.Bitmap, alpha: f32) ->
     true
 }
 
-/// Release any captured snapshot and return immediately to `Idle`.
+/// Release all captured root and named snapshots and return immediately to `Idle`.
 pub fn State.clear(mut s: State) {
     s.old = raster.Bitmap { w: 0, h: 0, px: [] }
+    s.old_named = []
+    s.groups = []
+    s.active_new_names = []
     s.origin_url = ""
+    s.captured_ns = 0
     s.start_ns = 0
     s.cross_document = false
     s.token = 0
@@ -109,14 +120,21 @@ pub fn State.skip(mut s: State, token: u64) {
     if token != 0 && s.token == token { s.clear() }
 }
 
-/// Store the pre-update viewport bitmap for a same-document `document.startViewTransition()`.
-/// Returns a non-zero token on success, or `0` if the bitmap was rejected (e.g. over memory cap).
+/// Store the pre-update viewport bitmap (with no named elements) for a same-document transition.
 pub fn State.capture_same_doc(mut s: State, move bm: raster.Bitmap) -> u64 {
+    s.capture_same_doc_named(move bm, [])
+}
+
+/// Store the pre-update root bitmap and isolated named element snapshots for a same-document transition.
+/// Returns a non-zero token on success, or `0` if invalid, duplicated, or over the 32 MiB combined cap.
+pub fn State.capture_same_doc_named(mut s: State, move bm: raster.Bitmap, move named: Vec<NamedSnapshot>) -> u64 {
     s.clear()
     if !valid_bitmap(bm) { return 0 }
+    if validate_named_batch(bm.px.len(), named).is_none() { return 0 }
     let tok = s.next_token
     s.next_token += 1
     s.old = move bm
+    s.old_named = move named
     s.token = tok
     s.phase = .PendingSameDoc
     s.cross_document = false
@@ -125,12 +143,34 @@ pub fn State.capture_same_doc(mut s: State, move bm: raster.Bitmap) -> u64 {
     tok
 }
 
-/// Begin the crossfade animation for a previously captured same-document transition.
+/// Begin the animation for a previously captured same-document transition (root-only).
 pub fn State.start_same_doc(mut s: State, token: u64, now_ns: u64, duration_ns: u64 = DEFAULT_DURATION_NS) -> bool {
+    s.start_same_doc_named(token, [], now_ns, duration_ns)
+}
+
+/// Begin the morph + root crossfade animation for a previously captured same-document transition.
+/// Enforces duplicate-name rejection and the combined 32 MiB cap across root + old + new named snapshots.
+pub fn State.start_same_doc_named(
+    mut s: State,
+    token: u64,
+    move new_named: Vec<NamedSnapshot>,
+    now_ns: u64,
+    duration_ns: u64 = DEFAULT_DURATION_NS,
+) -> bool {
     if !(s.phase is .PendingSameDoc) || s.token != token || !valid_bitmap(s.old) {
         if s.token == token { s.clear() }
         return false
     }
+    let existing = s.snapshot_bytes()
+    if validate_named_batch(existing, new_named).is_none() {
+        s.clear()
+        return false
+    }
+    let names: Vec<str> = Vec.with_capacity(new_named.len())
+    for i in 0..new_named.len() { names.push(base.own(new_named[i].name)) }
+    let old_snaps = std.mem.take(mut s.old_named)
+    s.groups = build_groups(move old_snaps, move new_named)
+    s.active_new_names = move names
     s.phase = .Animating
     s.start_ns = now_ns
     s.duration_ns = if duration_ns == 0 { DEFAULT_DURATION_NS } else { duration_ns }
@@ -138,28 +178,56 @@ pub fn State.start_same_doc(mut s: State, token: u64, now_ns: u64, duration_ns: 
     true
 }
 
-/// Capture the outgoing viewport bitmap for a cross-document navigation.
-/// Immediately rejects ineligible schemes (`file:`, `about:`, etc.), cross-origin targets, or oversize bitmaps.
+/// Capture the outgoing viewport bitmap (root-only) for a cross-document navigation.
 pub fn State.capture_cross_doc(mut s: State, move bm: raster.Bitmap, from_url: str, to_url: str) -> bool {
+    s.capture_cross_doc_named(move bm, [], from_url, to_url)
+}
+
+/// Capture the outgoing root bitmap and isolated named snapshots for a cross-document navigation.
+/// Immediately rejects ineligible schemes (`file:`, `about:`, etc.), cross-origin targets,
+/// duplicate names, or bitmaps exceeding the combined 32 MiB budget.
+pub fn State.capture_cross_doc_named(
+    mut s: State,
+    move bm: raster.Bitmap,
+    move named: Vec<NamedSnapshot>,
+    from_url: str,
+    to_url: str,
+    now_ns: u64 = 0,
+) -> bool {
     s.clear()
     if !eligible_url(from_url) || !same_origin(from_url, to_url) || !valid_bitmap(bm) {
+        return false
+    }
+    if validate_named_batch(bm.px.len(), named).is_none() {
         return false
     }
     let tok = s.next_token
     s.next_token += 1
     s.old = move bm
+    s.old_named = move named
     s.token = tok
     s.phase = .PendingCrossDoc
     s.cross_document = true
     s.origin_url = base.own(from_url)
+    s.captured_ns = now_ns
     s.epoch += 1
     true
 }
 
 pub fn State.is_pending_cross_doc(s: State) -> bool { s.phase is .PendingCrossDoc }
 
+/// Release a pending cross-document transition if the incoming document failed to become ready in time.
+pub fn State.pending_cross_doc_expired(mut s: State, now_ns: u64) -> bool {
+    if !(s.phase is .PendingCrossDoc) || s.captured_ns == 0 { return false }
+    if now_ns.saturating_sub(s.captured_ns) >= PENDING_CROSS_DOC_TIMEOUT_NS {
+        s.clear()
+        return true
+    }
+    false
+}
+
 /// Early origin check when the incoming document's final post-redirect URL arrives.
-/// Drops the captured snapshot immediately on mismatch or opaque origin.
+/// Drops all captured root + named snapshots immediately on mismatch or opaque origin.
 pub fn State.validate_incoming_origin(mut s: State, incoming_url: str, opaque_origin: bool) -> bool {
     if !(s.phase is .PendingCrossDoc) { return false }
     if opaque_origin || !same_origin(s.origin_url, incoming_url) {
@@ -169,7 +237,7 @@ pub fn State.validate_incoming_origin(mut s: State, incoming_url: str, opaque_or
     true
 }
 
-/// Activate (or immediately drop) a pending cross-document transition once the incoming document is styled.
+/// Activate (or immediately drop) a pending cross-document transition (root-only).
 pub fn State.activate_cross_doc(
     mut s: State,
     incoming_url: str,
@@ -181,12 +249,41 @@ pub fn State.activate_cross_doc(
     now_ns: u64,
     duration_ns: u64 = DEFAULT_DURATION_NS,
 ) -> bool {
+    s.activate_cross_doc_named(
+        incoming_url, opaque_origin, opted_in, reduced_motion,
+        viewport_w, viewport_h, [], now_ns, duration_ns,
+    )
+}
+
+/// Activate (or immediately drop) a pending cross-document transition with incoming named snapshots.
+pub fn State.activate_cross_doc_named(
+    mut s: State,
+    incoming_url: str,
+    opaque_origin: bool,
+    opted_in: bool,
+    reduced_motion: bool,
+    viewport_w: u32,
+    viewport_h: u32,
+    move new_named: Vec<NamedSnapshot>,
+    now_ns: u64,
+    duration_ns: u64 = DEFAULT_DURATION_NS,
+) -> bool {
     if !(s.phase is .PendingCrossDoc) { return false }
     if !opted_in || reduced_motion || opaque_origin || !same_origin(s.origin_url, incoming_url) ||
        s.old.w != viewport_w || s.old.h != viewport_h {
         s.clear()
         return false
     }
+    let existing = s.snapshot_bytes()
+    if validate_named_batch(existing, new_named).is_none() {
+        s.clear()
+        return false
+    }
+    let names: Vec<str> = Vec.with_capacity(new_named.len())
+    for i in 0..new_named.len() { names.push(base.own(new_named[i].name)) }
+    let old_snaps = std.mem.take(mut s.old_named)
+    s.groups = build_groups(move old_snaps, move new_named)
+    s.active_new_names = move names
     s.phase = .Animating
     s.start_ns = now_ns
     s.duration_ns = if duration_ns == 0 { DEFAULT_DURATION_NS } else { duration_ns }
@@ -201,14 +298,14 @@ pub fn State.shift_back(mut s: State, delta_ns: u64) {
     }
 }
 
-/// Whether an animation is actively crossfading at `now_ns`.
+/// Whether an animation is actively morphing/crossfading at `now_ns`.
 /// Returns `false` during `Idle`, `PendingSameDoc`, `PendingCrossDoc`, or once `duration_ns` elapses.
 pub fn State.is_active_at(s: State, now_ns: u64) -> bool {
     if !(s.phase is .Animating) { return false }
     now_ns.saturating_sub(s.start_ns) < s.duration_ns
 }
 
-/// Advance the state clock, releasing the snapshot immediately once the animation ends.
+/// Advance the state clock, releasing all snapshots immediately once the animation ends.
 pub fn State.advance(mut s: State, now_ns: u64) -> bool {
     if !(s.phase is .Animating) { return false }
     if now_ns.saturating_sub(s.start_ns) >= s.duration_ns {
@@ -227,8 +324,16 @@ pub fn State.alpha_at(s: State, now_ns: u64) -> Option<f32> {
     .Some(progress(elapsed, s.duration_ns))
 }
 
-/// Blend the captured snapshot with the live rendered viewport `dst` at `now_ns`.
-/// Drops the snapshot immediately if viewport dimensions changed, `dst` size mismatches, or animation finished.
+/// Whether the live root render for `(viewport_w, viewport_h)` should exclude active new named elements.
+pub fn State.should_exclude_new(s: State, viewport_w: u32, viewport_h: u32) -> bool {
+    !s.capturing && s.phase is .Animating && s.old.w == viewport_w && s.old.h == viewport_h && !s.active_new_names.is_empty()
+}
+
+/// Participating `view-transition-name`s that must be excluded from the live new root paint during animation.
+pub fn State.excluded_new_names(s: State) -> view Vec<str> { s.active_new_names }
+
+/// Composite the root crossfade and all matched/exiting/entering named groups onto `dst` at `now_ns`.
+/// Drops all snapshots immediately if viewport dimensions changed, `dst` size mismatches, or animation finished.
 /// Never displays a snapshot while `PendingCrossDoc` (before incoming opt-in and same-origin verification).
 pub fn State.composite(mut s: State, mut dst: raster.Bitmap, now_ns: u64, viewport_w: u32, viewport_h: u32) -> bool {
     if s.capturing { return false }
@@ -238,7 +343,15 @@ pub fn State.composite(mut s: State, mut dst: raster.Bitmap, now_ns: u64, viewpo
         return false
     }
     if s.phase is .PendingSameDoc {
-        return blend_in_place(s.old, mut dst, 0.0)
+        if !blend_in_place(s.old, mut dst, 0.0) {
+            s.clear()
+            return false
+        }
+        for i in 0..s.old_named.len() {
+            let snap: view NamedSnapshot = s.old_named[i]
+            composite_single(mut dst, snap.bitmap, snap.rect, 1.0)
+        }
+        return true
     }
     let elapsed = now_ns.saturating_sub(s.start_ns)
     if elapsed >= s.duration_ns {
@@ -249,6 +362,9 @@ pub fn State.composite(mut s: State, mut dst: raster.Bitmap, now_ns: u64, viewpo
     if !blend_in_place(s.old, mut dst, a) {
         s.clear()
         return false
+    }
+    for i in 0..s.groups.len() {
+        composite_group(mut dst, s.groups[i], a)
     }
     true
 }
@@ -271,5 +387,21 @@ pub fn State.mark(s: State, now_ns: u64) -> u64 {
     }
 }
 
-pub fn State.snapshot_bytes(s: State) -> u64 { s.old.px.len() }
+/// Total stored bytes across root snapshot and all old + new named snapshots combined.
+pub fn State.snapshot_bytes(s: State) -> u64 {
+    let total = s.old.px.len()
+    for i in 0..s.old_named.len() { total += s.old_named[i].bitmap.px.len() }
+    for i in 0..s.groups.len() {
+        if s.groups[i].old_bm is .Some(ob) { total += ob.px.len() }
+        if s.groups[i].new_bm is .Some(nb) { total += nb.px.len() }
+    }
+    total
+}
+
+/// Remaining byte headroom within `MAX_SNAPSHOT_BYTES`.
+pub fn State.remaining_budget_bytes(s: State) -> u64 {
+    MAX_SNAPSHOT_BYTES.saturating_sub(s.snapshot_bytes())
+}
+
 pub fn State.snapshot_size(s: State) -> (u32, u32) { (s.old.w, s.old.h) }
+pub fn State.group_count(s: State) -> u64 { s.groups.len() }
