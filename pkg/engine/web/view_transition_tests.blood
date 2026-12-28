@@ -574,3 +574,91 @@ test "duplicate view-transition-name skips cleanly in same-doc and cross-doc tra
     let px_d = shot_px(shot_dup, 10, 10)
     assert px_d.0 == 0 && px_d.1 == 0 && px_d.2 == 255
 }
+
+test "single vt_now timestamp prevents 250ms TOCTOU blank hole and advance releases expired cross-doc snapshots" {
+    // 1. TOCTOU regression: crossing 250 ms between view_transition_exclusions and apply_view_transition
+    // must still composite the excluded named element using the captured vt_now timestamp.
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true, width: 120.0, height: 60.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html>
+        <style>
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; position: relative; }
+            #box { position: absolute; left: 0px; top: 10px; width: 20px; height: 20px; background: #ff0000; view-transition-name: box; }
+        </style>
+        <div id="box"></div>
+    """, "https://vt-toctou.test/")
+    let _ = p.screenshot(ShotOptions {})?
+    let _ = p.pause_time()
+    p.execute("""
+        globalThis.ready = false;
+        const t = document.startViewTransition(() => {
+            const el = document.getElementById('box');
+            el.style.left = '80px';
+            el.style.background = '#0000ff';
+        });
+        t.ready.then(() => { ready = true; });
+    """)?
+    assert p.step_time(10_000_000)
+    assert p.evaluate("ready")? == "true"
+
+    // Step to 249 ms (1 ms before the 250 ms deadline).
+    assert p.step_time(239_000_000)
+    let clip = base.Rect { x: 0.0, y: 0.0, w: 120.0, h: 60.0 }
+    let (exclude, vt_now) = p.host.view_transition_exclusions(clip)
+    assert exclude.len() == 1 && exclude[0] == "box"
+
+    // Paint the live root excluding #box (so the box area is white in `out` before compositing).
+    p.host.prepare_pictures(clip)
+    let out = paint.render_with_excluding_vt(
+        mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles,
+        mut p.host.db, p.host.pictures, screen_paint(clip, p.host.o.scale, base.WHITE, false, false), exclude,
+    )
+    let hole = shot_px(out, 90, 20)
+    assert hole.0 == 255 && hole.1 == 255 && hole.2 == 255
+
+    // Advance clock past 250 ms mid-paint (synchronously, without running JS tasks) before apply_view_transition runs!
+    p.host.scheduler.virtual_ns += 10_000_000
+    assert !p.host.has_active_motion()
+
+    // Passing the captured vt_now must composite #box cleanly instead of dropping it and leaving a white hole.
+    p.host.apply_view_transition(mut out, vt_now)
+    let filled = shot_px(out, 90, 20)
+    assert filled.2 > 200 && filled.0 < 20 && filled.1 < 20
+
+    // 2. GPU-tile snapshot leak regression: after 250 ms, advance() releases all cross-doc snapshots
+    // even when has_active_motion() is false and screenshot()/apply_view_transition() is bypassed.
+    let q = Page.open(net.Handle.offline()?, PageOptions { scripts: false, visuals: true, width: 120.0, height: 60.0 })
+    defer q.close()
+    let page_a = """
+        <!doctype html>
+        <style>
+            @view-transition { navigation: auto; }
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; }
+            .logo { width: 20px; height: 20px; background: #ff0000; view-transition-name: logo; }
+        </style>
+        <div class="logo"></div>
+    """
+    let page_b = """
+        <!doctype html>
+        <style>
+            @view-transition { navigation: auto; }
+            html, body { margin: 0; width: 100%; height: 100%; background: #ffffff; }
+            .logo { width: 20px; height: 20px; background: #0000ff; view-transition-name: logo; }
+        </style>
+        <div class="logo"></div>
+    """
+    let _ = q.set_content(page_a, "https://vt-leak.test/a")
+    let _ = q.screenshot(ShotOptions {})?
+    let _ = q.set_content(page_b, "https://vt-leak.test/b")
+    let _ = q.pause_time()
+    assert q.host.has_active_motion()
+    assert q.host.view_transition.snapshot_bytes() > 0
+
+    assert q.step_time(300_000_000)
+    assert !q.host.has_active_motion()
+    // Exact check added to cast_tick before active_motion = p.host.has_active_motion():
+    if q.host.view_transition.phase is .Animating { let _ = q.host.view_transition.advance(q.host.page_now()) }
+    assert q.host.view_transition.phase is .Idle
+    assert q.host.view_transition.snapshot_bytes() == 0
+}
