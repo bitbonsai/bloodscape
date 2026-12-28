@@ -1,0 +1,104 @@
+namespace web
+
+priv fn page_marks_hash(p: Page) -> u64 {
+    let b = std.bytes.Bytes.new()
+    p.window_marks(mut b)
+    std.bytes.load_u64_le(std.hash.blake3(b), 0)
+}
+
+priv fn host_marks_hash(h: Host) -> u64 {
+    let b = std.bytes.Bytes.new()
+    h.window_marks(mut b)
+    std.bytes.load_u64_le(std.hash.blake3(b), 0)
+}
+
+test "page window_marks tracks selection changes across realms" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    let _ = p.set_content("<p id=t>hello world</p>", "https://example.test/")
+    let _ = p.evaluate("1")?
+    let before = page_marks_hash(p)
+    let _ = p.evaluate("window.getSelection().selectAllChildren(document.getElementById('t'))")?
+    let selected = page_marks_hash(p)
+    assert selected != before
+    let _ = p.evaluate("window.getSelection().removeAllRanges()")?
+    let cleared = page_marks_hash(p)
+    assert cleared != selected
+}
+
+test "window_marks tracks sheets_dirty, layout_dirty, wake_sections, and box scroll-snap" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    let _ = p.set_content("<style>body{margin:0}section{content-visibility:auto}section p{height:100px}</style><section id=a><p></section>", "https://example.test/")
+    p.host.ensure_layout()
+    let clean = host_marks_hash(p.host)
+    p.host.view.sheets_dirty = true
+    let dirty_sheets = host_marks_hash(p.host)
+    assert dirty_sheets != clean
+    p.host.view.sheets_dirty = false
+    p.host.view.layout_dirty = true
+    let dirty_layout = host_marks_hash(p.host)
+    assert dirty_layout != clean && dirty_layout != dirty_sheets
+    p.host.view.layout_dirty = false
+
+    let moves_before = p.host.cssom.moves
+    wake_sections(mut p.host)
+    assert p.host.cssom.moves > moves_before
+
+    // Box scroll-snap in snap_again must bump cssom.moves.
+    let p2 = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+    defer p2.close()
+    let _ = p2.set_content("<!doctype html><style>body{margin:0}#s{width:600px;height:100px;overflow:auto;display:flex;scrollbar-width:none;scroll-snap-type:x mandatory}#s>div{flex:none;width:500px;height:90px;scroll-snap-align:center}</style><div id=s><div>a</div><div>b</div><div>c</div><div>d</div></div>", "https://example.test/")
+    p2.wait(.Load, 2000)?
+    p2.host.ensure_layout()
+    let box_id = if p2.host.doc.atoms.find("s") is .Some(a) { p2.host.doc.by_id(p2.host.doc.root, a) } else { base.NO_NODE }
+    assert box_id.is_some()
+    p2.host.cssom.scrolls.insert((p2.host.at, box_id.ix), base.Point { x: 620.0, y: 0.0 })
+    let snap_moves = p2.host.cssom.moves
+    snap_again(mut p2.host)
+    assert scroll_offset(p2.host, .Box(box_id)).x != 620.0
+    assert p2.host.cssom.moves > snap_moves
+}
+
+test "has_active_motion is true only for running or pending-play animations" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>@keyframes k { from { opacity: 0 } to { opacity: 1 } } .go { animation: k 500ms linear; }</style><div id=a></div>")
+    assert !rt.host.has_active_motion()
+
+    run_frame(mut rt, [], 100.0)
+    let _ = run(mut rt, "var anim = a.animate({ opacity: [0, 1] }, 500); 1")
+    // Pending play is active.
+    assert rt.host.has_active_motion()
+
+    // Committed and running at 200ms (< 500ms).
+    run_frame(mut rt, [], 100.0)
+    rt.host.cssom.clock = 300.0
+    assert rt.host.has_active_motion()
+
+    // Paused is not active.
+    let _ = run(mut rt, "anim.pause(); 1")
+    run_frame(mut rt, [], 300.0)
+    assert !rt.host.has_active_motion()
+
+    // Resumed is active again.
+    let _ = run(mut rt, "anim.play(); 1")
+    assert rt.host.has_active_motion()
+    run_frame(mut rt, [], 300.0)
+    assert rt.host.has_active_motion()
+
+    // Zero playbackRate is not active.
+    let _ = run(mut rt, "anim.playbackRate = 0; 1")
+    assert !rt.host.has_active_motion()
+    let _ = run(mut rt, "anim.playbackRate = 1; 1")
+    assert rt.host.has_active_motion()
+
+    // Finished is not active, even though cssom.anims stays non-empty.
+    run_frame(mut rt, [], 1000.0)
+    assert !rt.host.cssom.anims.is_empty()
+    assert !rt.host.has_active_motion()
+
+    // Cancelled (idle) is not active.
+    let _ = run(mut rt, "var b = a.animate({ opacity: [0, 1] }, 500); b.cancel(); 1")
+    assert !rt.host.has_active_motion()
+}

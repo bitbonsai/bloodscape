@@ -83,7 +83,9 @@ pub fn part_of(v: std.json.Value, key: str) -> std.json.Value {
 }
 
 /// The child shows pages, so what it says is input from a stranger: anything odd ends it.
-pub fn read_note(bytes: [u8]) -> Note {
+pub fn read_note(bytes: [u8]) -> Note { read_note_capped(bytes, MAX_PIXELS) }
+
+fn read_note_capped(bytes: [u8], pixel_cap: u64) -> Note {
     let v = std.json.decode_value_bytes(bytes, 64) catch { std.json.Bad { .. } => return .Gone { why: "it sent a message that isn't JSON" } }
     if v.get_view("id") is .Some(id) {
         let failed = v.get_view("error").is_some()
@@ -93,14 +95,59 @@ pub fn read_note(bytes: [u8]) -> Note {
     let session = text_of(v, "sessionId")
     if method != "Page.screencastFrame" { return .Event { method, session, params: part_of(v, "params") } }
     let .Some(params) = v.get_view("params") else { return .Gone { why: "it sent a picture without parts" } }
-    if read_picture(params) is .Some(picture) { .Picture { session, picture: move picture } }
+    if read_picture(params, pixel_cap) is .Some(picture) { .Picture { session, picture: move picture } }
     else { .Gone { why: "it sent a picture that can't be read" } }
+}
+
+/// Tracks negotiated `Emulation.setDeviceMetricsOverride` views written to the child, returning
+/// the new decoded-pixel cap covering `prior` and `told` whenever a view override was sent.
+fn track_sent_views(text: str, mut prior: u64, mut told: u64) -> Option<u32> {
+    if !text.contains("Emulation.setDeviceMetricsOverride") { return .None }
+    let bytes = std.bytes.of_str(text)
+    let start: u64 = 0
+    let updated = false
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), 0)
+        let part = bytes[start..end]
+        match try std.json.decode_value_bytes(part, 32) {
+            .Ok(v) => {
+                if text_of(v, "method") == "Emulation.setDeviceMetricsOverride" {
+                    let params = part_of(v, "params")
+                    let wf = number_of(params, "width")
+                    let hf = number_of(params, "height")
+                    let sf = number_of(params, "deviceScaleFactor")
+                    if wf >= 1.0 && hf >= 1.0 && sf > 0.0 && wf.is_finite() && hf.is_finite() && sf.is_finite() {
+                        let view = View {
+                            w: std.num.min(wf.to_u32(), MAX_SIDE)
+                            h: std.num.min(hf.to_u32(), MAX_SIDE)
+                            scale: sf.to_f32()
+                        }
+                        let px = std.num.min(view_pixels(view), MAX_PIXELS)
+                        prior = told
+                        told = px
+                        updated = true
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        start = if end < bytes.len() { end + 1 } else { bytes.len() }
+    }
+    if updated { .Some(std.num.min(std.num.max(prior, told), MAX_PIXELS).to_u32()) } else { .None }
 }
 
 /// Windows go up to 16384 points a side; two screens' worth of pixels is plenty.
 const MAX_PIXELS: u64 = 134_217_728
 
-priv fn read_picture(params: std.json.Value) -> Option<Picture> {
+priv fn encoded_limit(pixel_cap: u64, patch: bool) -> u64 {
+    if patch { return framewire.MAX_PATCH * 4 / 3 + 4 }
+    let bound = if pixel_cap <= MAX_PIXELS { pixel_cap * 6 + 65_536 } else { MAX_MESSAGE }
+    std.num.min(bound, MAX_MESSAGE)
+}
+
+priv fn read_picture(params: std.json.Value, pixel_cap: u64) -> Option<Picture> {
+    let cap = std.num.min(pixel_cap, MAX_PIXELS)
+    if cap == 0 { return .None }
     let meta = part_of(params, "metadata")
     let ack = number_of(params, "sessionId").to_u64()
     let .Some(data) = params.get_view("data") else { return .None }
@@ -108,7 +155,10 @@ priv fn read_picture(params: std.json.Value) -> Option<Picture> {
     let rows: Option<bool> = if meta.get_view("rows") is .Some(flag) { .Some(flag.as_bool()?) } else { .None }
     let w = part_of(meta, "w").as_u64() ?? 0
     let h = part_of(meta, "h").as_u64() ?? 0
-    if rows.is_some() && !valid_surface(w, h, text.len(), rows == .Some(true)) { return .None }
+    if rows.is_some() {
+        if !valid_surface(w, h, text.len(), rows == .Some(true)) || w * h > cap { return .None }
+    }
+    if text.len() > encoded_limit(cap, rows == .Some(true)) { return .None }
     let raw = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { std.Malformed { .. } => return .None }
     let picture = Picture {
         rows, ack, w, h, rgba: []
@@ -118,12 +168,12 @@ priv fn read_picture(params: std.json.Value) -> Option<Picture> {
     if rows == .Some(true) {
         picture.rgba = move raw
     } else {
-        let caps = image.Caps { max_pixels: if rows.is_some() { w * h } else { MAX_PIXELS } }
+        let caps = image.Caps { max_pixels: if rows.is_some() { w * h } else { cap } }
         let head = image.decode_into(raw, caps, mut picture.rgba) catch { _e => return .None }
         if rows.is_some() && (head.w.to_u64() != w || head.h.to_u64() != h) { return .None }
         picture.w = head.w.to_u64()
         picture.h = head.h.to_u64()
-        if head.w == 0 || head.h == 0 || picture.rgba.len() != picture.w * picture.h * 4 { return .None }
+        if head.w == 0 || head.h == 0 || picture.w * picture.h > cap || picture.rgba.len() != picture.w * picture.h * 4 { return .None }
     }
     .Some(move picture)
 }

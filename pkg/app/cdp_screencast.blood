@@ -54,17 +54,19 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
 }
 
 /// A number that changes when a document's content, styles or scroll position do.
-priv fn page_marks(mut p: web.Page, window: bool) -> u64 {
+priv fn page_marks(mut p: web.Page, window: bool, sample_motion: bool) -> u64 {
     let back = p.host.at
     let h = std.bytes.Bytes.new()
-    if window { p.host.window_marks(mut h) }
+    if window { p.window_marks(mut h) }
     for d in 0u32..p.host.documents() {
         p.host.enter(d)
         if p.host.view.retired { continue }
         // Animation samples advance style_pass only when they change.
-        if window && !p.host.cssom.anims.is_empty() && p.host.view.phase is .Interactive | .Complete { p.host.ensure_style() }
+        if window && sample_motion && p.host.view.phase is .Interactive | .Complete { p.host.ensure_style() }
         h.push_u64_le(p.host.doc.version)
         h.push_u32_le(p.host.view.style_pass.to_u32())
+        h.push_byte(if p.host.view.sheets_dirty { 1 } else { 0 })
+        h.push_byte(if p.host.view.layout_dirty { 1 } else { 0 })
         h.push_u32_le(p.host.view.scroll.x.to_bits())
         h.push_u32_le(p.host.view.scroll.y.to_bits())
         h.push_u32_le(p.host.view.size.w.to_bits())
@@ -83,17 +85,20 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } 
     if !c.frames[0].seen.commit { return now + CAST_GAP }
     // A standard DevTools client retains its original polling and animation semantics.
     let window = c.casts.len() == 1 && c.casts[0].rows
+    let active_motion = false
     if window {
         if c.casts[0].waiting > 0 { return now + CAST_GAP }
         if now < c.casts[0].at + WINDOW_GAP { return c.casts[0].at + WINDOW_GAP }
         // CSS time normally advances on script tasks. A quiet page needs
         // a clock too, even when it never requests an animation callback.
-        if !p.host.cssom.anims.is_empty() { web.tick(mut p.host, false) }
+        active_motion = p.host.has_active_motion()
+        if active_motion { web.tick(mut p.host, false) }
     }
-    let marks = page_marks(mut p, window)
+    let sample = active_motion || p.host.cssom.motion_dirty
+    let marks = page_marks(mut p, window, sample)
     let poll = !window || p.host.needs_frame_poll()
     let look = now + CAST_GAP
-    if window { look = now + (if p.host.cssom.anims.is_empty() { CAST_LOOK } else { WINDOW_GAP }) }
+    if window { look = now + (if p.host.has_active_motion() { WINDOW_GAP } else { CAST_LOOK }) }
     for i in 0..c.casts.len() {
         let x: view Cast = c.casts[i]
         if x.waiting >= x.most { continue }
@@ -103,16 +108,17 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } 
             continue
         }
         if x.sent > 0 && x.marks == marks && (!poll || now < x.at + CAST_LOOK) { continue }
-        cast_one(mut c, mut p, i, marks)
+        cast_one(mut c, mut p, i, marks, window)
         // Page.pump skips even ready work if its deadline has passed.
         if c.casts[i].rows {
-            look = std.num.max(std.num.min(look, now + gap), std.perf.now_ns() + 1_000_000)
+            let next = if p.host.has_active_motion() { std.num.min(look, now + gap) } else { look }
+            look = std.num.max(next, std.perf.now_ns() + 1_000_000)
         }
     }
     look
 }
 
-priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks } {
+priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, window: bool) needs { std.tasks.Tasks } {
     // A turn may have changed the DOM without reading geometry. The
     // renderer consumes an existing layout; don't paint the last one and
     // then mark the new version as seen.
@@ -132,6 +138,7 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
     c.casts[i].at = if rows { start } else { std.perf.now_ns() }
     c.casts[i].marks = marks
     let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
+    if window { c.casts[i].marks = page_marks(mut p, true, false) }
     let delta = rows && w.to_u64() * h.to_u64() <= framewire.MAX_PIXELS
     let shift = ((clip.y - c.casts[i].previous_y) * was).round().to_i32()
     let patch: Option<Vec<u8>> = if delta && w == c.casts[i].previous_w { framewire.patch(c.casts[i].previous, px, w, h, shift) } else { .None }
