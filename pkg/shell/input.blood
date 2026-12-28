@@ -1,0 +1,188 @@
+/// What a person does in the page area, turned into DevTools commands. Pure, so tests can replay it.
+namespace shell
+
+/// One thing the person did, in points from the page's top left corner.
+pub enum Act {
+    Move { x: f32, y: f32, mods: u32 }
+    Leave
+    Press { x: f32, y: f32, mods: u32, button: ui.Button, clicks: u32 }
+    Release { x: f32, y: f32, mods: u32, button: ui.Button }
+    /// The press ended without a release: the window lost the keyboard, say.
+    Cancel
+    Wheel { x: f32, y: f32, mods: u32, dx: f32, dy: f32 }
+    Key { key: ui.KeyIn, mods: u32, repeat: bool }
+    KeyUp { key: ui.KeyIn, mods: u32 }
+    Text { text: str, mods: u32 }
+    Mods { mods: u32 }
+    Blur
+}
+
+pub struct Command {
+    pub method: str
+    pub params: str
+    /// A move or a turn of the wheel: the next one waits for its answer.
+    pub paced: bool = false
+}
+
+@derive(Copy)
+priv struct Spot { x: f32, y: f32, mods: u32 }
+
+@derive(Copy)
+priv struct Turn { at: Spot, dx: f32, dy: f32 }
+
+pub struct Hands {
+    /// Keys that are down, as they were pressed.
+    held: Vec<WebKey> = []
+    mods: u32 = 0
+    /// DevTools' mask of buttons that are down: left 1, right 2, middle 4.
+    buttons: u32 = 0
+    clicks: u32 = 0
+    at: Spot = Spot { x: 0.0, y: 0.0, mods: 0 }
+    /// A move or turn is with the page. Later ones are merged until it answers, so a slow page is never
+    /// behind by more than one.
+    busy: bool = false
+    move_next: Option<Spot> = .None
+    turn_next: Option<Turn> = .None
+}
+
+pub fn button_name(b: ui.Button) -> str { match b { .Left => "left", .Right => "right", .Middle => "middle" } }
+priv fn button_bit(b: ui.Button) -> u32 { match b { .Left => 1, .Right => 2, .Middle => 4 } }
+
+priv fn mouse(kind: str, s: Spot, button: str, buttons: u32, clicks: u32, more: str) -> str {
+    "{\"type\":\"$kind\",\"x\":${number(s.x.to_f64())},\"y\":${number(s.y.to_f64())},\"modifiers\":${s.mods},\"button\":\"$button\",\"buttons\":$buttons,\"clickCount\":$clicks$more}"
+}
+
+priv fn mouse_out(mut out: Vec<Command>, params: str, paced: bool) {
+    out.push(Command { method: "Input.dispatchMouseEvent", params: params.clone(), paced })
+}
+
+priv fn key_out(mut out: Vec<Command>, kind: str, k: WebKey, mods: u32, repeat: bool, text: str) {
+    let typed = if text == "" { "" } else { ",\"text\":${quoted(text)},\"unmodifiedText\":${quoted(text)}" }
+    let again = if repeat { ",\"autoRepeat\":true" } else { "" }
+    let side = if k.vk is 16 | 17 | 18 | 91 { ",\"location\":1" } else { "" }
+    out.push(Command { method: "Input.dispatchKeyEvent", params: "{\"type\":\"$kind\",\"modifiers\":$mods,\"key\":${quoted(k.key)},\"code\":${quoted(k.code)},\"windowsVirtualKeyCode\":${k.vk}$typed$again$side}" })
+}
+
+/// Send the moves and turns that waited, whether or not the page has answered: something that must come
+/// after them is on its way.
+priv fn settle(mut h: Hands, mut out: Vec<Command>) {
+    if h.move_next is .Some(s) { h.move_next = .None; mouse_out(mut out, mouse("mouseMoved", s, "none", h.buttons, 0, ""), false) }
+    if h.turn_next is .Some(t) { h.turn_next = .None; mouse_out(mut out, wheel(t, h.buttons), false) }
+}
+
+priv fn wheel(t: Turn, buttons: u32) -> str {
+    mouse("mouseWheel", t.at, "none", buttons, 0, ",\"deltaX\":${number(t.dx.to_f64())},\"deltaY\":${number(t.dy.to_f64())}")
+}
+
+/// The page answered the last paced command.
+pub fn Hands.answered(mut h: Hands, mut out: Vec<Command>) {
+    h.busy = false
+    if h.turn_next is .Some(t) {
+        h.turn_next = .None
+        h.busy = true
+        mouse_out(mut out, wheel(t, h.buttons), true)
+    } else if h.move_next is .Some(s) {
+        h.move_next = .None
+        h.busy = true
+        mouse_out(mut out, mouse("mouseMoved", s, "none", h.buttons, 0, ""), true)
+    }
+}
+
+/// Modifier keys have no events of their own in `ui`, only their new state.
+priv fn turn_mods(mut h: Hands, mut out: Vec<Command>, now: u32) {
+    if now == h.mods { return }
+    for bit in [SHIFT, CTRL, ALT, META] {
+        if h.mods & bit == now & bit { continue }
+        // macOS doesn't report the release of a key that was pressed with Cmd.
+        if bit == META && now & META == 0 { let_go(mut h, mut out) }
+        h.mods = h.mods ^ bit
+        key_out(mut out, if now & bit != 0 { "rawKeyDown" } else { "keyUp" }, modifier_key(bit), h.mods, false, "")
+    }
+}
+
+priv fn let_go(mut h: Hands, mut out: Vec<Command>) {
+    let held = std.mem.take(mut h.held)
+    for k in held { key_out(mut out, "keyUp", k, h.mods, false, "") }
+}
+
+priv fn press_key(mut h: Hands, mut out: Vec<Command>, move k: WebKey, text: str, repeat: bool) {
+    if k.key == "" { return }
+    let again = repeat || h.held.any({ x => x.code == k.code && x.key == k.key })
+    key_out(mut out, if text == "" { "rawKeyDown" } else { "keyDown" }, k, h.mods, again, text)
+    h.held.retain { x => x.code != k.code || (k.code == "" && x.key != k.key) }
+    h.held.push(move k)
+}
+
+pub fn Hands.act(mut h: Hands, a: Act, mut out: Vec<Command>) {
+    match a {
+        .Move { x, y, mods } => {
+            h.at = Spot { x, y, mods }
+            if h.busy { h.move_next = .Some(h.at); return }
+            h.busy = true
+            mouse_out(mut out, mouse("mouseMoved", h.at, "none", h.buttons, 0, ""), true)
+        }
+        // Outside the page the pointer is over nothing.
+        .Leave => {
+            if h.buttons != 0 { return }
+            h.move_next = .None
+            mouse_out(mut out, mouse("mouseMoved", Spot { x: -1.0, y: -1.0, mods: h.mods }, "none", 0, 0, ""), false)
+        }
+        .Press { x, y, mods, button, clicks } => {
+            settle(mut h, mut out)
+            h.at = Spot { x, y, mods }
+            h.buttons = h.buttons | button_bit(button)
+            h.clicks = clicks
+            mouse_out(mut out, mouse("mousePressed", h.at, button_name(button), h.buttons, clicks, ""), false)
+        }
+        .Release { x, y, mods, button } => {
+            settle(mut h, mut out)
+            h.at = Spot { x, y, mods }
+            h.buttons = h.buttons & ~button_bit(button)
+            mouse_out(mut out, mouse("mouseReleased", h.at, button_name(button), h.buttons, h.clicks, ""), false)
+        }
+        // Without a button the page ends the press and nothing is clicked.
+        .Cancel => {
+            if h.buttons == 0 { return }
+            h.buttons = 0
+            mouse_out(mut out, mouse("mouseReleased", h.at, "none", 0, 0, ""), false)
+        }
+        .Wheel { x, y, mods, dx, dy } => {
+            let t = Turn { at: Spot { x, y, mods }, dx, dy }
+            if h.turn_next is .Some(was) { t.dx += was.dx; t.dy += was.dy }
+            if h.busy { h.turn_next = .Some(t); return }
+            h.busy = true
+            mouse_out(mut out, wheel(t, h.buttons), true)
+        }
+        .Key { key, mods, repeat } => {
+            settle(mut h, mut out)
+            turn_mods(mut h, mut out, mods)
+            let k = web_key(key)
+            // A chord types nothing.
+            let text = if mods & (CTRL | META | ALT) != 0 && k.key != "Enter" { "" } else { k.text.clone() }
+            press_key(mut h, mut out, move k, text, repeat)
+        }
+        .Text { text, mods } => {
+            settle(mut h, mut out)
+            turn_mods(mut h, mut out, mods)
+            if text == "" { return }
+            let first = std.text.decode_char(text, 0)
+            if first.len == text.len() { press_key(mut h, mut out, char_key(first.c), text, false) }
+            else { out.push(Command { method: "Input.insertText", params: "{\"text\":${quoted(text)}}" }) }
+        }
+        .KeyUp { key, mods } => {
+            settle(mut h, mut out)
+            let k = web_key(key)
+            // The release names the key without Shift. Give it the name it was pressed with.
+            let down = h.held.find_index({ x => if k.code == "" { x.key == k.key } else { x.code == k.code } })
+            if down is .Some(i) { key_out(mut out, "keyUp", h.held[i], h.mods, false, "") }
+            if down is .Some(i) { let _ = h.held.remove(i) ?? move k }
+            turn_mods(mut h, mut out, mods)
+        }
+        .Mods { mods } => turn_mods(mut h, mut out, mods)
+        .Blur => {
+            settle(mut h, mut out)
+            let_go(mut h, mut out)
+            turn_mods(mut h, mut out, 0)
+        }
+    }
+}

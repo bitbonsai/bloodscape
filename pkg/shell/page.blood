@@ -1,0 +1,179 @@
+/// The browser as the window knows it: one connection, and the page that shows. Pure: it takes notes
+/// from the child and gives back commands. Tabs would add pages here; every page has its own session,
+/// input state and picture already.
+namespace shell
+
+@derive(Copy, Eq)
+pub enum PageState { Opening, Live, Crashed }
+
+/// The page area: CSS pixels, which are the window's points, and the screen's scale.
+@derive(Copy, Eq)
+pub struct View {
+    pub w: u32
+    pub h: u32
+    pub scale: f32
+}
+
+pub struct Page {
+    pub target: str = ""
+    pub session: str = ""
+    pub state: PageState = .Opening
+    pub title: str = ""
+    pub url: str = ""
+    hands: Hands = Hands {}
+    /// The view the page was last told of, and whether it has yet to answer.
+    told: Option<View> = .None
+    resizing: bool = false
+}
+
+@derive(Copy)
+priv enum Ask { Nothing, Targets, Attach, Paced, Resized, Casting }
+
+@derive(Copy)
+priv struct Wait { id: u64, ask: Ask }
+
+pub struct Browser {
+    pub page: Page = Page {}
+    /// Why there is no browser any more, "" while there is one.
+    pub gone: str = ""
+    /// One line for the top of the window.
+    pub hint: str = ""
+    /// Commands for the child, each with its zero byte.
+    pub out: str = ""
+    /// The newest picture, until the window takes it.
+    pub picture: Option<Picture> = .None
+    view: View
+    next_id: u64 = 1
+    waits: Vec<Wait> = []
+}
+
+/// The page takes at most this much, as Chrome's DevTools do.
+const MAX_SIDE: u32 = 16_384
+
+priv fn side(x: f32) -> u32 { if !(x >= 1.0) { 1 } else if x > MAX_SIDE.to_f32() { MAX_SIDE } else { x.to_u32() } }
+
+/// The page area under a top strip of `strip` points, in a window of `w` by `h`.
+pub fn view_of(w: f32, h: f32, strip: f32, scale: f32) -> View {
+    View { w: side(w), h: side(h - strip), scale: if scale > 0.0 { scale } else { 1.0 } }
+}
+
+pub fn Browser.new(view: View) -> Browser {
+    let b = Browser { view }
+    b.ask("", "Target.setDiscoverTargets", "{\"discover\":true}", .Nothing)
+    b.ask("", "Target.getTargets", "{}", .Targets)
+    move b
+}
+
+priv fn Browser.ask(mut b: Browser, session: str, method: str, params: str, ask: Ask) {
+    let id = b.next_id
+    b.next_id += 1
+    b.out.push(command(id, session, method, params))
+    if !(ask is .Nothing) { b.waits.push(Wait { id, ask }) }
+}
+
+priv fn Browser.tell(mut b: Browser, method: str, params: str, ask: Ask) {
+    let to = b.page.session.clone()
+    b.ask(to, method, params, ask)
+}
+
+/// The window's page area changed.
+pub fn Browser.resize(mut b: Browser, view: View) {
+    b.view = view
+    b.settle_view()
+}
+
+/// Tells the page its size, one change at a time: a drag of the window's edge makes many.
+priv fn Browser.settle_view(mut b: Browser) {
+    if !(b.page.state is .Live) || b.page.resizing || b.page.told == .Some(b.view) { return }
+    let v = b.view
+    b.page.told = .Some(v)
+    b.page.resizing = true
+    b.tell("Emulation.setDeviceMetricsOverride", "{\"width\":${v.w},\"height\":${v.h},\"deviceScaleFactor\":${number(v.scale.to_f64())},\"mobile\":false}", .Resized)
+}
+
+/// The person did something in the page area.
+pub fn Browser.act(mut b: Browser, a: Act) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    b.hint = ""
+    let out: Vec<Command> = []
+    b.page.hands.act(a, mut out)
+    b.send_all(out)
+}
+
+priv fn Browser.send_all(mut b: Browser, out: Vec<Command>) {
+    for c in out { b.tell(c.method, c.params, if c.paced { .Paced } else { .Nothing }) }
+}
+
+/// The window shows the picture: the page may send the next.
+pub fn Browser.shown(mut b: Browser, ack: u64) { b.tell("Page.screencastFrameAck", "{\"sessionId\":$ack}", .Nothing) }
+
+pub fn Browser.hear(mut b: Browser, move note: Note) {
+    match move note {
+        .Gone { why } => if b.gone == "" { b.gone = why }
+        // One that was drawn over before the window took it still needs its answer, or the page stops at two.
+        .Picture { session, picture } => {
+            if session != b.page.session { return }
+            if b.picture is .Some(old) { b.shown(old.ack) }
+            b.picture = .Some(move picture)
+        }
+        .Reply { id, failed, body } => {
+            let at = b.waits.find_index({ w => w.id == id }) ?? return
+            let ask = b.waits[at].ask
+            let _ = try b.waits.remove(at)
+            b.answered(ask, failed, body)
+        }
+        .Event { method, session, params } => b.happened(method, session, params)
+    }
+}
+
+priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.Value) {
+    match ask {
+        .Targets => {
+            let all = part_of(body, "targetInfos")
+            for i in 0..all.len() { if all.at_view(i) is .Some(t) { b.adopt(t) } }
+        }
+        .Attach => {
+            if failed { b.page.state = .Crashed; return }
+            b.page.session = text_of(body, "sessionId")
+            b.page.state = .Live
+            b.settle_view()
+            // JPEG at this quality keeps full colour detail, so text stays sharp, and it's quick on both ends.
+            b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"everyNthFrame\":1}", .Casting)
+        }
+        .Resized => { b.page.resizing = false; b.settle_view() }
+        .Paced => {
+            let out: Vec<Command> = []
+            b.page.hands.answered(mut out)
+            b.send_all(out)
+        }
+        .Casting => if failed { b.hint = "The page can't be shown" }
+        .Nothing => {}
+    }
+}
+
+priv fn Browser.adopt(mut b: Browser, info: std.json.Value) {
+    if b.page.target != "" || text_of(info, "type") != "page" { return }
+    b.page.target = text_of(info, "targetId")
+    b.name_page(info)
+    b.ask("", "Target.attachToTarget", "{\"targetId\":${quoted(text_of(info, "targetId"))},\"flatten\":true}", .Attach)
+}
+
+priv fn Browser.name_page(mut b: Browser, info: std.json.Value) {
+    b.page.title = text_of(info, "title")
+    b.page.url = text_of(info, "url")
+}
+
+priv fn Browser.happened(mut b: Browser, method: str, session: str, params: std.json.Value) {
+    let info = part_of(params, "targetInfo")
+    match method {
+        "Target.targetCreated" => {
+            if text_of(info, "openerId") == "" { b.adopt(info); return }
+            b.hint = "This page opened a new tab. Tabs aren't there yet, so it was closed."
+            b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(text_of(info, "targetId"))}}", .Nothing)
+        }
+        "Target.targetInfoChanged" => if text_of(info, "targetId") == b.page.target { b.name_page(info) }
+        "Target.targetCrashed" | "Target.targetDestroyed" => if text_of(params, "targetId") == b.page.target { b.page.state = .Crashed }
+        "Inspector.targetCrashed" => if session == b.page.session { b.page.state = .Crashed }
+        _ => {}
+    }
+}

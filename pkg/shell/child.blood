@@ -1,0 +1,174 @@
+/// The browser process behind the window: `blood-browser` with DevTools on descriptors 3 and 4.
+namespace shell
+
+/// What the thread that reads from the child owns.
+priv linear struct Ear {
+    from: i32
+    /// A byte here wakes the window.
+    bell: i32
+    sink: std.sync.Sink<Note>
+}
+
+pub linear struct Child {
+    pid: i32
+    to: i32
+    from: i32
+    bell: i32
+    /// Readable when `notes` has something.
+    pub wake: i32
+    tx: std.bytes.Bytes
+    notes: std.sync.Channel<Note>
+    ear: std.sys.Thread<()>
+    /// Its wait status once it has ended.
+    ended: Option<i32> = .None
+}
+
+/// How long a child may take to end its pages after its pipe closes.
+const GRACE_NS: u64 = 1_500_000_000
+
+/// `url` is passed after the options and can't be one: `address` never starts with a dash.
+/// Downloads are off in the browser until a client asks for them, and nothing here does.
+pub fn child_args(program: str, url: str, w: u32, h: u32) -> Vec<str> {
+    [program.clone(), "--remote-debugging-pipe", "--process-per-page", "--disable-extensions", "--window-size=$w,$h", url.clone()]
+}
+
+pub fn Child.start(argv: Vec<str>) -> Child needs { std.os.Libc, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
+    let fds: Vec<i32> = []
+    for _ in 0..3 {
+        let (a, b) = std.os.unix_pair() catch { std.os.Errno { code } => {
+            for fd in fds { shut(fd) }
+            fail std.os.Errno { code }
+        } }
+        fds.push(std.os.into_raw(move a))
+        fds.push(std.os.into_raw(move b))
+    }
+    // The first pair carries commands, the second answers, the third only wakes the window.
+    let (to, their_in, from, their_out, wake, bell) = (fds[0], fds[1], fds[2], fds[3], fds[4], fds[5])
+    let pid = spawn_on(argv, their_in, their_out) catch { std.os.Errno { code } => {
+        for fd in fds { shut(fd) }
+        fail std.os.Errno { code }
+    } }
+    // Once the child has them, ours would keep its pipes open after its death.
+    shut(their_in)
+    shut(their_out)
+    for fd in [to, wake, bell] { std.os.fcntl_nonblocking(fd, true) ?? () }
+    let notes = std.sync.Channel.new<Note>(64)
+    let ear = Ear { from, bell, sink: notes.sink() }
+    match std.sys.Thread.spawn(move ear, std.sys.Thread.Options { name: .Some("navita reader") }, { move a => listen(move a) }) {
+        .Ok(t) => Child { pid, to, from, bell, wake, tx: std.bytes.Bytes.new(), notes: move notes, ear: move t }
+        .Err(e) => {
+            let Ear { sink, .. } = move e.arg
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move notes)
+            let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+            fail std.os.Errno { code: 35 }
+        }
+    }
+}
+
+priv fn shut(fd: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(fd)) }
+
+/// The child reads commands on 3 and writes on 4, as Chrome does.
+priv fn spawn_on(argv: Vec<str>, input: i32, output: i32) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    // Both are the second end of a pair. With 0, 1 and 2 taken, as in any normal start, that puts
+    // them above 3 and 4, so neither step below overwrites the other's source.
+    if input == 3 || output <= 4 { fail std.os.Errno { code: 9 } }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let rc = std.sys.ProcSys.actions_init(mut actions)
+    if rc != 0 { fail std.os.Errno { code: rc } }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    rc = std.sys.ProcSys.actions_dup(mut actions, input, 3)
+    if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, output, 4) }
+    if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0) }
+    if rc == 0 { rc = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .None, argv, std.sys.inherited_env())? }
+    if rc != 0 { fail std.os.Errno { code: rc } }
+    pid.value
+}
+
+/// Reads and decodes away from the window's thread, so a big picture never holds up a key.
+priv fn listen(move ear: Ear) needs { std.os.Libc } {
+    let Ear { from, bell, sink } = move ear
+    let s = Splitter.new()
+    let buf: Vec<u8> = std.Vec.filled(262_144, 0)
+    let why = "it closed its pipe"
+    loop {
+        let n = std.os.Libc.read(from, mut buf) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { break } }
+        if n <= 0 { break }
+        s.feed(buf[0..n.to_u64()])
+        let ended = false
+        while s.next() is .Some(m) {
+            let note = read_note(m)
+            if note is .Gone { why: w } { why = w.clone(); ended = true; break }
+            if std.sync.Sink.send(sink, move note).is_err() { ended = true; break }
+            ring(bell)
+        }
+        if s.overflown() { why = "it sent a message without an end"; ended = true }
+        if ended { break }
+    }
+    let _ = std.sync.Sink.send(sink, .Gone { why })
+    ring(bell)
+    std.sync.Sink.release(move sink)
+}
+
+/// A full pipe means the window has yet to wake, so a lost byte is no loss.
+priv fn ring(bell: i32) needs { std.os.Libc } { let _ = try std.os.Libc.write(bell, [1u8]) }
+
+/// Everything the child said since the last call.
+pub fn Child.hear(mut c: Child, mut out: Vec<Note>) needs { std.os.Libc } {
+    let sink: [u8; 256] = [0; 256]
+    while (std.os.Libc.read(c.wake, mut sink) ?? 0) > 0 {}
+    let _ = c.notes.drain(mut out)
+}
+
+/// Takes `text` and writes what fits. The rest waits for the next call.
+pub fn Child.say(mut c: Child, text: str) needs { std.os.Libc } {
+    c.tx.push_str(text)
+    while c.tx.len() > 0 {
+        let n = std.os.Libc.write(c.to, c.tx.view_range(0, std.num.min(c.tx.len(), 65_536))) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { if code != std.os.EAGAIN { c.tx.clear() }; return }
+        }
+        if n <= 0 { return }
+        c.tx.consume(n.to_u64())
+    }
+}
+
+/// Whether commands are waiting for room in the pipe.
+pub fn Child.behind(c: Child) -> bool { c.tx.len() > 0 }
+
+/// Its wait status if it has ended.
+pub fn Child.status(mut c: Child) -> Option<i32> needs { std.sys.ProcSys } {
+    if c.ended is .None {
+        let s = std.sys.SpawnStatus { value: 0 }
+        if (std.sys.ProcSys.wait(c.pid, mut s, std.sys.WNOHANG) ?? 0) == c.pid { c.ended = .Some(s.value) }
+    }
+    c.ended
+}
+
+/// Closing its pipe is how the browser is told to quit; it ends its pages first. One that doesn't is killed.
+pub fn Child.end(move c: Child) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    shut(c.to)
+    c.notes.close()
+    let from = std.perf.now_ns()
+    let killed = false
+    while c.status() is .None {
+        if !killed && std.perf.now_ns() - from > GRACE_NS {
+            let _ = std.sys.ProcSys.kill(c.pid, std.sys.SIGKILL)
+            killed = true
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+    // Wakes the reader even if something else still holds the other end.
+    let _ = try std.os.Libc.shutdown(c.from, 2)
+    let Child { ear, notes, from: source, bell, wake, .. } = move c
+    std.sys.Thread.join(move ear)
+    std.sync.Channel.release(move notes)
+    for fd in [source, bell, wake] { shut(fd) }
+    !killed
+}
+
+/// How a process ended, in words.
+pub fn ending(status: i32) -> str {
+    let signal = status & 127
+    if signal != 0 { "signal $signal ended it" } else { "it exited with code ${(status >> 8) & 255}" }
+}

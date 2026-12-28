@@ -1,0 +1,115 @@
+/// DevTools messages on a pipe: JSON texts that each end with a zero byte.
+namespace shell
+
+/// More than any picture of a window needs. A child that sends more without an end is broken.
+pub const MAX_MESSAGE: u64 = 268_435_456
+
+/// Cuts a stream of bytes into messages.
+pub struct Splitter {
+    rx: std.bytes.Bytes
+    /// How much of `rx` is known to have no end of a message.
+    scanned: u64 = 0
+}
+
+pub fn Splitter.new() -> Splitter { Splitter { rx: std.bytes.Bytes.new() } }
+
+pub fn Splitter.feed(mut s: Splitter, bytes: [u8]) { s.rx.push_bytes(bytes) }
+
+/// The next whole message without its zero byte.
+pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
+    let n = s.rx.len()
+    let end = std.bytes.find_byte(s.rx.view_range(0, n), s.scanned, n, 0)
+    if end >= n { s.scanned = n; return .None }
+    let body = std.slice.to_vec(s.rx.view_range(0, end))
+    s.rx.consume(end + 1)
+    s.scanned = 0
+    .Some(move body)
+}
+
+/// Whether the message that is under way is longer than we take.
+pub fn Splitter.overflown(s: Splitter) -> bool { s.rx.len() > MAX_MESSAGE }
+
+/// `s` as a JSON string, quotes included.
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+/// A number as JSON writes it, which has no NaN or infinity.
+pub fn number(x: f64) -> str {
+    if !x.is_finite() { return "0" }
+    std.json.Value.encode(std.json.Value.from_f64(x))
+}
+
+/// A command with its zero byte. `session` is "" for the browser itself.
+pub fn command(id: u64, session: str, method: str, params: str) -> str {
+    let to = if session == "" { "" } else { ",\"sessionId\":${quoted(session)}" }
+    "{\"id\":$id,\"method\":${quoted(method)},\"params\":$params$to}\0"
+}
+
+/// A picture of the page, decoded to straight RGBA.
+pub struct Picture {
+    pub ack: u64
+    /// Its size in the page's own pixels, before the screen's scale.
+    pub wide: f32
+    pub high: f32
+    pub scroll_y: f64
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+/// What the child said.
+pub enum Note {
+    Reply { id: u64, failed: bool, body: std.json.Value }
+    Event { method: str, session: str, params: std.json.Value }
+    Picture { session: str, picture: Picture }
+    /// It closed its end, or said something that isn't DevTools.
+    Gone { why: str }
+}
+
+pub fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+pub fn number_of(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+}
+
+pub fn part_of(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+/// The child shows pages, so what it says is input from a stranger: anything odd ends it.
+pub fn read_note(bytes: [u8]) -> Note {
+    let v = std.json.decode_value_bytes(bytes, 64) catch { std.json.Bad { .. } => return .Gone { why: "it sent a message that isn't JSON" } }
+    if v.get_view("id") is .Some(id) {
+        let failed = v.get_view("error").is_some()
+        return .Reply { id: id.as_u64() ?? 0, failed, body: part_of(v, if failed { "error" } else { "result" }) }
+    }
+    let method = text_of(v, "method")
+    let session = text_of(v, "sessionId")
+    if method != "Page.screencastFrame" { return .Event { method, session, params: part_of(v, "params") } }
+    let .Some(params) = v.get_view("params") else { return .Gone { why: "it sent a picture without parts" } }
+    if read_picture(params) is .Some(picture) { .Picture { session, picture: move picture } }
+    else { .Gone { why: "it sent a picture that can't be read" } }
+}
+
+/// Windows go up to 16384 points a side; two screens' worth of pixels is plenty.
+const MAX_PIXELS: u64 = 134_217_728
+
+priv fn read_picture(params: std.json.Value) -> Option<Picture> {
+    let meta = part_of(params, "metadata")
+    let ack = number_of(params, "sessionId").to_u64()
+    let .Some(data) = params.get_view("data") else { return .None }
+    let .Some(text) = data.as_str_view() else { return .None }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { std.Malformed { .. } => return .None }
+    let rgba: Vec<u8> = []
+    let head = image.decode_into(raw, image.Caps { max_pixels: MAX_PIXELS }, mut rgba) catch { _e => return .None }
+    if head.w == 0 || head.h == 0 || rgba.len() != head.w.to_u64() * head.h.to_u64() * 4 { return .None }
+    .Some(Picture {
+        ack, wide: number_of(meta, "deviceWidth").to_f32(), high: number_of(meta, "deviceHeight").to_f32()
+        scroll_y: number_of(meta, "scrollOffsetY"), w: head.w.to_u64(), h: head.h.to_u64(), rgba: move rgba
+    })
+}
