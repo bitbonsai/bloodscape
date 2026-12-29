@@ -9,10 +9,12 @@ pub struct Splitter {
     rx: std.bytes.Bytes
     /// How much of `rx` is known to have no end of a message.
     scanned: u64 = 0
-    /// True while draining a JSON message that exceeded `MAX_MESSAGE` up to its NUL terminator.
+    /// True while draining a skippable oversized JSON message up to its NUL terminator.
     dropping: bool = false
-    /// Reply `id` captured from the prefix of an oversized JSON message being drained.
+    /// Reply `id` captured from the prefix of an oversized JSON reply being drained.
     dropped_id: Option<u64> = .None
+    /// True when a non-skippable message (e.g. `Page.frameNavigated`) exceeded `MAX_MESSAGE`.
+    fatal_overflow: bool = false
 }
 
 pub fn Splitter.new() -> Splitter { Splitter { rx: std.bytes.Bytes.new() } }
@@ -74,10 +76,65 @@ priv fn extract_reply_id(bytes: [u8]) -> Option<u64> {
     .None
 }
 
+/// Scans a small JSON object prefix for a top-level string `"method": "..."` field without allocating a tree.
+priv fn extract_event_method(bytes: [u8]) -> str {
+    let lim = std.num.min(bytes.len(), 256)
+    let i: u64 = 0
+    while i < lim && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') { i += 1 }
+    if i >= lim || bytes[i] != '{' { return "" }
+    i += 1
+    let depth: u64 = 1
+    while i < lim {
+        while i < lim && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') { i += 1 }
+        if i >= lim || bytes[i] == '}' { return "" }
+        if depth == 1 && i + 8 <= lim && bytes[i] == '"' && bytes[i + 1] == 'm' && bytes[i + 2] == 'e' &&
+            bytes[i + 3] == 't' && bytes[i + 4] == 'h' && bytes[i + 5] == 'o' && bytes[i + 6] == 'd' && bytes[i + 7] == '"' {
+            let j = i + 8
+            while j < lim && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r' || bytes[j] == '\n') { j += 1 }
+            if j < lim && bytes[j] == ':' {
+                j += 1
+                while j < lim && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r' || bytes[j] == '\n') { j += 1 }
+                if j < lim && bytes[j] == '"' {
+                    j += 1
+                    let out = ""
+                    while j < lim && bytes[j] != '"' && bytes[j] != '\\' && out.len() < 64 {
+                        out.push_scalar(bytes[j].to_u32())
+                        j += 1
+                    }
+                    if j < lim && bytes[j] == '"' { return move out }
+                }
+            }
+        }
+        if bytes[i] == '"' {
+            i += 1
+            while i < lim {
+                if bytes[i] == '\\' { i += 2 } else if bytes[i] == '"' { i += 1; break } else { i += 1 }
+            }
+            continue
+        }
+        if bytes[i] == '{' || bytes[i] == '[' { depth += 1 }
+        else if bytes[i] == '}' || bytes[i] == ']' {
+            if depth <= 1 { return "" }
+            depth -= 1
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Only DevTools inspection events (`Runtime.*`, `Network.*`, `DOM.*`) may be dropped when oversized
+/// or over-complex. Critical browser events like `Page.frameNavigated` must remain fatal.
+priv fn is_skippable_devtools_event(bytes: [u8]) -> bool {
+    let m = extract_event_method(bytes)
+    m.starts_with("Runtime.") || m.starts_with("Network.") || m.starts_with("DOM.")
+}
+
 /// The next whole message without its zero byte (or a length-prefixed binary GPU frame).
-/// Oversized NUL-delimited JSON messages (> `MAX_MESSAGE`) are discarded up to their NUL byte
-/// without terminating the connection; if they carried a reply `id`, a synthetic error reply is emitted.
+/// Oversized replies (> `MAX_MESSAGE`) emit a synthetic error reply; oversized DevTools events
+/// (`Runtime.*`, `Network.*`, `DOM.*`) are drained up to their NUL byte; any other oversized message
+/// marks `overflown()` so the child connection terminates safely.
 pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
+    if s.fatal_overflow { return .None }
     loop {
         let n = s.rx.len()
         if n == 0 { return .None }
@@ -109,21 +166,36 @@ pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
         let end = std.bytes.find_byte(s.rx.view_range(0, n), s.scanned, n, 0)
         if end >= n {
             if n > MAX_MESSAGE {
-                s.dropped_id = extract_reply_id(s.rx.view_range(0, std.num.min(n, 256)))
-                s.rx.consume(n)
-                s.scanned = 0
-                s.dropping = true
+                let prefix = s.rx.view_range(0, std.num.min(n, 256))
+                let rid = extract_reply_id(prefix)
+                if rid.is_some() || is_skippable_devtools_event(prefix) {
+                    s.dropped_id = rid
+                    s.rx.consume(n)
+                    s.scanned = 0
+                    s.dropping = true
+                } else {
+                    s.fatal_overflow = true
+                }
                 return .None
             }
             s.scanned = n
             return .None
         }
         if end > MAX_MESSAGE {
-            let rid = extract_reply_id(s.rx.view_range(0, std.num.min(end, 256)))
-            s.rx.consume(end + 1)
-            s.scanned = 0
-            if rid is .Some(id) { return .Some(oversized_reply_bytes(id)) }
-            continue
+            let prefix = s.rx.view_range(0, std.num.min(end, 256))
+            let rid = extract_reply_id(prefix)
+            if rid is .Some(id) {
+                s.rx.consume(end + 1)
+                s.scanned = 0
+                return .Some(oversized_reply_bytes(id))
+            }
+            if is_skippable_devtools_event(prefix) {
+                s.rx.consume(end + 1)
+                s.scanned = 0
+                continue
+            }
+            s.fatal_overflow = true
+            return .None
         }
         let body = std.slice.to_vec(s.rx.view_range(0, end))
         s.rx.consume(end + 1)
@@ -132,9 +204,9 @@ pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
     }
 }
 
-/// Whether a length-prefixed binary frame header exceeded its maximum size (cannot resync).
-/// Oversized NUL-delimited JSON messages are drained non-fatally by `Splitter.next`.
+/// Whether a binary frame header or a non-skippable JSON message exceeded its maximum size.
 pub fn Splitter.overflown(s: Splitter) -> bool {
+    if s.fatal_overflow { return true }
     let n = s.rx.len()
     if !s.dropping && n > 0 && binary_limit(s.rx.view_range(0, 1)[0]) is .Some(most) {
         return n >= 5 && std.bytes.load_u32_le(s.rx, 1).to_u64() > most
@@ -232,7 +304,10 @@ fn read_note_capped(bytes: [u8], pixel_cap: u64) -> Note {
         if extract_reply_id(bytes) is .Some(id) {
             return .Reply { id, failed: true, body: std.json.Value.parse("{\"message\":\"response too large or complex\"}") ?? .Null }
         }
-        return .Skipped
+        if is_skippable_devtools_event(bytes) {
+            return .Skipped
+        }
+        return .Gone { why: "it sent too large a message" }
     }
     let v = std.json.decode_value_bytes(bytes, 64) catch { std.json.Bad { .. } => return .Gone { why: "it sent a message that isn't JSON" } }
     if v.get_view("id") is .Some(id) {
