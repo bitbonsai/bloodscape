@@ -23,7 +23,7 @@ Written by `tools/idl/gen.py`: members of `tools/idl/*.idl` with no Blood functi
 - **Document**: xmlVersion (setter), xmlStandalone (setter), getBoxQuads(), convertQuadFromNode(), convertRectFromNode(), convertPointFromNode(), ariaNotify(), named properties
 - **HTMLDocument**: named properties
 - **XMLDocument**: named properties
-- **Element**: getBoxQuads(), convertQuadFromNode(), convertRectFromNode(), convertPointFromNode(), ariaNotify()
+- **Element**: ariaNotify() overload 2, getBoxQuads(), convertQuadFromNode(), convertRectFromNode(), convertPointFromNode()
 
 ## fetch
 

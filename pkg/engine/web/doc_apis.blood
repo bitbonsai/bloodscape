@@ -1,0 +1,1044 @@
+/// Standard Web API interfaces: Observable/Subscriber/EventTarget.when (+ core operators),
+/// FeaturePolicy, FragmentDirective, CSSPseudoElement, RemotePlayback, Document.hasPrivateToken,
+/// Element.ariaNotify.
+namespace web
+
+// -- Observable / Subscriber / EventTarget.when --------------------------------------------------
+pub struct Observable {
+    priv subscriber_fn: js.Value = js.UNDEFINED
+    /// For `EventTarget.when(type, options)`: target + event name + options.
+    priv target: js.Value = js.UNDEFINED
+    priv event_type: str = ""
+    priv capture: bool = false
+    priv passive: Option<bool> = .None
+}
+pub fn Observable.trace(o: Observable, mut m: Trace) {
+    m.value(o.subscriber_fn)
+    m.value(o.target)
+}
+
+pub struct Subscriber {
+    priv observer: js.Value = js.UNDEFINED
+    priv next_fn: js.Value = js.UNDEFINED
+    priv error_fn: js.Value = js.UNDEFINED
+    priv complete_fn: js.Value = js.UNDEFINED
+    priv teardowns: Vec<js.Value> = []
+    priv controller: js.Value = js.UNDEFINED
+    priv signal: js.Value = js.UNDEFINED
+    priv outer_signal: js.Value = js.UNDEFINED
+    priv outer_abort_listener: js.Value = js.UNDEFINED
+    priv active: bool = true
+}
+pub fn Subscriber.trace(s: Subscriber, mut m: Trace) {
+    m.value(s.observer)
+    m.value(s.next_fn)
+    m.value(s.error_fn)
+    m.value(s.complete_fn)
+    m.value(s.controller)
+    m.value(s.signal)
+    m.value(s.outer_signal)
+    m.value(s.outer_abort_listener)
+    for t in s.teardowns { m.value(t) }
+}
+
+/// Register the Observable native callback module once per runtime.
+priv fn obs_mod(mut rt: js.Runtime) -> u32 {
+    if rt.host.events.obs_module == NO_SLOT {
+        rt.host.events.obs_module = rt.add_mod(js.NativeMod { f: obs_native_call })
+    }
+    rt.host.events.obs_module
+}
+
+/// Close a subscription: mark inactive, detach outer abort listener, abort subscriber.signal,
+/// and run teardowns in LIFO order (reporting any thrown exceptions).
+priv fn obs_close(mut rt: js.Runtime, this: Handle, reason: js.Value) {
+    if !rt.host.slots.subscriber.at[this.ix].active { return }
+    rt.host.slots.subscriber.at[this.ix].active = false
+    let outer_sig = rt.host.slots.subscriber.at[this.ix].outer_signal
+    let outer_cb = rt.host.slots.subscriber.at[this.ix].outer_abort_listener
+    rt.host.slots.subscriber.at[this.ix].outer_signal = js.UNDEFINED
+    rt.host.slots.subscriber.at[this.ix].outer_abort_listener = js.UNDEFINED
+    if outer_sig.is_object() && outer_cb.is_object() {
+        let sr = unwrap(rt, outer_sig)
+        if sr.cls != 0 { let _ = try EventTarget_remove_event_listener(mut rt, sr, "abort", outer_cb, js.UNDEFINED) }
+    }
+    let ctrl = rt.host.slots.subscriber.at[this.ix].controller
+    if ctrl.is_object() {
+        let cr = unwrap(rt, ctrl)
+        if cr.cls == CLS_ABORT_CONTROLLER { AbortController_abort(mut rt, Handle { ix: cr.ix }, reason) }
+    }
+    let tds = std.mem.take(mut rt.host.slots.subscriber.at[this.ix].teardowns)
+    let i = tds.len()
+    while i > 0 {
+        i -= 1
+        if rt.is_callable(tds[i]) {
+            let _ = rt.call(tds[i], js.UNDEFINED, []) catch { js.Throw { v } => { WindowOrWorkerGlobalScope_report_error(mut rt, v); js.UNDEFINED } }
+        }
+    }
+}
+
+pub fn Observable_new(mut rt: js.Runtime, subscriber: js.Value) -> Handle {
+    add_observable(mut rt, Observable { subscriber_fn: subscriber })
+}
+pub fn EventTarget_when(mut rt: js.Runtime, this: Ref, event_type: str, options: ObservableEventListenerOptions) -> Handle {
+    let target = wrap(mut rt, this)
+    add_observable(mut rt, Observable { target, event_type: base.own(event_type), capture: options.capture, passive: options.passive })
+}
+
+priv fn obs_make_observer(mut rt: js.Runtime, next_fn: js.Value, err_fn: js.Value, comp_fn: js.Value) -> js.Value {
+    let o = rt.new_object()
+    if !next_fn.is_undefined() { win_put(mut rt, o, "next", next_fn) }
+    if !err_fn.is_undefined() { win_put(mut rt, o, "error", err_fn) }
+    if !comp_fn.is_undefined() { win_put(mut rt, o, "complete", comp_fn) }
+    o
+}
+
+priv fn obs_sub_with_signal(mut rt: js.Runtime, src_val: js.Value, observer: js.Value, sig_val: js.Value) fails { js.Throw } {
+    let r = unwrap(rt, src_val)
+    if r.cls != CLS_OBSERVABLE { fail rt.type_error("Expected Observable") }
+    let sig_h = if sig_val.is_object() {
+        let sr = unwrap(rt, sig_val)
+        if sr.cls == CLS_ABORT_SIGNAL { Handle { ix: sr.ix } } else { NO_HANDLE }
+    } else { NO_HANDLE }
+    Observable_subscribe(mut rt, Handle { ix: r.ix }, observer, SubscribeOptions { signal: sig_h })?
+}
+
+priv fn obs_sub_handle(rt: js.Runtime, v: js.Value) -> Option<Handle> {
+    let r = unwrap(rt, v)
+    if r.cls == CLS_SUBSCRIBER { .Some(Handle { ix: r.ix }) } else { .None }
+}
+
+priv fn obs_forward_err(mut rt: js.Runtime, m: u32, sub_val: js.Value) -> js.Value {
+    rt.new_native_with(m, 3, "", 1, [sub_val])
+}
+priv fn obs_forward_comp(mut rt: js.Runtime, m: u32, sub_val: js.Value) -> js.Value {
+    rt.new_native_with(m, 4, "", 0, [sub_val])
+}
+priv fn obs_forward_next(mut rt: js.Runtime, m: u32, sub_val: js.Value) -> js.Value {
+    rt.new_native_with(m, 0, "", 1, [sub_val])
+}
+
+/// Dispatch all internal Observable native callbacks through one runtime-scoped module.
+/// IDs:
+///  0: forward next(v) -> sub.next(v)
+///  1: outer signal abort -> obs_close(sub, outer_signal.reason)
+///  2: EventTarget.when teardown -> removeEventListener
+///  3: forward error(e) -> sub.error(e)
+///  4: forward complete() -> sub.complete()
+///  5: from(sync iterable) subscriber
+///  6: from(promise) subscriber
+///  7: from(promise) onFulfilled
+///  8: from(async iterable) subscriber
+///  9: from(async iterable) step onFulfilled
+/// 10: from(async iterable) teardown
+/// 11: map subscriber      12: map next
+/// 13: filter subscriber   14: filter next
+/// 15: take subscriber     16: take next
+/// 17: drop subscriber     18: drop next
+/// 19: takeUntil subscriber 20: takeUntil notifier trigger
+/// 21: flatMap subscriber  22: flatMap outer next  23: flatMap inner complete  24: flatMap outer complete
+/// 25: switchMap subscriber 26: switchMap outer next 27: switchMap inner complete 28: switchMap outer complete
+/// 29: inspect subscriber  30: inspect next  31: inspect error  32: inspect complete  33: inspect abort
+/// 34: catch subscriber    35: catch error
+/// 36: finally subscriber
+/// 37: first/last/toArray/forEach/reduce outer-signal abort -> reject promise
+/// 38: first next          39: first complete      40: promise reject (err)
+/// 41: last next           42: last complete
+/// 43: toArray next        44: toArray complete
+/// 45: forEach next        46: forEach complete
+/// 47: reduce next         48: reduce complete
+priv fn obs_native_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    let callee = rt.callee(a)
+    let m = obs_mod(mut rt)
+    try {
+        match id {
+            0 => {
+                if obs_sub_handle(rt, rt.hidden(callee, 2)) is .Some(h) { Subscriber_next(mut rt, h, rt.arg(a, 0)) }
+            }
+            1 => {
+                if obs_sub_handle(rt, rt.hidden(callee, 2)) is .Some(h) {
+                    let outer_sig = rt.hidden(callee, 3)
+                    let reason = if outer_sig.is_object() && unwrap(rt, outer_sig).cls == CLS_ABORT_SIGNAL {
+                        AbortSignal_reason(rt, Handle { ix: unwrap(rt, outer_sig).ix })
+                    } else { js.UNDEFINED }
+                    obs_close(mut rt, h, reason)
+                }
+            }
+            2 => {
+                let target = rt.hidden(callee, 3)
+                let ev_name = rt.to_utf8(rt.hidden(callee, 4))
+                let listener = rt.hidden(callee, 5)
+                let capture = rt.hidden(callee, 6)
+                let tr = unwrap(rt, target)
+                if tr.cls != 0 { let _ = try EventTarget_remove_event_listener(mut rt, tr, ev_name, listener, capture) }
+            }
+            3 => {
+                if obs_sub_handle(rt, rt.hidden(callee, 2)) is .Some(h) { Subscriber_error(mut rt, h, rt.arg(a, 0)) }
+            }
+            4 => {
+                if obs_sub_handle(rt, rt.hidden(callee, 2)) is .Some(h) { Subscriber_complete(mut rt, h) }
+            }
+            5 => {
+                let iterable = rt.hidden(callee, 2)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let it = rt.iterate(iterable) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                while Subscriber_active(rt, sh) {
+                    let next = rt.step(it) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                    match next {
+                        .Some(x) => Subscriber_next(mut rt, sh, x)
+                        .None => { Subscriber_complete(mut rt, sh); return true }
+                    }
+                }
+                let _ = try rt.close_iter(it)
+            }
+            6 => {
+                let promise = rt.hidden(callee, 2)
+                let sub_val = rt.arg(a, 0)
+                let on_ok = rt.new_native_with(m, 7, "", 1, [sub_val])
+                let on_err = obs_forward_err(mut rt, m, sub_val)
+                let _ = rt.then(promise, on_ok, on_err)
+            }
+            7 => {
+                if obs_sub_handle(rt, rt.hidden(callee, 2)) is .Some(h) {
+                    Subscriber_next(mut rt, h, rt.arg(a, 0))
+                    Subscriber_complete(mut rt, h)
+                }
+            }
+            8 => {
+                let iterable = rt.hidden(callee, 2)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let method = rt.get_method(iterable, js.sym.AT_ASYNC_ITERATOR) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                let it = rt.call(method, iterable, []) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                let td = rt.new_native_with(m, 10, "", 0, [it])
+                Subscriber_add_teardown(mut rt, sh, td)
+                obs_async_step(mut rt, m, it, sub_val)
+            }
+            9 => {
+                let it = rt.hidden(callee, 2)
+                let sub_val = rt.hidden(callee, 3)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                if !Subscriber_active(rt, sh) { return true }
+                let res = rt.arg(a, 0)
+                let done = rt.get_str(res, "done") catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                if rt.truthy(done) {
+                    Subscriber_complete(mut rt, sh)
+                    return true
+                }
+                let val = rt.get_str(res, "value") catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                Subscriber_next(mut rt, sh, val)
+                if Subscriber_active(rt, sh) { obs_async_step(mut rt, m, it, sub_val) }
+            }
+            10 => {
+                let it = rt.hidden(callee, 2)
+                if it.is_object() {
+                    let ret = rt.get_str(it, "return") ?? js.UNDEFINED
+                    if rt.is_callable(ret) { let _ = try rt.call(ret, it, []) }
+                }
+            }
+            11 => {
+                let src = rt.hidden(callee, 2)
+                let mapper = rt.hidden(callee, 3)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let st = rt.new_array([js.Value.int(0)])
+                let n = rt.new_native_with(m, 12, "", 1, [sub_val, mapper, st])
+                let obs = obs_make_observer(mut rt, n, obs_forward_err(mut rt, m, sub_val), obs_forward_comp(mut rt, m, sub_val))
+                obs_sub_with_signal(mut rt, src, obs, Subscriber_signal(rt, sh))?
+            }
+            12 => {
+                let sub_val = rt.hidden(callee, 2)
+                let mapper = rt.hidden(callee, 3)
+                let st = rt.hidden(callee, 4)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let idx = (obs_get(mut rt, st, 0) ?? js.Value.int(0)).as_num()
+                obs_set(mut rt, st, 0, js.Value.num(idx + 1.0))
+                let mapped = rt.call(mapper, js.UNDEFINED, [rt.arg(a, 0), js.Value.num(idx)]) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                Subscriber_next(mut rt, sh, mapped)
+            }
+            13 => {
+                let src = rt.hidden(callee, 2)
+                let pred = rt.hidden(callee, 3)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let st = rt.new_array([js.Value.int(0)])
+                let n = rt.new_native_with(m, 14, "", 1, [sub_val, pred, st])
+                let obs = obs_make_observer(mut rt, n, obs_forward_err(mut rt, m, sub_val), obs_forward_comp(mut rt, m, sub_val))
+                obs_sub_with_signal(mut rt, src, obs, Subscriber_signal(rt, sh))?
+            }
+            14 => {
+                let sub_val = rt.hidden(callee, 2)
+                let pred = rt.hidden(callee, 3)
+                let st = rt.hidden(callee, 4)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let idx = (obs_get(mut rt, st, 0) ?? js.Value.int(0)).as_num()
+                obs_set(mut rt, st, 0, js.Value.num(idx + 1.0))
+                let val = rt.arg(a, 0)
+                let ok = rt.call(pred, js.UNDEFINED, [val, js.Value.num(idx)]) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                if rt.truthy(ok) { Subscriber_next(mut rt, sh, val) }
+            }
+            15 => {
+                let src = rt.hidden(callee, 2)
+                let amount = rt.hidden(callee, 3).as_num()
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                if amount <= 0.0 {
+                    Subscriber_complete(mut rt, sh)
+                    return true
+                }
+                let st = rt.new_array([js.Value.num(amount)])
+                let n = rt.new_native_with(m, 16, "", 1, [sub_val, st])
+                let obs = obs_make_observer(mut rt, n, obs_forward_err(mut rt, m, sub_val), obs_forward_comp(mut rt, m, sub_val))
+                obs_sub_with_signal(mut rt, src, obs, Subscriber_signal(rt, sh))?
+            }
+            16 => {
+                let sub_val = rt.hidden(callee, 2)
+                let st = rt.hidden(callee, 3)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let rem = (obs_get(mut rt, st, 0) ?? js.Value.int(0)).as_num()
+                if rem <= 0.0 { return true }
+                let next_rem = rem - 1.0
+                obs_set(mut rt, st, 0, js.Value.num(next_rem))
+                Subscriber_next(mut rt, sh, rt.arg(a, 0))
+                if next_rem <= 0.0 { Subscriber_complete(mut rt, sh) }
+            }
+            17 => {
+                let src = rt.hidden(callee, 2)
+                let amount = rt.hidden(callee, 3).as_num()
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let st = rt.new_array([js.Value.num(amount)])
+                let n = rt.new_native_with(m, 18, "", 1, [sub_val, st])
+                let obs = obs_make_observer(mut rt, n, obs_forward_err(mut rt, m, sub_val), obs_forward_comp(mut rt, m, sub_val))
+                obs_sub_with_signal(mut rt, src, obs, Subscriber_signal(rt, sh))?
+            }
+            18 => {
+                let sub_val = rt.hidden(callee, 2)
+                let st = rt.hidden(callee, 3)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let rem = (obs_get(mut rt, st, 0) ?? js.Value.int(0)).as_num()
+                if rem > 0.0 {
+                    obs_set(mut rt, st, 0, js.Value.num(rem - 1.0))
+                    return true
+                }
+                Subscriber_next(mut rt, sh, rt.arg(a, 0))
+            }
+            19 => {
+                let src = rt.hidden(callee, 2)
+                let notifier_val = rt.hidden(callee, 3)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let nh = Observable_from(mut rt, notifier_val) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                let notifier_obs = wrap_observable(mut rt, nh)
+                let trig = rt.new_native_with(m, 20, "", 1, [sub_val])
+                let nobs = obs_make_observer(mut rt, trig, trig, js.UNDEFINED)
+                obs_sub_with_signal(mut rt, notifier_obs, nobs, Subscriber_signal(rt, sh))?
+                if !Subscriber_active(rt, sh) { return true }
+                let obs = obs_make_observer(mut rt, obs_forward_next(mut rt, m, sub_val), obs_forward_err(mut rt, m, sub_val), obs_forward_comp(mut rt, m, sub_val))
+                obs_sub_with_signal(mut rt, src, obs, Subscriber_signal(rt, sh))?
+            }
+            20 => {
+                if obs_sub_handle(rt, rt.hidden(callee, 2)) is .Some(sh) { Subscriber_complete(mut rt, sh) }
+            }
+            21 => {
+                let src = rt.hidden(callee, 2)
+                let mapper = rt.hidden(callee, 3)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                // st = [idx, active_inner, outer_done, queue, head, draining]
+                let q = rt.new_array([])
+                let st = rt.new_array([js.Value.int(0), js.FALSE, js.FALSE, q, js.Value.int(0), js.FALSE])
+                let n = rt.new_native_with(m, 22, "", 1, [sub_val, mapper, st])
+                let c = rt.new_native_with(m, 24, "", 0, [sub_val, st])
+                let obs = obs_make_observer(mut rt, n, obs_forward_err(mut rt, m, sub_val), c)
+                obs_sub_with_signal(mut rt, src, obs, Subscriber_signal(rt, sh))?
+            }
+            22 => {
+                let sub_val = rt.hidden(callee, 2)
+                let mapper = rt.hidden(callee, 3)
+                let st = rt.hidden(callee, 4)
+                let q = obs_get(mut rt, st, 3) ?? js.UNDEFINED
+                rt.array_push(q, rt.arg(a, 0))
+                let active = rt.truthy(obs_get(mut rt, st, 1) ?? js.FALSE)
+                let draining = rt.truthy(obs_get(mut rt, st, 5) ?? js.FALSE)
+                if !active && !draining { obs_flatmap_drain(mut rt, m, sub_val, mapper, st)? }
+            }
+            23 => {
+                let sub_val = rt.hidden(callee, 2)
+                let mapper = rt.hidden(callee, 3)
+                let st = rt.hidden(callee, 4)
+                obs_set(mut rt, st, 1, js.FALSE)
+                let draining = rt.truthy(obs_get(mut rt, st, 5) ?? js.FALSE)
+                if !draining { obs_flatmap_drain(mut rt, m, sub_val, mapper, st)? }
+            }
+            24 => {
+                let sub_val = rt.hidden(callee, 2)
+                let st = rt.hidden(callee, 3)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                obs_set(mut rt, st, 2, js.TRUE)
+                let active = rt.truthy(obs_get(mut rt, st, 1) ?? js.FALSE)
+                let draining = rt.truthy(obs_get(mut rt, st, 5) ?? js.FALSE)
+                if !active && !draining { Subscriber_complete(mut rt, sh) }
+            }
+            25 => {
+                let src = rt.hidden(callee, 2)
+                let mapper = rt.hidden(callee, 3)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                // st = [idx, active_inner_ctrl, outer_done]
+                let st = rt.new_array([js.Value.int(0), js.NULL, js.FALSE])
+                let n = rt.new_native_with(m, 26, "", 1, [sub_val, mapper, st])
+                let c = rt.new_native_with(m, 28, "", 0, [sub_val, st])
+                let obs = obs_make_observer(mut rt, n, obs_forward_err(mut rt, m, sub_val), c)
+                obs_sub_with_signal(mut rt, src, obs, Subscriber_signal(rt, sh))?
+            }
+            26 => {
+                let sub_val = rt.hidden(callee, 2)
+                let mapper = rt.hidden(callee, 3)
+                let st = rt.hidden(callee, 4)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let prev = obs_get(mut rt, st, 1) ?? js.NULL
+                if prev.is_object() && unwrap(rt, prev).cls == CLS_ABORT_CONTROLLER {
+                    obs_set(mut rt, st, 1, js.NULL)
+                    AbortController_abort(mut rt, Handle { ix: unwrap(rt, prev).ix }, js.UNDEFINED)
+                }
+                let idx = (obs_get(mut rt, st, 0) ?? js.Value.int(0)).as_num()
+                obs_set(mut rt, st, 0, js.Value.num(idx + 1.0))
+                let raw = rt.call(mapper, js.UNDEFINED, [rt.arg(a, 0), js.Value.num(idx)]) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                let ih = Observable_from(mut rt, raw) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                let inner_obs = wrap_observable(mut rt, ih)
+                let ac_h = AbortController_new(mut rt)
+                let ac_val = wrap_abort_controller(mut rt, ac_h)
+                obs_set(mut rt, st, 1, ac_val)
+                let sig_h = AbortSignal_any(mut rt, [Handle { ix: unwrap(rt, Subscriber_signal(rt, sh)).ix }, Handle { ix: unwrap(rt, AbortController_signal(rt, ac_h)).ix }])
+                let combined_sig = wrap_abort_signal(mut rt, sig_h)
+                let ic = rt.new_native_with(m, 27, "", 0, [sub_val, st, ac_val])
+                let iobs = obs_make_observer(mut rt, obs_forward_next(mut rt, m, sub_val), obs_forward_err(mut rt, m, sub_val), ic)
+                obs_sub_with_signal(mut rt, inner_obs, iobs, combined_sig)?
+            }
+            27 => {
+                let sub_val = rt.hidden(callee, 2)
+                let st = rt.hidden(callee, 3)
+                let my_ac = rt.hidden(callee, 4)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                if (obs_get(mut rt, st, 1) ?? js.NULL) == my_ac {
+                    obs_set(mut rt, st, 1, js.NULL)
+                }
+                let outer_done = rt.truthy(obs_get(mut rt, st, 2) ?? js.FALSE)
+                if outer_done && (obs_get(mut rt, st, 1) ?? js.NULL) == js.NULL { Subscriber_complete(mut rt, sh) }
+            }
+            28 => {
+                let sub_val = rt.hidden(callee, 2)
+                let st = rt.hidden(callee, 3)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                obs_set(mut rt, st, 2, js.TRUE)
+                if (obs_get(mut rt, st, 1) ?? js.NULL) == js.NULL { Subscriber_complete(mut rt, sh) }
+            }
+            29 => {
+                let src = rt.hidden(callee, 2)
+                let insp = rt.hidden(callee, 3)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let sub_cb = js.UNDEFINED
+                let next_cb = js.UNDEFINED
+                let err_cb = js.UNDEFINED
+                let comp_cb = js.UNDEFINED
+                let abort_cb = js.UNDEFINED
+                if rt.is_callable(insp) {
+                    next_cb = insp
+                } else if insp.is_object() {
+                    sub_cb = rt.get_str(insp, "subscribe")?
+                    next_cb = rt.get_str(insp, "next")?
+                    err_cb = rt.get_str(insp, "error")?
+                    comp_cb = rt.get_str(insp, "complete")?
+                    abort_cb = rt.get_str(insp, "abort")?
+                }
+                if rt.is_callable(sub_cb) {
+                    let _ = rt.call(sub_cb, insp, []) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                }
+                let sig = Subscriber_signal(rt, sh)
+                if rt.is_callable(abort_cb) {
+                    let ab = rt.new_native_with(m, 33, "", 0, [abort_cb, insp, sig])
+                    EventTarget_add_event_listener(mut rt, unwrap(rt, sig), "abort", ab, js.UNDEFINED)?
+                }
+                let n = if rt.is_callable(next_cb) { rt.new_native_with(m, 30, "", 1, [sub_val, next_cb, insp]) } else { obs_forward_next(mut rt, m, sub_val) }
+                let e = if rt.is_callable(err_cb) { rt.new_native_with(m, 31, "", 1, [sub_val, err_cb, insp]) } else { obs_forward_err(mut rt, m, sub_val) }
+                let c = if rt.is_callable(comp_cb) { rt.new_native_with(m, 32, "", 0, [sub_val, comp_cb, insp]) } else { obs_forward_comp(mut rt, m, sub_val) }
+                let obs = obs_make_observer(mut rt, n, e, c)
+                obs_sub_with_signal(mut rt, src, obs, sig)?
+            }
+            30 => {
+                let sub_val = rt.hidden(callee, 2)
+                let cb = rt.hidden(callee, 3)
+                let insp = rt.hidden(callee, 4)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let val = rt.arg(a, 0)
+                let recv = if rt.is_callable(insp) { js.UNDEFINED } else { insp }
+                let _ = rt.call(cb, recv, [val]) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                Subscriber_next(mut rt, sh, val)
+            }
+            31 => {
+                let sub_val = rt.hidden(callee, 2)
+                let cb = rt.hidden(callee, 3)
+                let insp = rt.hidden(callee, 4)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let err = rt.arg(a, 0)
+                let _ = rt.call(cb, insp, [err]) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                Subscriber_error(mut rt, sh, err)
+            }
+            32 => {
+                let sub_val = rt.hidden(callee, 2)
+                let cb = rt.hidden(callee, 3)
+                let insp = rt.hidden(callee, 4)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let _ = rt.call(cb, insp, []) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                Subscriber_complete(mut rt, sh)
+            }
+            33 => {
+                let cb = rt.hidden(callee, 2)
+                let insp = rt.hidden(callee, 3)
+                let sig = rt.hidden(callee, 4)
+                let reason = if sig.is_object() && unwrap(rt, sig).cls == CLS_ABORT_SIGNAL {
+                    AbortSignal_reason(rt, Handle { ix: unwrap(rt, sig).ix })
+                } else { js.UNDEFINED }
+                let _ = rt.call(cb, insp, [reason]) catch { js.Throw { v } => { WindowOrWorkerGlobalScope_report_error(mut rt, v); js.UNDEFINED } }
+            }
+            34 => {
+                let src = rt.hidden(callee, 2)
+                let cb = rt.hidden(callee, 3)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let e = rt.new_native_with(m, 35, "", 1, [sub_val, cb])
+                let obs = obs_make_observer(mut rt, obs_forward_next(mut rt, m, sub_val), e, obs_forward_comp(mut rt, m, sub_val))
+                obs_sub_with_signal(mut rt, src, obs, Subscriber_signal(rt, sh))?
+            }
+            35 => {
+                let sub_val = rt.hidden(callee, 2)
+                let cb = rt.hidden(callee, 3)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                let raw = rt.call(cb, js.UNDEFINED, [rt.arg(a, 0)]) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                let fh = Observable_from(mut rt, raw) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
+                let fallback_obs = wrap_observable(mut rt, fh)
+                let obs = obs_make_observer(mut rt, obs_forward_next(mut rt, m, sub_val), obs_forward_err(mut rt, m, sub_val), obs_forward_comp(mut rt, m, sub_val))
+                obs_sub_with_signal(mut rt, fallback_obs, obs, Subscriber_signal(rt, sh))?
+            }
+            36 => {
+                let src = rt.hidden(callee, 2)
+                let cb = rt.hidden(callee, 3)
+                let sub_val = rt.arg(a, 0)
+                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
+                Subscriber_add_teardown(mut rt, sh, cb)
+                let obs = obs_make_observer(mut rt, obs_forward_next(mut rt, m, sub_val), obs_forward_err(mut rt, m, sub_val), obs_forward_comp(mut rt, m, sub_val))
+                obs_sub_with_signal(mut rt, src, obs, Subscriber_signal(rt, sh))?
+            }
+            37 => {
+                let p = rt.hidden(callee, 2)
+                let outer_sig = rt.hidden(callee, 3)
+                let reason = if outer_sig.is_object() && unwrap(rt, outer_sig).cls == CLS_ABORT_SIGNAL {
+                    AbortSignal_reason(rt, Handle { ix: unwrap(rt, outer_sig).ix })
+                } else { js.UNDEFINED }
+                rt.reject(p, reason)
+            }
+            38 => {
+                let p = rt.hidden(callee, 2)
+                let ac = rt.hidden(callee, 3)
+                let cleanup = rt.hidden(callee, 4)
+                obs_run_cleanup(mut rt, cleanup)
+                rt.resolve(p, rt.arg(a, 0))
+                if ac.is_object() && unwrap(rt, ac).cls == CLS_ABORT_CONTROLLER {
+                    AbortController_abort(mut rt, Handle { ix: unwrap(rt, ac).ix }, js.UNDEFINED)
+                }
+            }
+            39 => {
+                let p = rt.hidden(callee, 2)
+                let cleanup = rt.hidden(callee, 3)
+                obs_run_cleanup(mut rt, cleanup)
+                let e = rt.range_error("No values emitted")
+                rt.reject(p, e.v)
+            }
+            40 => {
+                let p = rt.hidden(callee, 2)
+                let cleanup = rt.hidden(callee, 3)
+                obs_run_cleanup(mut rt, cleanup)
+                rt.reject(p, rt.arg(a, 0))
+            }
+            41 => {
+                let st = rt.hidden(callee, 2)
+                obs_set(mut rt, st, 0, js.TRUE)
+                obs_set(mut rt, st, 1, rt.arg(a, 0))
+            }
+            42 => {
+                let p = rt.hidden(callee, 2)
+                let st = rt.hidden(callee, 3)
+                let cleanup = rt.hidden(callee, 4)
+                obs_run_cleanup(mut rt, cleanup)
+                if rt.truthy(obs_get(mut rt, st, 0) ?? js.FALSE) {
+                    rt.resolve(p, obs_get(mut rt, st, 1) ?? js.UNDEFINED)
+                } else {
+                    let e = rt.range_error("No values emitted")
+                    rt.reject(p, e.v)
+                }
+            }
+            43 => {
+                let arr = rt.hidden(callee, 2)
+                rt.array_push(arr, rt.arg(a, 0))
+            }
+            44 => {
+                let p = rt.hidden(callee, 2)
+                let arr = rt.hidden(callee, 3)
+                let cleanup = rt.hidden(callee, 4)
+                obs_run_cleanup(mut rt, cleanup)
+                rt.resolve(p, arr)
+            }
+            45 => {
+                let p = rt.hidden(callee, 2)
+                let cb = rt.hidden(callee, 3)
+                let st = rt.hidden(callee, 4)
+                let ac = rt.hidden(callee, 5)
+                let cleanup = rt.hidden(callee, 6)
+                let idx = (obs_get(mut rt, st, 0) ?? js.Value.int(0)).as_num()
+                obs_set(mut rt, st, 0, js.Value.num(idx + 1.0))
+                let _ = rt.call(cb, js.UNDEFINED, [rt.arg(a, 0), js.Value.num(idx)]) catch { js.Throw { v } => {
+                    obs_run_cleanup(mut rt, cleanup)
+                    rt.reject(p, v)
+                    if ac.is_object() && unwrap(rt, ac).cls == CLS_ABORT_CONTROLLER {
+                        AbortController_abort(mut rt, Handle { ix: unwrap(rt, ac).ix }, v)
+                    }
+                    return true
+                } }
+            }
+            46 => {
+                let p = rt.hidden(callee, 2)
+                let cleanup = rt.hidden(callee, 3)
+                obs_run_cleanup(mut rt, cleanup)
+                rt.resolve(p, js.UNDEFINED)
+            }
+            47 => {
+                let p = rt.hidden(callee, 2)
+                let reducer = rt.hidden(callee, 3)
+                let st = rt.hidden(callee, 4)
+                let ac = rt.hidden(callee, 5)
+                let cleanup = rt.hidden(callee, 6)
+                // st = [has_acc, acc, idx]
+                let has_acc = rt.truthy(obs_get(mut rt, st, 0) ?? js.FALSE)
+                let idx = (obs_get(mut rt, st, 2) ?? js.Value.int(0)).as_num()
+                obs_set(mut rt, st, 2, js.Value.num(idx + 1.0))
+                let val = rt.arg(a, 0)
+                if !has_acc {
+                    obs_set(mut rt, st, 0, js.TRUE)
+                    obs_set(mut rt, st, 1, val)
+                    return true
+                }
+                let acc = obs_get(mut rt, st, 1) ?? js.UNDEFINED
+                let next_acc = rt.call(reducer, js.UNDEFINED, [acc, val, js.Value.num(idx)]) catch { js.Throw { v } => {
+                    obs_run_cleanup(mut rt, cleanup)
+                    rt.reject(p, v)
+                    if ac.is_object() && unwrap(rt, ac).cls == CLS_ABORT_CONTROLLER {
+                        AbortController_abort(mut rt, Handle { ix: unwrap(rt, ac).ix }, v)
+                    }
+                    return true
+                } }
+                obs_set(mut rt, st, 1, next_acc)
+            }
+            48 => {
+                let p = rt.hidden(callee, 2)
+                let st = rt.hidden(callee, 3)
+                let cleanup = rt.hidden(callee, 4)
+                obs_run_cleanup(mut rt, cleanup)
+                if rt.truthy(obs_get(mut rt, st, 0) ?? js.FALSE) {
+                    rt.resolve(p, obs_get(mut rt, st, 1) ?? js.UNDEFINED)
+                } else {
+                    let e = rt.type_error("Reduce of empty Observable with no initial value")
+                    rt.reject(p, e.v)
+                }
+            }
+            49 => {
+                let outer_sig = rt.hidden(callee, 2)
+                let on_abort = rt.hidden(callee, 3)
+                if outer_sig.is_object() && on_abort.is_object() {
+                    let sr = unwrap(rt, outer_sig)
+                    if sr.cls != 0 { let _ = try EventTarget_remove_event_listener(mut rt, sr, "abort", on_abort, js.UNDEFINED) }
+                }
+            }
+            _ => {}
+        }
+    } catch { js.Throw { v } => { return rt.threw(v) } }
+    true
+}
+
+priv fn obs_get(mut rt: js.Runtime, arr: js.Value, i: u32) -> Option<js.Value> {
+    try rt.get(arr, js.Key.index(i))
+}
+priv fn obs_set(mut rt: js.Runtime, arr: js.Value, i: u32, v: js.Value) {
+    let _ = try rt.set(arr, js.Key.index(i), v)
+}
+priv fn obs_flatmap_drain(mut rt: js.Runtime, m: u32, sub_val: js.Value, mapper: js.Value, st: js.Value) fails { js.Throw } {
+    let .Some(sh) = obs_sub_handle(rt, sub_val) else { return }
+    obs_set(mut rt, st, 5, js.TRUE)
+    while Subscriber_active(rt, sh) && !rt.truthy(obs_get(mut rt, st, 1) ?? js.FALSE) {
+        let q = obs_get(mut rt, st, 3) ?? js.UNDEFINED
+        let head = (obs_get(mut rt, st, 4) ?? js.Value.int(0)).as_num().to_u32()
+        let len = (rt.get_str(q, "length") ?? js.Value.int(0)).as_num().to_u32()
+        if head >= len {
+            obs_set(mut rt, st, 5, js.FALSE)
+            if rt.truthy(obs_get(mut rt, st, 2) ?? js.FALSE) { Subscriber_complete(mut rt, sh) }
+            return
+        }
+        let val = obs_get(mut rt, q, head) ?? js.UNDEFINED
+        obs_set(mut rt, q, head, js.UNDEFINED)
+        obs_set(mut rt, st, 4, js.Value.num((head + 1).to_f64()))
+        let idx = (obs_get(mut rt, st, 0) ?? js.Value.int(0)).as_num()
+        obs_set(mut rt, st, 0, js.Value.num(idx + 1.0))
+        let raw = rt.call(mapper, js.UNDEFINED, [val, js.Value.num(idx)]) catch { js.Throw { v } => { obs_set(mut rt, st, 5, js.FALSE); Subscriber_error(mut rt, sh, v); return } }
+        let ih = Observable_from(mut rt, raw) catch { js.Throw { v } => { obs_set(mut rt, st, 5, js.FALSE); Subscriber_error(mut rt, sh, v); return } }
+        let inner_obs = wrap_observable(mut rt, ih)
+        obs_set(mut rt, st, 1, js.TRUE)
+        let ic = rt.new_native_with(m, 23, "", 0, [sub_val, mapper, st])
+        let iobs = obs_make_observer(mut rt, obs_forward_next(mut rt, m, sub_val), obs_forward_err(mut rt, m, sub_val), ic)
+        obs_sub_with_signal(mut rt, inner_obs, iobs, Subscriber_signal(rt, sh))?
+    }
+    obs_set(mut rt, st, 5, js.FALSE)
+}
+
+priv fn obs_run_cleanup(mut rt: js.Runtime, cleanup: js.Value) {
+    if rt.is_callable(cleanup) { let _ = try rt.call(cleanup, js.UNDEFINED, []) }
+}
+
+priv fn obs_async_step(mut rt: js.Runtime, m: u32, it: js.Value, sub_val: js.Value) {
+    let .Some(sh) = obs_sub_handle(rt, sub_val) else { return }
+    let next_m = rt.get_str(it, "next") catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return } }
+    let p = rt.call(next_m, it, []) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return } }
+    let on_ok = rt.new_native_with(m, 9, "", 1, [it, sub_val])
+    let on_err = obs_forward_err(mut rt, m, sub_val)
+    let _ = rt.then(p, on_ok, on_err)
+}
+
+pub fn Observable_subscribe(mut rt: js.Runtime, this: Handle, observer: js.Value, options: SubscribeOptions) fails { js.Throw } {
+    let next_fn = js.UNDEFINED
+    let error_fn = js.UNDEFINED
+    let complete_fn = js.UNDEFINED
+    if rt.is_callable(observer) {
+        next_fn = observer
+    } else if observer.is_object() {
+        let n = rt.get_str(observer, "next")?
+        if rt.is_callable(n) { next_fn = n }
+        let e = rt.get_str(observer, "error")?
+        if rt.is_callable(e) { error_fn = e }
+        let c = rt.get_str(observer, "complete")?
+        if rt.is_callable(c) { complete_fn = c }
+    }
+    let ac = AbortController_new(mut rt)
+    let ctrl_val = wrap_abort_controller(mut rt, ac)
+    let sig = AbortController_signal(rt, ac)
+    let sh = add_subscriber(mut rt, Subscriber { observer, next_fn, error_fn, complete_fn, controller: ctrl_val, signal: sig })
+    let sub_val = wrap_subscriber(mut rt, sh)
+    let m = obs_mod(mut rt)
+    if !options.signal.is_none() {
+        let ext_sig = options.signal
+        if AbortSignal_aborted(rt, ext_sig) {
+            obs_close(mut rt, sh, AbortSignal_reason(rt, ext_sig))
+            return
+        }
+        let ext_val = wrap_abort_signal(mut rt, ext_sig)
+        let on_abort = rt.new_native_with(m, 1, "", 0, [sub_val, ext_val])
+        rt.host.slots.subscriber.at[sh.ix].outer_signal = ext_val
+        rt.host.slots.subscriber.at[sh.ix].outer_abort_listener = on_abort
+        EventTarget_add_event_listener(mut rt, Ref { cls: CLS_ABORT_SIGNAL, ix: ext_sig.ix }, "abort", on_abort, js.UNDEFINED)?
+    }
+    let o: view Observable = rt.host.slots.observable.at[this.ix]
+    if !o.subscriber_fn.is_undefined() {
+        let f = o.subscriber_fn
+        let _ = rt.call(f, js.UNDEFINED, [sub_val]) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return } }
+        return
+    }
+    let target = o.target
+    let ev_type = o.event_type.clone()
+    let capture = o.capture
+    let passive = o.passive
+    let tr = unwrap(rt, target)
+    if tr.cls == 0 { return }
+    let listener = rt.new_native_with(m, 0, "", 1, [sub_val])
+    let opts = rt.new_object()
+    win_put(mut rt, opts, "capture", js.Value.bool(capture))
+    if passive is .Some(pv) { win_put(mut rt, opts, "passive", js.Value.bool(pv)) }
+    EventTarget_add_event_listener(mut rt, tr, ev_type, listener, opts)?
+    let ev_str = rt.str(ev_type)
+    let td = rt.new_native_with(m, 2, "", 0, [sub_val, target, ev_str, listener, js.Value.bool(capture)])
+    rt.host.slots.subscriber.at[sh.ix].teardowns.push(td)
+}
+
+pub fn Observable_from(mut rt: js.Runtime, value: js.Value) -> Handle fails { js.Throw } {
+    let r = unwrap(rt, value)
+    if r.cls == CLS_OBSERVABLE { return Handle { ix: r.ix } }
+    if value.is_object() {
+        let m = obs_mod(mut rt)
+        let async_it = rt.get_method(value, js.sym.AT_ASYNC_ITERATOR)?
+        if !async_it.is_undefined() {
+            let f = rt.new_native_with(m, 8, "", 1, [value])
+            return add_observable(mut rt, Observable { subscriber_fn: f })
+        }
+        let sync_it = rt.get_method(value, js.sym.AT_ITERATOR)?
+        if !sync_it.is_undefined() {
+            let f = rt.new_native_with(m, 5, "", 1, [value])
+            return add_observable(mut rt, Observable { subscriber_fn: f })
+        }
+        if rt.class_of(value) == js.CLASS_PROMISE {
+            let f = rt.new_native_with(m, 6, "", 1, [value])
+            return add_observable(mut rt, Observable { subscriber_fn: f })
+        }
+    }
+    fail rt.type_error("Cannot convert value to Observable")
+}
+
+pub fn Observable_map(mut rt: js.Runtime, this: Handle, mapper: js.Value) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 11, "", 1, [src, mapper]) })
+}
+pub fn Observable_filter(mut rt: js.Runtime, this: Handle, predicate: js.Value) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 13, "", 1, [src, predicate]) })
+}
+pub fn Observable_take(mut rt: js.Runtime, this: Handle, amount: u64) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 15, "", 1, [src, js.Value.num(amount.to_f64())]) })
+}
+pub fn Observable_drop(mut rt: js.Runtime, this: Handle, amount: u64) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 17, "", 1, [src, js.Value.num(amount.to_f64())]) })
+}
+pub fn Observable_take_until(mut rt: js.Runtime, this: Handle, value: js.Value) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 19, "", 1, [src, value]) })
+}
+pub fn Observable_flat_map(mut rt: js.Runtime, this: Handle, mapper: js.Value) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 21, "", 1, [src, mapper]) })
+}
+pub fn Observable_switch_map(mut rt: js.Runtime, this: Handle, mapper: js.Value) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 25, "", 1, [src, mapper]) })
+}
+pub fn Observable_inspect(mut rt: js.Runtime, this: Handle, inspector: js.Value) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 29, "", 1, [src, inspector]) })
+}
+pub fn Observable_catch(mut rt: js.Runtime, this: Handle, callback: js.Value) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 34, "", 1, [src, callback]) })
+}
+pub fn Observable_finally(mut rt: js.Runtime, this: Handle, callback: js.Value) -> Handle {
+    let m = obs_mod(mut rt)
+    let src = wrap_observable(mut rt, this)
+    add_observable(mut rt, Observable { subscriber_fn: rt.new_native_with(m, 36, "", 1, [src, callback]) })
+}
+
+/// Wire an optional outer AbortSignal onto a promise-returning consumer.
+/// Returns (already_aborted, cleanup_fn, effective_signal_handle).
+priv fn obs_consumer_signal(mut rt: js.Runtime, p: js.Value, ext_sig: Handle, inner_ac: Handle) -> (bool, js.Value, Handle) fails { js.Throw } {
+    let m = obs_mod(mut rt)
+    let cleanup = js.UNDEFINED
+    if !ext_sig.is_none() {
+        if AbortSignal_aborted(rt, ext_sig) {
+            rt.reject(p, AbortSignal_reason(rt, ext_sig))
+            return (true, js.UNDEFINED, NO_HANDLE)
+        }
+        let ext_val = wrap_abort_signal(mut rt, ext_sig)
+        let on_abort = rt.new_native_with(m, 37, "", 0, [p, ext_val])
+        EventTarget_add_event_listener(mut rt, Ref { cls: CLS_ABORT_SIGNAL, ix: ext_sig.ix }, "abort", on_abort, js.UNDEFINED)?
+        cleanup = rt.new_native_with(m, 49, "", 0, [ext_val, on_abort])
+    }
+    let sig_h = if !inner_ac.is_none() {
+        let inner_sig = Handle { ix: unwrap(rt, AbortController_signal(rt, inner_ac)).ix }
+        if !ext_sig.is_none() { AbortSignal_any(mut rt, [ext_sig, inner_sig]) } else { inner_sig }
+    } else { ext_sig }
+    (false, cleanup, sig_h)
+}
+
+pub fn Observable_first(mut rt: js.Runtime, this: Handle, options: SubscribeOptions) -> js.Value fails { js.Throw } {
+    let p = rt.new_promise()
+    let ac = AbortController_new(mut rt)
+    let (aborted, cleanup, sig_h) = obs_consumer_signal(mut rt, p, options.signal, ac)?
+    if aborted { return p }
+    let m = obs_mod(mut rt)
+    let ac_val = wrap_abort_controller(mut rt, ac)
+    let n = rt.new_native_with(m, 38, "", 1, [p, ac_val, cleanup])
+    let e = rt.new_native_with(m, 40, "", 1, [p, cleanup])
+    let c = rt.new_native_with(m, 39, "", 0, [p, cleanup])
+    Observable_subscribe(mut rt, this, obs_make_observer(mut rt, n, e, c), SubscribeOptions { signal: sig_h })?
+    p
+}
+pub fn Observable_last(mut rt: js.Runtime, this: Handle, options: SubscribeOptions) -> js.Value fails { js.Throw } {
+    let p = rt.new_promise()
+    let (aborted, cleanup, sig_h) = obs_consumer_signal(mut rt, p, options.signal, NO_HANDLE)?
+    if aborted { return p }
+    let m = obs_mod(mut rt)
+    let st = rt.new_array([js.FALSE, js.UNDEFINED])
+    let n = rt.new_native_with(m, 41, "", 1, [st])
+    let e = rt.new_native_with(m, 40, "", 1, [p, cleanup])
+    let c = rt.new_native_with(m, 42, "", 0, [p, st, cleanup])
+    Observable_subscribe(mut rt, this, obs_make_observer(mut rt, n, e, c), SubscribeOptions { signal: sig_h })?
+    p
+}
+pub fn Observable_to_array(mut rt: js.Runtime, this: Handle, options: SubscribeOptions) -> js.Value fails { js.Throw } {
+    let p = rt.new_promise()
+    let (aborted, cleanup, sig_h) = obs_consumer_signal(mut rt, p, options.signal, NO_HANDLE)?
+    if aborted { return p }
+    let m = obs_mod(mut rt)
+    let arr = rt.new_array([])
+    let n = rt.new_native_with(m, 43, "", 1, [arr])
+    let e = rt.new_native_with(m, 40, "", 1, [p, cleanup])
+    let c = rt.new_native_with(m, 44, "", 0, [p, arr, cleanup])
+    Observable_subscribe(mut rt, this, obs_make_observer(mut rt, n, e, c), SubscribeOptions { signal: sig_h })?
+    p
+}
+pub fn Observable_for_each(mut rt: js.Runtime, this: Handle, callback: js.Value, options: SubscribeOptions) -> js.Value fails { js.Throw } {
+    let p = rt.new_promise()
+    let ac = AbortController_new(mut rt)
+    let (aborted, cleanup, sig_h) = obs_consumer_signal(mut rt, p, options.signal, ac)?
+    if aborted { return p }
+    let m = obs_mod(mut rt)
+    let st = rt.new_array([js.Value.int(0)])
+    let ac_val = wrap_abort_controller(mut rt, ac)
+    let n = rt.new_native_with(m, 45, "", 1, [p, callback, st, ac_val, cleanup])
+    let e = rt.new_native_with(m, 40, "", 1, [p, cleanup])
+    let c = rt.new_native_with(m, 46, "", 0, [p, cleanup])
+    Observable_subscribe(mut rt, this, obs_make_observer(mut rt, n, e, c), SubscribeOptions { signal: sig_h })?
+    p
+}
+pub fn Observable_reduce(mut rt: js.Runtime, this: Handle, a: js.Args) -> js.Value fails { js.Throw } {
+    web.bind.need(mut rt, a, 1, "Observable.reduce")?
+    let reducer = web.bind.to_callback(mut rt, rt.arg(a, 0))?
+    let has_init = a.argc >= 2
+    let init_val = if has_init { rt.arg(a, 1) } else { js.UNDEFINED }
+    let options = if a.argc >= 3 && !rt.arg(a, 2).is_undefined() { SubscribeOptions.from_js(mut rt, rt.arg(a, 2))? } else { SubscribeOptions {} }
+    let p = rt.new_promise()
+    let ac = AbortController_new(mut rt)
+    let (aborted, cleanup, sig_h) = obs_consumer_signal(mut rt, p, options.signal, ac)?
+    if aborted { return p }
+    let m = obs_mod(mut rt)
+    let st = rt.new_array([js.Value.bool(has_init), init_val, js.Value.int(0)])
+    let ac_val = wrap_abort_controller(mut rt, ac)
+    let n = rt.new_native_with(m, 47, "", 1, [p, reducer, st, ac_val, cleanup])
+    let e = rt.new_native_with(m, 40, "", 1, [p, cleanup])
+    let c = rt.new_native_with(m, 48, "", 0, [p, st, cleanup])
+    Observable_subscribe(mut rt, this, obs_make_observer(mut rt, n, e, c), SubscribeOptions { signal: sig_h })?
+    p
+}
+
+pub fn Subscriber_next(mut rt: js.Runtime, this: Handle, value: js.Value) {
+    if !rt.host.slots.subscriber.at[this.ix].active { return }
+    let f = rt.host.slots.subscriber.at[this.ix].next_fn
+    let obs = rt.host.slots.subscriber.at[this.ix].observer
+    if rt.is_callable(f) {
+        let receiver = if rt.is_callable(obs) { js.UNDEFINED } else { obs }
+        let _ = rt.call(f, receiver, [value]) catch { js.Throw { v } => { WindowOrWorkerGlobalScope_report_error(mut rt, v); js.UNDEFINED } }
+    }
+}
+pub fn Subscriber_error(mut rt: js.Runtime, this: Handle, err: js.Value) {
+    if !rt.host.slots.subscriber.at[this.ix].active { return }
+    let f = rt.host.slots.subscriber.at[this.ix].error_fn
+    let obs = rt.host.slots.subscriber.at[this.ix].observer
+    obs_close(mut rt, this, err)
+    if rt.is_callable(f) {
+        let receiver = if rt.is_callable(obs) { js.UNDEFINED } else { obs }
+        let _ = rt.call(f, receiver, [err]) catch { js.Throw { v } => { WindowOrWorkerGlobalScope_report_error(mut rt, v); js.UNDEFINED } }
+    } else {
+        WindowOrWorkerGlobalScope_report_error(mut rt, err)
+    }
+}
+pub fn Subscriber_complete(mut rt: js.Runtime, this: Handle) {
+    if !rt.host.slots.subscriber.at[this.ix].active { return }
+    let f = rt.host.slots.subscriber.at[this.ix].complete_fn
+    let obs = rt.host.slots.subscriber.at[this.ix].observer
+    obs_close(mut rt, this, js.UNDEFINED)
+    if rt.is_callable(f) {
+        let receiver = if rt.is_callable(obs) { js.UNDEFINED } else { obs }
+        let _ = rt.call(f, receiver, []) catch { js.Throw { v } => { WindowOrWorkerGlobalScope_report_error(mut rt, v); js.UNDEFINED } }
+    }
+}
+pub fn Subscriber_add_teardown(mut rt: js.Runtime, this: Handle, td: js.Value) {
+    if rt.host.slots.subscriber.at[this.ix].active {
+        rt.host.slots.subscriber.at[this.ix].teardowns.push(td)
+    } else if rt.is_callable(td) {
+        let _ = rt.call(td, js.UNDEFINED, []) catch { js.Throw { v } => { WindowOrWorkerGlobalScope_report_error(mut rt, v); js.UNDEFINED } }
+    }
+}
+pub fn Subscriber_active(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.subscriber.at[this.ix].active }
+pub fn Subscriber_signal(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.subscriber.at[this.ix].signal }
+
+// -- FeaturePolicy, FragmentDirective, Document.hasPrivateToken ----------------------------------
+pub fn Document_feature_policy(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_FEATURE_POLICY) }
+pub fn FeaturePolicy_allows_feature(feature: str, origin: Option<str>) -> bool {
+    let _ = origin
+    FeaturePolicy_features().contains(feature)
+}
+pub fn FeaturePolicy_features() -> Vec<str> {
+    ["accelerometer", "autoplay", "camera", "clipboard-read", "clipboard-write", "display-capture", "encrypted-media", "fullscreen", "geolocation", "gyroscope", "magnetometer", "microphone", "midi", "payment", "picture-in-picture", "publickey-credentials-get", "screen-wake-lock", "usb", "web-share", "xr-spatial-tracking"]
+}
+pub fn FeaturePolicy_allowed_features() -> Vec<str> { FeaturePolicy_features() }
+pub fn FeaturePolicy_get_allowlist_for_feature(rt: js.Runtime, feature: str) -> Vec<str> {
+    if !FeaturePolicy_features().contains(feature) { return [] }
+    [WindowOrWorkerGlobalScope_origin(rt)]
+}
+pub fn Document_fragment_directive(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_FRAGMENT_DIRECTIVE) }
+pub fn Document_has_private_token(mut rt: js.Runtime, issuer: str) -> js.Value fails { js.Throw } {
+    let .Some(u) = rt.host.resolve(issuer) else { fail rt.type_error("Invalid issuer URL") }
+    if !u.starts_with("https:") { fail rt.type_error("Issuer must be a potentially trustworthy URL") }
+    js.FALSE
+}
+
+// -- CSSPseudoElement, Element.pseudo, Element.ariaNotify ----------------------------------------
+pub struct CSSPseudoElement {
+    priv kind: str = ""
+    priv element: base.NodeId = base.NO_NODE
+    priv parent: js.Value = js.UNDEFINED
+}
+pub fn CSSPseudoElement.trace(p: CSSPseudoElement, mut m: Trace) { m.value(p.parent) }
+priv fn valid_pseudo_type(s: str) -> bool {
+    s is "::before" | "::after" | "::marker" | "::backdrop" | "::first-line" | "::first-letter"
+}
+pub fn Element_pseudo(mut rt: js.Runtime, this: base.NodeId, kind: str) -> Handle {
+    if !valid_pseudo_type(kind) { return NO_HANDLE }
+    let parent = wrap_node(mut rt, this)
+    add_css_pseudo_element(mut rt, CSSPseudoElement { kind: base.own(kind), element: this, parent })
+}
+pub fn CSSPseudoElement_type(rt: js.Runtime, this: Handle) -> str { rt.host.slots.css_pseudo_element.at[this.ix].kind.clone() }
+pub fn CSSPseudoElement_element(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.slots.css_pseudo_element.at[this.ix].element }
+pub fn CSSPseudoElement_parent(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.css_pseudo_element.at[this.ix].parent }
+pub fn CSSPseudoElement_pseudo(mut rt: js.Runtime, this: Handle, kind: str) -> Handle {
+    if !valid_pseudo_type(kind) { return NO_HANDLE }
+    let el = rt.host.slots.css_pseudo_element.at[this.ix].element
+    let parent = wrap_css_pseudo_element(mut rt, this)
+    add_css_pseudo_element(mut rt, CSSPseudoElement { kind: base.own(kind), element: el, parent })
+}
+pub fn Element_aria_notify(announcement: str, options: js.Value) { let _ = (announcement.len(), options) }
+
+// -- RemotePlayback ------------------------------------------------------------------------------
+pub struct RemotePlayback { priv next_id: i32 = 1 }
+pub fn HTMLMediaElement_remote(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    let _ = this
+    add_remote_playback(mut rt, RemotePlayback {})
+}
+pub fn RemotePlayback_state(this: Handle) -> str { let _ = this; "disconnected" }
+pub fn RemotePlayback_watch_availability(mut rt: js.Runtime, this: Handle, callback: js.Value) -> js.Value {
+    let _ = callback
+    let id = rt.host.slots.remote_playback.at[this.ix].next_id
+    rt.host.slots.remote_playback.at[this.ix].next_id = id + 1
+    js.Value.int(id)
+}
+pub fn RemotePlayback_cancel_watch_availability(this: Handle, id: Option<i32>) -> js.Value { let _ = (this, id); js.UNDEFINED }
+pub fn RemotePlayback_prompt(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let _ = this
+    fail win_error(mut rt, "NotFoundError", "No remote playback devices found.")
+}

@@ -1,0 +1,184 @@
+namespace web
+
+test "Observable, Subscriber and EventTarget.when: lifecycle, signal abort, error reporting and >5000 subscriptions" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, """
+        const el = document.createElement('div');
+        const seen = [];
+        const ac = new AbortController();
+        el.when('zed').subscribe({ next: e => seen.push(e.type) }, { signal: ac.signal });
+        el.dispatchEvent(new Event('zed'));
+        ac.abort();
+        el.dispatchEvent(new Event('zed'));
+
+        // subscriber.signal aborts on complete, error, and outer signal abort; teardowns run LIFO.
+        const states = [];
+        new Observable(sub => {
+            sub.addTeardown(() => states.push('td1'));
+            sub.addTeardown(() => states.push('td2'));
+            sub.signal.addEventListener('abort', () => states.push('sig-abort'));
+            sub.next(1);
+            sub.complete();
+            states.push('after:' + sub.active + ':' + sub.signal.aborted);
+        }).subscribe({ next: v => states.push('v' + v), complete: () => states.push('done') });
+
+        // Outer abort listener is detached on complete (no leak / no late firing).
+        const outerAc = new AbortController();
+        let tdCount = 0;
+        new Observable(sub => {
+            sub.addTeardown(() => tdCount++);
+            sub.complete();
+        }).subscribe({}, { signal: outerAc.signal });
+        outerAc.abort();
+
+        // next() throw is reported, NOT routed into error(); unhandled error() is reported.
+        const reported = [];
+        const errHandler = e => { e.preventDefault(); reported.push(String(e.error)); };
+        window.addEventListener('error', errHandler);
+        let errCalled = false;
+        new Observable(sub => {
+            sub.next(1);
+            sub.next(2);
+            sub.complete();
+        }).subscribe({
+            next: v => { if (v === 1) throw 'next-boom'; seen.push('n' + v); },
+            error: () => { errCalled = true; }
+        });
+        new Observable(sub => { sub.error('unhandled-err'); }).subscribe({});
+        new Observable(sub => { sub.addTeardown(() => { throw 'td-boom'; }); sub.complete(); }).subscribe({});
+        window.removeEventListener('error', errHandler);
+
+        // >5000 subscriptions must not overflow the 12-bit native module index.
+        let count = 0;
+        const obs = new Observable(sub => { sub.next(1); sub.complete(); });
+        for (let i = 0; i < 5100; i++) {
+            obs.subscribe(v => { count += v; });
+        }
+
+        put([seen.join(','), states.join(','), tdCount, errCalled, reported.join(','), count]);
+    """, "zed,n2,v1,sig-abort,td2,td1,done,after:false:true,1,false,next-boom,unhandled-err,td-boom,5100")?
+}
+
+test "Observable core operators: from, map, filter, take, drop, takeUntil, flatMap, switchMap, inspect, catch, finally, first, last, forEach, toArray, reduce" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, """
+        const p1 = Observable.from([1, 2, 3, 4, 5, 6])
+            .drop(1)
+            .filter(x => x % 2 === 0)
+            .map((x, i) => x * 10 + i)
+            .take(2)
+            .toArray()
+            .then(a => put('pipe:' + a.join(',')));
+
+        const el = document.createElement('div');
+        const stop = document.createElement('div');
+        const untilVals = [];
+        el.when('a').takeUntil(stop.when('stop')).subscribe(e => untilVals.push(e.type));
+        el.dispatchEvent(new Event('a'));
+        stop.dispatchEvent(new Event('stop'));
+        el.dispatchEvent(new Event('a'));
+        put('until:' + untilVals.length);
+
+        const p2 = Observable.from([1, 2])
+            .flatMap(x => [x, x * 10])
+            .toArray()
+            .then(a => put('flat:' + a.join(',')));
+
+        const p3 = Observable.from([1, 2, 3])
+            .switchMap(x => [x * 100])
+            .toArray()
+            .then(a => put('switch:' + a.join(',')));
+
+        const inspLog = [];
+        const p4 = Observable.from([7, 8])
+            .inspect({ subscribe: () => inspLog.push('s'), next: v => inspLog.push('n' + v), complete: () => inspLog.push('c') })
+            .finally(() => inspLog.push('f'))
+            .toArray()
+            .then(() => put('insp:' + inspLog.join(',')));
+
+        const p5 = new Observable(sub => { sub.next(1); sub.error('oops'); })
+            .catch(e => Observable.from([e, 2]))
+            .toArray()
+            .then(a => put('catch:' + a.join(',')));
+
+        const p6 = Observable.from([10, 20, 30]).first().then(v => put('first:' + v));
+        const p7 = Observable.from([10, 20, 30]).last().then(v => put('last:' + v));
+        const fe = [];
+        const p8 = Observable.from(['a', 'b']).forEach((v, i) => fe.push(v + i)).then(() => put('fe:' + fe.join(',')));
+        const p9 = Observable.from([1, 2, 3, 4]).reduce((a, b) => a + b, 10).then(v => put('red:' + v));
+        const p10 = Observable.from([1, 2, 3, 4]).reduce((a, b) => a + b).then(v => put('red2:' + v));
+        const p11 = Observable.from(Promise.resolve(42)).first().then(v => put('prom:' + v));
+        async function* gen() { yield 'x'; yield 'y'; }
+        const p12 = Observable.from(gen()).toArray().then(a => put('agen:' + a.join(',')));
+
+        // flatMap queues outer values sequentially: slow inner 1 completes before fast inner 2 subscribes.
+        const p13 = Observable.from([1, 2])
+            .flatMap(x => new Observable(sub => {
+                if (x === 1) {
+                    Promise.resolve().then(() => Promise.resolve()).then(() => { sub.next(1); sub.complete(); });
+                } else {
+                    Promise.resolve().then(() => { sub.next(2); sub.complete(); });
+                }
+            }))
+            .toArray()
+            .then(a => put('seq:' + a.join(',')));
+    """, "until:1|pipe:20,41|flat:1,10,2,20|switch:100,200,300|insp:s,n7,n8,c,f|catch:1,oops,2|first:10|last:30|fe:a0,b1|red:20|red2:10|prom:42|agen:x,y|seq:1,2")?
+}
+
+test "Document and Element APIs: FeaturePolicy, FragmentDirective, CSSPseudoElement, RemotePlayback, and honest feature detection" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, """
+        const el = document.createElement('div');
+        const p = el.pseudo('::before');
+        const v = document.createElement('video');
+        put([
+            String(document.featurePolicy),
+            document.featurePolicy.allowsFeature('fullscreen'),
+            String(document.fragmentDirective),
+            String(p),
+            p.type,
+            p.element === el,
+            el.ariaNotify('ok'),
+            String(v.remote),
+            v.remote.state,
+            document.pictureInPictureEnabled,
+            typeof document.hasPrivateToken,
+            'EditContext' in window,
+            'editContext' in el,
+            'highlights' in CSS,
+            'Highlight' in window,
+            'PublicKeyCredential' in window,
+            'MediaSource' in window,
+            'AudioContext' in window,
+            'XSLTProcessor' in window,
+            'ViewTimeline' in window,
+            navigator.pdfViewerEnabled,
+            document.queryCommandSupported('bold')
+        ]);
+    """, "[object FeaturePolicy],true,[object FragmentDirective],[object CSSPseudoElement],::before,true,,[object RemotePlayback],disconnected,true,function,false,false,false,false,false,false,false,false,false,false,false")?
+}
+
+test "Credentials PasswordCredential and AbortSignal handling" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, """
+        navigator.credentials.create({ password: { id: 'u', password: 'p' } }).then(c => put([String(c), c.id, c.type]));
+        navigator.credentials.get({ publicKey: {}, signal: AbortSignal.abort('cancelled') }).catch(e => put('aborted:' + e));
+    """, "[object PasswordCredential],u,password|aborted:cancelled")?
+}
+
+test "SVG legacy geometry objects keep SVGMatrix, SVGPoint and SVGRect tags" {
+    let rt = nav_lab()?
+    defer rt.close()
+    html_fixture(mut rt, "<svg id=s width=200 height=100 viewBox='0 0 100 50'><g id=g transform='translate(5 6) scale(2)'><rect id=r x=1 y=2 width=30 height=10/></g></svg>")
+    assert nav_gives(mut rt, """
+        const s = document.getElementById('s'), g = document.getElementById('g');
+        const m = s.createSVGMatrix().translate(5, 6).scale(2);
+        const pt = s.createSVGPoint(); pt.x = 1; pt.y = 2;
+        const q = pt.matrixTransform(m);
+        put([String(m), m.a, m.e, String(q), q.x, q.y, String(s.createSVGRect()), String(g.getBBox()), String(s.viewBox.baseVal)]);
+    """, "[object SVGMatrix],2,5,[object SVGPoint],7,10,[object SVGRect],[object SVGRect],[object SVGRect]")?
+}

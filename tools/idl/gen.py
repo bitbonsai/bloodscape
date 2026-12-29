@@ -219,7 +219,7 @@ class Gen:
             item = t.args[-1]
             ty = show(self.canon(t.with_(nullable=False)))
             if t.kind == 'seq':
-                body = f"""    let _ = web.bind.to_object(mut rt, v)?
+                body = f"""    let _ = web.bind.to_sequence(mut rt, v)?
     let it = rt.iterate(v)?
     let out: {ty} = []
     while rt.step(it)? is .Some(x) {{
@@ -390,10 +390,9 @@ class Gen:
             del req
             o += 'pub struct %s {\n%s}\n\n' % (name, ''.join('    pub %s: %s%s\n' % (n, show(ty), ' = ' + dv if dv else '') for _, n, ty, dv in fields))
             o += 'pub fn %s.from_js(mut rt: js.Runtime, v: js.Value) -> %s fails { js.Throw } {\n' % (name, name)
+            o += '    web.bind.check_dict(mut rt, v, %s)?\n' % q(name)
             if d.parent:
                 o += '    let inherited = web.%s.from_js(mut rt, v)?\n' % d.parent
-            else:
-                o += '    web.bind.check_dict(mut rt, v)?\n'
             order = sorted([x for x in fields if x[0]], key=lambda x: x[0].name)
             if not order:
                 o += '    let _ = v\n'
@@ -403,8 +402,13 @@ class Gen:
                     get = self.conv(f.type, 'x')
                 else:
                     get = '.Some(%s)' % self.conv(f.type, 'x')
-                if self.m.resolve(f.type).kind == 'enum' and get.count('from_js(mut rt, x)?') == 1:
+                ft = self.m.resolve(f.type)
+                if ft.kind in ('enum', 'dict') and get.count('from_js(mut rt, x)?') == 1:
                     get = get.replace('from_js(mut rt, x)?', 'from_js(mut rt, x) catch { js.Throw { v: e } => fail web.bind.in_member(mut rt, e, %s, %s) }' % (q(name), q(f.name)))
+                elif ft.kind == 'seq' and get.count('(mut rt, x)?') == 1:
+                    get = get.replace('(mut rt, x)?', '(mut rt, x) catch { js.Throw { v: e } => fail web.bind.in_member(mut rt, e, %s, %s) }' % (q(name), q(f.name)))
+                elif '_enforce(mut rt, x)?' in get and get.count('_enforce(mut rt, x)?') == 1:
+                    get = get.replace('_enforce(mut rt, x)?', '_enforce(mut rt, x) catch { js.Throw { v: e } => fail web.bind.in_member(mut rt, e, %s, %s) }' % (q(name), q(f.name)))
                 if f.required:
                     o += '        if x == js.UNDEFINED { fail web.bind.required(mut rt, %s, %s) }\n        %s\n    }\n' % (q(name), q(f.name), get)
                 else:
@@ -1395,13 +1399,15 @@ class Gen:
         for n in ('object','symbol','bigint','callback'):
             o += ('pub fn to_%s_or_null(mut rt: js.Runtime, v: js.Value) -> js.Value fails { js.Throw } {\n'
                   '    if v.is_nullish() { return js.NULL }\n    to_%s(mut rt, v)?\n}\n') % (n,n)
+        idl_int = {(8, True): 'byte', (8, False): 'octet', (16, True): 'short', (16, False): 'unsigned short',
+                   (32, True): 'long', (32, False): 'unsigned long', (64, True): 'long long', (64, False): 'unsigned long long'}
         for bits in (8,16,32,64):
             for signed in (True, False):
                 ty = ('i' if signed else 'u') + str(bits)
                 hi = (1 << min(bits - signed,53)) - 1
                 lo = -hi - (bits < 64) if signed else 0
                 for mode in ('', '_clamp', '_enforce'):
-                    expr = ('ranged(mut rt, v, %d.0, %d.0, %s)?' % (lo,hi,'true' if mode == '_clamp' else 'false') if mode else
+                    expr = ('ranged(mut rt, v, %d.0, %d.0, %s, %s)?' % (lo,hi,'true' if mode == '_clamp' else 'false',q(idl_int[(bits,signed)])) if mode else
                             'js.num.to_int64_mod(rt.to_number(v)?)' if bits == 64 else 'rt.to_int32(v)?')
                     if mode or ty not in ('u64','i32'):
                         expr += '.to_%s()' % ty
