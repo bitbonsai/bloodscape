@@ -1,0 +1,246 @@
+/// 3-tier memory-saving tab lifecycle and Auto-Archive engine.
+///
+/// Tiers:
+/// - `Active`: foreground tab with live page worker + Metal GPU compositor.
+/// - `Warm`: background tab with live page worker, Metal textures dropped & caches trimmed.
+/// - `Sleeping`: dormant tab with zero page worker (~0 MiB RAM), retaining URL/title/scroll_y.
+namespace workspace
+
+/// Maximum browser-open clock advance per tick (10 minutes), preventing a sleeping Mac
+/// or closed browser from instantly expiring tabs.
+pub const MAX_TICK_DELTA_SECS: u64 = 600
+
+/// Default idle duration before a Warm tab is demoted to Sleeping (10 minutes).
+pub const DEFAULT_SLEEP_AFTER_SECS: u64 = 600
+
+/// Default idle duration before a Today tab is auto-archived (12 hours of browser-open time).
+pub const DEFAULT_ARCHIVE_AFTER_SECS: u64 = 43_200
+
+@derive(Copy, Eq)
+pub struct LifecycleConfig {
+    /// Warm tabs idle for at least this many browser-open seconds sleep (`0` disables).
+    pub sleep_after_secs: u64 = DEFAULT_SLEEP_AFTER_SECS
+    /// Today tabs idle for at least this many browser-open seconds auto-archive (`0` disables).
+    pub archive_after_secs: u64 = DEFAULT_ARCHIVE_AFTER_SECS
+}
+
+pub fn LifecycleConfig.default() -> LifecycleConfig { LifecycleConfig {} }
+
+/// Force every tab, Pin, and Favorite into `Sleeping` and clear transient runtime flags.
+/// Used on workspace restore so zero page workers spawn at startup.
+pub fn Workspace.normalize_dormant(mut w: Workspace) {
+    for i in 0..w.tabs.len() {
+        w.tabs[i].lifecycle = .Sleeping
+        w.tabs[i].flags = TabFlags {}
+    }
+}
+
+/// Wake only the single active tab in the active Space after a dormant restore.
+/// All other tabs, Pins, and Favorites remain `Sleeping`.
+pub fn Workspace.wake_active_tab(mut w: Workspace) -> Vec<TabAction> {
+    let actions: Vec<TabAction> = []
+    let .Some(tid) = w.active_tab_id() else { return actions }
+    let .Some(ti) = w.tab_idx(tid) else { return actions }
+    if w.tabs[ti].lifecycle is .Sleeping {
+        w.tabs[ti].lifecycle = .Active
+        w.tabs[ti].last_viewed_open_secs = w.open_secs
+        actions.push(.WakeTab {
+            tab_id: tid,
+            url: w.tabs[ti].url.clone(),
+            scroll_y: w.tabs[ti].scroll_y,
+        })
+    }
+    actions
+}
+
+/// Select `tab_id` at monotonic browser-open timestamp `open_secs`.
+///
+/// Emits:
+/// - `DemoteToWarm(old_id)` for any previously Active tab (shell drops Metal textures & trims memory).
+/// - `WakeTab(new_id, url, scroll_y)` if `tab_id` was `Sleeping`.
+/// - `ActivateTab(new_id)` if `tab_id` was `Warm`.
+pub fn Workspace.select_tab(mut w: Workspace, tab_id: u64, open_secs: u64) -> Vec<TabAction> {
+    let actions: Vec<TabAction> = []
+    if open_secs > w.open_secs {
+        w.open_secs = open_secs
+    }
+    let .Some(ti) = w.tab_idx(tab_id) else { return actions }
+
+    // Favorites belong to their Profile and can be viewed in the active Space of the same Profile.
+    let target_space_id = w.tabs[ti].space_id
+    if w.tabs[ti].kind is .Favorite {
+        if w.active_space_id is .Some(cur_sid) {
+            if w.profile_of_space(cur_sid) == w.profile_of_space(target_space_id) {
+                target_space_id = cur_sid
+            }
+        }
+    }
+
+    // Demote any currently Active tab other than `tab_id`.
+    for i in 0..w.tabs.len() {
+        if w.tabs[i].id != tab_id && (w.tabs[i].lifecycle is .Active) {
+            w.tabs[i].lifecycle = .Warm
+            w.tabs[i].last_viewed_open_secs = w.open_secs
+            actions.push(.DemoteToWarm { tab_id: w.tabs[i].id })
+        }
+    }
+
+    w.active_space_id = .Some(target_space_id)
+    if w.space_idx(target_space_id) is .Some(si) {
+        w.spaces[si].active_tab = .Some(tab_id)
+    }
+
+    w.tabs[ti].last_viewed_open_secs = w.open_secs
+    match w.tabs[ti].lifecycle {
+        .Sleeping => {
+            w.tabs[ti].lifecycle = .Active
+            actions.push(.WakeTab {
+                tab_id,
+                url: w.tabs[ti].url.clone(),
+                scroll_y: w.tabs[ti].scroll_y,
+            })
+        }
+        .Warm => {
+            w.tabs[ti].lifecycle = .Active
+            actions.push(.ActivateTab { tab_id })
+        }
+        .Active => {}
+    }
+    actions
+}
+
+/// Update live page metadata (URL, title, scroll offset) without overwriting `canonical_url`.
+pub fn Workspace.update_tab_page(
+    mut w: Workspace,
+    tab_id: u64,
+    url: str,
+    title: str,
+    scroll_y: f64,
+) -> bool {
+    if url.len() > MAX_URL_BYTES || title.len() > MAX_TITLE_BYTES { return false }
+    let .Some(ti) = w.tab_idx(tab_id) else { return false }
+    w.tabs[ti].url = url.clone()
+    w.tabs[ti].title = title.clone()
+    w.tabs[ti].scroll_y = if scroll_y.is_finite() && scroll_y >= 0.0 { scroll_y } else { 0.0 }
+    true
+}
+
+/// Update runtime exemption/crash flags on a tab.
+pub fn Workspace.set_tab_flags(mut w: Workspace, tab_id: u64, flags: TabFlags) -> bool {
+    let .Some(ti) = w.tab_idx(tab_id) else { return false }
+    w.tabs[ti].flags = flags
+    true
+}
+
+fn tab_is_exempt(flags: TabFlags) -> bool {
+    flags.playing_audio || flags.captured || flags.has_beforeunload
+}
+
+/// Advance the monotonic browser-open clock (clamping `delta_wall_secs` to `<= 600` s),
+/// auto-archive idle Today tabs, and demote idle Warm tabs to Sleeping.
+pub fn Workspace.tick_lifecycle(
+    mut w: Workspace,
+    delta_wall_secs: u64,
+    config: LifecycleConfig,
+) -> Vec<TabAction> {
+    let actions: Vec<TabAction> = []
+    let clamped = if delta_wall_secs > MAX_TICK_DELTA_SECS { MAX_TICK_DELTA_SECS } else { delta_wall_secs }
+    w.open_secs += clamped
+
+    // Pass 1: Auto-archive eligible Today tabs idle past `archive_after_secs`.
+    if config.archive_after_secs > 0 {
+        let to_archive: Vec<u64> = []
+        for i in 0..w.tabs.len() {
+            let tab = w.tabs[i]
+            if !(tab.kind is .Today) { continue }
+            if tab.lifecycle is .Active { continue }
+            if tab_is_exempt(tab.flags) { continue }
+            if w.is_space_private(tab.space_id) { continue }
+            if w.open_secs >= tab.last_viewed_open_secs
+                && (w.open_secs - tab.last_viewed_open_secs) >= config.archive_after_secs
+            {
+                to_archive.push(tab.id)
+            }
+        }
+        for k in 0..to_archive.len() {
+            let tid = to_archive[k]
+            if w.tab_idx(tid) is .Some(ti) {
+                let space_id = w.tabs[ti].space_id
+                let lc = w.tabs[ti].lifecycle
+                let url = w.tabs[ti].url.clone()
+                let title = w.tabs[ti].title.clone()
+                if lc is .Warm {
+                    actions.push(.TerminateWorker { tab_id: tid })
+                }
+                w.push_archived(space_id, url, title)
+                let _ = try w.tabs.remove(ti)
+                let removed_today = w.detach_tab_from_lists(tid, space_id)
+                if w.space_idx(space_id) is .Some(si) {
+                    if w.spaces[si].active_tab == .Some(tid) {
+                        w.spaces[si].active_tab = w.pick_neighbor_tab(space_id, removed_today)
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Demote eligible Warm tabs idle past `sleep_after_secs` to Sleeping.
+    if config.sleep_after_secs > 0 {
+        for i in 0..w.tabs.len() {
+            if !(w.tabs[i].lifecycle is .Warm) { continue }
+            if tab_is_exempt(w.tabs[i].flags) { continue }
+            if w.open_secs >= w.tabs[i].last_viewed_open_secs
+                && (w.open_secs - w.tabs[i].last_viewed_open_secs) >= config.sleep_after_secs
+            {
+                w.tabs[i].lifecycle = .Sleeping
+                actions.push(.TerminateWorker { tab_id: w.tabs[i].id })
+            }
+        }
+    }
+
+    actions
+}
+
+/// Restore an archived tab back into its original Space (or the first Space if deleted)
+/// and remove it from `archived`. Starts `Sleeping` unless `activate` is true.
+pub fn Workspace.restore_archived(
+    mut w: Workspace,
+    archive_id: u64,
+    activate: bool,
+) -> (Option<u64>, Vec<TabAction>) {
+    let actions: Vec<TabAction> = []
+    if w.spaces.is_empty() { return (.None, actions) }
+    let .Some(ai) = w.archive_idx(archive_id) else { return (.None, actions) }
+
+    let orig_space_id = w.archived[ai].space_id
+    let target_space_id = if w.space_idx(orig_space_id).is_some() {
+        orig_space_id
+    } else {
+        w.spaces[0].id
+    }
+    let .Some(target_si) = w.space_idx(target_space_id) else { return (.None, actions) }
+    if w.spaces[target_si].tab_count() >= MAX_TABS_PER_SPACE {
+        return (.None, actions)
+    }
+
+    let entry = w.archived.remove(ai) catch { std.NotFound { .. } => return (.None, actions) }
+    let new_id = w.alloc_id()
+    w.tabs.push(TabItem {
+        id: new_id,
+        space_id: target_space_id,
+        kind: .Today,
+        url: entry.url,
+        canonical_url: "",
+        title: entry.title,
+        scroll_y: 0.0,
+        last_viewed_open_secs: w.open_secs,
+        lifecycle: .Sleeping,
+    })
+    w.spaces[target_si].today.push(new_id)
+
+    if activate {
+        let sel = w.select_tab(new_id, w.open_secs)
+        return (.Some(new_id), move sel)
+    }
+    (.Some(new_id), actions)
+}

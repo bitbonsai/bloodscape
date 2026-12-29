@@ -1,0 +1,569 @@
+/// Lazy Profile Index (`SpacesIndex`) and bounded, versioned JSON persistence (`schema_version: 1`).
+///
+/// Security & memory guarantees:
+/// - Rejects unsupported newer schema versions (`> 1`) and version `0`.
+/// - Enforces strict byte, count, depth, and string-length bounds before/during decode.
+/// - Never panics on malformed, truncated, or adversarial JSON.
+/// - Never serializes private profiles, runtime flags, cookies, tokens, or secrets.
+/// - Every tab restored via `Workspace.from_snapshot` / `decode_workspace` starts `Sleeping`.
+namespace workspace
+
+pub const SCHEMA_VERSION: u64 = 1
+pub const MAX_SNAPSHOT_BYTES: u64 = 16_777_216
+pub const MAX_INDEX_BYTES: u64 = 524_288
+pub const MAX_JSON_DEPTH: u64 = 16
+pub const MAX_TOTAL_TABS: u64 = 32_000
+
+@derive(Copy, Eq)
+pub enum DecodeError {
+    TooLarge
+    MalformedJson
+    UnsupportedVersion
+    InvalidField
+    LimitExceeded
+}
+
+/// Minimal Space summary for rendering other Profiles in the sidebar without loading their data.
+@derive(Eq)
+pub struct SpaceIndexEntry {
+    pub id: u64
+    pub name: str
+    pub icon: str
+    pub color: u32
+}
+
+/// Minimal Profile summary for lazy Profile loading.
+@derive(Eq)
+pub struct ProfileIndexEntry {
+    pub profile_id: u64
+    pub name: str
+    pub icon: str
+    pub color: u32
+    pub spaces: Vec<SpaceIndexEntry> = []
+}
+
+/// Top-level lazy Profile/Spaces index (`spaces_index.json`).
+@derive(Eq)
+pub struct SpacesIndex {
+    pub schema_version: u64 = SCHEMA_VERSION
+    pub profiles: Vec<ProfileIndexEntry> = []
+}
+
+/// Serializable, secret-free workspace state (`schema_version: 1`).
+pub struct WorkspaceSnapshot {
+    pub schema_version: u64 = SCHEMA_VERSION
+    pub active_space_id: Option<u64> = .None
+    pub open_secs: u64 = 0
+    pub next_id: u64 = 1
+    pub profiles: Vec<Profile> = []
+    pub spaces: Vec<Space> = []
+    pub tabs: Vec<TabItem> = []
+    pub archived: Vec<ArchivedTab> = []
+}
+
+/// Build the lightweight `SpacesIndex` for non-private Profiles.
+pub fn Workspace.spaces_index(w: Workspace) -> SpacesIndex {
+    let idx = SpacesIndex { schema_version: SCHEMA_VERSION }
+    for pi in 0..w.profiles.len() {
+        let p = w.profiles[pi]
+        if p.is_private { continue }
+        let entry = ProfileIndexEntry {
+            profile_id: p.id,
+            name: p.name.clone(),
+            icon: p.icon.clone(),
+            color: p.color & 0x00FF_FFFF,
+        }
+        for k in 0..p.spaces.len() {
+            let sid = p.spaces[k]
+            if w.space_idx(sid) is .Some(si) {
+                let s = w.spaces[si]
+                entry.spaces.push(SpaceIndexEntry {
+                    id: s.id,
+                    name: s.name.clone(),
+                    icon: s.icon.clone(),
+                    color: s.color & 0x00FF_FFFF,
+                })
+            }
+        }
+        idx.profiles.push(move entry)
+    }
+    idx
+}
+
+/// Export a persistent `WorkspaceSnapshot`, excluding private profiles and transient runtime flags.
+pub fn Workspace.to_snapshot(w: Workspace) -> WorkspaceSnapshot {
+    let snap = WorkspaceSnapshot {
+        schema_version: SCHEMA_VERSION,
+        active_space_id: .None,
+        open_secs: w.open_secs,
+        next_id: w.next_id,
+    }
+    for pi in 0..w.profiles.len() {
+        if w.profiles[pi].is_private { continue }
+        snap.profiles.push(w.profiles[pi].clone())
+    }
+    for si in 0..w.spaces.len() {
+        let sid = w.spaces[si].id
+        if w.is_space_private(sid) { continue }
+        snap.spaces.push(w.spaces[si].clone())
+        if w.active_space_id == .Some(sid) {
+            snap.active_space_id = .Some(sid)
+        }
+    }
+    for ti in 0..w.tabs.len() {
+        let sid = w.tabs[ti].space_id
+        if w.is_space_private(sid) { continue }
+        let t = w.tabs[ti].clone()
+        // Persist dormant state & clear runtime-only flags.
+        t.lifecycle = .Sleeping
+        t.flags = TabFlags {}
+        snap.tabs.push(move t)
+    }
+    for ai in 0..w.archived.len() {
+        let sid = w.archived[ai].space_id
+        if w.is_space_private(sid) { continue }
+        snap.archived.push(w.archived[ai].clone())
+    }
+    snap
+}
+
+/// Restore a `Workspace` from a `WorkspaceSnapshot`.
+/// Dormant-by-default: EVERY restored tab, Pin, and Favorite starts in `TabLifecycle.Sleeping`.
+pub fn Workspace.from_snapshot(snap: WorkspaceSnapshot) -> Workspace {
+    let max_seen: u64 = 0
+    for i in 0..snap.profiles.len() {
+        if snap.profiles[i].id > max_seen { max_seen = snap.profiles[i].id }
+    }
+    for i in 0..snap.spaces.len() {
+        if snap.spaces[i].id > max_seen { max_seen = snap.spaces[i].id }
+        for f in 0..snap.spaces[i].folders.len() {
+            if snap.spaces[i].folders[f].id > max_seen { max_seen = snap.spaces[i].folders[f].id }
+        }
+    }
+    for i in 0..snap.tabs.len() {
+        if snap.tabs[i].id > max_seen { max_seen = snap.tabs[i].id }
+    }
+    for i in 0..snap.archived.len() {
+        if snap.archived[i].id > max_seen { max_seen = snap.archived[i].id }
+    }
+    let next_id = if snap.next_id > max_seen { snap.next_id } else { max_seen + 1 }
+    let w = Workspace {
+        profiles: snap.profiles.clone(),
+        spaces: snap.spaces.clone(),
+        tabs: snap.tabs.clone(),
+        archived: snap.archived.clone(),
+        active_space_id: snap.active_space_id,
+        open_secs: snap.open_secs,
+        next_id,
+    }
+    w.normalize_dormant()
+    w
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_u64_array(mut b: std.bytes.Bytes, xs: Vec<u64>) {
+    b.push_str("[")
+    for i in 0..xs.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_str("${xs[i]}")
+    }
+    b.push_str("]")
+}
+
+priv fn push_f64(mut b: std.bytes.Bytes, x: f64) {
+    if !x.is_finite() {
+        b.push_str("0")
+        return
+    }
+    b.push_str(std.json.Value.encode(std.json.Value.from_f64(x)))
+}
+
+priv fn kind_to_str(k: TabKind) -> str {
+    match k {
+        .Today => "today"
+        .Pinned => "pinned"
+        .Favorite => "favorite"
+    }
+}
+
+priv fn str_to_kind(s: str) -> Option<TabKind> {
+    if s == "today" { return .Some(.Today) }
+    if s == "pinned" { return .Some(.Pinned) }
+    if s == "favorite" { return .Some(.Favorite) }
+    .None
+}
+
+/// Encode `SpacesIndex` as compact, versioned JSON (`schema_version: 1`).
+pub fn encode_spaces_index(idx: SpacesIndex) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"schema_version\":${idx.schema_version},\"profiles\":[")
+    for pi in 0..idx.profiles.len() {
+        if pi > 0 { b.push_str(",") }
+        let p = idx.profiles[pi]
+        b.push_str("{\"profile_id\":${p.profile_id},\"name\":")
+        std.json.push_str(mut b, p.name)
+        b.push_str(",\"icon\":")
+        std.json.push_str(mut b, p.icon)
+        b.push_str(",\"color\":${p.color & 0x00FF_FFFF},\"spaces\":[")
+        for si in 0..p.spaces.len() {
+            if si > 0 { b.push_str(",") }
+            let s = p.spaces[si]
+            b.push_str("{\"id\":${s.id},\"name\":")
+            std.json.push_str(mut b, s.name)
+            b.push_str(",\"icon\":")
+            std.json.push_str(mut b, s.icon)
+            b.push_str(",\"color\":${s.color & 0x00FF_FFFF}}")
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+/// Encode `WorkspaceSnapshot` as compact, versioned JSON (`schema_version: 1`).
+pub fn encode_snapshot(snap: WorkspaceSnapshot) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("{\"schema_version\":${snap.schema_version},\"active_space_id\":")
+    if snap.active_space_id is .Some(sid) {
+        b.push_str("$sid")
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\"open_secs\":${snap.open_secs},\"next_id\":${snap.next_id},\"profiles\":[")
+    for pi in 0..snap.profiles.len() {
+        if pi > 0 { b.push_str(",") }
+        let p = snap.profiles[pi]
+        b.push_str("{\"id\":${p.id},\"name\":")
+        std.json.push_str(mut b, p.name)
+        b.push_str(",\"icon\":")
+        std.json.push_str(mut b, p.icon)
+        b.push_str(",\"color\":${p.color & 0x00FF_FFFF},\"is_private\":")
+        b.push_str(if p.is_private { "true" } else { "false" })
+        b.push_str(",\"favorites\":")
+        push_u64_array(mut b, p.favorites)
+        b.push_str(",\"spaces\":")
+        push_u64_array(mut b, p.spaces)
+        b.push_str("}")
+    }
+    b.push_str("],\"spaces\":[")
+    for si in 0..snap.spaces.len() {
+        if si > 0 { b.push_str(",") }
+        let s = snap.spaces[si]
+        b.push_str("{\"id\":${s.id},\"profile_id\":${s.profile_id},\"name\":")
+        std.json.push_str(mut b, s.name)
+        b.push_str(",\"icon\":")
+        std.json.push_str(mut b, s.icon)
+        b.push_str(",\"color\":${s.color & 0x00FF_FFFF},\"pins\":")
+        push_u64_array(mut b, s.pins)
+        b.push_str(",\"folders\":[")
+        for fi in 0..s.folders.len() {
+            if fi > 0 { b.push_str(",") }
+            let f = s.folders[fi]
+            b.push_str("{\"id\":${f.id},\"name\":")
+            std.json.push_str(mut b, f.name)
+            b.push_str(",\"open\":")
+            b.push_str(if f.open { "true" } else { "false" })
+            b.push_str(",\"pins\":")
+            push_u64_array(mut b, f.pins)
+            b.push_str("}")
+        }
+        b.push_str("],\"today\":")
+        push_u64_array(mut b, s.today)
+        b.push_str(",\"active_tab\":")
+        if s.active_tab is .Some(tid) {
+            b.push_str("$tid")
+        } else {
+            b.push_str("null")
+        }
+        b.push_str("}")
+    }
+    b.push_str("],\"tabs\":[")
+    for ti in 0..snap.tabs.len() {
+        if ti > 0 { b.push_str(",") }
+        let t = snap.tabs[ti]
+        b.push_str("{\"id\":${t.id},\"space_id\":${t.space_id},\"kind\":")
+        std.json.push_str(mut b, kind_to_str(t.kind))
+        b.push_str(",\"url\":")
+        std.json.push_str(mut b, t.url)
+        b.push_str(",\"canonical_url\":")
+        std.json.push_str(mut b, t.canonical_url)
+        b.push_str(",\"title\":")
+        std.json.push_str(mut b, t.title)
+        b.push_str(",\"scroll_y\":")
+        push_f64(mut b, t.scroll_y)
+        b.push_str(",\"last_viewed_open_secs\":${t.last_viewed_open_secs}}")
+    }
+    b.push_str("],\"archived\":[")
+    for ai in 0..snap.archived.len() {
+        if ai > 0 { b.push_str(",") }
+        let a = snap.archived[ai]
+        b.push_str("{\"id\":${a.id},\"space_id\":${a.space_id},\"url\":")
+        std.json.push_str(mut b, a.url)
+        b.push_str(",\"title\":")
+        std.json.push_str(mut b, a.title)
+        b.push_str(",\"archived_at_open_secs\":${a.archived_at_open_secs}}")
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+// ---------------------------------------------------------------------------
+// Bounded JSON decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn req_u64(obj: std.json.Value, key: str) -> Result<u64, DecodeError> {
+    let .Some(v) = obj.get_view(key) else { return .Err(.InvalidField) }
+    let .Some(n) = v.as_u64() else { return .Err(.InvalidField) }
+    .Ok(n)
+}
+
+priv fn req_opt_u64(obj: std.json.Value, key: str) -> Result<Option<u64>, DecodeError> {
+    let .Some(v) = obj.get_view(key) else { return .Ok(.None) }
+    if v.is_null() { return .Ok(.None) }
+    let .Some(n) = v.as_u64() else { return .Err(.InvalidField) }
+    .Ok(.Some(n))
+}
+
+priv fn req_color(obj: std.json.Value, key: str) -> Result<u32, DecodeError> {
+    let n = match req_u64(obj, key) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if n > 0x00FF_FFFF { return .Err(.InvalidField) }
+    .Ok(n.to_u32())
+}
+
+priv fn req_bool(obj: std.json.Value, key: str) -> Result<bool, DecodeError> {
+    let .Some(v) = obj.get_view(key) else { return .Err(.InvalidField) }
+    let .Some(b) = v.as_bool() else { return .Err(.InvalidField) }
+    .Ok(b)
+}
+
+priv fn req_str(obj: std.json.Value, key: str, max_bytes: u64, allow_empty: bool) -> Result<str, DecodeError> {
+    let .Some(v) = obj.get_view(key) else { return .Err(.InvalidField) }
+    let .Some(s) = v.as_str_view() else { return .Err(.InvalidField) }
+    if s.len() > max_bytes { return .Err(.LimitExceeded) }
+    if !allow_empty && s.len() == 0 { return .Err(.InvalidField) }
+    .Ok(s.to_owned())
+}
+
+priv fn req_u64_array(obj: std.json.Value, key: str, max_len: u64) -> Result<Vec<u64>, DecodeError> {
+    let .Some(arr) = obj.get_view(key) else { return .Err(.InvalidField) }
+    if !arr.is_array() { return .Err(.InvalidField) }
+    if arr.len() > max_len { return .Err(.LimitExceeded) }
+    let out: Vec<u64> = Vec.with_capacity(arr.len())
+    for i in 0..arr.len() {
+        let .Some(elem) = arr.at_view(i) else { return .Err(.InvalidField) }
+        let .Some(n) = elem.as_u64() else { return .Err(.InvalidField) }
+        out.push(n)
+    }
+    .Ok(move out)
+}
+
+priv fn check_schema_version(root: std.json.Value) -> Result<u64, DecodeError> {
+    let ver = match req_u64(root, "schema_version") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if ver == 0 { return .Err(.InvalidField) }
+    if ver > SCHEMA_VERSION { return .Err(.UnsupportedVersion) }
+    .Ok(ver)
+}
+
+/// Decode a bounded, versioned `SpacesIndex` JSON document.
+pub fn decode_spaces_index(text: str) -> Result<SpacesIndex, DecodeError> {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > MAX_INDEX_BYTES { return .Err(.TooLarge) }
+    let root = std.json.decode_value_bytes(bytes, MAX_JSON_DEPTH) catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson)
+    }
+    if !root.is_object() { return .Err(.MalformedJson) }
+    let ver = match check_schema_version(root) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(p_arr) = root.get_view("profiles") else { return .Err(.InvalidField) }
+    if !p_arr.is_array() { return .Err(.InvalidField) }
+    if p_arr.len() > MAX_PROFILES { return .Err(.LimitExceeded) }
+
+    let out = SpacesIndex { schema_version: ver }
+    for pi in 0..p_arr.len() {
+        let .Some(pv) = p_arr.at_view(pi) else { return .Err(.InvalidField) }
+        if !pv.is_object() { return .Err(.InvalidField) }
+        let profile_id = match req_u64(pv, "profile_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let name = match req_str(pv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let icon = match req_str(pv, "icon", MAX_ICON_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let color = match req_color(pv, "color") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(s_arr) = pv.get_view("spaces") else { return .Err(.InvalidField) }
+        if !s_arr.is_array() { return .Err(.InvalidField) }
+        if s_arr.len() > MAX_SPACES_PER_PROFILE { return .Err(.LimitExceeded) }
+
+        let entry = ProfileIndexEntry { profile_id, name, icon, color }
+        for si in 0..s_arr.len() {
+            let .Some(sv) = s_arr.at_view(si) else { return .Err(.InvalidField) }
+            if !sv.is_object() { return .Err(.InvalidField) }
+            let sid = match req_u64(sv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let sname = match req_str(sv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let sicon = match req_str(sv, "icon", MAX_ICON_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let scolor = match req_color(sv, "color") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            entry.spaces.push(SpaceIndexEntry { id: sid, name: sname, icon: sicon, color: scolor })
+        }
+        out.profiles.push(move entry)
+    }
+    .Ok(move out)
+}
+
+/// Decode a bounded, versioned `WorkspaceSnapshot` JSON document (`schema_version: 1`).
+pub fn decode_snapshot(text: str) -> Result<WorkspaceSnapshot, DecodeError> {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > MAX_SNAPSHOT_BYTES { return .Err(.TooLarge) }
+    let root = std.json.decode_value_bytes(bytes, MAX_JSON_DEPTH) catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson)
+    }
+    if !root.is_object() { return .Err(.MalformedJson) }
+    let ver = match check_schema_version(root) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let active_space_id = match req_opt_u64(root, "active_space_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let open_secs = match req_u64(root, "open_secs") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let next_id = match req_u64(root, "next_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+    let snap = WorkspaceSnapshot {
+        schema_version: ver,
+        active_space_id,
+        open_secs,
+        next_id,
+    }
+
+    // Profiles
+    let .Some(p_arr) = root.get_view("profiles") else { return .Err(.InvalidField) }
+    if !p_arr.is_array() { return .Err(.InvalidField) }
+    if p_arr.len() > MAX_PROFILES { return .Err(.LimitExceeded) }
+    for pi in 0..p_arr.len() {
+        let .Some(pv) = p_arr.at_view(pi) else { return .Err(.InvalidField) }
+        if !pv.is_object() { return .Err(.InvalidField) }
+        let id = match req_u64(pv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let name = match req_str(pv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let icon = match req_str(pv, "icon", MAX_ICON_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let color = match req_color(pv, "color") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let is_private = match req_bool(pv, "is_private") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let favorites = match req_u64_array(pv, "favorites", MAX_FAVORITES_PER_PROFILE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let spaces = match req_u64_array(pv, "spaces", MAX_SPACES_PER_PROFILE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        snap.profiles.push(Profile {
+            id,
+            name,
+            icon,
+            color,
+            is_private,
+            favorites: move favorites,
+            spaces: move spaces,
+        })
+    }
+
+    // Spaces
+    let .Some(s_arr) = root.get_view("spaces") else { return .Err(.InvalidField) }
+    if !s_arr.is_array() { return .Err(.InvalidField) }
+    if s_arr.len() > MAX_PROFILES * MAX_SPACES_PER_PROFILE { return .Err(.LimitExceeded) }
+    for si in 0..s_arr.len() {
+        let .Some(sv) = s_arr.at_view(si) else { return .Err(.InvalidField) }
+        if !sv.is_object() { return .Err(.InvalidField) }
+        let id = match req_u64(sv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let profile_id = match req_u64(sv, "profile_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let name = match req_str(sv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let icon = match req_str(sv, "icon", MAX_ICON_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let color = match req_color(sv, "color") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let pins = match req_u64_array(sv, "pins", MAX_TABS_PER_SPACE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let today = match req_u64_array(sv, "today", MAX_TABS_PER_SPACE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let active_tab = match req_opt_u64(sv, "active_tab") { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+        let .Some(f_arr) = sv.get_view("folders") else { return .Err(.InvalidField) }
+        if !f_arr.is_array() { return .Err(.InvalidField) }
+        if f_arr.len() > MAX_FOLDERS_PER_SPACE { return .Err(.LimitExceeded) }
+        let folders: Vec<Folder> = Vec.with_capacity(f_arr.len())
+        let folder_pin_count: u64 = 0
+        for fi in 0..f_arr.len() {
+            let .Some(fv) = f_arr.at_view(fi) else { return .Err(.InvalidField) }
+            if !fv.is_object() { return .Err(.InvalidField) }
+            let fid = match req_u64(fv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let fname = match req_str(fv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let open = match req_bool(fv, "open") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let fpins = match req_u64_array(fv, "pins", MAX_TABS_PER_SPACE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            folder_pin_count += fpins.len()
+            folders.push(Folder { id: fid, name: fname, open, pins: move fpins })
+        }
+        if pins.len() + today.len() + folder_pin_count > MAX_TABS_PER_SPACE {
+            return .Err(.LimitExceeded)
+        }
+        snap.spaces.push(Space {
+            id,
+            profile_id,
+            name,
+            icon,
+            color,
+            pins: move pins,
+            folders: move folders,
+            today: move today,
+            active_tab,
+        })
+    }
+
+    // Tabs
+    let .Some(t_arr) = root.get_view("tabs") else { return .Err(.InvalidField) }
+    if !t_arr.is_array() { return .Err(.InvalidField) }
+    if t_arr.len() > MAX_TOTAL_TABS { return .Err(.LimitExceeded) }
+    for ti in 0..t_arr.len() {
+        let .Some(tv) = t_arr.at_view(ti) else { return .Err(.InvalidField) }
+        if !tv.is_object() { return .Err(.InvalidField) }
+        let id = match req_u64(tv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let space_id = match req_u64(tv, "space_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let kind_s = match req_str(tv, "kind", 16, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(kind) = str_to_kind(kind_s) else { return .Err(.InvalidField) }
+        let url = match req_str(tv, "url", MAX_URL_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let canonical_url = match req_str(tv, "canonical_url", MAX_URL_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let title = match req_str(tv, "title", MAX_TITLE_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(sy_val) = tv.get_view("scroll_y") else { return .Err(.InvalidField) }
+        let .Some(sy) = sy_val.as_f64() else { return .Err(.InvalidField) }
+        let scroll_y = if sy.is_finite() && sy >= 0.0 { sy } else { 0.0 }
+        let last_viewed_open_secs = match req_u64(tv, "last_viewed_open_secs") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        snap.tabs.push(TabItem {
+            id,
+            space_id,
+            kind,
+            url,
+            canonical_url,
+            title,
+            scroll_y,
+            last_viewed_open_secs,
+            lifecycle: .Sleeping,
+        })
+    }
+
+    // Archived
+    let .Some(a_arr) = root.get_view("archived") else { return .Err(.InvalidField) }
+    if !a_arr.is_array() { return .Err(.InvalidField) }
+    if a_arr.len() > MAX_ARCHIVED_TABS { return .Err(.LimitExceeded) }
+    for ai in 0..a_arr.len() {
+        let .Some(av) = a_arr.at_view(ai) else { return .Err(.InvalidField) }
+        if !av.is_object() { return .Err(.InvalidField) }
+        let id = match req_u64(av, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let space_id = match req_u64(av, "space_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let url = match req_str(av, "url", MAX_URL_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let title = match req_str(av, "title", MAX_TITLE_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let archived_at_open_secs = match req_u64(av, "archived_at_open_secs") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        snap.archived.push(ArchivedTab { id, space_id, url, title, archived_at_open_secs })
+    }
+
+    .Ok(move snap)
+}
+
+/// Decode a JSON snapshot directly into a dormant-by-default `Workspace`.
+pub fn decode_workspace(text: str) -> Result<Workspace, DecodeError> {
+    match decode_snapshot(text) {
+        .Ok(snap) => .Ok(Workspace.from_snapshot(snap))
+        .Err(e) => .Err(e)
+    }
+}
