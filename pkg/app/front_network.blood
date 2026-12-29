@@ -1,0 +1,274 @@
+/// The network processes of the browser contexts, and what clients order from them.
+///
+/// Whatever a client says that changes how requests go out is carried out here: the browser process
+/// tells the network process, before it hands the client's command on to the page. A page process keeps
+/// its own notes for what it shows, but nothing it says has such an effect.
+namespace app
+
+priv const TAG_NET: u64 = 1u64 << 60
+/// Requests that wait for a client's decision, of one page.
+priv const MAX_PAUSED: u64 = 4096
+
+/// What clients have set for the requests of one window.
+priv struct NetState {
+    /// The options its pages started with: `CdpPageConfig.insecure`, `user_agent`.
+    insecure: bool = false
+    agent: str = ""
+    ignore_tls: bool = false
+    extra: Vec<net.Header> = []
+    user_agent: str = ""
+    language: str = ""
+    hints: std.json.Value = .Null
+    /// A driver has it. Its pages send client hints.
+    driven: bool = false
+    paused: Map<str, PausedAt> = Map.new()
+    /// The `net.CookieOverride.token` of each request whose cookies a client changed.
+    changed: Map<str, str> = Map.new()
+}
+
+/// A request that a client was asked about.
+priv struct PausedAt { url: str, cookies: bool, proxy: bool }
+
+/// The settings of a page's network, from its options.
+priv fn page_network(config: CdpPageConfig) -> net.Config fails { web.LoadError } {
+    let job = Job { allow_private: config.private_networks, allow_file: config.files }
+    set_network(mut job, config)
+    let c = net_config(job)?
+    c.block_requests = config.block_requests.clone()
+    c.allow_origins = config.allow_origins.clone()
+    c
+}
+
+/// A proxy setting without the names and passwords in it.
+priv fn without_login(proxy: str) -> str {
+    let parts: Vec<str> = []
+    for part in proxy.split(";") {
+        let from = if (try part.find("://")).ok() is .Some(i) { i + 3 } else if (try part.find("=")).ok() is .Some(i) { i + 1 } else { 0 }
+        parts.push(if (try part[from..].rfind("@")).ok() is .Some(at) { "${part[..from]}${part[from + at + 1..]}" } else { base.own(part) })
+    }
+    std.text.join(parts, ";")
+}
+
+// ---- Processes
+
+/// Target `t` is to show pages with these options. `opener`: the target whose page opened it, if a page did.
+priv fn prepare_link(mut f: Front, t: u64, config: CdpPageConfig, opener: Option<u64>) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if !SPLIT { return }
+    f.targets[t].setup = (try page_network(config)).ok()
+    f.targets[t].wire = NetState { insecure: config.insecure, agent: config.user_agent.clone() }
+    // A page whose network we don't know could have shown anything: no page process has that number.
+    f.targets[t].opened_by = if opener is .Some(o) { let id = f.targets[host_of(f, o)].link_id; if id == 0 { std.u32.MAX } else { id } } else { 0 }
+    link_page(mut f, t)
+}
+
+/// Connect the process of `t` with the network of its context, once both are known.
+priv fn link_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if f.targets[t].link < 0 || f.targets[t].link_id != 0 { return }
+    let .Some(config) = f.targets[t].setup.clone() else { return }
+    // The installer of applications belongs to no context.
+    let c = find_context(f, f.targets[t].ctx) ?? 0
+    if f.contexts[c].net.fd < 0 && !open_network(mut f, c) { return }
+    let id = f.contexts[c].net.attach(f.targets[t].link, false, f.targets[t].opened_by, config)
+    f.targets[t].link_id = id
+    for o in move std.mem.take(mut f.targets[t].orders) { f.contexts[c].net.say((move o).to_link(id)) }
+}
+
+priv fn open_network(mut f: Front, c: u64) -> bool needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let n = start_network("", f.port, f.env) catch {
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("blood-browser: a network process didn't start (error $code)"); return false }
+    }
+    f.serial += 1
+    n.tag = TAG_NET | (f.serial & 0xFFFF_FFFF)
+    n.key = hex_id()
+    std.sys.Poll.register(mut f.poller, n.fd, std.sys.Token { raw: n.tag }, std.sys.Interest.of(.Readable)) ?? ()
+    n.say(.ReplaceCookies(jar_of(f, c)))
+    f.contexts[c].net = move n
+    true
+}
+
+/// `gently`: pages that are closing may still finish with it.
+priv fn close_network(mut f: Front, c: u64, gently: bool) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    if f.contexts[c].net.fd < 0 { return }
+    std.sys.Poll.deregister(mut f.poller, f.contexts[c].net.fd) ?? ()
+    let pid = f.contexts[c].net.end(gently)
+    if pid > 0 { f.dead.push(pid) }
+}
+
+/// Close our copy of the far end of a page's network. That page process must be gone, or going.
+priv fn drop_link(mut f: Front, t: u64) needs { Sys } {
+    if f.targets[t].link >= 0 { let _ = Sys.close(f.targets[t].link) }
+    f.targets[t].link = -1
+    f.targets[t].link_id = 0
+}
+
+priv fn network_event(mut f: Front, tag: u64) needs { std.sys.Stdio, std.sys.Poll, std.sys.ProcSys, Sys } {
+    for c in 0..f.contexts.len() { if f.contexts[c].net.fd >= 0 && f.contexts[c].net.tag == tag { hear_network(mut f, c); return } }
+}
+
+/// Before a client or a page is served: cookies that changed until now are the ones it sees.
+priv fn hear_networks(mut f: Front) needs { std.sys.Stdio, std.sys.Poll, std.sys.ProcSys, Sys } {
+    if !SPLIT { return }
+    for c in 0..f.contexts.len() { if f.contexts[c].net.fd >= 0 { hear_network(mut f, c) } }
+}
+
+priv fn hear_network(mut f: Front, c: u64) needs { std.sys.Stdio, std.sys.Poll, std.sys.ProcSys, Sys } {
+    f.contexts[c].net.hear()
+    let news = false
+    for s in std.mem.take(mut f.contexts[c].net.said) {
+        if s is .Cookies(list) { f.contexts[c].cookies = cookies_json(list); news = true }
+    }
+    if news {
+        if c == 0 { f.unsaved = true }
+        tell_cookies_changed(mut f, c)
+    }
+    if !f.contexts[c].net.gone { return }
+    // Its pages can load nothing any more. They end as crashed, and new ones get a new process.
+    if !f.cfg.tool_policy.enabled { std.sys.Stdio.eprintln("blood-browser: a network process ended unexpectedly") }
+    close_network(mut f, c, false)
+    for t in 0..f.targets.len() {
+        if f.targets[t].link_id == 0 || (find_context(f, f.targets[t].ctx) ?? 0) != c { continue }
+        f.targets[t].discard = true
+        if f.targets[t].pid > 0 { let _ = std.sys.ProcSys.kill(f.targets[t].pid, 9) }
+    }
+}
+
+/// Pages with a listener on `cookieStore` look for what is new to them. Which cookies there are they can't
+/// learn from us, only from the network, for their own address.
+priv fn tell_cookies_changed(mut f: Front, c: u64) needs { std.sys.Poll, Sys } {
+    let id = f.contexts[c].id.clone()
+    for i in 0..f.targets.len() {
+        if (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == id { to_page(mut f, i, FRAME_CTL, 0, "{\"op\":\"cookies\"}") }
+    }
+}
+
+// ---- Orders
+
+/// Tell the network process something about the pages of `t`'s process.
+priv fn order(mut f: Front, t: u64, move o: net.HostCmd) needs { Sys } {
+    if !SPLIT { return }
+    let at = host_of(f, t)
+    let id = f.targets[at].link_id
+    if id == 0 { f.targets[at].orders.push(move o); return }
+    f.contexts[find_context(f, f.targets[at].ctx) ?? 0].net.say((move o).to_link(id))
+}
+
+priv fn order_headers(mut f: Front, t: u64) needs { Sys } {
+    let all = f.targets[t].wire.extra.clone()
+    if f.targets[t].wire.driven { hint_headers(mut all, f.targets[t].wire.hints) }
+    if f.targets[t].wire.user_agent != "" { put_header(mut all, "User-Agent", f.targets[t].wire.user_agent) }
+    if f.targets[t].wire.language != "" { put_header(mut all, "Accept-Language", f.targets[t].wire.language) }
+    order(mut f, t, .SetHeaders { link: 0, headers: move all })
+}
+
+priv fn order_tls(mut f: Front, t: u64) needs { Sys } {
+    let shared = if find_context(f, f.targets[t].ctx) is .Some(c) { f.contexts[c].browser_insecure } else { false }
+    let ignore = f.targets[t].wire.insecure || f.targets[t].wire.ignore_tls || shared
+    order(mut f, t, .IgnoreCertificateErrors { link: 0, ignore })
+}
+
+/// How many windows share the process of `t`.
+priv fn order_windows(mut f: Front, t: u64) needs { Sys } {
+    if !SPLIT { return }
+    let at = host_of(f, t)
+    let count: u32 = 0
+    for i in 0..f.targets.len() { if f.targets[i].live && host_of(f, i) == at { count += 1 } }
+    order(mut f, at, .Windows { link: 0, count })
+}
+
+/// A driver speaks to `t`.
+priv fn order_driven(mut f: Front, t: u64) needs { Sys } {
+    if !SPLIT || f.targets[t].wire.driven { return }
+    f.targets[t].wire.driven = true
+    order_headers(mut f, t)
+}
+
+/// Commands to a page that `network_order` looks at.
+priv fn orders_network(op: str) -> bool {
+    op is "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry" | "Network.setExtraHTTPHeaders" | "Network.setUserAgentOverride"
+        | "Emulation.setUserAgentOverride" | "Network.clearBrowserCache" | "Security.setIgnoreCertificateErrors"
+        | "Fetch.fulfillRequest" | "Fetch.continueResponse" | "Fetch.continueRequest" | "Fetch.failRequest" | "Fetch.continueWithAuth"
+}
+
+/// Look at a command on its way from a client to page `t`: does it change how requests go out, or where the
+/// page may go? `p` are its parameters, which the page checks: what is wrong with them has no effect here.
+priv fn network_order(mut f: Front, t: u64, op: str, p: std.json.Value) needs { Sys } {
+    if !SPLIT { return }
+    match op {
+        "Page.navigate" | "POST url" | "browsingContext.navigate" | "goto" | "search" => {
+            // Of a frame as well: a client may open what it likes in one.
+            order(mut f, t, .AllowNavigation { link: 0, url: j_str(p, "url") })
+        }
+        "Page.reload" | "Page.navigateToHistoryEntry" | "POST refresh" | "POST back" | "POST forward" | "browsingContext.reload" | "browsingContext.traverseHistory" =>
+            order(mut f, t, .AllowHistory(0))
+        "Network.setExtraHTTPHeaders" => {
+            let hs = j_at(p, "headers")
+            let all: Vec<net.Header> = []
+            for name in j_keys(hs) {
+                if !is_token(name) { return }
+                put_header(mut all, name, j_str(hs, name))
+            }
+            f.targets[t].wire.extra = move all
+            order_headers(mut f, t)
+        }
+        "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride" => {
+            f.targets[t].wire.user_agent = j_str(p, "userAgent")
+            f.targets[t].wire.language = j_str(p, "acceptLanguage")
+            order_headers(mut f, t)
+        }
+        "emulation.setUserAgentOverride" => {
+            f.targets[t].wire.user_agent = if j_has(p, "userAgent") { j_str(p, "userAgent") } else { f.targets[t].wire.agent.clone() }
+            f.targets[t].wire.language = ""
+            order_headers(mut f, t)
+        }
+        "emulation.setLocaleOverride" => {
+            f.targets[t].wire.language = if j_has(p, "locale") { js.canonical_locale(j_str(p, "locale")) } else { "" }
+            order_headers(mut f, t)
+        }
+        "userAgentClientHints.setClientHintsOverride" => {
+            f.targets[t].wire.hints = j_at(p, "clientHints")
+            order_headers(mut f, t)
+        }
+        "Network.clearBrowserCache" => order(mut f, t, .ClearHttp(0))
+        "Security.setIgnoreCertificateErrors" => {
+            f.targets[t].wire.ignore_tls = j_bool(p, "ignore", false)
+            order_tls(mut f, t)
+        }
+        "Fetch.fulfillRequest" | "Fetch.continueResponse" | "Fetch.continueRequest" | "Fetch.failRequest" | "Fetch.continueWithAuth" => {
+            let .Some(at) = f.targets[t].wire.paused.remove(j_str(p, "requestId")) else { return }
+            if op == "Fetch.continueWithAuth" {
+                let a = j_at(p, "authChallengeResponse")
+                if j_str(a, "response") != "ProvideCredentials" { return }
+                if at.proxy { order(mut f, t, .ProxyLogin { link: 0, user: j_str(a, "username"), password: j_str(a, "password") }) }
+                if f.targets[t].wire.changed.get_cloned(j_str(p, "requestId")) is .Some(token) { order(mut f, t, .RetryOverride { link: 0, token }) }
+                return
+            }
+            if !at.cookies || op == "Fetch.failRequest" { return }
+            let lines: Vec<(str, str)> = []
+            let list = j_at(p, "responseHeaders")
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(h) && std.text.eq_ignore_ascii_case(j_str(h, "name"), "set-cookie") { lines.push((at.url.clone(), j_str(h, "value"))) }
+            }
+            if !lines.is_empty() { order(mut f, t, .PutCookies(move lines)) }
+        }
+        _ => {}
+    }
+}
+
+/// A page process says that a request waits for a client. All it can win by lying about the address is that
+/// a cookie the client makes up goes there.
+priv fn note_paused(mut f: Front, t: u64, v: std.json.Value) {
+    if f.targets[t].wire.paused.len() >= MAX_PAUSED { f.targets[t].wire.paused = Map.new() }
+    f.targets[t].wire.paused.insert(j_str(v, "id"), PausedAt { url: j_str(v, "url"), cookies: j_bool(v, "cookies", false), proxy: j_bool(v, "proxy", false) })
+}
+
+// ---- In the page process
+
+/// Tell the browser process what a client is about to be asked, so that it can act on the answer.
+pub fn Cdp.say_paused(mut c: Cdp, job: str, req: net.Request, proxy: bool) {
+    if SPLIT { c.tell_front("{\"op\":\"paused\",\"id\":${q(job)},\"url\":${q(req.url)},\"cookies\":${can_auth(req)},\"proxy\":$proxy}") }
+}
+
+/// A client sends window `p` somewhere, or back. Where the network is on a thread of this process it
+/// hears that from here; elsewhere the browser process has said so (`network_order`).
+priv fn client_goes(p: web.Page, url: str) { p.host.io.send(.AllowNavigation(base.own(url))) }
+priv fn client_returns(p: web.Page) { p.host.io.send(.AllowHistory) }

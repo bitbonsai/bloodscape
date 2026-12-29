@@ -69,10 +69,17 @@ for round_ in range(3):
                 note("new page ready (ms)", which, (time.perf_counter() - t) * 1000)
                 kids = b.children()
                 if i == 0:
-                    note("memory of a page process (MB)", which, max(map(footprint, kids)))
+                    networks = b.network_processes()
+                    note("memory of a page process (MB)", which, max(footprint(k) for k in kids if k not in networks))
+                    if networks:
+                        note("memory of a network process (MB)", which, footprint(networks[0]))
                     note("memory of the browser process (MB)", which, footprint(b.p.pid))
                 c.send("Target.closeTarget", targetId=target)
 for what, by in found.items():
+    if len(by) < len(BINS):  # Only one of the builds has it.
+        for w, values in by.items():
+            print(f"{what:44} {w} only: {statistics.median(values):.1f}")
+        continue
     a, b = (statistics.median(by[w]) for w in BINS)
     spread = "; ".join(f"{w} {min(by[w]):.1f}-{max(by[w]):.1f}" for w in BINS)
     print(f"{what:44} {a:8.1f} -> {b:8.1f}   ({spread}, n={len(by['before'])})")

@@ -34,7 +34,7 @@ priv fn open_target(mut f: Front, ctx: str, url: str, opener: str) -> Option<u32
     start_target(mut f,ctx,url,opener,AddonStart {})
 }
 
-priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart, inspected:str = "", standalone:bool = false, from_page:bool = false) -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart, inspected:str = "", standalone:bool = false, from_page:Option<u64> = .None, by:str = "") -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     let c = find_context(f, ctx) ?? return .None
     if f.cfg.tool_policy.enabled {
         let tabs:u64 = 0
@@ -86,10 +86,17 @@ priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart
         page.files = false
         extra = ",\"inspected\":${q(inspected)}"
     }
+    prepare_link(mut f, t, page, from_page)
+    // Without a network of its own a page process needs no password for the proxy, and no cookies.
+    let told = page.clone()
+    if SPLIT { told.proxy = without_login(told.proxy) }
+    // The document that opened it may be from the internet, whatever the window around that shows. Then
+    // this one has no business on the home network either.
+    if from_page is .Some(o) { extra = "$extra,\"openedBy\":${q(if !(by is "" | "about:blank") { base.own(by) } else if f.targets[o].url != "" { f.targets[o].url.clone() } else { "about:blank" })}" }
     let stores: Vec<str> = []
     f.contexts[c].storage.for_each { origin, items => stores.push("[${q(origin)},$items]") }
-    control(mut f, t, "{\"op\":\"open\"$extra,\"id\":\"$id\",\"context\":\"${f.contexts[c].id}\",\"url\":${q(url)},\"config\":${std.json.encode<CdpPageConfig>(page)},\"cookies\":${f.contexts[c].cookies},\"storage\":[${std.text.join(stores, ",")}],\"downloads\":${f.contexts[c].downloads},\"grants\":${f.contexts[c].grants}}")
-    if from_page || !page.files { f.targets[t].web = true } else { client_opens(mut f, t, url) }
+    control(mut f, t, "{\"op\":\"open\"$extra,\"id\":\"$id\",\"context\":\"${f.contexts[c].id}\",\"url\":${q(url)},\"config\":${std.json.encode<CdpPageConfig>(told)},\"cookies\":${if SPLIT { "[]" } else { f.contexts[c].cookies.clone() }},\"storage\":[${std.text.join(stores, ",")}],\"downloads\":${f.contexts[c].downloads},\"grants\":${f.contexts[c].grants}}")
+    if from_page.is_some() || !page.files { f.targets[t].web = true } else { client_opens(mut f, t, url) }
     if inspected == "" && !addon.background && !sole {
         f.tab_serial = f.tab_serial.wrapping_add(1)
         f.targets[t].desktop_window = ClientWindow { t:f.tab_serial,width:page.width,height:page.height }
@@ -134,7 +141,7 @@ priv fn close_target(mut f: Front, t: u32) needs { std.sys.Host, std.sys.ProcSys
     let at = host_of(f, t.to_u64())
     let shared = false
     for i in 0..f.targets.len() { if f.targets[i].live && host_of(f, i) == at { shared = true } }
-    if shared { control(mut f, t.to_u64(), "{\"op\":\"close_window\"}") } else if !park_page(mut f, at) { stop_page(mut f, at) }
+    if shared { control(mut f, t.to_u64(), "{\"op\":\"close_window\"}"); order_windows(mut f, at) } else if !park_page(mut f, at) { stop_page(mut f, at) }
     for w in 0..f.workers.len() { if f.workers[w].live && f.workers[w].target == t { worker_went(mut f, w.to_u32()) } }
     let n = f.sessions.len()
     // Pages go before their tabs, which would otherwise take them along unannounced.
@@ -189,6 +196,8 @@ priv fn page_crashed(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys
 
 priv fn dispose_context(mut f: Front, id: str) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     for t in 0..f.targets.len() { if f.targets[t].live && f.targets[t].ctx == id { close_target(mut f, t.to_u32()) } }
+    discard_context_spares(mut f, id)
+    if find_context(f, id) is .Some(c) { close_network(mut f, c, true) }
     f.contexts.retain { c => c.id != id }
     if shared_driver(f) is .Some(d) { f.drivers[d].contexts.retain { c => c != id } }
 }
@@ -211,11 +220,13 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
             changed(mut f, t.to_u32(), .Page)
         }
         "web" => { f.targets[host_of(f, t)].web = true }
-        "cookies" => {
+        // The network process says what cookies there are, never a page process.
+        "cookies" => if !SPLIT {
             f.contexts[ctx].cookies = j_at(v, "list").encode()
             if ctx == 0 { f.unsaved = true }
             share_cookies(mut f, ctx, .Some(t))
         }
+        "paused" => note_paused(mut f, t, v)
         "database" => share_database(mut f, ctx, t, v)
         "storage" => {
             let origin = j_str(v, "origin")
@@ -237,7 +248,7 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
         "popup" => {
             let id = f.contexts[ctx].id.clone()
             let opener = if j_bool(v, "alone", false) { "" } else { f.targets[t].id.clone() }
-            let _ = start_target(mut f, id, j_str(v, "url"), opener, AddonStart {}, "", false, true)
+            let _ = start_target(mut f, id, j_str(v, "url"), opener, AddonStart {}, "", false, .Some(t), j_str(v, "initiator"))
         }
         "worker" => {
             if from_elsewhere(j_str(v, "url")) { f.targets[host_of(f, t)].web = true }
@@ -365,6 +376,13 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
             }
         }
         f.sessions[s].asked.push(id)
+        if SPLIT && orders_network(method) {
+            if v.is_null() { v = std.json.decode_value_bytes(body, 512) ?? .Null }
+            if masked_params(mut f, t, method, j_at(v, "params")) is .Some(params) {
+                body = std.slice.to_vec(std.bytes.of_str("{\"id\":$id,\"method\":${q(method)},\"params\":$params${sid_member(sid)}}"))
+            }
+            network_order(mut f, t, method, j_at(v, "params"))
+        }
         if std.os.target() is .MacOs && f.cfg.page.files {
             if method is "Page.navigate" | "DOM.setFileInputFiles" {
                 if v.is_null() { v = std.json.decode_value_bytes(body, 512) ?? .Null }
@@ -609,5 +627,6 @@ priv fn window_came(mut f: Front, at: u64, win: u32, body: [u8]) needs { std.sys
         id: j_str(v, "id"), tab: hex_id(), ctx: f.targets[at].ctx.clone(), opener: j_str(v, "opener"), url: if j_bool(v,"pending",false) { "" } else { "about:blank" }
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), host: .Some(at), win
     })
+    order_windows(mut f, at)
     announce(mut f, n)
 }

@@ -20,6 +20,13 @@ Be clear about what this program is and isn't:
   not a security boundary between users. Don't run pages for tenants you don't
   trust in the same service, and don't run it on a machine with secrets you
   can't afford to lose.
+- **On macOS pages are locked in, elsewhere they aren't.** There Seatbelt keeps a
+  page process from the user's files, other programs and the network, which it
+  reaches only through a separate network process. On Linux and Windows the page
+  process still has its own network connections.
+- **Pages from the internet can't reach your home network.** Requests from public
+  pages to `localhost` and private addresses are blocked, unless you go there
+  yourself. A name that only your proxy can look up isn't checked.
 - **The control ports are trusted.** Anyone who can reach the CDP, WebDriver,
   HTTP or MCP port can drive the browser, read its pages and cookies, and make
   it fetch any address it can reach. Keep them on `127.0.0.1`, set a token

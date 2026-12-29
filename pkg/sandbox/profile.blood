@@ -1,4 +1,5 @@
-/// What a page process may still do once it is locked, as text for macOS's sandbox compiler.
+/// What a page process, and the network process beside it, may still do once they are locked, as text
+/// for macOS's sandbox compiler.
 namespace sandbox
 
 /// The paths a profile names. They come from the parent's environment, never from a page.
@@ -8,8 +9,11 @@ pub struct Places {
     /// The folder of the font index with links resolved. "" leaves the index out.
     pub cache: str = ""
     /// The port on this machine where clients drive this browser, 0 when there is none. Whoever talks to
-    /// it can open files, so a page process must not.
+    /// it can open files, so the network process must not on behalf of a page.
     pub control_port: u64 = 0
+    /// For the network process: it may connect, and read no file but what resolving names takes. All
+    /// others may open no connection at all.
+    pub network: bool = false
     /// For the helper that builds the font index and never sees a page: it may write in `cache`.
     pub builds_index: bool = false
 }
@@ -32,30 +36,38 @@ priv fn nameable(path: str) -> bool { path.len() > 1 && path.starts_with("/") &&
 /// program, listening, or any macOS service (`mach-lookup`): clipboard, Keychain, window server.
 pub fn profile(p: Places) -> str {
     let s = "(version 1)\n(deny default)\n"
+    // Number of processors, page size and memory, for the thread pool and the allocator.
+    s.push("(allow sysctl-read (sysctl-name-prefix \"hw.\") (sysctl-name \"kern.osproductversion\") (sysctl-name \"kern.osrelease\") (sysctl-name \"vm.loadavg\"))\n")
+    // Its own memory use, and ending itself.
+    s.push("(allow process-info* (target self))\n(allow signal (target self))\n")
+    if p.network { s.push(connections(p.control_port)); return s }
     // Installed fonts. The page process reads them itself, and which ones depends on the page.
     s.push("(allow file-read*\n  (subpath \"/System/Library/Fonts\")\n  (subpath \"/Library/Fonts\")\n  (subpath \"/Network/Library/Fonts\")")
     if nameable(p.home) { s.push("\n  (subpath ${quoted("${p.home}/Library/Fonts")})") }
     s.push(")\n")
     // What those fonts contain, prepared by the parent, so that not every page reads 300 files.
     if nameable(p.cache) { s.push("(allow file-read* (literal ${quoted("${p.cache}/$INDEX")}))\n") }
-    // Name servers and the hosts file. They change with the network, so they can't be read ahead.
-    s.push("(allow file-read* (literal \"/private/etc/hosts\") (literal \"/private/var/run/resolv.conf\"))\n")
-    // Traverse system symlinks for DNS, temporary pages and the cache. Targets still need a read grant.
-    s.push("(allow file-read-metadata (literal \"/etc\") (literal \"/var\") (literal \"/tmp\") (literal \"/private/etc/resolv.conf\"))\n")
+    // Traverse system symlinks for temporary pages and the cache. Targets still need a read grant.
+    s.push("(allow file-read-metadata (literal \"/etc\") (literal \"/var\") (literal \"/tmp\"))\n")
     // Time zones by name, for Date and Intl.
     s.push("(allow file-read* (subpath \"/usr/share/zoneinfo\") (subpath \"/usr/share/zoneinfo.default\") (subpath \"/private/var/db/timezone\"))\n")
     // The list of its own open descriptors: a process is reused only when it has closed all it opened.
     s.push("(allow file-read* (literal \"/dev/fd\"))\n")
     // A file the user opened. Only the parent, which has no lock, can make the pass that this needs.
     s.push("(allow file-read* (extension \"$READ_PASS\"))\n")
-    // Number of processors, page size and memory, for the thread pool and the allocator.
-    s.push("(allow sysctl-read (sysctl-name-prefix \"hw.\") (sysctl-name \"kern.osproductversion\") (sysctl-name \"kern.osrelease\") (sysctl-name \"vm.loadavg\"))\n")
-    // Its own memory use, and ending itself.
-    s.push("(allow process-info* (target self))\n(allow signal (target self))\n")
+    // No line for the network: what a page needs from there comes over a socket it was started with.
+    if p.builds_index && nameable(p.cache) { s.push("(allow file-read* file-write* (subpath ${quoted(p.cache)}))\n") }
+    s
+}
+
+/// What only the network process may do.
+priv fn connections(control_port: u64) -> str {
+    // Name servers and the hosts file. They change with the network, so they can't be read ahead.
+    let s = "(allow file-read* (literal \"/private/etc/hosts\") (literal \"/private/var/run/resolv.conf\"))\n"
+    s.push("(allow file-read-metadata (literal \"/etc\") (literal \"/var\") (literal \"/private/etc/resolv.conf\"))\n")
     // TCP for pages, UDP for DNS. Keep Unix sockets closed. On macOS 26, allowing remote ip
     // before denying one port still lets some ports through. Match TCP explicitly on every address.
     s.push("(allow system-socket (socket-domain AF_INET) (socket-domain AF_INET6))\n(allow network-outbound (remote tcp) (remote udp))\n")
-    if p.control_port != 0 { s.push("(deny network-outbound (remote tcp \"*:${p.control_port}\"))\n") }
-    if p.builds_index && nameable(p.cache) { s.push("(allow file-read* file-write* (subpath ${quoted(p.cache)}))\n") }
+    if control_port != 0 { s.push("(deny network-outbound (remote tcp \"*:$control_port\"))\n") }
     s
 }

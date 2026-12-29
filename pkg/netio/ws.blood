@@ -41,6 +41,8 @@ pub fn Io.ws_open(mut io: Io, inspect: bool, id: ReqId, url: str, protocols: Vec
         if !header_ok(Header { name: protocols[i].clone(), value: "" }) { io.refuse(id, .Protocol, "invalid WebSocket protocol"); return }
         for j in 0..i { if protocols[i] == protocols[j] { io.refuse(id, .Protocol, "duplicate WebSocket protocol"); return } }
     }
+    let guarded = io.guards(origin, u)
+    if guarded && io.host_space(u.host) == .Home { io.refuse(id, .Blocked, home_refusal(u.host)); return }
     if secure || io.config.proxy_to(secure) is .Some(_) { io.load_roots() }
     let nonce: [u8; 16] = [0u8; 16]
     io.rng.take(mut nonce)
@@ -49,7 +51,7 @@ pub fn Io.ws_open(mut io: Io, inspect: bool, id: ReqId, url: str, protocols: Vec
     let slot = io.sockets.len()
     for i in 0..slot { if !io.sockets[i].live { slot = i; break } }
     if slot == io.sockets.len() { io.sockets.push(move state) } else { io.sockets[slot] = move state }
-    let ci = io.conn_open(NONE, host, port, secure, slot.to_u32())
+    let ci = io.conn_open(NONE, host, port, secure, slot.to_u32(), guarded)
     io.sockets[slot].ci = ci
 }
 
@@ -69,13 +71,15 @@ priv fn ws_extra(mut headers: Vec<(str, str)>, extra: [Header]) {
 pub fn Io.ws_connected(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = ci.to_u64()
     let i = io.conns[c].ws.to_u64()
+    if io.ws_outlived(i) { return }
     let u = io.sockets[i].url.clone()
     let origin = io.sockets[i].origin.clone()
     let headers: Vec<(str, str)> = []
     if !origin.is_empty() { headers.push(("Origin", origin.clone())) }
     let page = (try std.url.parse(origin)).ok()
     let rel: SiteRel = if page is .Some(p) && site_of(p.host) == site_of(u.host) && ((p.scheme == "https") == (u.scheme == "wss")) { .SameSite } else { .Cross }
-    let cookie = io.jar.header(u, rel, false, io.unix)
+    let now = io.unix
+    let cookie = io.jar.with_mutex({ mut jar => jar.header(u, rel, false, now) })
     if !cookie.is_empty() { headers.push(("Cookie", move cookie)) }
     headers.push(("User-Agent", if io.config.user_agent.is_empty() { DEFAULT_USER_AGENT } else { io.config.user_agent.clone() }))
     ws_extra(mut headers, io.config.headers)
@@ -92,7 +96,8 @@ pub fn Io.ws_connected(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, s
     }
     if io.sockets[i].inspect {
         let id = io.sockets[i].id
-        io.emit(.WsHandshake { id, status: 0, reason: "", raw: header_text(scratch) })
+        let raw = io.mask_head(u, header_text(scratch))
+        io.emit(.WsHandshake { id, status: 0, reason: "", raw: move raw })
     }
     io.conns[c].deadline_ns = io.now + std.num.min(io.config.timeout_ms, 1u64 << 40) * 1000000
     io.soon(io.conns[c].deadline_ns)
@@ -118,13 +123,14 @@ priv fn ws_head_text(bytes: [u8], end: u64) -> str { header_text(bytes[..end]) }
 pub fn Io.ws_read(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = ci.to_u64()
     let i = io.conns[c].ws.to_u64()
+    if io.ws_outlived(i) { return }
     let id = io.sockets[i].id
     if !io.sockets[i].opened {
         let result = try read_head(io.conns[c].rx, mut io.conns[c].scan)
         if result is .Ok(.None) { return }
         let .Ok(.Some((h, end))) = move result else { io.conn_fail(ci, .Protocol, "malformed upgrade"); return }
         if io.sockets[i].inspect {
-            let raw = ws_head_text(io.conns[c].rx, end)
+            let raw = io.mask_head(io.sockets[i].url, ws_head_text(io.conns[c].rx, end))
             io.emit(.WsHandshake { id, status: h.status, reason: h.reason.clone(), raw: move raw })
         }
         if h.status != 101 {
@@ -141,7 +147,8 @@ pub fn Io.ws_read(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sy
             io.sockets[i].client = move cl
         }
         if h.status == 101 {
-            for field in h.headers { if field.name == "set-cookie" { io.jar.set_line(u, field.value, .Http, .Same, false, io.unix) } }
+            let now = io.unix
+            io.jar.with_mutex({ mut jar => for field in h.headers { if field.name == "set-cookie" { jar.set_line(u, field.value, .Http, .Same, false, now) } } })
         }
     }
     let events: Vec<http.WsEvent> = []
@@ -183,12 +190,21 @@ pub fn Io.ws_broken(mut io: Io, ws: u32, kind: ErrorKind, msg: str) {
     io.sockets[i].client = http.WsClient.closed()
 }
 
+/// End a socket to the home network that a local page opened before a public document came.
+priv fn Io.ws_outlived(mut io: Io, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let host = io.sockets[i].url.host.clone()
+    if !io.outlived(host) { return false }
+    io.conn_fail(io.sockets[i].ci, .Blocked, home_refusal(host))
+    true
+}
+
 pub fn Io.ws_eof(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll } {
     io.conn_fail(ci, .Protocol, "WebSocket disconnected")
 }
 
 pub fn Io.ws_send(mut io: Io, id: ReqId, text: bool, bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let .Some(i) = io.ws_find(id) else { return }
+    if io.ws_outlived(i) { return }
     let mask = io.random4()
     let r = if text { try io.sockets[i].client.send_text(std.text.from_utf8_lossy(bytes), mask) }
         else { try io.sockets[i].client.send_binary(bytes, mask) }
@@ -198,6 +214,7 @@ pub fn Io.ws_send(mut io: Io, id: ReqId, text: bool, bytes: Vec<u8>) needs { std
 
 pub fn Io.ws_close(mut io: Io, id: ReqId, code: u16, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let .Some(i) = io.ws_find(id) else { return }
+    if io.ws_outlived(i) { return }
     let ci = io.sockets[i].ci
     let mask = io.random4()
     let close: http.WsClose = if code == 0 { .NoStatus } else { .Status { code, reason: net.own(reason) } }

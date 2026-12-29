@@ -92,6 +92,18 @@ class Browser:
         out = subprocess.run(["/usr/bin/pgrep", "-P", str(self.p.pid)], capture_output=True, text=True).stdout
         return [int(x) for x in out.split()]
 
+    def network_processes(self):
+        """The children that hold the network of a browser context."""
+        kids = self.children()
+        if not kids:
+            return []
+        out = subprocess.run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(map(str, kids))], capture_output=True, text=True).stdout
+        return [int(line.split()[0]) for line in out.splitlines() if " __network" in line]
+
+    def page_processes(self):
+        networks = self.network_processes()
+        return [x for x in self.children() if x not in networks]
+
     def __enter__(self):
         return self
 

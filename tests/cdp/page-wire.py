@@ -5,7 +5,10 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
+
+OVER = 4  # KIND_OVER in pkg/net/page_wire.blood
 
 
 def frame(kind, data, session=0):
@@ -106,12 +109,27 @@ def run(sock, pid):
         assert next_message(sock) == ("ready", i)
 
 
+def quiet_network(sock):
+    """macOS: the page's network process. These pages ask nothing of it but to agree that each is over."""
+    try:
+        while head := sock.recv(4, socket.MSG_WAITALL):
+            body = read(sock, struct.unpack("<I", head)[0])
+            if len(body) <= 3:
+                sock.sendall(struct.pack("<IB", 1, OVER))
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
     front, page = socket.socketpair()
-    with front, page:
+    ours, theirs = socket.socketpair()
+    with front, page, ours, theirs:
         front.settimeout(8)
-        proc = subprocess.Popen([sys.argv[1], "__cdp-pool-page"], stdin=page)
+        threading.Thread(target=quiet_network, args=(ours,), daemon=True).start()
+        # Its descriptor 3, which is there on all systems and means something on macOS only.
+        proc = subprocess.Popen([sys.argv[1], "__cdp-pool-page"], stdin=page, close_fds=False, preexec_fn=lambda: os.dup2(theirs.fileno(), 3))
         page.close()
+        theirs.close()
         try:
             run(front, proc.pid)
             front.close()

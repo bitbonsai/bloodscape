@@ -1,9 +1,9 @@
 /// The machine's trusted certificates for processes that may not ask macOS for them.
 ///
-/// Asking takes the Keychain services, which a page process must not reach, and about 130 ms. So the
-/// parent asks once, on a thread, when the first page process wants them. Three descriptors are handed
+/// Asking takes the Keychain services, which a network process must not reach, and about 130 ms. So the
+/// parent asks once, on a thread, when the first network process wants them. Three descriptors are handed
 /// down: a pipe to ask, a pipe whose end of file says the answer is there, and the answer, read-only,
-/// in a file that has no name any more. Nothing a page process does with them changes what another reads.
+/// in a file that has no name any more. Nothing a network process does with them changes what another reads.
 namespace sandbox
 
 /// Where the parent keeps the children's ends, so that whoever starts a process needs no more state.
@@ -12,8 +12,13 @@ priv const KEEP: i32 = 100
 priv const ASK: i32 = 3
 priv const GATE: i32 = 4
 priv const ANSWER: i32 = 5
-/// The descriptors a page process has a use for: the wire, two times /dev/null, and these three.
-pub const DESCRIPTORS: i32 = 6
+/// The descriptors a page process has a use for: the wire, two times /dev/null, and its network.
+pub const PAGE_DESCRIPTORS: i32 = 4
+/// Where a page process finds its network: a socket to the network process.
+pub const LINK: i32 = 3
+/// Those of the network process: the wire, two times /dev/null, these three, and where sockets come in.
+pub const NETWORK_DESCRIPTORS: i32 = 7
+pub const HAND: i32 = 6
 
 priv const MAGIC: u32 = 0x5254_5331
 priv const F_SETFD: i32 = 2
@@ -111,7 +116,7 @@ priv fn open_desk(folder: str) -> Option<Desk> needs { std.os.Libc, std.sys.Proc
     if !keep(std.os.into_raw(move reader), KEEP + 2) || !gone { return .None }
     let ask = private_pipe() ?? return .None
     let gate = private_pipe() ?? return .None
-    // A page process that asks more often than anybody listens must not hang on it.
+    // A process that asks more often than anybody listens must not hang on it.
     std.os.fcntl_nonblocking(ask.write, true) ?? return .None
     if !keep(ask.write, KEEP) || !keep(gate.read, KEEP + 1) { return .None }
     .Some(Desk { asked: ask.read, gate: gate.write, file: answer })
@@ -120,7 +125,7 @@ priv fn open_desk(folder: str) -> Option<Desk> needs { std.os.Libc, std.sys.Proc
 /// The parent's thread: wait until somebody asks, then ask macOS once.
 priv fn attend(d: Desk, done: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.TlsRoots } {
     if wait_byte(d.asked) && !done.load(.Acquire) {
-        // When this fails the file stays empty, and page processes trust nobody.
+        // When this fails the file stays empty, and network processes trust nobody.
         let source: Option<std.sys.RootSource> = (try std.sys.TlsRoots.system_roots()).ok()
         if move source is .Some(roots) {
             match move roots {
@@ -133,7 +138,7 @@ priv fn attend(d: Desk, done: std.sync.Atomic<bool>) needs { std.os.Libc, std.sy
     std.sys.close_raw(d.gate)
 }
 
-/// Run `body`, a parent of page processes, with the certificates at hand for them. `None`, without
+/// Run `body`, a parent of network processes, with the certificates at hand for them. `None`, without
 /// running it, when the descriptors can't be prepared. `folder` holds a file for a moment.
 @inline
 pub fn with_roots<R>(folder: str, body: () -> R) -> Option<R>
@@ -152,7 +157,7 @@ pub fn with_roots<R>(folder: str, body: () -> R) -> Option<R>
     .Some(r)
 }
 
-/// Pass the children's ends on to a process about to be started. An error number, or 0.
+/// Pass the children's ends on to a network process about to be started. An error number, or 0.
 pub fn hand_down(mut actions: std.sys.SpawnActions) -> i32 needs { std.sys.ProcSys } {
     for i in 0..3 {
         let rc = std.sys.ProcSys.actions_dup(mut actions, KEEP + i.to_i32(), ASK + i.to_i32())
@@ -161,7 +166,7 @@ pub fn hand_down(mut actions: std.sys.SpawnActions) -> i32 needs { std.sys.ProcS
     0
 }
 
-/// Certificates in a page process: from the parent, or none at all, which fails every connection.
+/// Certificates in the network process: from the parent, or none at all, which fails every connection.
 pub layer HandedRoots: std.sys.TlsRoots needs { std.os.Libc } {
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
         let _ = put_all(ASK, [0u8])
@@ -177,4 +182,9 @@ pub layer HandedRoots: std.sys.TlsRoots needs { std.os.Libc } {
         }
         unpack(all.view_range(0, all.len())) ?? fail std.sys.IoError { kind: .Invalid, path: "trusted certificates" }
     }
+}
+
+/// Certificates in a page process, which has no connection to check: none.
+pub layer NoRoots: std.sys.TlsRoots needs { std.os.Libc } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: "trusted certificates" } }
 }

@@ -1,7 +1,8 @@
-// Process lifetime and cross-context isolation. Linux, Node 24.
+// Process lifetime and cross-context isolation: a process serves the pages of one context, one after the
+// other, and no other context. Linux and macOS, Node 24. On macOS only a service without files reuses them.
 // timeout 300 node tests/cdp/reuse.mjs BIN [turns=128] [seed=17]
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -12,7 +13,11 @@ import {Cdp} from './cases-protocol.mjs';
 const [, , bin, count='128', seed='17'] = process.argv;
 let random = Number(seed) >>> 0;
 const draw = () => (random = (Math.imul(random,1664525) + 1013904223) >>> 0);
-const children = pid => fs.readFileSync(`/proc/${pid}/task/${pid}/children`,'utf8').trim().split(/\s+/).filter(Boolean).map(Number);
+const mac = process.platform==='darwin';
+const ps = (...args) => spawnSync('/bin/ps',args,{encoding:'utf8'}).stdout.split('\n').map(l=>l.trim()).filter(Boolean);
+// Without the network processes that macOS has.
+const children = pid => mac ? ps('-axo','ppid=,pid=,stat=,command=').map(l=>/^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(l)).filter(m=>m && +m[1]===pid && !m[3].startsWith('Z') && !m[4].includes(' __network')).map(m=>+m[2])
+  : fs.readFileSync(`/proc/${pid}/task/${pid}/children`,'utf8').trim().split(/\s+/).filter(Boolean).map(Number);
 async function until(test) {
   for (let i=0; i<400; i++) { if (test()) return; await delay(10); }
   assert.fail('process tree did not settle');
@@ -22,6 +27,7 @@ async function until(test) {
 // main thread is reading the next OPEN header, not just for closeTarget
 // (which returns before teardown). Leave the fuzz turns free to race it.
 async function idle(pid) {
+  if (mac) { await delay(150); return; }
   await until(() => {
     const [call,fd,,len] = fs.readFileSync(`/proc/${pid}/syscall`,'utf8').trim().split(/\s+/);
     return Number(call)===(process.arch==='arm64'?63:0) && Number(fd)===0 && Number(len)===4;
@@ -48,7 +54,8 @@ await once(server,'listening');
 const origin='http://127.0.0.1:'+server.address().port;
 
 async function browser(flags,run) {
-  const b=spawn(bin,['--remote-debugging-port=0','--no-first-page',...flags],
+  const token=mac?'reuse':'';
+  const b=spawn(bin,[...(mac?['serve','--cdp','--port','0','--token',token,'--shared','--allow-private-networks']:['--remote-debugging-port=0']),'--no-first-page',...flags],
     {env:{...process.env,BLOOD_BROWSER_PAGE_FORK:'0'}});
   let c;
   try {
@@ -58,7 +65,7 @@ async function browser(flags,run) {
       if (m) {
         assert.equal(children(b.pid).length,flags.includes('--process-per-page')?0:1,
           'virgin spare before connecting, none with the opt-out');
-        c=await Cdp.open(m[1]); break;
+        c=await Cdp.open(m[1]+(token?`?token=${token}`:'')); break;
       }
     }
     assert(c);
@@ -81,23 +88,29 @@ async function open(c,ctx) {
   await send('Page.enable');
   await send('Network.enable');
   const nav=await send('Page.navigate',{url:origin+'/'});
-  assert(!nav.errorText);
+  assert(!nav.errorText,nav.errorText);
   await c.wait('Page.loadEventFired',sessionId);
   return {send,evalJs,close:()=>c.send('Target.closeTarget',{targetId})};
 }
 
-async function isolation(c,kids) {
+// `one`: all turns in one context, which reuse the process. Else each has a context, and a process, of its own.
+async function isolation(c,kids,one) {
   const [virgin]=kids();
+  const only=one&&await c.send('Target.createBrowserContext');
+  let before='';
   await idle(virgin);
   let last=0,reused=0,streak=0,high=0,blob='';
   const seen=new Set();
   for(let i=0;i<Number(count);i++) {
-    const {browserContextId:ctx}=await c.send('Target.createBrowserContext');
+    const {browserContextId:ctx}=only||await c.send('Target.createBrowserContext');
     const page=await open(c,ctx);
-    const live=kids();
-    assert.equal(live.length,1,`turn ${i} children ${live}`);
-    const pid=live[0];
+    // What served before is on its way out, or is this one.
+    let live=kids();
+    if(!one) await until(()=>(live=kids()).length===1);
+    if(one&&live.length>1) await until(()=>(live=kids()).length<=2);
+    const pid=live.includes(last)&&live.length===1?last:live.find(x=>x!==last);
     if(i===0) assert.equal(pid,virgin,'first page must use the prepared worker');
+    if(!one) assert(!seen.has(pid),`turn ${i}: process ${pid} served another context`);
     if(last===pid){reused++;streak++;}else{streak=1;seen.add(pid);}
     high=Math.max(streak,high);
     assert(streak<=64);
@@ -106,13 +119,14 @@ async function isolation(c,kids) {
     const clean=await page.evalJs(`[typeof window.secret,typeof Object.prototype.secret,typeof Array.prototype.secret,
       localStorage.getItem('k'),sessionStorage.getItem('k'),document.cookie,document.title,
       typeof window.ports,typeof window.child,document.fonts.size,window.name,document.body.textContent]`);
-    assert.deepEqual(clean,['undefined','undefined','undefined',null,null,'','new','undefined','undefined',0,'','fresh'], 'turn '+i);
+    assert.deepEqual(clean,['undefined','undefined','undefined',before||null,null,before&&'k='+before,'new','undefined','undefined',0,'','fresh'], 'turn '+i);
     assert.deepEqual(await page.evalJs(`[typeof Document.prototype.createElement,
       typeof WebAssembly.Memory.prototype.old,new WebAssembly.Memory({initial:1}).buffer.byteLength]`),
       ['function','undefined',65536],'bootstrap tables turn '+i);
     const was=hit;
     const body=await page.evalJs("fetch('/cache').then(r=>r.text())");
-    assert.equal(body,String(was+1),'HTTP cache crossed contexts');
+    // In memory it is the page's own, in one context too.
+    assert.equal(body,String(was+1),'HTTP cache crossed pages');
     assert.equal(await page.evalJs("fetch('/cache').then(r=>r.text())"),body,'fixture must really cache');
     assert.deepEqual(await page.evalJs("caches.keys()"),[],'CacheStorage survived');
     assert.equal(await page.evalJs("caches.open('private').then(()=>caches.has('private'))"),true);
@@ -129,6 +143,7 @@ async function isolation(c,kids) {
       window.blob=URL.createObjectURL(new Blob([secret]));
       return [document.cookie,localStorage.getItem('k'),document.fonts.size,blob];
     })()`);
+    if(one) before=value;
     assert.deepEqual(marker.slice(0,3),['k='+value,value,i===0||mode&1?1:0]);
     if(i===0) {
       assert.equal(await page.evalJs("new Promise(r=>{const pair=new MessageChannel();pair.port1.onmessage=e=>r(e.data);pair.port2.postMessage(secret)})"),value);
@@ -140,33 +155,40 @@ async function isolation(c,kids) {
       blob=marker[3];
       assert.equal(await page.evalJs('fetch(blob).then(r=>r.text())'),value);
     }
-    if (i===1) {
+    if (i===1 && one) {
       assert.equal(pid,[...seen][0],'the dirty worker must actually be reused');
       assert.equal(await page.evalJs(`fetch(${JSON.stringify(blob)}).then(r=>r.ok,()=>false)`),false);
     }
     await page.close();
-    await c.send('Target.disposeBrowserContext',{browserContextId:ctx});
-    if(i===0)await idle(pid);
+    // The next context comes at once: waiting for the process to end would hide that it could be had again.
+    if(!one) await c.send('Target.disposeBrowserContext',{browserContextId:ctx});
+    else if(i===0)await idle(pid);
     await delay(i<2?60:8);
   }
   await delay(1250);
   assert.deepEqual(leaks,[]);
-  assert(reused>=Math.max(1,(Number(count)-2)*0.9),`only ${reused} reuses`);
-  if(Number(count)>=130) assert(high===64,'counted worker retirement');
+  if(one) {
+    assert(reused>=Math.max(1,(Number(count)-2)*0.9),`only ${reused} reuses`);
+    if(Number(count)>=130) assert(high===64,'counted worker retirement');
+    await c.send('Target.disposeBrowserContext',only);
+  } else assert.equal(seen.size,Number(count));
   console.log({turns:+count,seed:+seed,reused,processes:seen.size,longest:high});
 }
 
 // Keep both contexts alive. Cookies and local storage must follow the
-// context in the front, not the process or its previous assignment.
+// context in the front, and each keeps to the process it had.
 async function alternate(c,kids) {
   const contexts=await Promise.all([0,1].map(()=>c.send('Target.createBrowserContext')));
   const previous=[null,null];
-  let pid;
+  const pids=[0,0];
   for(let turn=0;turn<32;turn++) {
     const index=turn%2;
     const page=await open(c,contexts[index].browserContextId);
-    if (!turn) [pid]=kids();
-    assert.deepEqual(kids(),[pid]);
+    if (turn<2) {
+      pids[index]=kids().find(x=>!pids.includes(x));
+      assert(pids[index],'the second context got the process of the first');
+    }
+    assert.deepEqual(kids().sort(),pids.filter(Boolean).sort());
     const old=previous[index];
     const value=String(draw());
     const got=await page.evalJs(`(()=>{
@@ -177,11 +199,12 @@ async function alternate(c,kids) {
     assert.deepEqual(got,[old,old===null?'':'v='+old,0,'undefined']);
     previous[index]=value;
     await page.close();
-    await idle(pid);
+    await idle(pids[index]);
     await delay(30);
   }
   for(const ctx of contexts)await c.send('Target.disposeBrowserContext',ctx);
-  console.log('Alternating two live contexts on one PID: passed');
+  await until(()=>kids().length===0);
+  console.log('Alternating two live contexts on a process each: passed');
 }
 
 async function retire(c,kids) {
@@ -202,7 +225,8 @@ async function retire(c,kids) {
   console.log('error, exception, timeout, hang, crash, memory and parallel pages passed');
 }
 try {
-  await browser([],isolation);
+  await browser([],(c,kids)=>isolation(c,kids,true));
+  await browser([],(c,kids)=>isolation(c,kids,false));
   await browser([],alternate);
   await browser([],retire);
   await browser(['--process-per-page'],async(c,kids)=>{

@@ -1,0 +1,98 @@
+/// What goes over the socket between the browser process and a network process. No page process ever
+/// holds either end of it, so whatever comes here is the browser's word.
+namespace net
+
+/// Its frames have a kind of their own, so that none is ever taken for a page's.
+priv const KIND_HOST: u8 = 5
+
+@derive(bind.Pack)
+pub enum HostCmd {
+    /// A page's end of the network. Its socket comes separately, in the same order (`HAND`).
+    /// `opener`: another page of this process, 0 for none, whose standing towards the home network it takes over.
+    /// `keep`: a pooled worker, which runs one job after the other over it.
+    Attach { link: u32, keep: bool, opener: u32, config: Config }
+    /// The next job of a pooled worker, with the cookies and the cache it starts from.
+    Begin { link: u32, previous: u64, config: Config, cookies: Vec<Cookie>, lines: Vec<(str, str)>, http: str }
+    /// That job is over. Answered with `HostSay.Snapshot`.
+    Finish { link: u32, ticket: u64, snapshot: bool }
+    /// All cookies there are from now on.
+    ReplaceCookies(Vec<Cookie>)
+    /// `Set-Cookie` lines a client sent in a server's place, each with a URL.
+    PutCookies(Vec<(str, str)>)
+    ClearHttp(u32)
+    SetHeaders { link: u32, headers: Vec<Header> }
+    ProxyLogin { link: u32, user: str, password: str }
+    IgnoreCertificateErrors { link: u32, ignore: bool }
+    AllowNavigation { link: u32, url: str }
+    AllowHistory(u32)
+    Windows { link: u32, count: u32 }
+    /// Cookies a client named for a request that this page is about to send.
+    Override { link: u32, change: CookieOverride }
+    /// A client gave the password that the request with this `CookieOverride.token` was asked for: it may go once more.
+    RetryOverride { link: u32, token: str }
+}
+
+@derive(bind.Pack)
+pub enum HostSay {
+    /// Up, and locked.
+    Ready
+    /// Servers or scripts changed cookies: all there are now.
+    Cookies(Vec<Cookie>)
+    /// It has the socket of that page. Until then the browser process keeps its own copy open: macOS may
+    /// throw away a Unix socket that nobody holds while it is on its way.
+    Attached(u32)
+    /// What is under a mask that a page process is about to get.
+    Secret(Secret)
+    /// `ok`: the page process had finished with the job, and the link is ready for the next.
+    Snapshot { link: u32, ok: bool, cookies: Vec<Cookie>, http: str }
+}
+
+/// The same for page `id`, where it is for one.
+pub fn HostCmd.to_link(move c: HostCmd, id: u32) -> HostCmd {
+    match move c {
+        .ClearHttp(_) => .ClearHttp(id)
+        .SetHeaders { headers, .. } => .SetHeaders { link: id, headers: move headers }
+        .ProxyLogin { user, password, .. } => .ProxyLogin { link: id, user: move user, password: move password }
+        .IgnoreCertificateErrors { ignore, .. } => .IgnoreCertificateErrors { link: id, ignore }
+        .AllowNavigation { url, .. } => .AllowNavigation { link: id, url: move url }
+        .AllowHistory(_) => .AllowHistory(id)
+        .Windows { count, .. } => .Windows { link: id, count }
+        .Override { change, .. } => .Override { link: id, change: move change }
+        .RetryOverride { token, .. } => .RetryOverride { link: id, token: move token }
+        other => move other
+    }
+}
+
+pub fn put_host_command(mut out: std.bytes.Bytes, c: HostCmd) {
+    let body = std.buf.new<u8>()
+    c.pack(mut body)
+    put_frame(mut out, KIND_HOST, body.view_of())
+}
+
+pub fn put_say(mut out: std.bytes.Bytes, s: HostSay) {
+    let body = std.buf.new<u8>()
+    s.pack(mut body)
+    put_frame(mut out, KIND_HOST, body.view_of())
+}
+
+pub fn read_host_command(frame: [u8]) -> Option<HostCmd> {
+    if frame.len() < 6 || frame[4] != KIND_HOST { return .None }
+    try {
+        let body = frame[5..]
+        let r = bind.reader_with_limit(body, LONGEST_FRAME)?
+        let c = bind.Pack.unpack<HostCmd>(body, mut r)?
+        bind.finished(body, r)?
+        .Some(move c)
+    } catch { std.Malformed { .. } | bind.TooLarge { .. } => .None }
+}
+
+pub fn read_say(frame: [u8]) -> Option<HostSay> {
+    if frame.len() < 6 || frame[4] != KIND_HOST { return .None }
+    try {
+        let body = frame[5..]
+        let r = bind.reader_with_limit(body, LONGEST_FRAME)?
+        let s = bind.Pack.unpack<HostSay>(body, mut r)?
+        bind.finished(body, r)?
+        .Some(move s)
+    } catch { std.Malformed { .. } | bind.TooLarge { .. } => .None }
+}

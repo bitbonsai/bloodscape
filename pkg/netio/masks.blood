@@ -1,0 +1,157 @@
+/// Cookies on their way to a page process: it gets a mask in place of each (`pkg/net/secrets.blood`), and the
+/// browser process hears first what is under it. Only the network process does this. Where the page process
+/// has the network itself it has the cookies too.
+///
+/// A mask is only something to show. Back from a page process it means nothing: what goes out is what the
+/// jar has then. When a client changes the cookies of a request, the browser process says so itself, for that
+/// one request (`net.CookieOverride`).
+namespace net
+
+pub fn Io.masks(io: Io) -> bool { !io.desk.is_empty_linear() }
+
+/// A mask for the cookies `value`, which are from or for `origin`.
+pub fn Io.mask(io: Io, origin: str, value: str) -> str {
+    if !io.masks() || value.is_empty() { return base.own(value) }
+    io.desk[0].with_mutex({ mut d => d.mask(origin, value) })
+}
+
+pub fn Desk.mask(mut d: Desk, origin: str, value: str) -> str {
+    if d.secrets.known(origin, value) is .Some(m) { return m }
+    d.count += 1
+    let x = Secret { mask: mask_named(d.key, "${d.count}"), origin: base.own(origin), value: base.own(value), sure: true }
+    d.secrets.put(x)
+    // Whoever writes to a page next says all of these first: `Io.tell_cookies`.
+    d.untold.push(x.clone())
+    x.mask.clone()
+}
+
+priv fn holds_cookies(name: str) -> bool {
+    for n in ["cookie", "set-cookie", "set-cookie2", "proxy-authorization"] { if std.text.eq_ignore_ascii_case(n, name) { return true } }
+    false
+}
+
+/// Headers as a page process may have them.
+pub fn Io.mask_headers(io: Io, u: std.url.Url, headers: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let origin = home_origin(u.text)
+    for h in headers { out.push(if holds_cookies(h.name) { Header { name: h.name.clone(), value: io.mask(origin, h.value) } } else { h.clone() }) }
+    out
+}
+
+priv fn header_bytes(headers: Vec<Header>) -> u64 {
+    let n: u64 = 0
+    for h in headers { n += h.name.len() + h.value.len() + 4 }
+    n
+}
+
+/// The same for the head of a message, as it is on the wire.
+pub fn Io.mask_head(io: Io, u: std.url.Url, raw: str) -> str {
+    if !io.masks() { return base.own(raw) }
+    let origin = home_origin(u.text)
+    let out: Vec<str> = []
+    for line in raw.split("\n") {
+        let colon = line.find(":") ?? line.len()
+        if !holds_cookies(line[..colon].trim()) { out.push(base.own(line)); continue }
+        let value = base.own(line[std.num.min(colon + 1, line.len())..].trim())
+        out.push("${line[..colon]}: ${io.mask(origin, value)}${if line.ends_with("\r") { "\r" } else { "" }}")
+    }
+    std.text.join(out, "\n")
+}
+
+/// The browser process lets a request take other cookies than those of the jar.
+pub fn Io.allow_override(mut io: Io, move change: CookieOverride) {
+    if io.overrides.len() >= 1024 { let _ = try io.overrides.remove(0) }
+    io.overrides.push(move change)
+}
+
+/// The cookies for the request `req` in place of the jar's. `None` for what the browser process didn't allow
+/// for this very address, or not any more: it counts once.
+pub fn Io.own_cookies(mut io: Io, req: Request, u: std.url.Url) -> Option<CookieOverride> {
+    let .Some(named) = req.cookies.clone() else { return .None }
+    // Without any is no secret, and needs nobody's word.
+    if !io.masks() || named.is_empty() { return .Some(CookieOverride { token: "", url: "", origin: "", value: move named, sure: true }) }
+    let at = io.overrides.find_index({ x => x.token == named }) ?? return .None
+    let x = io.overrides.remove(at) ?? return .None
+    let .Some(to) = (try std.url.parse(x.url)).ok() else { return .None }
+    if address_text(to) != address_text(u) || x.origin != home_origin(u.text) { return .None }
+    .Some(move x)
+}
+
+/// The server or a proxy wants a password for a request. Whether it goes once more is for a client to say, and
+/// which one that is a page process can't be believed about. So its cookies wait for the browser process.
+pub fn Io.refuse_override(mut io: Io, ji: u64) {
+    let .Some(x) = io.jobs[ji].own.clone() else { return }
+    if x.token.is_empty() { return }
+    x.url = io.jobs[ji].url.text.clone()
+    if io.refused.len() >= 1024 { let _ = try io.refused.remove(0) }
+    io.refused.push(move x)
+}
+
+/// The browser process lets it go once more. Cookies that were the jar's still end with it.
+pub fn Io.retry_override(mut io: Io, token: str) {
+    let at = io.refused.find_index({ x => x.token == token }) ?? return
+    let x = io.refused.remove(at) ?? return
+    io.allow_override(move x)
+}
+
+/// The same request goes on to `to`, where the server sent it.
+pub fn Io.renew_override(mut io: Io, ji: u64, to: std.url.Url) {
+    let .Some(x) = io.jobs[ji].own.clone() else { return }
+    if x.token.is_empty() { return }
+    x.url = to.text.clone()
+    io.allow_override(move x)
+}
+
+/// What of them goes to `u` now.
+pub fn Io.override_text(io: Io, x: CookieOverride, u: std.url.Url) -> str {
+    if x.token.is_empty() { return x.value.clone() }
+    let now = io.unix
+    io.jar.with_mutex({ mut jar => {
+        let line = if x.sure { x.value.clone() } else { jar.without_strays(u, x.value, now) }
+        let out: Vec<str> = []
+        for part in line.split(";") {
+            let pair = base.own(part.trim())
+            if !x.held.contains(pair) || jar.holds(u, pair, now) { out.push(move pair) }
+        }
+        std.text.join(out, "; ")
+    } })
+}
+
+/// Which cookies of an override are the jar's own, and so end with those.
+pub fn Jar.held(jar: Jar, x: CookieOverride, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(u) = (try std.url.parse(x.url)).ok() else { return out }
+    for part in x.value.split(";") {
+        let pair = base.own(part.trim())
+        if jar.holds(u, pair, now) { out.push(move pair) }
+    }
+    out
+}
+
+/// Whether the jar has the cookie `pair`, as it is in a `Cookie` header, for the server of `u`.
+priv fn Jar.holds(jar: Jar, u: std.url.Url, pair: str, now: i64) -> bool {
+    for c in jar.list {
+        if stale(c, now) || u.host != c.domain && (c.host_only || !matches_domain(u.host, c.domain)) { continue }
+        if pair == (if c.name.is_empty() { c.value.clone() } else { "${c.name}=${c.value}" }) { return true }
+    }
+    false
+}
+
+/// A `Cookie` header without cookies of the jar that are for other servers than that of `u`.
+pub fn Jar.without_strays(jar: Jar, u: std.url.Url, line: str, now: i64) -> str {
+    let out: Vec<str> = []
+    for part in line.split(";") {
+        let pair = base.own(part.trim())
+        let eq = pair.find("=") ?? pair.len()
+        let name = base.own(pair[..eq])
+        let value = if eq < pair.len() { base.own(pair[eq + 1..]) } else { "" }
+        let stray = false
+        for c in jar.list {
+            if c.name != name || c.value != value || value.is_empty() || stale(c, now) { continue }
+            if u.host == c.domain || !c.host_only && matches_domain(u.host, c.domain) { stray = false; break }
+            stray = true
+        }
+        if !stray { out.push(move pair) }
+    }
+    std.text.join(out, "; ")
+}
