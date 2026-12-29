@@ -22,42 +22,78 @@ pub const MAX_ENTITY_ID: u64 = 0xFFFF_FFFF_FFFF_FFFE
 pub const DEFAULT_PROFILE_COLOR: u32 = 0x3B82F6
 pub const DEFAULT_SPACE_COLOR: u32 = 0x6366F1
 
-/// Strip embedded `userinfo@` credentials from the authority of a scheme-bearing URL
-/// (e.g. `https://alice:password@example.test/a` -> `https://example.test/a`).
-/// Leaves non-authority URLs (such as `mailto:alice@example.test`) and query/path `@` untouched.
+priv fn is_special_scheme(bytes: [u8], end: u64) -> bool {
+    if end == 2 {
+        let a = bytes[0] | 32
+        let b = bytes[1] | 32
+        return a == 119 && b == 115 // "ws"
+    }
+    if end == 3 {
+        let a = bytes[0] | 32
+        let b = bytes[1] | 32
+        let c = bytes[2] | 32
+        return (a == 119 && b == 115 && c == 115) // "wss"
+            || (a == 102 && b == 116 && c == 112) // "ftp"
+    }
+    if end == 4 {
+        return (bytes[0] | 32) == 104 && (bytes[1] | 32) == 116
+            && (bytes[2] | 32) == 116 && (bytes[3] | 32) == 112 // "http"
+    }
+    if end == 5 {
+        return (bytes[0] | 32) == 104 && (bytes[1] | 32) == 116
+            && (bytes[2] | 32) == 116 && (bytes[3] | 32) == 112
+            && (bytes[4] | 32) == 115 // "https"
+    }
+    false
+}
+
+/// Strip embedded `userinfo@` credentials from the authority of a scheme-bearing URL.
+/// Trims leading/trailing ASCII control/whitespace and normalizes repeated authority slashes
+/// (e.g. ` https://alice:pass@example.test/` or `https:///alice:pass@example.test/`) before
+/// stripping userinfo. Leaves non-authority URLs (such as `mailto:alice@example.test`) and
+/// query/path `@` untouched.
 pub fn sanitize_url(url: str) -> str {
     let bytes = std.bytes.of_str(url)
-    let n = bytes.len()
-    // Find "://"
-    let scheme_end: u64 = 0
-    let found_sep = false
-    let i: u64 = 0
-    while i + 2 < n {
-        if bytes[i] == 58 && bytes[i + 1] == 47 && bytes[i + 2] == 47 {
-            scheme_end = i
-            found_sep = true
-            break
-        }
-        i += 1
-    }
-    if !found_sep || scheme_end == 0 { return url.clone() }
+    let start: u64 = 0
+    let end = bytes.len()
+    while start < end && bytes[start] <= 32 { start += 1 }
+    while end > start && bytes[end - 1] <= 32 { end -= 1 }
+    if start >= end { return "" }
+
+    // Find scheme delimiter ':'.
+    let colon: u64 = start
+    while colon < end && bytes[colon] != 58 { colon += 1 }
+    let scheme_len = colon - start
+    if colon >= end || scheme_len == 0 { return url.clone() }
+
     // RFC 3986 scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
-    let b0 = bytes[0]
+    let b0 = bytes[start]
     let first_ok = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)
     if !first_ok { return url.clone() }
-    for k in 1..scheme_end {
+    for k in (start + 1)..colon {
         let c = bytes[k]
         let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
             || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
         if !ok { return url.clone() }
     }
 
-    let auth_start = scheme_end + 3
+    // Count consecutive '/' (47) or '\' (92) after ':'.
+    let slash_start = colon + 1
+    let auth_start = slash_start
+    while auth_start < end && (bytes[auth_start] == 47 || bytes[auth_start] == 92) {
+        auth_start += 1
+    }
+    let slash_count = auth_start - slash_start
+    let special = is_special_scheme(bytes[start..colon], scheme_len)
+    if slash_count < 2 && !(special && slash_count >= 1) {
+        return url.clone()
+    }
+
     let auth_end = auth_start
-    while auth_end < n {
+    while auth_end < end {
         let c = bytes[auth_end]
-        // Authority terminates at '/', '?', or '#'
-        if c == 47 || c == 63 || c == 35 { break }
+        // Authority terminates at '/', '\', '?', or '#'
+        if c == 47 || c == 92 || c == 63 || c == 35 { break }
         auth_end += 1
     }
 
@@ -68,10 +104,10 @@ pub fn sanitize_url(url: str) -> str {
     }
     let .Some(at_pos) = last_at else { return url.clone() }
 
-    let out = std.bytes.Bytes.with_capacity(n - (at_pos + 1 - auth_start))
-    out.push_bytes(bytes[0..auth_start])
-    if at_pos + 1 < n {
-        out.push_bytes(bytes[at_pos + 1..n])
+    let out = std.bytes.Bytes.with_capacity((end - start) - (at_pos + 1 - auth_start))
+    out.push_bytes(bytes[start..auth_start])
+    if at_pos + 1 < end {
+        out.push_bytes(bytes[at_pos + 1..end])
     }
     out.to_str() ?? ""
 }
@@ -193,6 +229,11 @@ pub fn Workspace.new() -> Workspace {
     let sid = w.create_space(pid, "Default", "globe", DEFAULT_SPACE_COLOR)
     w.active_space_id = sid
     w
+}
+
+fn Workspace.remaining_id_capacity(w: Workspace) -> u64 {
+    if w.next_id == 0 || w.next_id > MAX_ENTITY_ID { return 0 }
+    (MAX_ENTITY_ID - w.next_id) + 1
 }
 
 fn Workspace.alloc_id(mut w: Workspace) -> Option<u64> {
@@ -759,9 +800,9 @@ pub fn Workspace.remove_pin_from_folder(mut w: Workspace, space_id: u64, folder_
 }
 
 /// Push an entry into the bounded archive ring, evicting the oldest if full.
-/// Sanitizes embedded URL credentials and does nothing if ID space is exhausted.
-fn Workspace.push_archived(mut w: Workspace, space_id: u64, url: str, title: str) {
-    let .Some(aid) = w.alloc_id() else { return }
+/// Sanitizes embedded URL credentials. Returns `false` without mutating state if ID space is exhausted.
+fn Workspace.push_archived(mut w: Workspace, space_id: u64, url: str, title: str) -> bool {
+    let .Some(aid) = w.alloc_id() else { return false }
     if w.archived.len() >= MAX_ARCHIVED_TABS {
         let _ = try w.archived.remove(0)
     }
@@ -772,10 +813,13 @@ fn Workspace.push_archived(mut w: Workspace, space_id: u64, url: str, title: str
         title: title.clone(),
         archived_at_open_secs: w.open_secs,
     })
+    true
 }
 
 /// Delete a Folder cleanly. Its pins are removed (and optionally archived when not in a private profile),
 /// and any live workers for those pins are terminated.
+/// When `archive_pins` is true on a non-private Space, preflights ID capacity before detaching
+/// the folder so ID exhaustion never silently drops tabs.
 pub fn Workspace.delete_folder(
     mut w: Workspace,
     space_id: u64,
@@ -786,6 +830,19 @@ pub fn Workspace.delete_folder(
     let .Some(si) = w.space_idx(space_id) else { return actions }
     let .Some(fi) = w.spaces[si].folder_idx(folder_id) else { return actions }
     let is_priv = w.is_space_private(space_id)
+
+    if archive_pins && !is_priv {
+        let needed: u64 = 0
+        for i in 0..w.spaces[si].folders[fi].pins.len() {
+            if w.tab_idx(w.spaces[si].folders[fi].pins[i]).is_some() {
+                needed += 1
+            }
+        }
+        if w.remaining_id_capacity() < needed {
+            return actions
+        }
+    }
+
     let removed = w.spaces[si].folders.remove(fi) catch { std.NotFound { .. } => return actions }
 
     for i in 0..removed.pins.len() {
@@ -794,7 +851,7 @@ pub fn Workspace.delete_folder(
             if archive_pins && !is_priv {
                 let u = w.tabs[ti].url.clone()
                 let t = w.tabs[ti].title.clone()
-                w.push_archived(space_id, u, t)
+                if !w.push_archived(space_id, u, t) { continue }
             }
             let close_acts = w.close_tab(tid)
             for a in close_acts { actions.push(a.clone()) }
