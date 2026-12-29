@@ -30,7 +30,8 @@ priv struct Track {
 
 @derive(Copy)
 /// `content`: what of its height its contents take.
-priv struct Cell { b:u32, col:u32, row:u32, cols:u32, rows:u32, width:f32 = 0.0, height:f32 = 0.0, content:f32 = 0.0 }
+/// `transfer`: the border box width that its row's height gives it by its ratio, once that is known.
+priv struct Cell { b:u32, col:u32, row:u32, cols:u32, rows:u32, width:f32 = 0.0, height:f32 = 0.0, content:f32 = 0.0, transfer:f32 = std.f32.NAN }
 
 priv struct Grid {
     xnames:Vec<Vec<base.Atom>> = []
@@ -812,6 +813,7 @@ priv fn width_needs(mut c:Ctx,g:Grid,mut out:Vec<Need>) {
                 v = (outer,outer)
             }
         }
+        if !a.transfer.is_nan() { v = (a.transfer + m.l + m.r,a.transfer + m.l + m.r) }
         let item = c.st(a.b)
         let cyclic = dim_pct(item.min_width) && (dim_pct(item.width) || item.width is .Auto)
         let scroll = !(item.overflow_x is .Visible | .Clip)
@@ -1039,6 +1041,70 @@ priv fn item_baseline(c:Ctx,x:u32) -> f32 {
     if c.tx(x).mode is .HorizontalTb { c.t.boxes[x].baseline } else { std.f32.NAN }
 }
 
+/// The width an item gets by its ratio from the height of its rows, NaN if it takes none from there.
+priv fn transferred(mut c:Ctx,g:Grid,b:u32,a:Cell) -> f32 {
+    let x = a.b
+    let item = c.st(x).to_owned()
+    if !(item.aspect > 0.0) || !(item.width is .Auto) || c.t.boxes[x].kind is .Replaced { return std.f32.NAN }
+    let ch = span_size(g.y,a.row,a.rows)
+    let m = c.t.boxes[x].margin
+    let h = if item.height is .Auto {
+        if !stretches(self_align(item.align_self,c.st(b).align_items)) || c.margin_auto(x,0) || c.margin_auto(x,2) { return std.f32.NAN }
+        ch - m.t - m.b
+    } else if item.pct_height { c.height_of(x,item.height,ch) } else { std.f32.NAN }
+    if h.is_nan() { return h }
+    c.clamp_w(x,c.ratio_width(x,within(h,c.height_limits(x,ch))),std.f32.NAN,std.f32.NAN)
+}
+
+/// Now that the rows have their heights, an item with a ratio may ask for another width than before. The columns are
+/// sized once more then (css-grid-2, 12.1, step 3). The rows keep their heights.
+priv fn resize_columns(mut c:Ctx,mut g:Grid,b:u32,w:f32,h:f32,ph:f32) {
+    if g.vertical { return }
+    let changed = false
+    for i in 0..g.cells.len() {
+        let a = g.cells[i]
+        let width = transferred(mut c,g,b,a)
+        g.cells[i].transfer = width
+        if width.is_nan() || changed { continue }
+        let m = c.t.boxes[a.b].margin
+        let outer = width + m.l + m.r
+        let before = c.contribution(a.b)
+        if (before.0 - outer).abs() < EPS && (before.1 - outer).abs() < EPS { continue }
+        // Lengths don't follow the contents, and a flexible column only where they don't fit.
+        let room = span_size(g.x,a.col,a.cols)
+        for j in a.col..a.col + a.cols {
+            let t = g.x[j]
+            if !t.fixed && (t.fraction <= 0.0 || outer > room + EPS) { changed = true }
+        }
+        c.edges(a.b,room)
+    }
+    if !changed { return }
+    let again = grid(mut c,b,w,h)
+    for i in 0..again.cells.len() { again.cells[i].transfer = g.cells[i].transfer }
+    let _intrinsic = grid_widths(mut c,mut again)
+    let _width = resolve_tracks(mut again.x,again.gx,w,c.st(b).justify_content)
+    again.y = std.mem.take(mut g.y)
+    measure_cells(mut c,mut again,b,ph)
+    g = move again
+}
+
+/// Rows that are a share of the grid's height, now that this is known. It behaved as `auto` or was less before.
+priv fn relative_rows(mut c:Ctx,mut g:Grid,b:u32,height:f32) -> bool {
+    let relative = for t in g.y {
+        if dim_pct(t.min_fn) || dim_pct(t.max_fn) { break true }
+    } else { false }
+    if !relative { return false }
+    for t in mut g.y {
+        let fresh = sizing(c,t.min_fn,t.max_fn,t.fraction,height)
+        fresh.fit = t.fit
+        fresh.occupied = t.occupied
+        if t.fixed && t.min_fn is .Auto { continue }
+        t = fresh
+    }
+    let _resolved = grid_heights(mut c,mut g,b,height)
+    true
+}
+
 /// `grows`: `h` is shared out among the rows, but the grid gets higher when they need more.
 pub fn Ctx.layout_grid(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32,grows:bool = false) -> f32 {
     let g = grid(mut c,b,w,h)
@@ -1051,22 +1117,14 @@ pub fn Ctx.layout_grid(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32,grows:bo
     if h.is_nan() {
         // A cyclic percentage behaves as auto for the intrinsic pass.
         // Resolve it against the resulting height without measuring children again.
-        let relative = for t in g.y {
-            if dim_pct(t.min_fn) || dim_pct(t.max_fn) { break true }
-        } else { false }
-        if relative {
-            for t in mut g.y {
-                let fresh = sizing(c,t.min_fn,t.max_fn,t.fraction,height)
-                fresh.fit = t.fit
-                fresh.occupied = t.occupied
-                if t.fixed && t.min_fn is .Auto { continue }
-                t = fresh
-            }
-            let _resolved = grid_heights(mut c,mut g,b,height)
-        }
+        let _relative = relative_rows(mut c,mut g,b,height)
     }
     let used = resolve_tracks(mut g.y,g.gy,height,c.st(b).align_content)
-    if grows { height = fmax(height,fmin(used,hi)) }
+    if grows && fmin(used,hi) > height {
+        height = fmin(used,hi)
+        if relative_rows(mut c,mut g,b,height) { let _again = resolve_tracks(mut g.y,g.gy,height,c.st(b).align_content) }
+    }
+    resize_columns(mut c,mut g,b,w,h,ph)
     grid_positioned(mut c,b,g,w,height)
     let baseline = std.f32.NAN
     for a in g.cells {

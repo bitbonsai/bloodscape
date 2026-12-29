@@ -20,7 +20,7 @@ priv fn bitmap_side(doc:dom.Document,n:base.NodeId,name:base.Atom,usual:u32) -> 
 /// hasn't attempted a load and keeps its ordinary CSS dimensions.
 priv fn missing_image(mut c:Ctx,doc:dom.Document,n:base.NodeId,b:u32) {
     let label = !missing_label(doc,n).is_empty()
-    if !label && !doc.has_attr(n,base.atom.SRC) && !doc.has_attr(n,base.atom.SRCSET) { return }
+    if !label && !doc.has_attr(n,base.atom.SRC) && !doc.has_attr(n,base.atom.SRCSET) { c.w[b].sign = BARE; return }
     let i = c.w[b].ls
     let has_w = c.ls[i].width is .Len(_)
     let has_h = c.ls[i].height is .Len(_)
@@ -95,8 +95,9 @@ pub fn Ctx.control_baseline(c: Ctx, b: u32) -> f32 {
     if c.has(b,W_SWATCH) {
         // The empty color swatch aligns at the bottom of its padded
         // wrapper, not at a baseline derived from the surrounding font.
-        let box = c.t.boxes[b]
-        return fmax(box.h-box.padding.b-box.border.b-4.0,box.h*0.5+2.0)
+        // Squeezed below what the wrapper takes it stays in the middle.
+        let room = fmax(c.t.boxes[b].h - c.bp_y(b),0.0)
+        return c.top_edge(b) + fmax(room - 4.0,fmin(room * 0.5 + 2.0,6.0))
     }
     if c.has(b,W_LISTBOX) { return c.t.boxes[b].h + c.t.boxes[b].margin.b - 3.0 }
     if c.has(b,W_TICK) { return c.t.boxes[b].h }
@@ -106,6 +107,8 @@ pub fn Ctx.control_baseline(c: Ctx, b: u32) -> f32 {
     }
     if !c.has(b, W_SCROLLER_TEXT) { return std.f32.NAN }
     let t = c.tx(b)
+    // A menu shows its choice on a line as high as the font, whatever line height it is given.
+    if c.w[b].sign == MENU { return (c.t.boxes[b].h - t.ascent - t.descent) / 2.0 + t.ascent }
     // The line is centred in the control, the font in the line by whole pixels.
     (c.t.boxes[b].h - t.line_height) / 2.0 + ((t.line_height - t.ascent - t.descent) / 2.0).floor() + t.ascent
 }
@@ -260,6 +263,43 @@ priv fn number_digits(doc: dom.Document, n: base.NodeId) -> f32 {
     before + after
 }
 
+/// What the system's own looks take in Chrome, where macOS differs from Linux: a scroll bar, the arrow of a menu with the
+/// room beside it, and the arrows of a number field.
+priv const MAC: bool = std.os.target() is .MacOs
+priv const BAR: f32 = if MAC { 16.0 } else { 15.0 }
+priv const ARROW: f32 = if MAC { 16.0 } else { 20.0 }
+priv const SPIN: f32 = if MAC { 11.0 } else { 15.0 }
+
+/// Fonts of macOS with a useless average width in their tables, going by the family that the page asks for first.
+/// Chrome counts characters as wide as `0` then, and leaves no room for a wide one.
+priv fn no_average(family: str) -> bool {
+    fonts.fold_name(family) is "american typewriter" | "arial hebrew" | "chalkboard" | "cochin" | "corsiva hebrew" | "courier" | "geneva" | "gill sans"
+        | "helvetica" | "hoefler text" | "lucida grande" | "marker felt" | "monaco" | "osaka" | "symbol" | "times"
+}
+
+/// The width of one column of a text field in this font, and what the widest character takes. Core Text has no average
+/// width: Chrome takes an `x` for it, and the ascent for the widest.
+priv fn columns_of(c: Ctx, s: css.Styles, mut db: fonts.FontDb, tx: u32) -> Option<(f32,f32)> {
+    let t = c.ts[tx]
+    let (average,widest) = db.field_metrics(t.face,t.size)?
+    if !MAC { return .Some((fmax(average,average.round()),widest.round())) }
+    let names = text_at(c,s,tx).families.view_of()
+    if names.len() > 0 && no_average(names[0]) { return .Some((t.zero,t.zero)) }
+    let x = db.advance(t.face,db.glyph(t.face,'x'),t.size)
+    .Some((fmax(x,x.round()),fmax(x,t.ascent)))
+}
+
+/// The width of a one-line field with room for `columns` characters.
+priv fn field_columns(c: Ctx, s: css.Styles, mut db: fonts.FontDb, tx: u32, columns: f32) -> Option<f32> {
+    let t = c.ts[tx]
+    if !MAC { return db.field_width(t.face,t.size,t.zero,columns) }
+    let (one,widest) = columns_of(c,s,mut db,tx)?
+    .Some(((columns - 1.0) * one + widest).ceil())
+}
+
+/// Does a `select` show several of its options at once?
+priv fn shows_list(doc: dom.Document, n: base.NodeId) -> bool { doc.has_attr(n,base.atom.MULTIPLE) || positive(doc,n,base.atom.SIZE,1) > 1 }
+
 /// Resolve widget content sizes after font matching, before intrinsic layout.
 /// Rows use the used line-height; a menu uses its font height plus the bevel.
 priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Styles, mut db: fonts.FontDb, b: u32) {
@@ -278,30 +318,32 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
     let h = if dim_pct(s.pool[ix].height) { letters } else { line }
     let cols = positive(doc,n,base.atom.SIZE,20).to_f32()
     let fallback = t.size * 0.58
-    let w = db.field_width(t.face,t.size,t.zero,cols) ?? (cols*fmax(fallback,fallback.round())+t.size*1.25).round()
+    let tx = c.st(b).text
+    // Before the last truncation of the font size, which only the letters get.
+    let css_size = fmax(sane(text_at(c,s,tx).size * text_at(c,s,tx).zoom),0.0)
+    let w = field_columns(c,s,mut db,tx,cols) ?? (cols*fmax(fallback,fallback.round())+t.size*1.25).round()
     if doc.is_element(n,base.atom.TEXTAREA) {
-        let (average,_) = db.field_metrics(t.face,t.size) ?? (fallback,0.0)
-        let advance = fmax(average,average.round())
-        w = (positive(doc,n,base.atom.COLS,20).to_f32()*advance).ceil() + (if s.pool[ix].overflow_y is .Hidden | .Clip { 0.0 } else { 15.0 })
+        let (advance,_) = columns_of(c,s,mut db,tx) ?? (fmax(fallback,fallback.round()),0.0)
+        w = (positive(doc,n,base.atom.COLS,20).to_f32()*advance).ceil() + (if s.pool[ix].overflow_y is .Hidden | .Clip { 0.0 } else { BAR })
         h = positive(doc,n,base.atom.ROWS,2).to_f32() * t.line_height
         // Textareas align on the bottom margin edge.
         c.w[b].flags &= ~W_SCROLLER_TEXT
     } else if doc.is_element(n,base.atom.SELECT) {
         let rows = positive(doc,n,base.atom.SIZE,if doc.has_attr(n,base.atom.MULTIPLE) { 4 } else { 1 })
         let native = !s.pool[ix].appearance_none
-        let list = rows > 1 || doc.has_attr(n,base.atom.MULTIPLE)
+        let list = shows_list(doc,n)
         let extra: f32 = if native { 2.0 } else { 0.0 }
         if list { c.set(b,W_LISTBOX) }
         let (widest,row) = option_width(mut c,mut p,s,doc,n,mut db,c.st(b).text,normal,list)
         // A single-line menu without native appearance uses the author
         // line box, even when it is shorter than the font metrics.
         // Every row of a list is as high as its highest, at least 1.2 times the font size, and a pixel more.
-        h = if list { ((if row > 0.0 { fmax(row,t.size * 1.2) } else { normal }) + 1.0) * rows.to_f32() }
+        h = if list { ((if row > 0.0 { fmax(row,in_units(css_size * 1.2)) } else { normal }) + 1.0) * rows.to_f32() }
             else if !native && !t.normal_lh { t.line_height }
             else { (normal + extra) * rows.to_f32() }
         // List boxes reserve only the option insets; menus also have
         // a picker arrow. Round menus after measuring all option labels.
-        w = if list { if row > 0.0 { widest + 4.0 } else { 0.0 } } else { widest.ceil() + (if native { 20.0 } else { 0.0 }) }
+        w = if list { if row > 0.0 { up64(widest) + 4.0 } else { 0.0 } } else { widest.ceil() + (if native { ARROW } else { 0.0 }) }
     } else if doc.attr(n,base.atom.TYPE) is .Some(kind) {
         let k = std.text.ascii_lower_str(base.own(kind))
         match k {
@@ -311,15 +353,17 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
             "number" => {
                 // Its width comes from the numbers it takes, once all three attributes are there.
                 let digits = number_digits(doc,n)
-                w = db.field_width(t.face,t.size,t.zero,if digits > 0.0 { digits } else { 20.0 }) ?? w
-                if digits > 0.0 { w += 15.0 }
+                w = field_columns(c,s,mut db,tx,if digits > 0.0 { digits } else { 20.0 }) ?? w
+                if digits > 0.0 { w += SPIN }
             }
             "range" => { w = 129.0; h = 16.0; c.set(b,W_TICK) }
-            "color" => { w = 44.0; h = 23.0; c.set(b,W_SWATCH) }
+            // The room around the color, and its frame. The usual 50 by 27 are in the browser's style sheet.
+            "color" => { w = 6.0; h = 10.0; c.set(b,W_SWATCH) }
+            // It stands on the line like any picture.
+            "image" => { c.w[b].flags &= ~W_SCROLLER_TEXT }
             "submit" | "button" | "reset" => {
                 let text = if doc.attr(n,base.atom.VALUE) is .Some(v) { base.own(v) }
                     else if k == "submit" { "Submit" } else if k == "reset" { "Reset" } else { "" }
-                let tx = c.st(b).text
                 let (wide,high) = label_size(mut c,mut p,s,mut db,tx,label_case(text_at(c,s,tx),text))
                 w = wide + fmax(c.len(t.indent,0.0),0.0)
                 // The system's buttons are as high as a normal line of their font, one with a frame of its own as its line.
@@ -337,15 +381,21 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
                 // to layout units first, then snap the total advance once.
                 // The time part includes a narrow space before AM/PM.
                 let cell = if t.size > 0.0 { t.zero * ((t.size*64.0).floor()/64.0) / t.size } else { 0.0 }
-                let picker = ((if k == "time" { t.size*1.05 } else { t.size })*64.0).floor()/64.0
+                let picker = if k == "time" { in_units(css_size*1.05) } else { (t.size*64.0).floor()/64.0 }
                 let (cells, inset) = match k {
                     "month" => (16.0f32, 9.0f32)
                     "week" => (15.0f32, 9.0f32)
-                    "time" => (7.5f32, 21.0f32)
-                    "datetime-local" => (21.5f32, 17.0f32)
+                    "time" => (4.0f32, 21.0f32)
+                    "datetime-local" => (16.0f32, 17.0f32)
                     _ => (12.0f32, 11.0f32)
                 }
-                w = (cells*cell + 0.05).floor() + inset + picker
+                let text = cells*cell
+                if k is "time" | "datetime-local" {
+                    let marks = if k == "time" { ":\u{202F}PM" } else { ", :\u{202F}PM" }
+                    text += label_width(mut c,mut p,s,mut db,tx,marks)
+                }
+                // Glyphs are whole 64ths of a pixel wide on Linux, which can make up for a sum just short of a pixel.
+                w = (text + (if MAC { 0.0 } else { 0.05 })).floor() + inset + picker
                 h = fmax(line + 2.0, picker + (if k == "time" { 6.0 } else { 4.0 }))
             }
             _ => {}

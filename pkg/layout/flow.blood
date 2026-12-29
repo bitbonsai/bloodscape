@@ -328,12 +328,15 @@ pub fn Ctx.width_of(mut c: Ctx, b: u32, d: css.Dim, cw: f32, avail: f32) -> f32 
             if v.is_nan() { v } else { c.to_border(b, (sane(v)*64.0).floor()/64.0, bp) }
         }
         .Stretch => fmax(avail, bp)
-        // A picture wants one size, whatever may squeeze it. Form controls can be squeezed.
-        .MinContent => (if c.pictured(b) { c.intrinsic(b).1 } else { c.intrinsic(b).0 }) + bp
-        .MaxContent => c.intrinsic(b).1 + bp
-        .FitContent => {
+        .MinContent | .MaxContent | .FitContent => {
+            // With a preferred ratio and a height that is known, that is the size of its contents.
+            let shaped = c.shaped_width(b)
+            if !shaped.is_nan() { return shaped }
             let i = c.intrinsic(b)
-            if avail.is_nan() || c.pictured(b) { i.1 + bp } else { fmin(fmax(i.0 + bp, avail), i.1 + bp) }
+            // A picture wants one size, whatever may squeeze it. Form controls can be squeezed.
+            let w = if d is .MaxContent || c.pictured(b) || d is .FitContent && avail.is_nan() { i.1 + bp }
+                else if d is .MinContent { i.0 + bp } else { fmin(fmax(i.0 + bp, avail), i.1 + bp) }
+            if c.ls[c.w[b].ls].aspect > 0.0 && !(c.t.boxes[b].kind is .Replaced) { within(w, c.ratio_limits(b, std.f32.NAN)) } else { w }
         }
         .FitContentLen(l) => {
             let i = c.intrinsic(b)
@@ -368,6 +371,9 @@ pub fn Ctx.clamp_w(mut c: Ctx, b: u32, w0: f32, cw: f32, avail: f32) -> f32 {
 /// `d` as a border box height; NaN for `auto`, keywords and percentages of an unknown height.
 pub fn Ctx.height_of(c: Ctx, b: u32, d: css.Dim, ch: f32) -> f32 {
     if d is .Stretch { return c.stretched_height(b, ch) }
+    if d is .Len(css.Len.Expr(_)) && c.exprs.size_basis(d) is .Some(css.Dim.Stretch) {
+        return if ch.is_nan() { ch } else { c.adjust_size(b,d,ch,c.stretched_height(b,ch),c.bp_y(b)) }
+    }
     let v = c.dim(d, ch)
     if v.is_nan() { return v }
     // Quirks §3.13 changes only the block dimension of table cells.
@@ -449,6 +455,26 @@ pub fn Ctx.keyword_ratio(c: Ctx, b: u32, ch: f32) -> bool {
 /// spill out of (the automatic minimum).
 pub fn Ctx.ratio_width(mut c: Ctx, b: u32, h: f32) -> f32 {
     let w = c.ratio_w(b, h)
+    c.ratio_floor(b, w)
+}
+
+/// The width that a height which is known gives a box by its ratio, NaN without either.
+pub fn Ctx.shaped_width(c: Ctx, b: u32) -> f32 {
+    let i = c.w[b].ls
+    if !(c.ls[i].aspect > 0.0) || c.t.boxes[b].kind is .Replaced { return std.f32.NAN }
+    let basis = replaced_basis(c,b)
+    let h = c.height_of(b, c.ls[i].height, basis)
+    if h.is_nan() { h } else { c.ratio_w(b, within(h, c.height_limits(b, basis))) }
+}
+
+/// Is its width a keyword that such a height answers?
+pub fn Ctx.shaped_keyword(c: Ctx, b: u32) -> bool {
+    c.st(b).width is .MinContent | .MaxContent | .FitContent && !c.shaped_width(b).is_nan()
+}
+
+/// The automatic minimum of a width that comes from the ratio.
+pub fn Ctx.ratio_floor(mut c: Ctx, b: u32, w0: f32) -> f32 {
+    let w = w0
     let i = c.w[b].ls
     if c.ls[i].min_width is .Auto && c.ls[i].overflow_x is .Visible | .Clip && !(c.t.boxes[b].kind is .Replaced) {
         w = fmax(w, c.intrinsic(b).0 + c.bp_x(b))
@@ -514,6 +540,7 @@ pub fn Ctx.auto_width(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32, fit: boo
     }
     if deferred { w = or_else(c.adjust_size(b,c.ls[i].width,cw,w,c.bp_x(b)),w) }
     if c.keyword_ratio(b, ch) { w = within(w, c.ratio_limits(b, ch)) }
+    if c.shaped_keyword(b) { w = c.ratio_floor(b, w) }
     w = c.clamp_w(b, w, cw, avail)
     if table { w = fmax(w, c.intrinsic(b).0 + c.bp_x(b)) }
     w
@@ -590,14 +617,20 @@ pub fn Ctx.replaced_size(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32, own: 
         let nw = n.w
         let nh = n.h
         // A frame or a video of no known size has a ratio only if it is given one, and then takes the width there is.
+        if c.w[b].sign == BARE { ratio = 0.0 }
         if ratio > 0.0 && n.ratio <= 0.0 && !c.has(b, W_FIELD) && (c.has(b, W_IMAGE) || !avail.is_nan()) { nw = 0.0; nh = 0.0 }
         if ratio > 0.0 {
-            if nw > 0.0 { nh = nw / ratio } else if nh > 0.0 { nw = nh * ratio } else {
+            if nw > 0.0 {
+                // One side alone gives the other in whole layout units, and that one the first again.
+                if nh <= 0.0 { nh = down64(nw / ratio); nw = down64(nh * ratio) } else { nh = nw / ratio }
+            } else if nh > 0.0 { nw = down64(nh * ratio) } else {
                 // A viewBox alone is a ratio, not a 300px contribution to
                 // shrink-to-fit ancestors. A cyclic percentage still uses the
                 // default object size for its max-content contribution.
                 nw = if avail.is_nan() { if c.ls[i].width is .Auto { 0.0 } else { 300.0 } } else { fmax(avail - bx, 0.0) }
-                nh = nw / ratio
+                // Both sides are whole layout units: the height goes first, and the width follows from it.
+                nh = down64(nw / ratio)
+                if n.ratio > 0.0 { nw = down64(nh * ratio) }
             }
         }
         // Shrink or grow within the limits, keeping the ratio where both sides allow it.
@@ -607,11 +640,13 @@ pub fn Ctx.replaced_size(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32, own: 
         let hh = within(h, lim)
         if ratio > 0.0 && nw > 0.0 && nh > 0.0 {
             if cl != w && hh == h {
-                w = cl
-                h = within((cl - bx) / ratio + by, lim)
+                // The width follows from the rounded height again: a picture held to 100px can be 99.98px wide.
+                let side = down64((cl - bx) / ratio)
+                h = within(side + by, lim)
+                w = if h == side + by { c.clamp_w(b, down64(side * ratio) + bx, cw, avail) } else { cl }
             } else if cl == w && hh != h {
                 h = hh
-                w = c.clamp_w(b, (hh - by) * ratio + bx, cw, avail)
+                w = c.clamp_w(b, down64((hh - by) * ratio) + bx, cw, avail)
             } else if cl != w {
                 let kw = (cl - bx) / nw
                 let kh = (hh - by) / nh
@@ -804,7 +839,7 @@ pub fn Ctx.layout_box(mut c: Ctx, b: u32, w: f32, h: f32, def: bool, cw: f32, ch
             if c.has(b,W_FIELD) && c.ls[i].aspect > 0.0 && c.height_of(b,c.ls[i].height,ch).is_nan() { within(c.ratio_h(b,w),c.height_limits(b,ch)) }
             else { c.replaced_size(b, cw, ch, w).1 }
         } else { h } - bp, 0.0)
-        .Flex => c.layout_flex(b, iw, ih, ph, lo, hi)
+        .Flex => c.layout_flex(b, iw, ih, ph, lo, hi, from_ratio && wraps && !ih.is_nan())
         .Grid => c.layout_grid(b, iw, if intrinsic_bound { std.f32.NAN } else { ih }, ph, lo, hi, from_ratio && !intrinsic_bound && !ih.is_nan())
         .Table => c.layout_table(b, iw, ih, ph, lo)
         .Marker => c.layout_marker(b)
@@ -1193,6 +1228,8 @@ priv fn Ctx.placed(c: Ctx, p: u32, b: u32) -> bool {
 
 /// The part of the `free` width left of a placed block.
 priv fn Ctx.self_shift(c: Ctx, p: u32, b: u32, free: f32) -> f32 {
+    let safe = if c.st(b).justify_self is .Auto { c.st(p).safe_items } else { c.st(b).safe_self }
+    if safe && free < 0.0 { return if c.tx(p).rtl { free } else { 0.0 } }
     match c.self_edge(p, b, c.across(p, b)) {
         0 => 0.0
         1 => half(free)
@@ -1203,6 +1240,10 @@ priv fn Ctx.self_shift(c: Ctx, p: u32, b: u32, free: f32) -> f32 {
 /// Half a length as Chrome has it: in 64ths of a pixel, rounded down.
 @inline
 pub fn half(v: f32) -> f32 { (v * 32.0).floor() / 64.0 }
+
+/// A length cut down to whole 64ths of a pixel, except for float noise: 99.99999 is 100.
+@inline
+priv fn down64(v: f32) -> f32 { (v * 64.0 + 0.01).floor() / 64.0 }
 
 /// The edge `a` puts a box at in the containing block of `p`: 0 left, 1 the middle, 2 right.
 pub fn Ctx.self_edge(c: Ctx, p: u32, b: u32, a: css.Align) -> u8 {
@@ -1227,23 +1268,37 @@ pub fn down_edge(a: css.Align) -> u8 {
     }
 }
 
-/// Where an out-of-flow box that was inline would have been, without any other inline content: at the
-/// start of an empty line, that `text-align` moves.
-priv fn Ctx.lone_position(mut c: Ctx, f: Bfc, k: Cont, b: u32) {
-    let t = c.tx(k.b)
-    let y = c.w[b].sy
-    let line = if f.skip < f.floats.len() { f.line_interval(y, y + t.line_height, k.x, k.x + k.w) } else { (k.x, k.x + k.w) }
-    let dent = if c.t.boxes[k.b].first == b { sane(c.len(t.indent, k.w)) } else { 0.0 }
-    let free = line.1 - line.0 - dent
-    let align = if t.align_last is .Start { t.align } else { t.align_last }
-    let shift = match align {
+/// Left and right end of a line at `y` in `k`. Floats that still wait for the top of the container stand beside it too.
+pub fn Ctx.line_room(mut c: Ctx, f: Bfc, k: Cont, y: f32, h: f32) -> (f32, f32) {
+    if f.pend.is_empty() { return if f.skip < f.floats.len() { f.line_interval(y, y + h, k.x, k.x + k.w) } else { (k.x, k.x + k.w) } }
+    let trial = Bfc { y: f.y, pos: f.pos, neg: f.neg, floats: f.floats.clone(), near: f.near.clone(), skip: f.skip,
+        float_top: f.float_top, low: f.low, clear_l: f.clear_l, clear_r: f.clear_r }
+    let top = f.y + f.sum()
+    // They get their place for good with the container.
+    for p in f.pend { c.put_float(mut trial, p.b, p.x0, p.x1, top) }
+    trial.line_interval(y, y + h, k.x, k.x + k.w)
+}
+
+/// How far `text-align` moves a line with nothing in it.
+priv fn line_shift(t: TStyle, free: f32) -> f32 {
+    match (if t.align_last is .Start { t.align } else { t.align_last }) {
         .Center | .WebkitCenter => half(free)
         .Right | .WebkitRight => free
         .Left | .WebkitLeft => 0.0
         .End => if t.rtl { 0.0 } else { free }
         _ => if t.rtl { free } else { 0.0 }
     }
-    c.w[b].sx = line.0 + (if t.rtl { 0.0 } else { dent }) + shift
+}
+
+/// Where an out-of-flow box that was inline would have been, without any other inline content: at the
+/// start of an empty line, that `text-align` moves.
+priv fn Ctx.lone_position(mut c: Ctx, f: Bfc, k: Cont, b: u32) {
+    let t = c.tx(k.b).to_owned()
+    let y = c.w[b].sy
+    let line = c.line_room(f, k, y, t.line_height)
+    let dent = if c.t.boxes[k.b].first == b { sane(c.len(t.indent, k.w)) } else { 0.0 }
+    // The indent moves it from where the whole width puts it.
+    c.w[b].sx = line.0 + line_shift(t, line.1 - line.0) + (if t.rtl { 0.0 - dent } else { dent })
     let ax = c.st(b).justify_self
     if !(ax is .Auto | .Normal | .Stretch) { c.w[b].ex = c.self_edge(k.b, b, ax) }
 }
@@ -1330,7 +1385,8 @@ priv fn root_child(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32, cleared: bool) {
                 } else if c.margin_auto(b, 3) {
                     fmax(r - w, l)
                 } else if placed && !c.margin_auto(b, 1) {
-                    l + c.self_shift(k.b, b, r - l - w)
+                    // Its margins count beside the floats too.
+                    l + c.self_shift(k.b, b, e.1 - e.0 - w - m.l - m.r)
                 } else if c.tx(k.b).rtl {
                     fmax(r - w, l)
                 } else {
