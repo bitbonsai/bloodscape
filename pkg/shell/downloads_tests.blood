@@ -1,0 +1,70 @@
+namespace shell
+
+test "sanitize_download_name strips traversal, control chars, and leading dots" {
+    assert sanitize_download_name("report.pdf") == "report.pdf"
+    assert sanitize_download_name("../../etc/passwd") == "_.._etc_passwd"
+    assert sanitize_download_name("dir\\sub:file.txt") == "dir_sub_file.txt"
+    assert sanitize_download_name("...hidden") == "hidden"
+    assert sanitize_download_name("..") == "download"
+    assert sanitize_download_name("   ") == "download"
+    assert sanitize_download_name("a\nb\tc.zip") == "abc.zip"
+}
+
+test "unique_download_name appends collision numbers preserving extensions" {
+    let existing = ["file.txt", "file (1).txt", "notes", "archive.tar.gz"]
+    assert unique_download_name("fresh.txt", existing) == "fresh.txt"
+    assert unique_download_name("file.txt", existing) == "file (2).txt"
+    assert unique_download_name("notes", existing) == "notes (1)"
+    assert unique_download_name("archive.tar.gz", existing) == "archive.tar (1).gz"
+}
+
+test "quarantine_xattr_value formats standard macOS quarantine string" {
+    assert quarantine_xattr_value(0) == "0083;0;Bloodscape;"
+    assert quarantine_xattr_value(0x6700a1b2) == "0083;6700a1b2;Bloodscape;"
+}
+
+test "download_behavior_params includes optional browserContextId" {
+    let base = download_behavior_params("/Users/test/Downloads", "")
+    assert base == "{\"behavior\":\"allow\",\"downloadPath\":\"/Users/test/Downloads\",\"eventsEnabled\":true}"
+    let with_ctx = download_behavior_params("/Users/test/Downloads", "ctx-2")
+    assert with_ctx.contains("\"browserContextId\":\"ctx-2\"")
+}
+
+test "format_download_status formats progress, completion, and cancellation" {
+    let d1 = DownloadItem { guid: "g1", filename: "app.dmg", received: 50, total: 200, state: .InProgress }
+    assert format_download_status(d1) == "Downloading app.dmg (25%)"
+    let d2 = DownloadItem { guid: "g2", filename: "app.dmg", received: 2_097_152, total: 0, state: .InProgress }
+    assert format_download_status(d2) == "Downloading app.dmg (2.0 MB)"
+    let d3 = DownloadItem { guid: "g3", filename: "app.dmg", state: .Completed }
+    assert format_download_status(d3) == "Downloaded app.dmg"
+    let d4 = DownloadItem { guid: "g4", filename: "app.dmg", state: .Canceled }
+    assert format_download_status(d4) == "Download canceled: app.dmg"
+}
+
+test "Browser tracks downloadWillBegin, progress, completion quarantine queue, and dismiss" {
+    let s = at("https://example.com/")
+    s.browser.enable_downloads("/Users/test/Downloads")
+    assert sent(mut s).contains("Browser.setDownloadBehavior")
+
+    heard(mut s, "{\"method\":\"Browser.downloadWillBegin\",\"params\":{\"guid\":\"dl-1\",\"suggestedFilename\":\"../report.pdf\",\"url\":\"https://example.com/report.pdf\"}}")
+    assert s.browser.active_download is .Some(_)
+    if s.browser.active_download is .Some(d) {
+        assert d.filename == "_report.pdf"
+        assert d.state is .InProgress
+    }
+
+    heard(mut s, "{\"method\":\"Browser.downloadProgress\",\"params\":{\"guid\":\"dl-1\",\"receivedBytes\":100,\"totalBytes\":400,\"state\":\"inProgress\"}}")
+    if s.browser.active_download is .Some(d) {
+        assert format_download_status(d) == "Downloading _report.pdf (25%)"
+    }
+
+    heard(mut s, "{\"method\":\"Browser.downloadProgress\",\"params\":{\"guid\":\"dl-1\",\"receivedBytes\":400,\"totalBytes\":400,\"state\":\"completed\",\"filePath\":\"/Users/test/Downloads/_report.pdf\"}}")
+    assert s.browser.pending_quarantine.len() == 1
+    assert s.browser.pending_quarantine[0] == "/Users/test/Downloads/_report.pdf"
+    if s.browser.active_download is .Some(d) {
+        assert d.state is .Completed
+    }
+
+    does(mut s, .DismissDownload)
+    assert s.browser.active_download.is_none()
+}

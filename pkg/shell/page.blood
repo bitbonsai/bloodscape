@@ -53,6 +53,8 @@ pub struct Page {
     back_to: Option<f64> = .None
     /// How far down it is, by the newest frame.
     pub scroll_y: f64 = 0.0
+    /// Per-tab zoom level in percent (50..=300, default 100).
+    pub zoom_pct: u32 = ZOOM_DEFAULT
     /// Where a crashed page was, or was going to.
     lost: str = ""
 }
@@ -87,6 +89,12 @@ priv enum Ask {
     HistoryMove { gen: u64 }
     /// The person's address number `trip`.
     Went { trip: u64 }
+    /// Find-in-page evaluation reply.
+    Find { seq: u64 }
+    /// Copy/cut selection text reply from page.
+    ClipboardCopy
+    /// Right-click DOM hit-test reply.
+    ContextHit
 }
 
 /// An address the person asked for that didn't open.
@@ -163,6 +171,20 @@ pub struct Browser {
     pub going: bool = false
     pub failure: Option<Failure> = .None
     pub color_scheme: Appearance = .Light
+    /// Downloads directory configured via `Browser.setDownloadBehavior` (`""` when disabled).
+    pub downloads_dir: str = ""
+    /// Active and recent downloads observed via CDP events.
+    pub downloads: Vec<DownloadItem> = []
+    /// Currently displayed download toast item, if any.
+    pub active_download: Option<DownloadItem> = .None
+    /// Completed download file paths awaiting macOS `com.apple.quarantine` xattr in `Shown.turn`.
+    pub pending_quarantine: Vec<str> = []
+    /// Selected text copied/cut from the page, awaiting `Window.clipboard_write` in `Shown.turn`.
+    pub pending_clipboard_write: Option<str> = .None
+    /// Async find-in-page result `(seq, active, total)` awaiting `Scene.find.apply_result`.
+    pub pending_find_result: Option<(u64, u32, u32)> = .None
+    /// Page right-click hit-test info awaiting native context menu popup in `Shown.turn`.
+    pub pending_context_menu: Option<PageContextInfo> = .None
     trip: u64 = 0
     history_gen: u64 = 0
     history_move_gen: u64 = 0
@@ -222,12 +244,80 @@ pub fn Browser.resize(mut b: Browser, view: View) {
 
 /// Tells the page its size, one change at a time: a drag of the window's edge makes many.
 fn Browser.settle_view(mut b: Browser) {
-    if !(b.page.state is .Live) || b.page.resizing || b.page.told == .Some(b.view) { return }
-    let v = b.view
+    let v = zoomed_view(b.view, b.page.zoom_pct)
+    if !(b.page.state is .Live) || b.page.resizing || b.page.told == .Some(v) { return }
     b.page.prior = b.page.told
     b.page.told = .Some(v)
     b.page.resizing = true
     b.tell("Emulation.setDeviceMetricsOverride", "{\"width\":${v.w},\"height\":${v.h},\"deviceScaleFactor\":${number(v.scale.to_f64())},\"mobile\":false}", .Resized)
+}
+
+/// Active tab's zoom percentage (`50..=300`).
+pub fn Browser.zoom_pct(b: Browser) -> u32 { b.page.zoom_pct }
+
+/// Sets the active tab's zoom level and updates page metrics cleanly.
+pub fn Browser.set_zoom(mut b: Browser, pct: u32) {
+    let next = clamp_zoom(pct)
+    if b.page.zoom_pct == next { return }
+    b.page.zoom_pct = next
+    b.settle_view()
+}
+
+pub fn Browser.zoom_in(mut b: Browser) { b.set_zoom(zoom_in(b.page.zoom_pct)) }
+pub fn Browser.zoom_out(mut b: Browser) { b.set_zoom(zoom_out(b.page.zoom_pct)) }
+pub fn Browser.zoom_reset(mut b: Browser) { b.set_zoom(ZOOM_DEFAULT) }
+
+/// Runs a find-in-page search or steps to the next/previous match (`direction`: 0, 1, -1).
+pub fn Browser.find_in_page(mut b: Browser, query: str, direction: i32, seq: u64) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    b.tell("Runtime.evaluate", eval_params(find_js(query, direction)), .Find { seq })
+}
+
+/// Clears find-in-page highlights from the active page.
+pub fn Browser.clear_find(mut b: Browser) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    b.tell("Runtime.evaluate", eval_params(find_clear_js()), .Nothing)
+}
+
+/// Requests the selected text from the page to write to the system clipboard.
+pub fn Browser.copy_selection(mut b: Browser) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    b.tell("Runtime.evaluate", eval_params(copy_selection_js()), .ClipboardCopy)
+}
+
+/// Cuts selected text in a focused editable field on the page and copies it to the system clipboard.
+pub fn Browser.cut_selection(mut b: Browser) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    b.tell("Runtime.evaluate", eval_params(cut_selection_js()), .ClipboardCopy)
+}
+
+/// Pastes `text` into the focused editable field or contenteditable element on the page.
+pub fn Browser.paste_text(mut b: Browser, text: str) {
+    if b.gone != "" || !(b.page.state is .Live) || text == "" { return }
+    b.tell("Runtime.evaluate", eval_params(paste_text_js(text)), .Nothing)
+}
+
+/// Selects all text in the focused editable field or page body.
+pub fn Browser.select_all(mut b: Browser) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    b.tell("Runtime.evaluate", eval_params(select_all_js()), .Nothing)
+}
+
+/// Runs a DOM hit-test at window-point coordinates `(x, y)` to populate the page context menu.
+pub fn Browser.request_context_menu(mut b: Browser, x: f32, y: f32) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    let inv = 1.0 / zoom_factor(b.page.zoom_pct)
+    b.tell("Runtime.evaluate", eval_params(context_hit_test_js(x * inv, y * inv)), .ContextHit)
+}
+
+/// Configures CDP `Browser.setDownloadBehavior` to save downloads into `dir` with progress events.
+pub fn Browser.enable_downloads(mut b: Browser, dir: str) {
+    if b.gone != "" || dir == "" { return }
+    b.downloads_dir = dir.clone()
+    b.ask_for(0, "", "Browser.setDownloadBehavior", download_behavior_params(dir, ""), .Nothing)
+    for j in b.jars {
+        b.ask_for(0, "", "Browser.setDownloadBehavior", download_behavior_params(dir, j.context), .Nothing)
+    }
 }
 
 /// Tells the page which `prefers-color-scheme` to match, once live and only on change.
@@ -443,10 +533,11 @@ priv fn Browser.scroll_back(mut b: Browser) {
 pub fn Browser.act(mut b: Browser, a: Act) {
     if b.gone != "" || !(b.page.state is .Live) { return }
     if !(a is .Blur) && (b.failure.is_some() || b.page.url == "") { return }
-    if a is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = ""; b.gesture = true }
+    let scaled = scale_act_for_zoom(a.clone(), b.page.zoom_pct)
+    if scaled is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = ""; b.gesture = true }
     // The person has gone elsewhere on the page by now.
-    if a is .Press { .. } | .Key { .. } | .Wheel { .. } { b.page.back_to = .None }
-    if a is .Wheel { x, y, mods, dx, dy } {
+    if scaled is .Press { .. } | .Key { .. } | .Wheel { .. } { b.page.back_to = .None }
+    if scaled is .Wheel { x, y, mods, dx, dy } {
         if b.screen.is_some() {
             let to = b.scroll_layers(x, y, dx, dy)
             let out: Vec<Command> = []
@@ -456,7 +547,7 @@ pub fn Browser.act(mut b: Browser, a: Act) {
         }
     }
     let out: Vec<Command> = []
-    b.page.hands.act(a, mut out)
+    b.page.hands.act(scaled, mut out)
     b.send_all(out)
 }
 
@@ -592,7 +683,33 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             // The page that shows stays: there is no other.
             b.going = false
             b.page.bound = ""
-            b.hint = "${short_place(place_of(b.asked))} sent a file or nothing to show. Downloads aren't there yet."
+            if b.downloads_dir == "" {
+                b.hint = "${short_place(place_of(b.asked))} sent a file or nothing to show."
+            }
+        }
+        .Find { seq } => {
+            if !failed && !b.aside {
+                if parse_find_result(body) is .Some((active, total)) {
+                    b.pending_find_result = .Some((seq, active, total))
+                }
+            }
+        }
+        .ClipboardCopy => {
+            if !failed && !b.aside {
+                if eval_string_value(body) is .Some(text) && text != "" {
+                    b.pending_clipboard_write = .Some(text)
+                }
+            }
+        }
+        .ContextHit => {
+            if !b.aside {
+                let info = if failed {
+                    PageContextInfo { can_back: b.can_back(), can_forward: b.can_forward(), can_reload: b.can_reload() }
+                } else {
+                    parse_context_hit_result(body, b.can_back(), b.can_forward(), b.can_reload())
+                }
+                b.pending_context_menu = .Some(info)
+            }
         }
         .Nothing | .Create | .Context { .. } | .SeedCookies { .. } | .SeedStorage { .. } | .SaveCookiesChunk { .. } | .SaveStorageChunk { .. } => {}
     }
@@ -623,8 +740,54 @@ priv fn Browser.happened(mut b: Browser, method: str, session: str, params: std.
         "Target.targetCrashed" => { let _ = b.at_tab(b.tab_of_target(text_of(params, "targetId")), { mut b => b.crash_page() }) }
         "Target.targetDestroyed" => b.target_gone(text_of(params, "targetId"))
         "Inspector.targetCrashed" => { let _ = b.at_tab(b.tab_of_session(session), { mut b => b.crash_page() }) }
+        "Browser.downloadWillBegin" => b.download_began(params)
+        "Browser.downloadProgress" => b.download_progressed(params)
         _ => { let _ = b.at_tab(b.tab_of_session(session), { mut b => b.page_said(method, params) }) }
     }
+}
+
+priv fn Browser.download_began(mut b: Browser, params: std.json.Value) {
+    let guid = text_of(params, "guid")
+    if guid == "" { return }
+    let name = sanitize_download_name(text_of(params, "suggestedFilename"))
+    let item = DownloadItem { guid: guid.clone(), filename: name, state: .InProgress }
+    if b.downloads.find_index({ d => d.guid == guid }) is .Some(i) {
+        b.downloads[i] = item.clone()
+    } else {
+        b.downloads.push(item.clone())
+    }
+    b.active_download = .Some(item)
+}
+
+priv fn Browser.download_progressed(mut b: Browser, params: std.json.Value) {
+    let guid = text_of(params, "guid")
+    if guid == "" { return }
+    let received = number_of(params, "receivedBytes").to_u64()
+    let total = number_of(params, "totalBytes").to_u64()
+    let state_str = text_of(params, "state")
+    let file_path = text_of(params, "filePath")
+    let st = match state_str {
+        "completed" => DownloadState.Completed
+        "canceled" => DownloadState.Canceled
+        _ => DownloadState.InProgress
+    }
+    let idx = match b.downloads.find_index({ d => d.guid == guid }) {
+        .Some(i) => i
+        .None => {
+            b.downloads.push(DownloadItem { guid: guid.clone(), filename: "download", state: st })
+            b.downloads.len() - 1
+        }
+    }
+    b.downloads[idx].received = received
+    b.downloads[idx].total = total
+    b.downloads[idx].state = st
+    if file_path != "" {
+        b.downloads[idx].file_path = file_path.clone()
+    }
+    if st is .Completed && file_path != "" {
+        b.pending_quarantine.push(file_path)
+    }
+    b.active_download = .Some(b.downloads[idx].clone())
 }
 
 /// An event of the page itself. Those of frames inside it don't count: the address is the whole page's.

@@ -1,0 +1,81 @@
+namespace shell
+
+test "FindState tracks open/close, match counts, and rejects stale replies" {
+    let f = FindState {}
+    assert !f.open
+    assert f.status_text() == ""
+
+    f.open_bar()
+    assert f.open
+    f.field.set("blood")
+    assert f.status_text() == "0 / 0"
+
+    let s1 = f.next_seq()
+    let s2 = f.next_seq()
+    // Stale reply s1 must be ignored
+    assert !f.apply_result(s1, 1, 5)
+    assert f.total == 0
+
+    // Latest reply s2 is accepted
+    assert f.apply_result(s2, 2, 5)
+    assert f.active == 2
+    assert f.total == 5
+    assert f.status_text() == "2 / 5"
+
+    // Out-of-bounds active index is clamped
+    assert f.apply_result(s2, 99, 5)
+    assert f.active == 5
+    assert f.status_text() == "5 / 5"
+
+    // Closing resets state and invalidates in-flight replies
+    f.close_bar()
+    assert !f.open
+    assert f.active == 0
+    assert f.total == 0
+    assert !f.apply_result(s2, 1, 5)
+}
+
+test "parse_find_result decodes Runtime.evaluate JSON payload" {
+    let ok_json = "{\"result\":{\"type\":\"string\",\"value\":\"{\\\"active\\\":3,\\\"total\\\":12}\"}}"
+    let v = std.json.decode_value_bytes(std.bytes.of_str(ok_json), 16) catch { _ => .Null }
+    assert parse_find_result(v) == .Some((3u32, 12u32))
+
+    let bad_json = "{\"result\":{\"type\":\"string\",\"value\":\"not-json\"}}"
+    let bad = std.json.decode_value_bytes(std.bytes.of_str(bad_json), 16) catch { _ => .Null }
+    assert parse_find_result(bad).is_none()
+}
+
+test "find_js encodes query safely and clears on empty query" {
+    let empty_script = find_js("", 1)
+    assert empty_script == find_clear_js()
+
+    let script = find_js("a\"b\\c", 1)
+    assert script.contains("data-bloodscape-find")
+    assert script.contains("scrollIntoView")
+    assert script.contains("\"a\\\"b\\\\c\"")
+}
+
+test "window shortcuts map Cmd+F, Cmd+G, Cmd+Shift+G and Find lifecycle emits Runtime.evaluate" {
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    assert window_key(.Char { ch: 'f' }, cmd) is .Some(.FindOpen)
+    assert window_key(.Char { ch: 'g' }, cmd) is .Some(.FindStep { forward: true })
+    assert window_key(.Char { ch: 'g' }, cmd_shift) is .Some(.FindStep { forward: false })
+    assert window_key(.Char { ch: 'G' }, cmd_shift) is .Some(.FindStep { forward: false })
+
+    let s = at("https://example.com/")
+    does(mut s, .FindOpen)
+    assert s.find.open && s.finding
+
+    s.find.field.set("hello")
+    does(mut s, .FindStep { forward: true })
+    let out = sent(mut s)
+    assert out.contains("Runtime.evaluate") && out.contains("data-bloodscape-find")
+    let eval_id = id_of(out, "Runtime.evaluate")
+    heard(mut s, "{\"id\":$eval_id,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"{\\\"active\\\":2,\\\"total\\\":7}\"}}}")
+    assert s.browser.pending_find_result is .Some((_, 2u32, 7u32))
+
+    does(mut s, .FindClose)
+    assert !s.find.open && !s.finding
+    assert sent(mut s).contains("Runtime.evaluate")
+}
