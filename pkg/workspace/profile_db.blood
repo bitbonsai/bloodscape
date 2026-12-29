@@ -1,0 +1,838 @@
+/// Persistent on-disk Profile storage using pure-Blood `bsqlite` (WAL), AES-256-GCM encrypted
+/// cookies, and lazy `SpacesIndex` loading.
+///
+/// On-disk layout under `root` (e.g. `~/Library/Application Support/Navita` or `--data-dir <dir>`):
+///   profiles.json              (ProfileRegistry: active profile/space + SpacesIndex metadata)
+///   profiles/<id>/
+///     spaces.json              (that profile's spaces, pins, folders, tabs, archived — no secrets)
+///     profile.sqlite           (bsqlite WAL DB: encrypted cookies, localStorage, history, permissions)
+///     cache/                   (per-profile HTTP cache directory)
+///
+/// Lazy loading: opening a data directory reads ONLY `profiles.json`. Other Profiles' `spaces.json`
+/// and `profile.sqlite` are never opened until `load_profile_into` / cookie / storage methods are
+/// explicitly called for that Profile.
+namespace workspace
+
+pub const MAX_PROFILE_COOKIES: u64 = 4_096
+pub const MAX_PROFILE_ORIGINS: u64 = 4_096
+pub const MAX_HISTORY_ROWS: u64 = 10_000
+pub const MAX_PERMISSION_ROWS: u64 = 2_048
+
+/// A cookie stored in `profile.sqlite` (value is encrypted at rest with AES-256-GCM, and all
+/// identity + security metadata fields are authenticated in GCM AAD).
+@derive(Eq)
+pub struct StoredCookie {
+    pub domain: str
+    pub path: str = "/"
+    pub name: str
+    pub value: str
+    pub partition: str = ""
+    pub host_only: bool = true
+    pub secure: bool = false
+    pub http_only: bool = false
+    pub same_site: str = ""
+    /// Unix timestamp in seconds, or -1 for session cookie.
+    pub expires: i64 = -1
+    pub cross_site_ancestor: bool = false
+    pub source_scheme: str = ""
+}
+
+/// Serialized `localStorage` map for a single origin.
+@derive(Eq)
+pub struct StoredOriginStorage {
+    pub origin: str
+    pub items_json: str
+}
+
+/// One browsing history visit stored in `profile.sqlite`.
+@derive(Eq)
+pub struct HistoryEntry {
+    pub id: i64 = 0
+    pub url: str
+    pub title: str
+    pub visited_at: i64
+}
+
+/// One per-origin site permission stored in `profile.sqlite`.
+@derive(Eq)
+pub struct SitePermission {
+    pub origin: str
+    pub permission: str
+    pub state: str
+    pub updated_at: i64
+}
+
+/// Top-level `profiles.json` registry: lightweight metadata for all non-private Profiles so the
+/// sidebar can list every Profile and its Spaces without loading inactive Profiles from disk.
+@derive(Eq)
+pub struct ProfileRegistry {
+    pub schema_version: u64 = SCHEMA_VERSION
+    pub active_profile_id: Option<u64> = .None
+    pub active_space_id: Option<u64> = .None
+    pub open_secs: u64 = 0
+    pub next_id: u64 = 1
+    pub index: SpacesIndex = SpacesIndex {}
+}
+
+/// Result of opening a data directory's `profiles.json`.
+pub enum StoreOpen {
+    /// Genuine first run: `profiles.json` does not exist yet.
+    Missing
+    Opened(ProfileDiskStore)
+    /// `profiles.json` exists but is unreadable, malformed, or from an unsupported schema version.
+    Corrupt
+}
+
+/// Result of lazily loading one Profile's `spaces.json` into a `Workspace`.
+@derive(Copy, Eq)
+pub enum ProfileLoad {
+    Missing
+    Loaded
+    Corrupt
+}
+
+/// Failure from reading or writing `profile.sqlite` or its encryption key.
+@derive(Copy, Eq)
+pub enum ProfileDbError {
+    Key(KeyError)
+    Db
+    Crypto
+    Corrupt
+    /// Writeback is disabled for this Profile because its prior restore/load failed.
+    Blocked
+}
+
+// ---------------------------------------------------------------------------
+// On-disk path helpers
+// ---------------------------------------------------------------------------
+
+pub fn profiles_json_path(root: str) -> str { std.path.join(root, "profiles.json") }
+pub fn profile_dir(root: str, profile_id: u64) -> str { std.path.join(std.path.join(root, "profiles"), "$profile_id") }
+pub fn spaces_json_path(root: str, profile_id: u64) -> str { std.path.join(profile_dir(root, profile_id), "spaces.json") }
+pub fn profile_db_path(root: str, profile_id: u64) -> str { std.path.join(profile_dir(root, profile_id), "profile.sqlite") }
+pub fn profile_cache_dir(root: str, profile_id: u64) -> str { std.path.join(profile_dir(root, profile_id), "cache") }
+
+priv fn ensure_private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir == "" { return false }
+    if std.sys.Fs.exists(dir) ?? false { return true }
+    (try std.sys.Fs.make_dir_all(dir)).is_ok()
+}
+
+priv fn write_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    if dir != "" && !ensure_private_dir(dir) { return false }
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).is_ok()
+}
+
+priv enum TextRead {
+    Missing
+    Text(str)
+    Error
+}
+
+priv fn read_text_checked(path: str, max_bytes: u64) -> TextRead needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind is .NotFound { return .Missing }
+            return .Error
+        }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes) catch { _ => return .Error }
+    let text = std.text.from_utf8(std.slice.to_vec(bytes.view_range(0, bytes.len()))) catch { _ => return .Error }
+    .Text(move text)
+}
+
+// ---------------------------------------------------------------------------
+// ProfileRegistry JSON codec (`profiles.json`)
+// ---------------------------------------------------------------------------
+
+pub fn encode_profile_registry(reg: ProfileRegistry) -> Result<str, EncodeError> {
+    let idx_json = match encode_spaces_index(reg.index) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let out = std.bytes.Bytes.with_capacity(idx_json.len() + 128)
+    out.push_str("{\"schema_version\":${reg.schema_version},\"active_profile_id\":")
+    match reg.active_profile_id {
+        .Some(id) => out.push_str("$id"),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"active_space_id\":")
+    match reg.active_space_id {
+        .Some(id) => out.push_str("$id"),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"open_secs\":${reg.open_secs},\"next_id\":${reg.next_id},\"index\":")
+    out.push_str(idx_json)
+    out.push_str("}")
+    if out.len() > MAX_INDEX_BYTES { return .Err(.TooLarge) }
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn decode_profile_registry(text: str) -> Result<ProfileRegistry, DecodeError> {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > MAX_INDEX_BYTES { return .Err(.TooLarge) }
+    let root = std.json.decode_value_bytes(bytes, MAX_JSON_DEPTH) catch { _ => return .Err(.MalformedJson) }
+    if !root.is_object() { return .Err(.InvalidField) }
+    let ver = match root.get_view("schema_version") {
+        .Some(v) => v.as_u64() ?? return .Err(.InvalidField),
+        .None => return .Err(.InvalidField),
+    }
+    if ver == 0 || ver > SCHEMA_VERSION { return .Err(.UnsupportedVersion) }
+    let active_profile_id: Option<u64> = match root.get_view("active_profile_id") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v.as_u64() ?? return .Err(.InvalidField)) },
+        .None => .None,
+    }
+    let active_space_id: Option<u64> = match root.get_view("active_space_id") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v.as_u64() ?? return .Err(.InvalidField)) },
+        .None => .None,
+    }
+    let open_secs: u64 = match root.get_view("open_secs") {
+        .Some(v) => v.as_u64() ?? return .Err(.InvalidField),
+        .None => 0,
+    }
+    let next_id: u64 = match root.get_view("next_id") {
+        .Some(v) => v.as_u64() ?? return .Err(.InvalidField),
+        .None => 1,
+    }
+    let .Some(idx_val) = root.get_view("index") else { return .Err(.InvalidField) }
+    let idx_str = idx_val.to_owned().encode()
+    let index = match decode_spaces_index(idx_str) {
+        .Ok(ix) => ix,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(ProfileRegistry { schema_version: ver, active_profile_id, active_space_id, open_secs, next_id, index })
+}
+
+// ---------------------------------------------------------------------------
+// Per-profile bsqlite WAL database (`profiles/<id>/profile.sqlite`)
+// ---------------------------------------------------------------------------
+
+priv const SCHEMA_SQL: [str; 6] = [
+    "PRAGMA journal_mode=WAL",
+    "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS cookies (domain TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, partition TEXT NOT NULL DEFAULT '', host_only INTEGER NOT NULL, secure INTEGER NOT NULL, http_only INTEGER NOT NULL, same_site TEXT NOT NULL DEFAULT '', expires INTEGER NOT NULL, cross_site_ancestor INTEGER NOT NULL DEFAULT 0, source_scheme TEXT NOT NULL DEFAULT '', value_enc BLOB NOT NULL, PRIMARY KEY (domain, path, name, partition, cross_site_ancestor))",
+    "CREATE TABLE IF NOT EXISTS local_storage (origin TEXT PRIMARY KEY, items_json TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT NOT NULL, visited_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS permissions (origin TEXT NOT NULL, permission TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (origin, permission))",
+]
+
+/// Open (or create) `profiles/<id>/profile.sqlite` in WAL mode and ensure the cache directory exists.
+pub fn open_profile_db(root: str, profile_id: u64) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dir = profile_dir(root, profile_id)
+    if !ensure_private_dir(dir) { fail bsqlite.Error.Io }
+    let _ = ensure_private_dir(profile_cache_dir(root, profile_id))
+    let db = bsqlite.Database.open_rw(profile_db_path(root, profile_id))?
+    let init = try {
+        for stmt in SCHEMA_SQL {
+            let _ = db.exec(stmt)?
+        }
+        let _ = db.exec_params("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", [.Text(b"schema_version"), .Text(b"1")])?
+    }
+    match init {
+        .Ok(_) => db,
+        .Err(e) => { bsqlite.Database.close(move db); fail e }
+    }
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.slice.to_vec(std.bytes.of_str(s))
+}
+
+priv fn write_cookies_tx(
+    mut db: bsqlite.Database,
+    cookies: [StoredCookie],
+    sealed_blobs: Vec<Vec<u8>>,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let limit = sealed_blobs.len()
+    db.transaction(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec("DELETE FROM cookies")?
+        for i in 0..limit {
+            let c = cookies[i]
+            let enc = sealed_blobs[i].clone()
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO cookies(domain, path, name, partition, host_only, secure, http_only, same_site, expires, cross_site_ancestor, source_scheme, value_enc) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    .Text(str_bytes(c.domain)),
+                    .Text(str_bytes(c.path)),
+                    .Text(str_bytes(c.name)),
+                    .Text(str_bytes(c.partition)),
+                    .Int(if c.host_only { 1 } else { 0 }),
+                    .Int(if c.secure { 1 } else { 0 }),
+                    .Int(if c.http_only { 1 } else { 0 }),
+                    .Text(str_bytes(c.same_site)),
+                    .Int(c.expires),
+                    .Int(if c.cross_site_ancestor { 1 } else { 0 }),
+                    .Text(str_bytes(c.source_scheme)),
+                    .Blob(move enc),
+                ],
+            )?
+        }
+        true
+    })?
+}
+
+/// Persist a Profile's cookies to `profile.sqlite`, encrypting every cookie value with AES-256-GCM.
+/// Seals ALL cookies before opening the write transaction so a crypto failure NEVER deletes or
+/// partially overwrites existing rows.
+pub fn save_profile_cookies_db(
+    root: str,
+    profile_id: u64,
+    key: [u8; 32],
+    cookies: [StoredCookie],
+) -> Result<(), ProfileDbError> needs { std.sys.Fs, crypto.Crypto, std.sys.Random } {
+    let limit = std.num.min(cookies.len(), MAX_PROFILE_COOKIES)
+    let sealed_blobs: Vec<Vec<u8>> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        let enc = seal_cookie_value(key, profile_id, cookies[i]) catch { _ => return .Err(.Crypto) }
+        sealed_blobs.push(move enc)
+    }
+    let db = open_profile_db(root, profile_id) catch { _ => return .Err(.Db) }
+    defer bsqlite.Database.close(move db)
+    match (try write_cookies_tx(mut db, cookies, sealed_blobs)) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err(.Db)
+    }
+}
+
+/// Load and decrypt a Profile's cookies from `profile.sqlite`.
+/// Propagates DB errors and fails with `.Err(.Corrupt)` if any stored row fails AEAD authentication
+/// (wrong key, tampered flags/partition, or corrupt blob) so callers never mistake errors for an
+/// empty cookie jar.
+pub fn load_profile_cookies_db(
+    root: str,
+    profile_id: u64,
+    key: [u8; 32],
+) -> Result<Vec<StoredCookie>, ProfileDbError> needs { std.sys.Fs, crypto.Crypto } {
+    let out: Vec<StoredCookie> = []
+    match (try std.sys.Fs.stat(profile_db_path(root, profile_id))) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind is .NotFound { return .Ok(move out) }
+            return .Err(.Db)
+        }
+    }
+    let db = open_profile_db(root, profile_id) catch { _ => return .Err(.Db) }
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("SELECT domain, path, name, partition, host_only, secure, http_only, same_site, expires, cross_site_ancestor, source_scheme, value_enc FROM cookies ORDER BY domain, path, name, partition, cross_site_ancestor") catch { _ => return .Err(.Db) }
+    for row in rs.rows {
+        if row.vals.len() < 12 { return .Err(.Corrupt) }
+        let domain = row.vals[0].as_str() ?? return .Err(.Corrupt)
+        let path = row.vals[1].as_str() ?? return .Err(.Corrupt)
+        let name = row.vals[2].as_str() ?? return .Err(.Corrupt)
+        let partition = row.vals[3].as_str() ?? return .Err(.Corrupt)
+        let host_only = (row.vals[4].as_i64() ?? return .Err(.Corrupt)) != 0
+        let secure = (row.vals[5].as_i64() ?? return .Err(.Corrupt)) != 0
+        let http_only = (row.vals[6].as_i64() ?? return .Err(.Corrupt)) != 0
+        let same_site = row.vals[7].as_str() ?? return .Err(.Corrupt)
+        let expires = row.vals[8].as_i64() ?? return .Err(.Corrupt)
+        let cross_site_ancestor = (row.vals[9].as_i64() ?? return .Err(.Corrupt)) != 0
+        let source_scheme = row.vals[10].as_str() ?? return .Err(.Corrupt)
+        let .Some(enc) = row.vals[11].as_blob() else { return .Err(.Corrupt) }
+        let meta = StoredCookie {
+            domain, path, name, value: "", partition, host_only, secure, http_only,
+            same_site, expires, cross_site_ancestor, source_scheme,
+        }
+        let value = open_cookie_value(key, profile_id, meta, enc) catch { _ => return .Err(.Corrupt) }
+        meta.value = move value
+        out.push(move meta)
+    }
+    .Ok(move out)
+}
+
+priv fn write_storage_tx(
+    mut db: bsqlite.Database,
+    items: [StoredOriginStorage],
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let limit = std.num.min(items.len(), MAX_PROFILE_ORIGINS)
+    db.transaction(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec("DELETE FROM local_storage")?
+        for i in 0..limit {
+            let it = items[i]
+            if it.origin == "" || it.items_json == "" || it.items_json == "{}" { continue }
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO local_storage(origin, items_json) VALUES(?, ?)",
+                [.Text(str_bytes(it.origin)), .Text(str_bytes(it.items_json))],
+            )?
+        }
+        true
+    })?
+}
+
+/// Persist per-origin `localStorage` JSON maps in `profile.sqlite`.
+pub fn save_profile_storage_db(
+    root: str,
+    profile_id: u64,
+    items: [StoredOriginStorage],
+) -> Result<(), ProfileDbError> needs { std.sys.Fs } {
+    let db = open_profile_db(root, profile_id) catch { _ => return .Err(.Db) }
+    defer bsqlite.Database.close(move db)
+    match (try write_storage_tx(mut db, items)) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err(.Db)
+    }
+}
+
+/// Parse and strictly validate a per-origin `localStorage` JSON string-to-string map,
+/// re-encoding it cleanly so malformed or injected DB text can never alter CDP JSON framing.
+pub fn validate_storage_items_json(items_json: str) -> Option<str> {
+    let bytes = std.bytes.of_str(items_json)
+    if bytes.len() == 0 || bytes.len() > MAX_SNAPSHOT_BYTES { return .None }
+    let root = std.json.decode_value_bytes(bytes, 4) catch { _ => return .None }
+    let .Object { keys, .. } = root else { return .None }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+    out.push_str("{")
+    for i in 0..keys.len() {
+        let k = keys.get(i).clone()
+        let .Some(val_view) = root.get_view(k) else { return .None }
+        let .Some(val_str) = val_view.as_str_view() else { return .None }
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, k)
+        out.push_str(":")
+        std.json.push_str(mut out, val_str.to_owned())
+    }
+    out.push_str("}")
+    .Some(out.to_str() ?? "{}")
+}
+
+/// Load per-origin `localStorage` JSON maps from `profile.sqlite`, validating every string-to-string
+/// map and propagating DB / corruption errors.
+pub fn load_profile_storage_db(root: str, profile_id: u64) -> Result<Vec<StoredOriginStorage>, ProfileDbError> needs { std.sys.Fs } {
+    let out: Vec<StoredOriginStorage> = []
+    match (try std.sys.Fs.stat(profile_db_path(root, profile_id))) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind is .NotFound { return .Ok(move out) }
+            return .Err(.Db)
+        }
+    }
+    let db = open_profile_db(root, profile_id) catch { _ => return .Err(.Db) }
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("SELECT origin, items_json FROM local_storage ORDER BY origin") catch { _ => return .Err(.Db) }
+    for row in rs.rows {
+        if row.vals.len() < 2 { return .Err(.Corrupt) }
+        let origin = row.vals[0].as_str() ?? return .Err(.Corrupt)
+        let raw_json = row.vals[1].as_str() ?? return .Err(.Corrupt)
+        let .Some(clean_json) = validate_storage_items_json(raw_json) else { return .Err(.Corrupt) }
+        out.push(StoredOriginStorage { origin, items_json: move clean_json })
+    }
+    .Ok(move out)
+}
+
+/// Append a sanitized browsing history visit to `profile.sqlite`.
+pub fn add_profile_history_db(
+    root: str,
+    profile_id: u64,
+    url: str,
+    title: str,
+    visited_at: i64,
+) -> bool needs { std.sys.Fs } {
+    let clean_url = sanitize_export_url(url)
+    if clean_url == "" { return false }
+    let db = open_profile_db(root, profile_id) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    (try db.exec_params(
+        "INSERT INTO history(url, title, visited_at) VALUES(?, ?, ?)",
+        [.Text(str_bytes(clean_url)), .Text(str_bytes(title)), .Int(visited_at)],
+    )).is_ok()
+}
+
+/// Load most-recent browsing history entries from `profile.sqlite`.
+pub fn load_profile_history_db(root: str, profile_id: u64, limit: u64) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    let out: Vec<HistoryEntry> = []
+    if !(std.sys.Fs.exists(profile_db_path(root, profile_id)) ?? false) { return out }
+    let db = open_profile_db(root, profile_id) catch { _ => return out }
+    defer bsqlite.Database.close(move db)
+    let cap = std.num.min(limit, MAX_HISTORY_ROWS)
+    let rs = db.query("SELECT id, url, title, visited_at FROM history ORDER BY visited_at DESC, id DESC LIMIT $cap") catch { _ => return out }
+    for row in rs.rows {
+        if row.vals.len() < 4 { continue }
+        let id = row.vals[0].as_i64() ?? 0
+        let url = row.vals[1].as_str() ?? continue
+        let title = row.vals[2].as_str() ?? ""
+        let visited_at = row.vals[3].as_i64() ?? 0
+        out.push(HistoryEntry { id, url, title, visited_at })
+    }
+    out
+}
+
+/// Save a per-origin site permission in `profile.sqlite`.
+pub fn set_profile_permission_db(
+    root: str,
+    profile_id: u64,
+    origin: str,
+    permission: str,
+    state: str,
+    updated_at: i64,
+) -> bool needs { std.sys.Fs } {
+    if origin == "" || permission == "" { return false }
+    let db = open_profile_db(root, profile_id) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    (try db.exec_params(
+        "INSERT OR REPLACE INTO permissions(origin, permission, state, updated_at) VALUES(?, ?, ?, ?)",
+        [.Text(str_bytes(origin)), .Text(str_bytes(permission)), .Text(str_bytes(state)), .Int(updated_at)],
+    )).is_ok()
+}
+
+/// Load site permissions from `profile.sqlite`.
+pub fn load_profile_permissions_db(root: str, profile_id: u64) -> Vec<SitePermission> needs { std.sys.Fs } {
+    let out: Vec<SitePermission> = []
+    if !(std.sys.Fs.exists(profile_db_path(root, profile_id)) ?? false) { return out }
+    let db = open_profile_db(root, profile_id) catch { _ => return out }
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("SELECT origin, permission, state, updated_at FROM permissions ORDER BY origin, permission") catch { _ => return out }
+    for row in rs.rows {
+        if row.vals.len() < 4 { continue }
+        let origin = row.vals[0].as_str() ?? continue
+        let permission = row.vals[1].as_str() ?? continue
+        let state = row.vals[2].as_str() ?? continue
+        let updated_at = row.vals[3].as_i64() ?? 0
+        out.push(SitePermission { origin, permission, state, updated_at })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Lazy multi-profile disk store (`ProfileDiskStore`)
+// ---------------------------------------------------------------------------
+
+/// Coordinates lazy loading and atomic persistence of `profiles.json`, per-profile `spaces.json`,
+/// and per-profile `profile.sqlite`.
+pub struct ProfileDiskStore {
+    pub root: str
+    pub registry: ProfileRegistry = ProfileRegistry {}
+    /// Profiles whose `spaces.json` has been loaded into the in-memory `Workspace`.
+    pub loaded_profiles: Vec<u64> = []
+    /// Profiles whose `profile.sqlite` has been opened during this session.
+    pub opened_dbs: Vec<u64> = []
+    /// Profiles whose cookie/storage writeback is blocked after a failed load or seed, so an
+    /// error never overwrites valid data on disk.
+    pub blocked_writeback: Vec<u64> = []
+}
+
+priv fn mark_once(mut xs: Vec<u64>, id: u64) {
+    if !xs.contains(id) { xs.push(id) }
+}
+
+/// Open an existing data directory by reading ONLY `profiles.json`.
+/// Distinguishes genuine `.Missing` from `.Corrupt` (unreadable / invalid / newer schema version,
+/// OR missing `profiles.json` over an orphaned `profiles/` directory so old logins are never exposed
+/// or overwritten by a fresh default profile).
+pub fn ProfileDiskStore.open(root: str) -> StoreOpen needs { std.sys.Fs } {
+    if root == "" { return .Missing }
+    let text = match read_text_checked(profiles_json_path(root), MAX_INDEX_BYTES) {
+        .Missing => {
+            let orphaned = match (try std.sys.Fs.stat(std.path.join(root, "profiles"))) {
+                .Ok(_) => true
+                .Err(e) => !(e.kind is .NotFound)
+            }
+            return if orphaned { .Corrupt } else { .Missing }
+        }
+        .Error => return .Corrupt
+        .Text(t) => t
+    }
+    let reg = match decode_profile_registry(text) {
+        .Ok(r) => r,
+        .Err(_) => return .Corrupt,
+    }
+    .Opened(ProfileDiskStore { root: root.clone(), registry: move reg })
+}
+
+/// Create a fresh `ProfileDiskStore` rooted at `root` (does not write until `save_*` is called).
+pub fn ProfileDiskStore.new(root: str) -> ProfileDiskStore {
+    ProfileDiskStore { root: root.clone() }
+}
+
+pub fn ProfileDiskStore.is_profile_loaded(s: ProfileDiskStore, profile_id: u64) -> bool {
+    s.loaded_profiles.contains(profile_id)
+}
+
+pub fn ProfileDiskStore.is_db_opened(s: ProfileDiskStore, profile_id: u64) -> bool {
+    s.opened_dbs.contains(profile_id)
+}
+
+pub fn ProfileDiskStore.is_writeback_blocked(s: ProfileDiskStore, profile_id: u64) -> bool {
+    s.blocked_writeback.contains(profile_id)
+}
+
+pub fn ProfileDiskStore.block_writeback(mut s: ProfileDiskStore, profile_id: u64) {
+    if profile_id != 0 { mark_once(mut s.blocked_writeback, profile_id) }
+}
+
+/// Build a single-profile `WorkspaceSnapshot` containing ONLY `profile_id`'s Profile, Spaces,
+/// Tabs (redacted & sleeping), and ArchivedTabs (zero secrets, OAuth fragments, or cookies).
+pub fn Workspace.profile_snapshot(w: Workspace, profile_id: u64) -> Option<WorkspaceSnapshot> {
+    let pi = w.profile_idx(profile_id)?
+    let p = w.profiles[pi]
+    if p.is_private { return .None }
+    let snap = WorkspaceSnapshot {
+        schema_version: SCHEMA_VERSION,
+        active_space_id: .None,
+        open_secs: w.open_secs,
+        next_id: w.next_id,
+    }
+    snap.profiles.push(p.clone())
+    let first_space: Option<u64> = .None
+    let active_in_profile: Option<u64> = .None
+    let remembered_in_profile: Option<u64> = .None
+    for si in 0..w.spaces.len() {
+        let sp = w.spaces[si]
+        if sp.profile_id != profile_id { continue }
+        snap.spaces.push(sp.clone())
+        if first_space.is_none() { first_space = .Some(sp.id) }
+        if w.active_space_id == .Some(sp.id) { active_in_profile = .Some(sp.id) }
+        if p.last_space_id == .Some(sp.id) { remembered_in_profile = .Some(sp.id) }
+    }
+    snap.active_space_id = if active_in_profile.is_some() {
+        active_in_profile
+    } else if remembered_in_profile.is_some() {
+        remembered_in_profile
+    } else {
+        first_space
+    }
+    for ti in 0..w.tabs.len() {
+        let t = w.tabs[ti]
+        if w.profile_of_space(t.space_id) != .Some(profile_id) { continue }
+        let c = t.clone()
+        c.url = sanitize_export_url(c.url)
+        if c.canonical_url != "" { c.canonical_url = sanitize_export_url(c.canonical_url) }
+        c.lifecycle = .Sleeping
+        c.flags = TabFlags {}
+        snap.tabs.push(move c)
+    }
+    for ai in 0..w.archived.len() {
+        let a = w.archived[ai]
+        if w.profile_of_space(a.space_id) != .Some(profile_id) { continue }
+        let c = a.clone()
+        c.url = sanitize_export_url(c.url)
+        snap.archived.push(move c)
+    }
+    .Some(move snap)
+}
+
+/// Persist `profiles/<profile_id>/spaces.json` atomically without secrets or cookies.
+pub fn ProfileDiskStore.save_profile_spaces(mut s: ProfileDiskStore, w: Workspace, profile_id: u64) -> bool needs { std.sys.Fs } {
+    if s.root == "" || s.is_writeback_blocked(profile_id) { return false }
+    let .Some(snap) = w.profile_snapshot(profile_id) else { return false }
+    let text = match encode_snapshot(snap) {
+        .Ok(t) => t,
+        .Err(_) => return false,
+    }
+    let ok = write_text_atomic(spaces_json_path(s.root, profile_id), text)
+    if ok { mark_once(mut s.loaded_profiles, profile_id) }
+    ok
+}
+
+/// Persist top-level `profiles.json`, preserving metadata for Profiles that have not been lazily
+/// loaded into `w` yet.
+pub fn ProfileDiskStore.save_registry(mut s: ProfileDiskStore, w: Workspace) -> bool needs { std.sys.Fs } {
+    if s.root == "" { return false }
+    let live_idx = w.spaces_index()
+    let merged = SpacesIndex { schema_version: SCHEMA_VERSION }
+    // Keep existing order from registry for unloaded profiles, updated with live entries where loaded.
+    for old_p in s.registry.index.profiles {
+        if live_idx.profiles.find_index({ p => p.profile_id == old_p.profile_id }) is .Some(i) {
+            merged.profiles.push(live_idx.profiles[i].clone())
+        } else if !s.loaded_profiles.contains(old_p.profile_id) {
+            merged.profiles.push(old_p.clone())
+        }
+    }
+    for live_p in live_idx.profiles {
+        if !merged.profiles.any({ p => p.profile_id == live_p.profile_id }) {
+            merged.profiles.push(live_p.clone())
+        }
+    }
+    let active_profile: Option<u64> = if w.active_space_id is .Some(sid) {
+        w.profile_of_space(sid)
+    } else {
+        s.registry.active_profile_id
+    }
+    let reg = ProfileRegistry {
+        schema_version: SCHEMA_VERSION,
+        active_profile_id: active_profile,
+        active_space_id: w.active_space_id,
+        open_secs: w.open_secs,
+        next_id: std.num.max(w.next_id, s.registry.next_id),
+        index: move merged,
+    }
+    let text = match encode_profile_registry(reg) {
+        .Ok(t) => t,
+        .Err(_) => return false,
+    }
+    if !write_text_atomic(profiles_json_path(s.root), text) { return false }
+    s.registry = move reg
+    true
+}
+
+/// Save `spaces.json` for every currently loaded non-private Profile in `w`, and ONLY publish
+/// `profiles.json` when all snapshot writes succeed (keeps prior registry intact on failure).
+pub fn ProfileDiskStore.save_all_loaded(mut s: ProfileDiskStore, w: Workspace) -> bool needs { std.sys.Fs } {
+    if s.root == "" { return false }
+    for pi in 0..w.profiles.len() {
+        let p = w.profiles[pi]
+        if p.is_private || s.is_writeback_blocked(p.id) { continue }
+        if !s.save_profile_spaces(w, p.id) { return false }
+    }
+    s.save_registry(w)
+}
+
+priv fn workspace_has_folder_id(w: Workspace, fid: u64) -> bool {
+    for sp in w.spaces {
+        for f in sp.folders { if f.id == fid { return true } }
+    }
+    false
+}
+
+/// Lazily load ONLY `profile_id`'s `spaces.json` into `w` without touching any other Profile's
+/// files or SQLite database. Validates all IDs & Profile ownership BEFORE mutating `w` so corrupt
+/// or conflicting snapshots can never mix Profiles or overwrite existing Spaces.
+pub fn ProfileDiskStore.load_profile_into(mut s: ProfileDiskStore, mut w: Workspace, profile_id: u64) -> ProfileLoad needs { std.sys.Fs } {
+    if s.loaded_profiles.contains(profile_id) && w.profile_idx(profile_id).is_some() { return .Loaded }
+    let text = match read_text_checked(spaces_json_path(s.root, profile_id), MAX_SNAPSHOT_BYTES) {
+        .Missing => return .Missing
+        .Error => return .Corrupt
+        .Text(t) => t
+    }
+    let part = match decode_workspace(text) {
+        .Ok(p) => p,
+        .Err(_) => return .Corrupt,
+    }
+    // Strict single-profile & collision validation BEFORE mutating `w`.
+    if part.profiles.len() != 1 || part.profiles[0].id != profile_id || part.profiles[0].is_private {
+        return .Corrupt
+    }
+    if w.profile_idx(profile_id).is_some() { return .Corrupt }
+    let part_spaces: Vec<u64> = []
+    for sp in part.spaces {
+        if sp.profile_id != profile_id { return .Corrupt }
+        if w.space_idx(sp.id).is_some() { return .Corrupt }
+        for f in sp.folders {
+            if workspace_has_folder_id(w, f.id) { return .Corrupt }
+        }
+        part_spaces.push(sp.id)
+    }
+    for t in part.tabs {
+        if !part_spaces.contains(t.space_id) { return .Corrupt }
+        if w.tab_idx(t.id).is_some() { return .Corrupt }
+    }
+    for a in part.archived {
+        if !part_spaces.contains(a.space_id) { return .Corrupt }
+        if w.archived.any({ x => x.id == a.id }) { return .Corrupt }
+    }
+
+    // Validation passed: merge atomically into `w`, preserving validated last_space_id and setting
+    // all tabs to Sleeping.
+    let merged_profile = part.profiles[0].clone()
+    if part.active_space_id is .Some(sid) && part_spaces.contains(sid) {
+        merged_profile.last_space_id = .Some(sid)
+    } else if !part_spaces.is_empty() {
+        merged_profile.last_space_id = .Some(part_spaces[0])
+    }
+    w.profiles.push(move merged_profile)
+    for sp in part.spaces { w.spaces.push(sp.clone()) }
+    for t in part.tabs {
+        let sleeping = t.clone()
+        sleeping.lifecycle = .Sleeping
+        sleeping.flags = TabFlags {}
+        w.tabs.push(move sleeping)
+    }
+    for a in part.archived { w.archived.push(a.clone()) }
+    if part.next_id > w.next_id { w.next_id = part.next_id }
+    if s.registry.next_id > w.next_id { w.next_id = s.registry.next_id }
+    mark_once(mut s.loaded_profiles, profile_id)
+    .Loaded
+}
+
+/// Lazily build a startup `Workspace` from `profiles.json` + ONLY the active Profile's `spaces.json`.
+/// Inactive Profiles stay unloaded (metadata remains in `s.registry.index`).
+/// Returns `None` if the active Profile's snapshot is missing or corrupt.
+pub fn ProfileDiskStore.load_startup_workspace(mut s: ProfileDiskStore) -> Option<Workspace> needs { std.sys.Fs } {
+    if s.registry.index.profiles.is_empty() { return .None }
+    let active_pid = s.registry.active_profile_id ?? s.registry.index.profiles[0].profile_id
+    let w = Workspace { open_secs: s.registry.open_secs, next_id: s.registry.next_id }
+    if !(s.load_profile_into(mut w, active_pid) is .Loaded) { return .None }
+    if s.registry.active_space_id is .Some(sid) && w.space_idx(sid).is_some() {
+        w.active_space_id = .Some(sid)
+    } else if !w.spaces.is_empty() {
+        w.active_space_id = .Some(w.spaces[0].id)
+    }
+    w.normalize_dormant()
+    .Some(move w)
+}
+
+/// Lazily open `profiles/<profile_id>/profile.sqlite` and load decrypted cookies.
+/// On ANY error (missing/denied Keychain key when DB exists, DB error, or corrupt/tampered row),
+/// marks `profile_id` writeback-blocked and returns `.Err(...)` so later syncs never clobber disk.
+pub fn ProfileDiskStore.load_cookies(mut s: ProfileDiskStore, profile_id: u64) -> Result<Vec<StoredCookie>, ProfileDbError> needs { std.sys.Fs, ProfileKeyHost, crypto.Crypto, std.sys.Random } {
+    if s.root == "" { return .Ok([]) }
+    let db_path = profile_db_path(s.root, profile_id)
+    match (try std.sys.Fs.stat(db_path)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind is .NotFound { return .Ok([]) }
+            s.block_writeback(profile_id)
+            return .Err(.Db)
+        }
+    }
+    let key = match ProfileKeyHost.get(profile_id) {
+        .Ok(k) => k,
+        .Err(e) => {
+            s.block_writeback(profile_id)
+            return .Err(.Key(e))
+        }
+    }
+    mark_once(mut s.opened_dbs, profile_id)
+    match load_profile_cookies_db(s.root, profile_id, key) {
+        .Ok(list) => .Ok(move list)
+        .Err(e) => {
+            s.block_writeback(profile_id)
+            .Err(e)
+        }
+    }
+}
+
+/// Lazily open `profiles/<profile_id>/profile.sqlite` and save encrypted cookies.
+/// Refuses to write if `profile_id` is writeback-blocked after a prior load/seed failure.
+pub fn ProfileDiskStore.save_cookies(mut s: ProfileDiskStore, profile_id: u64, cookies: [StoredCookie]) -> Result<(), ProfileDbError> needs { std.sys.Fs, ProfileKeyHost, crypto.Crypto, std.sys.Random } {
+    if s.root == "" { return .Ok(()) }
+    if s.is_writeback_blocked(profile_id) { return .Err(.Blocked) }
+    let key = match ensure_profile_key(profile_id) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(.Key(e)),
+    }
+    mark_once(mut s.opened_dbs, profile_id)
+    save_profile_cookies_db(s.root, profile_id, key, cookies)
+}
+
+/// Lazily open `profiles/<profile_id>/profile.sqlite` and load `localStorage`.
+/// On error, marks `profile_id` writeback-blocked and propagates `.Err(...)`.
+pub fn ProfileDiskStore.load_storage(mut s: ProfileDiskStore, profile_id: u64) -> Result<Vec<StoredOriginStorage>, ProfileDbError> needs { std.sys.Fs } {
+    if s.root == "" { return .Ok([]) }
+    let db_path = profile_db_path(s.root, profile_id)
+    match (try std.sys.Fs.stat(db_path)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind is .NotFound { return .Ok([]) }
+            s.block_writeback(profile_id)
+            return .Err(.Db)
+        }
+    }
+    mark_once(mut s.opened_dbs, profile_id)
+    match load_profile_storage_db(s.root, profile_id) {
+        .Ok(list) => .Ok(move list)
+        .Err(e) => {
+            s.block_writeback(profile_id)
+            .Err(e)
+        }
+    }
+}
+
+/// Lazily open `profiles/<profile_id>/profile.sqlite` and save `localStorage`.
+/// Refuses to write if `profile_id` is writeback-blocked.
+pub fn ProfileDiskStore.save_storage(mut s: ProfileDiskStore, profile_id: u64, items: [StoredOriginStorage]) -> Result<(), ProfileDbError> needs { std.sys.Fs } {
+    if s.root == "" { return .Ok(()) }
+    if s.is_writeback_blocked(profile_id) { return .Err(.Blocked) }
+    mark_once(mut s.opened_dbs, profile_id)
+    save_profile_storage_db(s.root, profile_id, items)
+}

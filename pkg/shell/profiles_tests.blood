@@ -1,0 +1,311 @@
+namespace shell
+
+priv fn run_msg(mut s: Scene, move m: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update_scene(mut s, move m, mut cmds)
+}
+
+test "same-window profile switch animates two-page slide+crossfade both directions and updates accent color" {
+    let s = Scene.new(View { w: 980, h: 800, scale: 2.0 })
+    assert s.browser.workspace.profiles.len() == 1
+    let p1_id = s.browser.active_profile_id()
+    let .Some(p1) = s.browser.active_profile() else { assert false; return }
+    let p1_color = p1.color
+    assert p1_color == workspace.DEFAULT_PROFILE_COLOR
+
+    // Create a second Profile ("Work") in the SAME window -> slides Left (index 0 -> 1).
+    run_msg(mut s, .NewProfile)
+    assert s.browser.workspace.profiles.len() == 2
+    let p2_id = s.browser.active_profile_id()
+    assert p2_id != p1_id
+    let .Some(p2) = s.browser.active_profile() else { assert false; return }
+    let p2_color = p2.color
+    assert p2_color != p1_color
+    assert s.transition.active
+    assert s.transition.start_ns == 0 // Timing starts on first post-wait frame!
+    assert s.transition.dir is .Left
+    assert s.transition.offset_x > 0.0
+    assert s.transition.outgoing_offset_x() == 0.0
+    assert s.transition.outgoing_opacity() > 0.8
+
+    // First post-wait step stamps start_ns without advancing past t=0.
+    assert s.transition.step(1_000_000_000)
+    assert s.transition.start_ns == 1_000_000_000
+
+    // Mid-flight: incoming slides toward 0 & fades in, outgoing slides negative & fades out.
+    assert s.transition.step(1_080_000_000)
+    assert s.transition.offset_x > 0.0 && s.transition.offset_x < PROFILE_SLIDE_PT
+    assert s.transition.outgoing_offset_x() < 0.0
+    assert s.transition.opacity > PROFILE_FADE_START && s.transition.opacity < 1.0
+    assert s.transition.outgoing_opacity() > 0.0 && s.transition.outgoing_opacity() < 1.0
+
+    // Past settle window: snaps cleanly to rest.
+    assert !s.transition.step(1_500_000_000)
+    assert !s.transition.active
+    assert s.transition.offset_x == 0.0
+    assert s.transition.opacity == 1.0
+
+    // Switch back to Profile 1 (index 1 -> 0) -> slides Right (offset_x < 0 -> 0, outgoing > 0).
+    run_msg(mut s, .PickProfile { id: p1_id })
+    assert s.browser.active_profile_id() == p1_id
+    assert s.transition.active
+    assert s.transition.dir is .Right
+    assert s.transition.offset_x < 0.0
+    assert s.transition.step(2_000_000_000)
+    assert s.transition.step(2_080_000_000)
+    assert s.transition.outgoing_offset_x() > 0.0
+
+    // StepProfile forward moves back to Profile 2 (Left), backward returns to Profile 1 (Right).
+    run_msg(mut s, .StepProfile { forward: true })
+    assert s.browser.active_profile_id() == p2_id
+    assert s.transition.dir is .Left
+    run_msg(mut s, .StepProfile { forward: false })
+    assert s.browser.active_profile_id() == p1_id
+    assert s.transition.dir is .Right
+}
+
+test "profile switcher keyboard shortcuts map Cmd+Option+[/] and Cmd+Option+Left/Right" {
+    let opt_cmd = ui.Mods { cmd: true, opt: true }
+    assert window_key(.Char { ch: ']' }, opt_cmd) is .Some(.StepProfile { forward: true })
+    assert window_key(.Char { ch: '[' }, opt_cmd) is .Some(.StepProfile { forward: false })
+    assert window_key(.Right, opt_cmd) is .Some(.StepProfile { forward: true })
+    assert window_key(.Left, opt_cmd) is .Some(.StepProfile { forward: false })
+}
+
+test "KeychainProfileKeys roundtrips keys and propagates AccessDenied without treating as NotFound" {
+    provide { ui.desktop.CredentialHost.Memory, KeychainProfileKeys, std.sys.Random.Live } {
+        assert workspace.ProfileKeyHost.get(42) is .Err(.NotFound)
+        let .Ok(k1) = workspace.ensure_profile_key(42) else { assert false; return }
+        let .Ok(k2) = workspace.ProfileKeyHost.get(42) else { assert false; return }
+        assert std.bytes.eq(k1[0..32], k2[0..32])
+        assert ui.desktop.MemoryCredentialCtrl.contains("com.navita.browser.profile-key", "profile-42")
+
+        // Injected AccessDenied must propagate as .Err(.AccessDenied), NOT .Err(.NotFound).
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert workspace.ProfileKeyHost.get(42) is .Err(.AccessDenied)
+
+        workspace.ProfileKeyHost.delete(42)
+        assert workspace.ProfileKeyHost.get(42) is .Err(.NotFound)
+    }
+}
+
+test "openerless popup from Profile A context is rejected when Profile B is active" {
+    let b = Browser.new(View { w: 980, h: 800, scale: 2.0 })
+    // Simulate initial target adoption recording the real default browserContextId.
+    b.hear(.Event {
+        method: "Target.targetCreated",
+        session: "",
+        params: std.json.Value.parse("{\"targetInfo\":{\"targetId\":\"t-home\",\"type\":\"page\",\"title\":\"\",\"url\":\"about:blank\",\"browserContextId\":\"ctx-home-real\"}}") ?? .Null,
+    })
+    assert b.home_context == "ctx-home-real"
+
+    // Switch to Profile 2 ("Work") and give it its own browserContextId.
+    let _ = b.new_profile()
+    let p2 = b.active_profile_id()
+    let ctx_wait_id: u64 = 0
+    for w in b.waits { if w.ask is .Context { profile } && profile == p2 { ctx_wait_id = w.id } }
+    assert ctx_wait_id != 0
+    b.hear(.Reply { id: ctx_wait_id, failed: false, body: std.json.Value.parse("{\"browserContextId\":\"ctx-work-real\"}") ?? .Null })
+    // Finish creating target for Profile 2 so creating == 0.
+    let create_wait_id: u64 = 0
+    for w in b.waits { if w.ask is .Create { create_wait_id = w.id } }
+    if create_wait_id != 0 {
+        b.hear(.Reply { id: create_wait_id, failed: false, body: std.json.Value.parse("{\"targetId\":\"t-work\"}") ?? .Null })
+    }
+
+    // User clicks in Profile B (Work), setting b.gesture = true.
+    // A warm page in Profile A (ctx-home-real) opens an openerless popup!
+    b.gesture = true
+    b.out = ""
+    let tabs_before = b.workspace.tabs.len()
+    b.hear(.Event {
+        method: "Target.targetCreated",
+        session: "",
+        params: std.json.Value.parse("{\"targetInfo\":{\"targetId\":\"t-evil-a\",\"type\":\"page\",\"title\":\"\",\"url\":\"https://a.example\",\"browserContextId\":\"ctx-home-real\"}}") ?? .Null,
+    })
+    // MUST be rejected & closed, never attached to a tab in Profile B!
+    assert b.workspace.tabs.len() == tabs_before
+    assert b.out.contains("Target.closeTarget")
+    assert b.out.contains("t-evil-a")
+}
+
+test "CDP seed replies must succeed before marking profile seeded, and failure blocks writeback" {
+    let cookies: Vec<workspace.StoredCookie> = [
+        workspace.StoredCookie {
+            domain: "login.example", path: "/", name: "session_id", value: "work-user-token",
+            host_only: true, secure: true, http_only: true, same_site: "Lax", expires: 1_900_000_000,
+        },
+    ]
+    let storage: Vec<workspace.StoredOriginStorage> = [
+        workspace.StoredOriginStorage { origin: "https://login.example", items_json: "{\"acct\":\"work\"}" },
+    ]
+    let b = Browser.new(View { w: 980, h: 800, scale: 2.0 })
+    b.out = ""
+    let _ = b.new_profile()
+    let p2 = b.active_profile_id()
+    b.seed_profile_data(p2, cookies, storage)
+    assert !b.seeded_profiles.contains(p2)
+
+    let ctx_wait_id: u64 = 0
+    for w in b.waits { if w.ask is .Context { profile } && profile == p2 { ctx_wait_id = w.id } }
+    assert ctx_wait_id != 0
+    b.out = ""
+    b.hear(.Reply { id: ctx_wait_id, failed: false, body: std.json.Value.parse("{\"browserContextId\":\"ctx-p2\"}") ?? .Null })
+    // Sent Storage.setCookies before Target.createTarget, but NOT yet marked seeded until replies arrive!
+    let set_pos = (try b.out.find("Storage.setCookies")).ok() ?? 999999
+    let create_pos = (try b.out.find("Target.createTarget")).ok() ?? 0
+    assert set_pos < create_pos
+    assert !b.seeded_profiles.contains(p2)
+
+    // Reply OK to both seed commands -> NOW marked seeded!
+    let seed_ids: Vec<u64> = []
+    for w in b.waits {
+        if w.ask is .SeedCookies { profile } && profile == p2 { seed_ids.push(w.id) }
+        if w.ask is .SeedStorage { profile } && profile == p2 { seed_ids.push(w.id) }
+    }
+    assert seed_ids.len() == 2
+    b.hear(.Reply { id: seed_ids[0], failed: false, body: std.json.Value.parse("{}") ?? .Null })
+    assert !b.seeded_profiles.contains(p2)
+    b.hear(.Reply { id: seed_ids[1], failed: false, body: std.json.Value.parse("{}") ?? .Null })
+    assert b.seeded_profiles.contains(p2)
+    assert b.seed_failed_profiles.is_empty()
+}
+
+test "chunked base64 storage pull handles >49152-byte payload, retries equal-length rev mismatch, and counts failed pulls" {
+    let b = Browser.new(View { w: 980, h: 800, scale: 2.0 })
+    let p1 = b.active_profile_id()
+    b.request_profile_sync(p1)
+    let st_wait_id: u64 = 0
+    for w in b.waits { if w.ask is .SaveStorageChunk { .. } { st_wait_id = w.id } }
+    assert st_wait_id != 0
+
+    // Construct a >60,000-byte (> 49,152 chunk size) localStorage JSON string with 60,000 commas.
+    let big = std.bytes.Bytes.with_capacity(60_100)
+    big.push_str("[[\"https://csv.example\",{\"data\":\"")
+    for _ in 0..60_000 { big.push_str(",") }
+    big.push_str("\"}]]")
+    let raw = big.view_range(0, big.len())
+    let total = raw.len()
+    assert total > SNAPSHOT_CHUNK_BYTES
+    let c1 = std.enc.base64_str(raw[0..SNAPSHOT_CHUNK_BYTES], .Standard)
+    let c2 = std.enc.base64_str(raw[SNAPSHOT_CHUNK_BYTES..total], .Standard)
+
+    // Chunk 1 arrives with rev="111".
+    let msg1 = "{\"id\":$st_wait_id,\"result\":{\"chunk\":\"$c1\",\"nextOffset\":$SNAPSHOT_CHUNK_BYTES,\"totalBytes\":$total,\"rev\":\"111\",\"done\":false}}"
+    let note1 = read_note(std.bytes.of_str(msg1))
+    assert !(note1 is .Gone { .. })
+    b.hear(move note1)
+    assert b.pending_storage_saves.is_empty()
+
+    // Simulate an equal-length concurrent mutation: chunk 2 arrives with rev="222" (same totalBytes!).
+    let st_wait_id2: u64 = 0
+    for w in b.waits { if w.ask is .SaveStorageChunk { .. } { st_wait_id2 = w.id } }
+    assert st_wait_id2 != 0
+    b.out = ""
+    let msg2_torn = "{\"id\":$st_wait_id2,\"result\":{\"chunk\":\"$c2\",\"nextOffset\":$total,\"totalBytes\":$total,\"rev\":\"222\",\"done\":true}}"
+    b.hear(read_note(std.bytes.of_str(msg2_torn)))
+    // MUST NOT save torn snapshot; MUST retry from offset 0!
+    assert b.pending_storage_saves.is_empty()
+    assert b.out.contains("\"offset\":0")
+
+    // Now supply clean matching rev="222" for both chunks -> succeeds!
+    let retry_id1: u64 = 0
+    for w in b.waits { if w.ask is .SaveStorageChunk { .. } { retry_id1 = w.id } }
+    assert retry_id1 != 0
+    b.hear(read_note(std.bytes.of_str("{\"id\":$retry_id1,\"result\":{\"chunk\":\"$c1\",\"nextOffset\":$SNAPSHOT_CHUNK_BYTES,\"totalBytes\":$total,\"rev\":\"222\",\"done\":false}}")))
+    let retry_id2: u64 = 0
+    for w in b.waits { if w.ask is .SaveStorageChunk { .. } { retry_id2 = w.id } }
+    assert retry_id2 != 0
+    b.hear(read_note(std.bytes.of_str("{\"id\":$retry_id2,\"result\":{\"chunk\":\"$c2\",\"nextOffset\":$total,\"totalBytes\":$total,\"rev\":\"222\",\"done\":true}}")))
+    assert b.pending_storage_saves.len() == 1
+    assert b.pending_storage_saves[0].1[0].origin == "https://csv.example"
+    assert b.sync_failed_count == 0
+
+    // Failed chunk reply increments sync_failed_count instead of silently dropping.
+    b.request_profile_sync(p1)
+    let fail_id: u64 = 0
+    for w in b.waits { if w.ask is .SaveStorageChunk { .. } { fail_id = w.id } }
+    assert fail_id != 0
+    b.hear(.Reply { id: fail_id, failed: true, body: .Null })
+    assert b.sync_failed_count == 1
+}
+
+test "storage_to_cdp_params rejects injected or non-string items_json" {
+    let items: Vec<workspace.StoredOriginStorage> = [
+        workspace.StoredOriginStorage { origin: "https://evil.example", items_json: "{\"a\":\"b\"}],\"browserContextId\":\"hijack\"}" },
+        workspace.StoredOriginStorage { origin: "https://num.example", items_json: "{\"n\":123}" },
+        workspace.StoredOriginStorage { origin: "https://good.example", items_json: "{\"user\":\"alice\"}" },
+    ]
+    let out = storage_to_cdp_params("ctx-1", items)
+    assert !out.contains("hijack")
+    assert !out.contains("num.example")
+    assert out.contains("good.example")
+    let _ = std.json.Value.parse(out)?
+}
+
+test "rapid A->B->C profile switch omits stale A crossfade frame when B has not painted" {
+    let s = Scene.new(View { w: 980, h: 800, scale: 2.0 })
+    // Simulate Profile A (tab A) having painted frame_seq=1 and captured into PREV_PAGE_SLOT.
+    s.layers_live = true
+    s.frame_seq = 1
+    s.prev_page_size = .Some((980.0, 800.0))
+    s.prev_page_tab = s.browser.tab
+    s.prev_page_frame_seq = 1
+
+    // Switch A -> B: cached frame matches outgoing tab A & frame_seq=1 -> prev_page_live is true.
+    run_msg(mut s, .NewProfile)
+    assert s.prev_page_live
+
+    // Immediately switch B -> C BEFORE B paints or captures: prev_page_tab is still A != B -> MUST omit!
+    run_msg(mut s, .NewProfile)
+    assert !s.prev_page_live
+}
+
+test "profile switch remembers each profile last active space and filters archived tabs per profile" {
+    let b = Browser.new(View { w: 980, h: 800, scale: 2.0 })
+    let p1 = b.active_profile_id()
+    let s1_a = b.workspace.active_space_id ?? 0
+    // Create a second space in Profile 1 and switch to it.
+    b.new_space()
+    let s1_b = b.workspace.active_space_id ?? 0
+    assert s1_b != s1_a
+
+    // Archive a tab in Profile 1 via tick_lifecycle.
+    let _ = b.open_tab("https://p1-archived.example")
+    let t_arch = b.tab
+    let _ = b.open_tab("https://p1-active.example")
+    let _ = b.workspace.tick_lifecycle(600, workspace.LifecycleConfig { sleep_after_secs: 10, archive_after_secs: 20 })
+    assert !profile_archived_tabs(b.workspace, p1).is_empty()
+
+    // Switch to a new Profile 2: Profile 1's archived tab MUST NOT appear in Profile 2!
+    let _ = b.new_profile()
+    let p2 = b.active_profile_id()
+    assert profile_archived_tabs(b.workspace, p2).is_empty()
+    // Attempting to restore Profile 1's archived tab while in Profile 2 is refused.
+    let p2_tabs_before = b.workspace.tabs.len()
+    b.restore_tab(b.workspace.archived[0].id)
+    assert b.workspace.tabs.len() == p2_tabs_before
+
+    // Switching back to Profile 1 restores `s1_b` (last active space), NOT `s1_a`!
+    let _ = b.pick_profile(p1)
+    assert b.workspace.active_space_id == .Some(s1_b)
+}
+
+test "new_profile_avoiding avoids duplicating unloaded profile names and accents" {
+    let b = Browser.new(View { w: 980, h: 800, scale: 2.0 })
+    // Pretend "Work" (0xF97316) exists in unloaded SpacesIndex.
+    let _ = b.new_profile_avoiding(["Personal", "Work"], [0x3B82F6, 0xF97316])
+    let .Some(p_new) = b.active_profile() else { assert false; return }
+    assert p_new.name == "Play"
+    assert p_new.color != 0x3B82F6 && p_new.color != 0xF97316
+}
+
+test "read_args parses --data-dir alongside --browser and URL" {
+    let .Some(w) = read_args(["--browser", "/tmp/bb", "--data-dir", "/tmp/navita-data", "https://example.com"]) else {
+        assert false
+        return
+    }
+    assert w.program == "/tmp/bb"
+    assert w.data_dir == "/tmp/navita-data"
+    assert w.url == "https://example.com"
+}
