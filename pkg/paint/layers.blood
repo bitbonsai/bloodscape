@@ -18,7 +18,13 @@ pub enum LayerKind {
     Group
     /// `overflow` around a group.
     Clip
+    /// A canvas that the window's GPU draws, over `rect`.
+    Canvas
 }
+
+/// A canvas whose pixels the window has, and its size in pixels.
+@derive(Copy, Eq, Show)
+pub struct LiveCanvas { pub node: u32, pub w: u32, pub h: u32 }
 
 /// How a sticky box sticks, in page coordinates.
 @derive(Copy, Eq, Show)
@@ -103,6 +109,9 @@ pub struct LayerPlan {
     pub ports: Vec<LayerPort> = []
     /// Too many of them, or one that moves, to tell the window where they are.
     pub loose_ports: bool = false
+    /// Elements that are `Canvas` layers. The slices leave them out. The other live ones have to be painted.
+    pub canvases: Vec<u32> = []
+    priv canvas_boxes: Vec<u32> = []
     /// Where to look for what an element of `items` belongs to: three for each item.
     priv place: Vec<u32> = []
     priv how: Vec<Placed> = []
@@ -137,6 +146,8 @@ priv struct Bar {
     /// It comes above this slice of the group and below the next.
     after: u64
     item: u32
+    /// Index of the live canvas it is instead of an item.
+    canvas: u32 = NONE
 }
 
 /// A group while its content is being placed.
@@ -162,8 +173,12 @@ priv struct Cutter {
     motion: Vec<u32>
     /// Where an animated item gets to.
     sweeps: Vec<base.Rect>
+    live: Vec<LiveBox> = []
     depth: u32 = 0
 }
+/// A live canvas that is shown.
+@derive(Copy)
+priv struct LiveBox { box: u32, item: u32, canvas: LiveCanvas }
 
 /// What moves the coordinates of a group's content.
 @derive(Copy)
@@ -334,6 +349,13 @@ priv fn has_decor(v: View, b: u32) -> bool {
         v.tree.boxes[b].border.t + v.tree.boxes[b].border.r + v.tree.boxes[b].border.b + v.tree.boxes[b].border.l > 0.0
 }
 
+/// The same without what is inside a replaced box.
+priv fn has_frame(v: View, b: u32) -> bool {
+    let s = style(v, b)
+    has_background(s) || !s.box_shadows.is_empty() ||
+        v.tree.boxes[b].border.t + v.tree.boxes[b].border.r + v.tree.boxes[b].border.b + v.tree.boxes[b].border.l > 0.0
+}
+
 /// Buttons and fields paint themselves without any CSS.
 priv fn is_control(v: View, b: u32) -> bool {
     let n = v.tree.boxes[b].node
@@ -376,18 +398,18 @@ priv fn reads_below(v: View, ix: u32) -> bool {
 /// window could run, `hide` view transition names painted elsewhere. Boxes that stay with the window must be where
 /// they'd be on a page that isn't scrolled and doesn't stick: `rest_pins`.
 pub fn plan_layers(mut cache: Cache, tree: layout.Tree, doc: dom.Document, styles: css.Styles, images: Images, scale: f32, range: base.Size,
-    ports: [u32], moving: [LayerMotion], hide: [str], few: bool) -> LayerPlan {
+    ports: [u32], moving: [LayerMotion], hide: [str], few: bool, live: [LiveCanvas]) -> LayerPlan {
     if tree.boxes.is_empty() || !valid_links(tree, doc, styles) { return LayerPlan { why: "no layout" } }
     let (scene, key) = take_layer_scene(mut cache, tree, doc, styles)
     let v = View { tree, doc, css: styles, images, scene, scale }
-    let plan = cut(v, range, ports, moving, skip_mask_for_names(tree, doc, styles, scene, hide), few)
+    let plan = cut(v, range, ports, moving, skip_mask_for_names(tree, doc, styles, scene, hide), few, live)
     put_layer_scene(mut cache, key, move scene)
     plan
 }
 
 priv fn refuse(why: str) -> LayerPlan { LayerPlan { why: base.own(why) } }
 
-priv fn cut(v: View, range: base.Size, ports: [u32], moving: [LayerMotion], move hidden: Vec<bool>, few: bool) -> LayerPlan {
+priv fn cut(v: View, range: base.Size, ports: [u32], moving: [LayerMotion], move hidden: Vec<bool>, few: bool, live: [LiveCanvas]) -> LayerPlan {
     if scene_has_fixed_bg(v.tree, v.css, v.scene) { return refuse("a background is fixed to the window") }
     let n = v.scene.items.len()
     let c = Cutter {
@@ -398,6 +420,7 @@ priv fn cut(v: View, range: base.Size, ports: [u32], moving: [LayerMotion], move
     }
     if find_pins(v, mut c) is .Some(why) { return refuse(why) }
     find_motion(v, mut c, moving)
+    find_canvases(v, mut c, live)
     if choose(v, mut c, few) is .Some(why) { return refuse(why) }
     find_ports(v, mut c, ports)
     // The page.
@@ -470,6 +493,19 @@ priv fn find_motion(v: View, mut c: Cutter, moving: [LayerMotion]) {
     }
 }
 
+/// Finds the boxes of canvases the window draws, and the item each is painted with.
+priv fn find_canvases(v: View, mut c: Cutter, live: [LiveCanvas]) {
+    if live.is_empty() { return }
+    for b in 1..v.tree.boxes.len().to_u32() {
+        let bx: view layout.LBox = v.tree.boxes[b]
+        if !(bx.kind is .Replaced) || bx.node.is_none() || !(bx.pseudo is .None) { continue }
+        let i = live.find_index({ x => x.node == bx.node.ix }) ?? continue
+        if v.tree.generated.contains(b) || !visible(text_style(v, b)) || v.scene.layer[b] >= v.scene.items.len() { continue }
+        if c.live.any({ x => x.canvas.node == bx.node.ix }) { continue }
+        c.live.push(LiveBox { box: b, item: v.scene.layer[b], canvas: live[i] })
+    }
+}
+
 /// Decides which items become groups.
 priv fn choose(v: View, mut c: Cutter, few: bool) -> Option<str> {
     let n = v.scene.items.len()
@@ -518,6 +554,9 @@ priv fn choose(v: View, mut c: Cutter, few: bool) -> Option<str> {
     // An effect around a group has to be a group itself.
     let i = n
     let inner: Vec<bool> = Vec.filled(n, false)
+    // A canvas is a layer of its own, unless something around it can only be painted.
+    c.live.retain { x => !baked[x.item] && !c.whole[x.item] && !c.plan.hidden[x.item] }
+    for x in c.live { inner[x.item] = true }
     while i > 1 {
         i -= 1
         if c.plan.hidden[i] { continue }
@@ -632,7 +671,9 @@ priv fn place_body(v: View, mut c: Cutter, mut g: Rise, ix: u32) -> bool {
     let at = ix.to_u64() * 3
     let kids: [u32] = v.scene.items[ix].kids
     let count = if v.scene.spatial.lookup(ix) is .Some(s) && s.preserve { 0u64 } else { kids.len() }
-    if !inline && has_decor(v, b) {
+    // Of a canvas in the window only the frame around it is left to paint.
+    let own_canvas = c.live.any({ x => x.box == b })
+    if !inline && (if own_canvas { has_frame(v, b) } else { has_decor(v, b) }) {
         c.plan.place[at + PART_DECOR] = put_element(v, mut c, mut g, NONE, clipped(v, own_ink(style(v, b), border_box(v, b)), b, g.base_box))
     }
     let k: u64 = 0
@@ -642,7 +683,15 @@ priv fn place_body(v: View, mut c: Cutter, mut g: Rise, ix: u32) -> bool {
     }
     let ink = if inline { inline_ink(v, ix) } else { inside_ink(v, ix) }
     if ix == 0 { c.plan.place[at + PART_INSIDE] = put_element(v, mut c, mut g, NONE, ink) }
-    else { c.plan.place[at + PART_INSIDE] = put_element(v, mut c, mut g, NONE, clipped(v, ink, b, g.base_box)) }
+    else if !own_canvas { c.plan.place[at + PART_INSIDE] = put_element(v, mut c, mut g, NONE, clipped(v, ink, b, g.base_box)) }
+    // Over what is painted with it, and under all that has a place of its own above that.
+    for k in 0..c.live.len() {
+        let x = c.live[k]
+        if x.item != ix { continue }
+        let r = clipped(v, content_box(v, x.box), x.box, g.base_box)
+        if r.is_empty() { continue }
+        g.bars.push(Bar { r, fixed: false, after: c.level(g, r, false, true), item: ix, canvas: k.to_u32() })
+    }
     while k < count {
         if !place_item(v, mut c, mut g, kids[k]) { return false }
         k += 1
@@ -722,8 +771,53 @@ priv fn emit(v: View, mut c: Cutter, g: Rise, f: Frame) -> bool {
             let node = LayerNode { kind: .Slice, parent: f.node, slice: at, node: sl.node, pseudo: sl.pseudo, part: sl.order, scrolls: !f.moved, pin: if f.moved { .None } else { f.carry } }
             let _ = push_node(mut c, move node)
         }
-        for b in g.bars { if b.after == s { if !emit_group(v, mut c, b.item, g.base_box, f) { return false } } }
+        for b in g.bars {
+            if b.after != s { continue }
+            if b.canvas != NONE { if !emit_canvas(v, mut c, c.live[b.canvas], g.base_box, f) { return false } }
+            else if !emit_group(v, mut c, b.item, g.base_box, f) { return false }
+        }
     }
+    true
+}
+
+/// The shapes that cut box `b`, as nodes around it. False when one of them leaves nothing.
+priv fn emit_clips(v: View, mut c: Cutter, move shapes: Vec<RBox>, b: u32, fixed: bool, mut f: Frame) -> bool {
+    let bx: view layout.LBox = v.tree.boxes[b]
+    let node: u32 = if bx.node.is_some() { bx.node.ix } else { NONE }
+    let n: u32 = 0
+    // Square ones become one.
+    let square = rect(0.0 - FAR, 0.0 - FAR, 2.0 * FAR, 2.0 * FAR)
+    let any_square = false
+    let round: Vec<RBox> = []
+    for q in shapes { if is_round(q) { round.push(q) } else { square = square.intersect(q.r); any_square = true } }
+    if any_square { round.push(plain(square)) }
+    while (try round.pop()).ok() is .Some(q) {
+        if q.r.is_empty() { return false }
+        f.node = push_node(mut c, LayerNode {
+            kind: .Clip, parent: f.node, node, pseudo: bx.pseudo, part: 1000 + n, scrolls: !f.moved && !fixed, pin: if f.moved || fixed { .None } else { f.carry }
+            rect: q.r, radii: [q.rx[0], q.rx[1], q.rx[2], q.rx[3]]
+        })
+        if !fixed { f.moved = true }
+        n += 1
+    }
+    true
+}
+
+/// A canvas the window draws, where `paint_object` would have put its pixels.
+priv fn emit_canvas(v: View, mut c: Cutter, x: LiveBox, base_box: u32, around: Frame) -> bool {
+    if c.plan.nodes.len() > MAX_NODES { return false }
+    let b = x.box
+    let f = around
+    let shapes = clips_around(v, b, base_box)
+    let (shape, dst) = object_place(v, b, layout.Replaced { w: x.canvas.w.to_f32(), h: x.canvas.h.to_f32(), ratio: if x.canvas.h == 0 { 0.0 } else { x.canvas.w.to_f32() / x.canvas.h.to_f32() } })
+    c.plan.canvases.push(x.canvas.node)
+    c.plan.canvas_boxes.push(b)
+    if dst.is_empty() || shape.r.is_empty() { return true }
+    if is_round(shape) || spills(shape, dst) { shapes.push(shape) }
+    if !emit_clips(v, mut c, move shapes, b, false, mut f) { return true }
+    let _ = push_node(mut c, LayerNode {
+        kind: .Canvas, parent: f.node, node: x.canvas.node, part: 2000, scrolls: !f.moved, pin: if f.moved { .None } else { f.carry }, rect: dst
+    })
     true
 }
 
@@ -741,23 +835,7 @@ priv fn emit_group(v: View, mut c: Cutter, ix: u32, base_box: u32, around: Frame
     // A page's scroll offset can't be taken out again once a layer around has moved, unless the box is at rest there.
     if fixed && around.carry.is_some() { f.carry = .None }
     let node: u32 = if bx.node.is_some() { bx.node.ix } else { NONE }
-    let n: u32 = 0
-    let shapes = clips_around(v, b, base_box)
-    // Square ones become one.
-    let square = rect(0.0 - FAR, 0.0 - FAR, 2.0 * FAR, 2.0 * FAR)
-    let any_square = false
-    let round: Vec<RBox> = []
-    for q in shapes { if is_round(q) { round.push(q) } else { square = square.intersect(q.r); any_square = true } }
-    if any_square { round.push(plain(square)) }
-    while (try round.pop()).ok() is .Some(q) {
-        if q.r.is_empty() { return true }
-        f.node = push_node(mut c, LayerNode {
-            kind: .Clip, parent: f.node, node, pseudo: bx.pseudo, part: 1000 + n, scrolls: !f.moved && !fixed, pin: if f.moved || fixed { .None } else { f.carry }
-            rect: q.r, radii: [q.rx[0], q.rx[1], q.rx[2], q.rx[3]]
-        })
-        if !fixed { f.moved = true }
-        n += 1
-    }
+    if !emit_clips(v, mut c, clips_around(v, b, base_box), b, fixed, mut f) { return true }
     let inner = c.pinned_inside[ix] && !fixed && !f.moved
     let changes = v.scene.items[ix].changes_canvas
     let blur = if c.whole[ix] { 0.0f32 } else { only_blur(s.filters) ?? 0.0 }
@@ -954,7 +1032,7 @@ pub fn render_layer_tile(mut cache: Cache, tree: layout.Tree, doc: dom.Document,
     let p = Painter {
         c: Device { canvas: move canvas }, cache: std.mem.replace(mut cache, Cache.new()), m: base.IDENTITY
         cull: rect(0.0, 0.0, w.to_f32(), h.to_f32()), states: [], depth: 0, text_mask: false, lcd: sl.base && o.lcd && o.backdrop.a == 255
-        skip_items: plan.hidden.clone(), only: slice, place: plan.place.clone(), how: plan.how.clone()
+        skip_items: plan.hidden.clone(), only: slice, place: plan.place.clone(), how: plan.how.clone(), skip_boxes: plan.canvas_boxes.clone()
     }
     concat(mut p, scaling(scale, scale).mul(translate(0.0 - sane(o.clip.x), 0.0 - sane(o.clip.y))))
     let page = p.cull
@@ -998,7 +1076,7 @@ pub fn layer_tile_mark(mut cache: Cache, tree: layout.Tree, doc: dom.Document, s
     let p = Painter {
         c: Device { canvas: raster.Canvas.new(1, 1), record: true, marking: true }, cache: std.mem.replace(mut cache, Cache.new())
         m: base.IDENTITY, cull: o.clip, states: [], depth: 0, text_mask: false
-        skip_items: plan.hidden.clone(), only: slice, place: plan.place.clone(), how: plan.how.clone()
+        skip_items: plan.hidden.clone(), only: slice, place: plan.place.clone(), how: plan.how.clone(), skip_boxes: plan.canvas_boxes.clone()
     }
     draw_slice(mut p, mut db, v, sl, o.clip, layer_backdrop(scene, o))
     let out = mark_of(p.c.ops, o.clip, scale, sl.base && o.lcd, tree, images)

@@ -40,7 +40,8 @@ priv fn parameter(mut g: Context, k: u32) -> Reply {
         0x8a34 => .Int(256)
         0x8cdf | 0x8824 => .Int(4)
         0x8d57 => .Int(1)
-        0x80a8 | 0x80a9 => .Int(0)
+        0x80a8 => .Int(if g.log.on && g.settings.antialias { 1 } else { 0 })
+        0x80a9 => .Int(if g.log.on && g.settings.antialias { 4 } else { 0 })
         0x0d50 | 0x0d52 | 0x0d53 | 0x0d54 => .Int(8)
         0x0d55 => .Int(if g.settings.alpha { 8 } else { 0 })
         0x0d56 => .Int(if g.settings.depth { 24 } else { 0 })
@@ -161,10 +162,13 @@ priv const DRAW_ALLOWANCE: u64 = 2400000000
 /// Samples times instructions from which a triangle is worth handing out: 128 by 64 of the shortest shader that
 /// `execute_with_pool` queues.
 priv const PARALLEL_WORK: u64 = 786432
+@derive(Copy)
 priv struct DrawArgs { indexed: bool, instanced: bool, u: [u32;12] }
 
 priv fn draw_call(mut g: Context, name: str, a: Args, schedule: (mut Context, move DrawArgs) -> Reply) -> Reply {
-    schedule(mut g,DrawArgs { indexed:name.starts_with("drawElements"),instanced:name.ends_with("Instanced"),u:a.u })
+    let args = DrawArgs { indexed:name.starts_with("drawElements"),instanced:name.ends_with("Instanced"),u:a.u }
+    if g.frames.draw == 0 { if g.logs_draw(args) is .Some(reply) { return reply.clone() } }
+    schedule(mut g,args)
 }
 
 priv fn serial_draw(mut g: Context, move args: DrawArgs) -> Reply {
@@ -184,8 +188,8 @@ priv fn draw_with_tasks(mut g: Context, args: DrawArgs) -> Reply needs { std.tas
     })
 }
 
-priv fn draw_using(mut g: Context, args: DrawArgs,
-    shade: (mut Target,State,Program,mut Machine,Triangle,Textures,mut i64) -> DrawStop) -> Reply {
+/// What the arguments of a draw name, or the error they are. Fills in the program's uniform blocks.
+priv fn source_of(mut g: Context, args: DrawArgs) -> Result<Source,u32> {
     let indexed = args.indexed
     let instanced = args.instanced
     let u = args.u
@@ -193,12 +197,21 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
     let count = if indexed { u[1] } else { u[2] }
     let first = if indexed { u[3] } else { u[1] }
     let instances = if instanced { if indexed { u[4] } else { u[3] } } else { 1 }
-    if indexed && u[2] != 5121 && u[2] != 5123 && u[2] != 5125 { return error(mut g,1280) }
-    if count.to_i32() < 0 || first.to_i32() < 0 || instances.to_i32() < 0 { return error(mut g,1281) }
-    if indexed && u[2] == 5125 && !g.settings.two && !g.indices32 { return error(mut g,1280) }
-    if indexed && first%size != 0 { return error(mut g,1282) }
-    let src = Source { vao:g.vaos[g.vao],generic:g.generic,whole:g.whole,mode:u[0],index:size,first,count,instances }
-    if !load_blocks(mut g.programs[g.program],g.bindings,g.buffers) { return error(mut g,1282) }
+    if indexed && u[2] != 5121 && u[2] != 5123 && u[2] != 5125 { return .Err(1280) }
+    if count.to_i32() < 0 || first.to_i32() < 0 || instances.to_i32() < 0 { return .Err(1281) }
+    if indexed && u[2] == 5125 && !g.settings.two && !g.indices32 { return .Err(1280) }
+    if indexed && first%size != 0 { return .Err(1282) }
+    // A logged draw brings what its blocks held.
+    if !g.log.replays && !load_blocks(mut g.programs[g.program],g.bindings,g.buffers) { return .Err(1282) }
+    .Ok(Source { vao:g.vaos[g.vao],generic:g.generic,whole:g.whole,mode:u[0],index:size,first,count,instances })
+}
+
+priv fn draw_using(mut g: Context, args: DrawArgs,
+    shade: (mut Target,State,Program,mut Machine,Triangle,Textures,mut i64) -> DrawStop) -> Reply {
+    let u = args.u
+    let src = match source_of(mut g,args) { .Ok(s) => s, .Err(code) => return error(mut g,code) }
+    let count = src.count
+    let instances = src.instances
     // Preparing a scene has a few long draws, as those that blur an environment map. An animation may not
     // take that long for every frame: when the allowance is used up, a draw is cut off much earlier.
     let began = std.perf.now_ns()
@@ -209,7 +222,7 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
     g.draw_cut_off = false
     g.generous_draw_limit = generous
     let stream = g.streams[g.feedback]
-    let output = Stream { on:stream.active && !stream.paused }
+    let output = Stream { on:stream.active && !stream.paused && !g.log.replays }
     if output.on {
         let n = count.to_u64()*instances.to_u64()
         if u[0] != stream.mode || g.programs[g.program].out_words == 0 { return error(mut g,1282) }
@@ -224,7 +237,7 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
     if err == 1286 && g.state.until == stop { g.draw_cut_off = true }
     if err != 0 { return error(mut g,if err == 1286 { 1285 } else { err }) }
     if output.on && !finish_feedback(mut g,output,count*instances) { return error(mut g,1282) }
-    if g.counters.occlusion != 0 && g.target.samples != before {
+    if g.counters.occlusion != 0 && g.target.samples != before && !g.log.replays {
         g.counters.queries[g.counters.occlusion].count = 1
     }
     .Void
@@ -271,6 +284,9 @@ priv fn read_pixels(mut g: Context, a: Args) -> Reply {
     }
     .Bytes(move out)
 }
+priv fn clear_canvas(mut g: Context, s: State, mask: u32) {
+    if g.frames.draw != 0 || !g.logs_clear(s,mask) { clear(mut g.target,s,mask) }
+}
 /// `clearBuffer*`: one buffer with values of its own.
 priv fn clear_buffer(mut g: Context, name: str, a: Args) -> Reply {
     let k = a.u[0]
@@ -279,7 +295,7 @@ priv fn clear_buffer(mut g: Context, name: str, a: Args) -> Reply {
         if k != 34041 { return error(mut g,1280) }
         s.clear_z = clamp(a.f[2])
         s.clear_s = a.u[3]
-        clear(mut g.target,s,1280)
+        clear_canvas(mut g,s,1280)
         return .Void
     }
     if k == 6144 {
@@ -288,15 +304,15 @@ priv fn clear_buffer(mut g: Context, name: str, a: Args) -> Reply {
         let int = name != "clearBufferfv"
         for j in 0..4 { s.clear[j] = if int { as_bits(wrapped(a.values[j])) } else { a.values[j].to_f32() } }
         if int != (g.target.format.store == 4) { return error(mut g,1282) }
-        clear(mut g.target,s,16384)
+        clear_canvas(mut g,s,16384)
     } else if k == 6145 && name == "clearBufferfv" {
         if a.values.is_empty() { return error(mut g,1281) }
         s.clear_z = clamp(a.values[0].to_f32())
-        clear(mut g.target,s,256)
+        clear_canvas(mut g,s,256)
     } else if k == 6146 && name == "clearBufferiv" {
         if a.values.is_empty() { return error(mut g,1281) }
         s.clear_s = wrapped(a.values[0])
-        clear(mut g.target,s,1024)
+        clear_canvas(mut g,s,1024)
     } else { return error(mut g,1280) }
     .Void
 }
@@ -305,20 +321,29 @@ pub fn execute(mut g: Context, name: str, a: Args) -> Reply {
 }
 
 pub fn execute_with_pool(mut g: Context, name: str, a: Args, pool: Pool) -> Reply {
-    execute_using(mut g,name,a,{ mut context,move args =>
-        if !context.state.stencil && !context.target.color.is_empty() &&
-            context.target.w >= 128 && context.target.w <= 4096 && context.target.h >= 64 &&
-            context.programs[context.program].fragment.code.len() >= 96 {
-            submit(mut context,pool,move args)
-        } else { serial_draw(mut context,move args) }
-    })
+    execute_using(mut g,name,a,{ mut context,move args => pooled_draw(mut context,pool,move args) })
+}
+
+priv fn pooled_draw(mut context: Context, pool: Pool, move args: DrawArgs) -> Reply {
+    if !context.state.stencil && !context.target.color.is_empty() &&
+        context.target.w >= 128 && context.target.w <= 4096 && context.target.h >= 64 &&
+        context.programs[context.program].fragment.code.len() >= 96 {
+        submit(mut context,pool,move args)
+    } else { serial_draw(mut context,move args) }
 }
 
 priv fn execute_using(mut g: Context, name: str, a: Args, schedule: (mut Context, move DrawArgs) -> Reply) -> Reply {
     let read = name == "readPixels" || name.starts_with("copyTex")
     let fb = if read { g.frames.read } else { g.frames.draw }
+    if read && fb == 0 { replay(mut g,schedule) }
     if fb != 0 && (read || name.starts_with("clear") && !(name is "clearColor" | "clearDepth" | "clearStencil") || name.starts_with("drawArrays") || name.starts_with("drawElements") || name == "drawRangeElements") {
         if status(g,fb) != 36053 { return error(mut g,1286) }
+        // Before the canvas's own buffer is set aside: logged draws may have to go there.
+        if !read { g.touch_frame(fb) }
+        else if name != "readPixels" && tex_slot(a.u[0]) < 4 {
+            let to = g.tex.units[g.tex.active][tex_slot(a.u[0])]
+            if to != 0 { g.touch_texture(to) }
+        }
         let target = target_in(mut g,fb)
         let old = std.mem.replace(mut g.target,move target)
         let reply = bound(mut g,name,a,schedule)
@@ -470,7 +495,8 @@ priv fn bound(mut g: Context, name: str, a: Args, schedule: (mut Context, move D
         }
         "clear" => {
             if (k & ~17664u32) != 0 { return error(mut g,1281) }
-            clear(mut g.target,g.state,k)
+            let s = g.state
+            clear_canvas(mut g,s,k)
         }
         "drawRangeElements" => {
             if u[2] < u[1] { return error(mut g,1281) }

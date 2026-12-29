@@ -4,6 +4,12 @@ namespace compositor
 pub struct Screen {
     pub state: Compositor
     pub gpu: Gpu
+    /// Canvases the GPU couldn't draw since this was last emptied. The page has to draw them itself.
+    pub failed: Vec<u32> = []
+    /// Answers to frames of canvases, each with the turn it waits for: `paid`.
+    owed: Vec<(u64, u64)> = []
+    /// Frames of canvases so far, for reports.
+    pub gl_frames: u64 = 0
 }
 
 pub fn Screen.open() -> Screen needs { Metal } { Screen { state: Compositor.new(), gpu: Gpu.open() } }
@@ -15,7 +21,25 @@ pub fn Screen.close(mut s: Screen) needs { Metal } { s.gpu.close() }
 pub fn Screen.clear(mut s: Screen) needs { Metal } {
     for id in 1..=MAX_TEXTURES { if s.state.textures[id.to_u64()].w != 0 { s.gpu.free_texture(id) } }
     s.state.clear()
+    s.failed.clear()
+    s.owed.clear()
 }
+
+/// Frames of canvases that may wait on the GPU before the page is asked to.
+priv const GL_AHEAD: u64 = 1
+
+/// The `Head.ack`s of canvas frames that the GPU has got to. Later than their arrival, so that a page whose shaders
+/// take long draws less often and not ahead of the screen.
+pub fn Screen.paid(mut s: Screen) -> Vec<u64> needs { Metal } {
+    let out: Vec<u64> = []
+    if s.owed.is_empty() { return out }
+    let done = s.gpu.gl_done()
+    s.owed.retain { x => { if x.1 <= done + GL_AHEAD { out.push(x.0); false } else { true } } }
+    out
+}
+pub fn Screen.owes(s: Screen) -> bool { !s.owed.is_empty() }
+
+priv fn Screen.fail(mut s: Screen, id: u32) { if !s.failed.contains(id) && s.failed.len() < MAX_CANVASES { s.failed.push(id) } }
 
 /// The window has gone to another site. Messages of older epochs do nothing from here on.
 pub fn Screen.begin(mut s: Screen, epoch: u32) needs { Metal } {
@@ -49,6 +73,20 @@ pub fn Screen.receive(mut s: Screen, message: [u8]) -> Result<Head, Bad> needs {
         }
         .Clear => s.clear()
         .Commit(t) => s.state.commit(move t)
+        .Gl { id, op } => match move op {
+            .Frame(f) => {
+                if s.state.gl_frame(id, mut f) is .Err(why) { s.clear(); return .Err(why) }
+                s.gl_frames += 1
+                match s.gpu.gl_frame(id, f) {
+                    .Turn(turn) => if m.head.ack != 0 { s.owed.push((m.head.ack, turn)) }
+                    _ => { s.fail(id); if m.head.ack != 0 { s.owed.push((m.head.ack, 0)) } }
+                }
+            }
+            other => {
+                if s.state.gl(id, other, message) is .Err(why) { s.clear(); return .Err(why) }
+                if !s.gpu.gl(id, other, message) { s.fail(id) }
+            }
+        }
     }
     .Ok(move m.head)
 }

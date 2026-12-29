@@ -1,0 +1,689 @@
+/// Draws that are written down instead of done, for a window whose GPU can do them. The log holds everything drawn on
+/// the canvas since it was last blank, so the GPU can make the picture from it whenever it is asked to, and so can the
+/// rasterizer here, once somebody reads the pixels.
+///
+/// Only the canvas's own buffer is logged. Framebuffers are always drawn here, and what comes out of them reaches the
+/// GPU as a texture. What the GPU can't do ends the log for good: `Context.fall_back`.
+namespace webgl
+
+priv const LOG_STEPS: u64 = 4096
+priv const LOG_WORDS: u64 = 1_048_576
+/// Steps of more than one frame, when they took longer than a second.
+priv const LOG_UNSEEN: u64 = 256
+/// Old contents that logged draws still need.
+priv const LOG_KEPT: u64 = 67_108_864
+/// Buffers and textures of one canvas in the window, which stops a page at more.
+priv const LOG_SENT: u64 = 100_663_296
+priv const LOG_SLOTS: u64 = 1024
+/// A buffer or one level of a texture has to fit a message.
+priv const LOG_LEVEL: u64 = 33_000_000
+
+/// Words of `GpuDraw.state`, as `compositor.GlStep.state` has them.
+pub const GPU_STATE: u64 = 45
+
+/// A buffer or texture as a draw saw it.
+@derive(Copy, Eq)
+priv struct Used { texture: bool, id: u32, version: u64 }
+@derive(Copy)
+priv struct Look { vertex: bool, index: u32, id: u32, version: u64, with: Sampler }
+priv struct Step {
+    /// What `clear` clears, 0 for a draw.
+    clear: u32 = 0
+    state: State
+    program: u32 = 0
+    vao: Vao = Vao {}
+    generic: [[f32;4];16] = [[0.0,0.0,0.0,1.0];16]
+    whole: [bool;16] = [false;16]
+    units: [[u32;4];32] = [[0;4];32]
+    args: DrawArgs = DrawArgs { indexed:false,instanced:false,u:[0;12] }
+    count: u32 = 0
+    first: u32 = 0
+    index: u32 = 0
+    instances: u32 = 0
+    /// `Context.msl_uniforms`.
+    words: Vec<u32> = []
+    uses: Vec<Used> = []
+    looks: Vec<Look> = []
+}
+/// What a buffer or texture was before it changed.
+priv struct Kept { of: Used, buffer: Buffer = Buffer {}, texture: Texture = Texture {} }
+/// A place for a buffer or texture in the window. No id: free.
+@derive(Copy)
+priv struct Slot { id: u32 = 0, version: u64 = 0, bytes: u64 = 0, pass: u64 = 0 }
+
+priv struct Log {
+    on: bool = false
+    /// Why the GPU can't have this canvas.
+    why: str = ""
+    /// The steps begin on a blank canvas. Otherwise the CPU's pixels are what counts, until it is cleared.
+    blank: bool = true
+    /// The first step clears all there is.
+    clears: bool = false
+    steps: Vec<Step> = []
+    kept: Vec<Kept> = []
+    words: u64 = 0
+    kept_bytes: u64 = 0
+    /// Goes up with each new log, so that a buffer knows if this one needs it.
+    run: u64 = 1
+    /// Steps the CPU's target has too, and whether that was made blank before them.
+    done: u64 = 0
+    based: bool = true
+    /// Steps the window has too, and whether it has begun.
+    sent: u64 = 0
+    began: bool = false
+    /// The window shows it. Without `preserveDrawingBuffer` the next draw begins on a blank canvas.
+    shown: bool = false
+    deep: bool = false
+    stenciled: bool = false
+    /// A step is run here right now.
+    replays: bool = false
+    /// When the first step was logged.
+    since: u64 = 0
+    /// Counts everything that changes the picture.
+    changes: u64 = 0
+    /// How often the CPU had to draw what was logged.
+    caught: u64 = 0
+    buffers: Vec<Slot> = []
+    textures: Vec<Slot> = []
+    pass: u64 = 0
+}
+
+// -- for the page ---------------------------------------------------------------------------------------------
+
+/// From here on draws are logged where that is possible.
+pub fn Context.record(mut g: Context) { if g.log.why == "" { g.log.on = true } }
+pub fn Context.records(g: Context) -> bool { g.log.on }
+/// A number that changes with what the canvas shows, for as long as nothing is drawn here.
+pub fn Context.changes(g: Context) -> u64 { g.log.changes }
+/// How often logged draws had to be done on the CPU, for tests and reports.
+pub fn Context.caught_up(g: Context) -> u64 { g.log.caught }
+/// Whether the log is the whole picture, so that the GPU can show it.
+pub fn Context.gpu_ready(g: Context) -> bool { g.log.on && g.log.blank && !g.lost && g.target.w != 0 }
+/// Why the GPU can't have this canvas, "" when it can.
+pub fn Context.gpu_refused(g: Context) -> view str from { g } { g.log.why }
+/// Whether the window hasn't got everything yet.
+pub fn Context.gpu_waits(g: Context) -> bool { g.gpu_ready() && (!g.log.began || g.log.sent < g.log.steps.len()) }
+/// Whether pixels read now would be old ones.
+pub fn Context.behind(g: Context) -> bool { g.log.on && g.log.blank && (!g.log.based || g.log.done < g.log.steps.len()) }
+
+/// Does here what was only logged, for somebody who reads the pixels. The log stays as it is.
+pub fn Context.catch_up(mut g: Context, pool: Option<Pool>) {
+    if !g.behind() { return }
+    if pool is .Some(p) { replay(mut g,{ mut context,move args => pooled_draw(mut context,p,move args) }) } else { replay(mut g,serial_draw) }
+}
+/// Leaves this canvas to the CPU for good.
+pub fn Context.fall_back(mut g: Context, why: str) {
+    if !g.log.on { return }
+    replay(mut g,serial_draw)
+    g.log.on = false
+    g.log.why = base.own(why)
+    g.wipe()
+    g.log.blank = false
+    g.log.based = true
+    g.log.changes += 1
+    g.target.dirty = true
+}
+
+// -- the log --------------------------------------------------------------------------------------------------
+
+/// The canvas is blank now, whatever was logged.
+priv fn Context.wipe(mut g: Context) {
+    g.log.steps.clear()
+    g.log.kept.clear()
+    g.log.words = 0
+    g.log.kept_bytes = 0
+    g.log.run += 1
+    g.log.done = 0
+    g.log.sent = 0
+    g.log.began = false
+    g.log.shown = false
+    g.log.deep = false
+    g.log.stenciled = false
+    g.log.clears = false
+    g.log.blank = true
+    g.log.based = false
+}
+fn Context.resized(mut g: Context) {
+    g.wipe()
+    g.log.based = true
+    g.log.changes += 1
+}
+/// Whether what was drawn before is gone, because it has been shown. So it is after a while when nobody looks: a page
+/// that never clears would fill the log with frames that were only for the screen.
+priv fn Context.next_frame(mut g: Context) {
+    if g.settings.preserve { return }
+    if g.log.shown || (g.log.blank && g.log.steps.len() >= LOG_UNSEEN && std.perf.now_ns() > g.log.since + 1_000_000_000) { g.wipe() }
+}
+
+/// True when a clear of the canvas needn't be done here.
+fn Context.logs_clear(mut g: Context, s: State, mask: u32) -> bool {
+    if !g.log.on { g.log.blank = false; g.log.based = true; return false }
+    g.next_frame()
+    let r = clip_rect(g.target,s)
+    if r[0] >= r[2] || r[1] >= r[3] { return g.log.blank }
+    let depth = g.settings.depth && (mask & 256) != 0 && s.write_z
+    let stencil = g.settings.stencil && (mask & 1024) != 0
+    let all = r == [0,0,g.target.w.to_i32(),g.target.h.to_i32()] && (mask & 16384) != 0 && s.rgba[0] && s.rgba[1] && s.rgba[2]
+        && (s.rgba[3] || g.target.opaque) && (depth || !g.log.deep) && ((stencil && s.front.write == 255) || !g.log.stenciled)
+    if all { g.wipe(); g.log.clears = true } else if !g.log.blank { return false }
+    let planes = (mask & 16384) | (if depth { 256u32 } else { 0u32 }) | (if stencil { 1024u32 } else { 0u32 })
+    if planes == 0 { return true }
+    if g.log.steps.len() >= LOG_STEPS { g.fall_back("too many steps"); return false }
+    if depth && s.clear_z != 1.0 { g.log.deep = true }
+    if stencil && s.clear_s != 0 { g.log.stenciled = true }
+    if g.log.steps.is_empty() { g.log.since = std.perf.now_ns() }
+    g.log.steps.push(Step { clear:planes,state:s })
+    g.log.changes += 1
+    true
+}
+
+/// The highest vertex of a draw.
+priv fn Context.top_vertex(mut g: Context, src: Source) -> u32 {
+    if src.index == 0 { return src.first+src.count-1 }
+    let i = src.vao.index
+    let key = [g.buffers[i].version,src.first.to_u64(),src.count.to_u64(),src.index.to_u64()]
+    if g.buffers[i].top_of == key { return g.buffers[i].top }
+    let data: [u8] = g.buffers[i].data
+    let top: u32 = 0
+    let at = src.first.to_u64()
+    for _ in 0..src.count {
+        let x = if src.index == 2 { std.bytes.load_u16_le(data,at).to_u32() } else if src.index == 4 { std.bytes.load_u32_le(data,at) } else { data[at].to_u32() }
+        if x > top { top = x }
+        at += src.index.to_u64()
+    }
+    g.buffers[i].top_of = key
+    g.buffers[i].top = top
+    top
+}
+/// The error `draw` would end with, 0 for none.
+priv fn Context.draw_error(mut g: Context, src: Source) -> u32 {
+    let p: view Program = g.programs[g.program]
+    if !p.linked || p.vertex.seed.len() < 21 || p.fragment.seed.len() < 21 || p.fragment.output_kind != FLOAT { return 1282 }
+    if src.mode > 6 { return 1280 }
+    if src.count == 0 || src.instances == 0 { return 0 }
+    if src.count.to_u64()*src.instances.to_u64() > 4000000 { return 1285 }
+    if src.index != 0 && (src.vao.index == 0 || src.first.to_u64()+src.count.to_u64()*src.index.to_u64() > g.buffers[src.vao.index].data.len()) { return 1282 }
+    let top = g.top_vertex(src)
+    let q: view Program = g.programs[g.program]
+    for item in q.attrs {
+        for col in 0u32..cols(item.kind) {
+            let loc = item.loc+col
+            let a = src.vao.attrs[loc]
+            if (if a.enabled { a.integer } else { src.whole[loc] }) != whole(family(item.kind)) { return 1282 }
+            if !a.enabled { continue }
+            if a.buffer == 0 { return 1282 }
+            let bytes = attribute_bytes(a)
+            let pitch = if a.stride == 0 { bytes } else { a.stride }
+            let last = if a.divisor == 0 { top } else { (src.instances-1)/a.divisor }
+            if a.offset.to_u64()+last.to_u64()*pitch.to_u64()+bytes.to_u64() > g.buffers[a.buffer].data.len() { return 1282 }
+        }
+    }
+    0
+}
+priv fn attribute_bytes(a: Attribute) -> u32 { if a.kind == 36255 || a.kind == 33640 { 4 } else { component_size(a.kind)*a.size } }
+
+/// Makes the program's Metal source if that hasn't been tried. Gives the reason when there is none.
+priv fn Context.translated(mut g: Context, id: u32) -> str {
+    if g.programs[id].msl.is_none() && g.programs[id].msl_why == "" {
+        match try g.msl(id,MslOptions {}) {
+            .Ok(m) => {
+                if m.outputs.len() != 1 || m.outputs[0].index != 0 || m.outputs[0].kind != FLOAT { g.programs[id].msl_why = "outputs a canvas doesn't have" }
+                else if m.textures.any({ t => t.slot != 0 || t.shadow || t.kind != FLOAT }) { g.programs[id].msl_why = "a kind of sampler" }
+                else { g.programs[id].msl = .Some(move m) }
+            }
+            .Err(e) => g.programs[id].msl_why = e.why.clone()
+        }
+    }
+    g.programs[id].msl_why.clone()
+}
+
+/// Logs a draw on the canvas. `None` when it has to be done here.
+fn Context.logs_draw(mut g: Context, args: DrawArgs) -> Option<Reply> {
+    if !g.log.on { g.log.blank = false; g.log.based = true; return .None }
+    // Nothing gets to the canvas.
+    if g.state.discard { return .None }
+    g.next_frame()
+    if !g.log.blank { return .None }
+    let src = match source_of(mut g,args) { .Ok(s) => s, .Err(code) => return .Some(error(mut g,code)) }
+    let code = g.draw_error(src)
+    if code != 0 { return .Some(error(mut g,code)) }
+    if src.count == 0 || src.instances == 0 { return .Some(.Void) }
+    if src.mode >= 4 && g.state.cull && g.state.face == 1032 { return .Some(.Void) }
+    let why = g.log_step(src,args)
+    if why != "" { g.fall_back(why); return .None }
+    .Some(.Void)
+}
+/// Gives the reason when the GPU can't do it.
+priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
+    let stream = g.streams[g.feedback]
+    if stream.active && !stream.paused { return "transform feedback" }
+    if g.counters.occlusion != 0 { return "an occlusion query" }
+    if g.state.sample_coverage { return "sample coverage" }
+    if src.mode == 2 || src.mode == 6 { return "line loops and triangle fans" }
+    if src.index == 1 { return "indices of one byte" }
+    let id = g.program
+    let why = g.translated(id)
+    if why != "" { return why }
+    let .Some(m) = std.mem.replace(mut g.programs[id].msl,.None) else { return "no program" }
+    let s = Step { state:g.state,program:id,vao:src.vao,generic:src.generic,whole:src.whole,units:g.tex.units,args,
+        count:src.count,first:src.first,index:src.index,instances:src.instances }
+    let height = g.target.h
+    if !g.msl_uniforms(id,m,height,mut s.words) { why = "uniforms without a buffer" }
+    if m.flat && src.mode != 0 { why = "flat varyings" }
+    for a in m.attributes { if src.vao.attrs[a.location].enabled && g.buffers[src.vao.attrs[a.location].buffer].data.len() > LOG_LEVEL { why = "a buffer that is too large" } }
+    if src.index != 0 && g.buffers[src.vao.index].data.len() > LOG_LEVEL { why = "a buffer that is too large" }
+    for a in m.attributes {
+        let x = src.vao.attrs[a.location]
+        if x.enabled { s.uses.push(Used { texture:false,id:x.buffer,version:g.buffers[x.buffer].version }) }
+    }
+    if src.index != 0 { s.uses.push(Used { texture:false,id:src.vao.index,version:g.buffers[src.vao.index].version }) }
+    for t in m.textures {
+        let unit = g.msl_unit(id,t)
+        let tex: u32 = if unit < 32 { g.tex.units[unit][0] } else { 0 }
+        let own: u32 = if unit < 32 { g.tex.sampler[unit] } else { 0 }
+        let with = if own != 0 && own < g.tex.samplers.len() { g.tex.samplers[own] } else { g.tex.textures[tex].with }
+        let from: view Texture = g.tex.textures[tex]
+        // Black, as here.
+        if from.chain == 0 || (with.min >= 9984 && from.chain < from.whole) { tex = 0 }
+        if tex != 0 {
+            let l: view Level = from.levels[from.base_level]
+            if l.format.store != 0 { why = "a texture that isn't bytes" }
+            if l.rgba.len() > LOG_LEVEL { why = "a texture that is too large" }
+            for o in s.looks { if o.id == tex && !same_sampler(o.with,with) { why = "one texture sampled in two ways" } }
+            s.uses.push(Used { texture:true,id:tex,version:from.version })
+        }
+        s.looks.push(Look { vertex:t.vertex,index:t.index,id:tex,version:g.tex.textures[tex].version,with })
+    }
+    g.programs[id].msl = .Some(move m)
+    if why != "" { return why }
+    g.log.words += s.words.len()
+    if g.log.steps.len() >= LOG_STEPS || g.log.words > LOG_WORDS { return "too many steps" }
+    for u in s.uses { if u.texture { g.tex.textures[u.id].used_in = g.log.run } else { g.buffers[u.id].used_in = g.log.run } }
+    g.programs[id].used_in = g.log.run
+    if g.state.depth && g.state.write_z { g.log.deep = true }
+    if g.state.stencil { g.log.stenciled = true }
+    if g.log.steps.is_empty() { g.log.since = std.perf.now_ns() }
+    g.log.steps.push(move s)
+    g.log.changes += 1
+    ""
+}
+priv fn same_sampler(a: Sampler, b: Sampler) -> bool {
+    a.min == b.min && a.mag == b.mag && a.wrap == b.wrap && a.min_lod == b.min_lod && a.max_lod == b.max_lod
+}
+
+// -- what changes under the log -------------------------------------------------------------------------------
+
+priv fn Context.stamp(mut g: Context) -> u64 { g.versions += 1; g.versions }
+
+/// Before a buffer changes: logged draws keep the old bytes. With `replaced` those may be taken away.
+fn Context.touch_buffer(mut g: Context, i: u32, replaced: bool) {
+    if g.log.on && g.buffers[i].used_in == g.log.run {
+        let n = g.buffers[i].data.len()
+        if g.log.kept_bytes+n > LOG_KEPT { g.fall_back("too much that changes") }
+        else {
+            let old = Buffer { data:if replaced { std.mem.take(mut g.buffers[i].data) } else { g.buffers[i].data.clone() },target:g.buffers[i].target }
+            g.log.kept.push(Kept { of:Used { texture:false,id:i,version:g.buffers[i].version },buffer:move old })
+            g.log.kept_bytes += n
+        }
+    }
+    g.buffers[i].used_in = 0
+    g.buffers[i].version = g.stamp()
+    if replaced { g.buffers[i].since = 0 }
+}
+/// The bytes that `touch_buffer` was called for.
+priv fn changed_bytes(mut b: Buffer, from: u64, to: u64) {
+    b.low = std.num.min(b.low,from)
+    b.high = std.num.max(b.high,to)
+}
+fn Context.touch_texture(mut g: Context, i: u32) {
+    if g.log.on && g.tex.textures[i].used_in == g.log.run {
+        let n = texture_bytes(g.tex.textures[i])
+        if g.log.kept_bytes+n > LOG_KEPT { g.fall_back("too much that changes") }
+        else {
+            let old = g.tex.textures[i].clone()
+            g.log.kept.push(Kept { of:Used { texture:true,id:i,version:old.version },texture:move old })
+            g.log.kept_bytes += n
+        }
+    }
+    g.tex.textures[i].used_in = 0
+    g.tex.textures[i].version = g.stamp()
+}
+/// Before something is drawn on a framebuffer.
+fn Context.touch_frame(mut g: Context, id: u32) {
+    if id == 0 { return }
+    let f = g.frames.fb[id]
+    for a in [f.color,f.depth,f.stencil] { if a.kind == TEXTURE && a.id != 0 && a.id < g.tex.textures.len() { g.touch_texture(a.id) } }
+}
+/// Before a program is linked again.
+fn Context.touch_program(mut g: Context, i: u32) {
+    if g.log.on && g.programs[i].used_in == g.log.run { g.fall_back("a program that changes") }
+    g.programs[i].msl = .None
+    g.programs[i].msl_why = ""
+    g.programs[i].sent = false
+}
+
+// -- doing it here after all ----------------------------------------------------------------------------------
+
+priv fn replay(mut g: Context, schedule: (mut Context, move DrawArgs) -> Reply) {
+    if !g.behind() { return }
+    let steps = std.mem.take(mut g.log.steps)
+    let kept = (g.state,g.program,g.vaos[g.vao],g.generic,g.whole,g.tex.units,g.tex.sampler,g.error)
+    let deadline = g.deadline_ns
+    g.deadline_ns = 0
+    g.log.replays = true
+    g.log.caught += 1
+    if !g.log.based {
+        clear(mut g.target,State {},17664)
+        g.log.based = true
+    }
+    g.tex.sampler = [0;32]
+    for i in g.log.done..steps.len() {
+        let s: view Step = steps[i]
+        if s.clear != 0 { clear(mut g.target,s.state,s.clear) } else { replay_draw(mut g,s,schedule) }
+        // The pool may have lost it.
+        if g.lost { break }
+    }
+    g.log.done = steps.len()
+    g.log.steps = move steps
+    g.log.replays = false
+    g.deadline_ns = deadline
+    g.state = kept.0
+    g.program = kept.1
+    g.vaos[g.vao] = kept.2
+    g.generic = kept.3
+    g.whole = kept.4
+    g.tex.units = kept.5
+    g.tex.sampler = kept.6
+    g.error = kept.7
+    g.target.dirty = true
+}
+priv fn replay_draw(mut g: Context, s: Step, schedule: (mut Context, move DrawArgs) -> Reply) {
+    let p = s.program
+    g.state = s.state
+    g.program = p
+    g.vaos[g.vao] = s.vao
+    g.generic = s.generic
+    g.whole = s.whole
+    g.tex.units = s.units
+    swap_kept(mut g,s)
+    let with: Vec<Sampler> = []
+    for l in s.looks { with.push(g.tex.textures[l.id].with); if l.id != 0 { g.tex.textures[l.id].with = l.with } }
+    let vertex = g.programs[p].vertex.seed.clone()
+    let fragment = g.programs[p].fragment.seed.clone()
+    if std.mem.replace(mut g.programs[p].msl,.None) is .Some(m) {
+        for r in m.ranges {
+            for i in 0u32..r.count {
+                let x = as_bits(s.words[r.word+i])
+                if r.vertex { g.programs[p].vertex.seed[r.from+i] = x } else { g.programs[p].fragment.seed[r.from+i] = x }
+            }
+        }
+        g.programs[p].msl = .Some(m.clone())
+    }
+    let _ = schedule(mut g,s.args)
+    if g.lost { return }
+    g.programs[p].vertex.seed = move vertex
+    g.programs[p].fragment.seed = move fragment
+    let k = s.looks.len()
+    while k > 0 { k -= 1; if s.looks[k].id != 0 { g.tex.textures[s.looks[k].id].with = with[k] } }
+    swap_kept(mut g,s)
+}
+/// Puts what the step saw in its place, or back again.
+priv fn swap_kept(mut g: Context, s: Step) {
+    let seen: Vec<Used> = []
+    for u in s.uses {
+        if seen.contains(u) { continue }
+        seen.push(u)
+        for k in 0..g.log.kept.len() {
+            if g.log.kept[k].of != u { continue }
+            if u.texture { std.mem.swap(mut g.log.kept[k].texture,mut g.tex.textures[u.id]) }
+            else { std.mem.swap(mut g.log.kept[k].buffer,mut g.buffers[u.id]) }
+            break
+        }
+    }
+}
+
+// -- for the window -------------------------------------------------------------------------------------------
+
+/// Something the window's GPU needs before it can draw a frame.
+@derive(Copy, Eq, Show)
+pub enum GpuNeed {
+    Program { id: u32 }
+    /// Bytes `from` to `to` of a buffer that is `size` long. `fresh`: it takes the place of what is in the slot.
+    Buffer { slot: u32, id: u32, version: u64, size: u64, from: u64, to: u64, index: bool, fresh: bool }
+    Texture { slot: u32, id: u32, version: u64 }
+    FreeBuffer { slot: u32 }
+    FreeTexture { slot: u32 }
+}
+/// Where an attribute comes from. Without a slot it is `value` for all vertices.
+@derive(Copy)
+pub struct GpuAttribute {
+    pub location: u32
+    pub slot: u32
+    pub offset: u32
+    pub stride: u32
+    pub divisor: u32
+    /// GL enum of a component, and how many there are.
+    pub kind: u32
+    pub size: u32
+    pub normalized: bool
+    pub integer: bool
+    pub value: [u32;4]
+}
+/// A texture and its sampler, by the place the program reads it from. Without a slot it is black.
+@derive(Copy)
+pub struct GpuLook { pub vertex: bool, pub index: u32, pub slot: u32, pub min: u32, pub mag: u32, pub wrap: [u32;2], pub min_lod: f32, pub max_lod: f32 }
+pub struct GpuDraw {
+    /// What a clear clears, 0 for a draw.
+    pub clear: u32
+    pub program: u32
+    pub mode: u32
+    /// First vertex, or byte of the indices.
+    pub first: u32
+    pub count: u32
+    pub instances: u32
+    /// Bytes of an index, 0 without.
+    pub index: u32
+    pub index_slot: u32
+    pub state: [u32;45]
+    pub attributes: Vec<GpuAttribute>
+    pub looks: Vec<GpuLook>
+    pub words: Vec<u32>
+}
+pub struct GpuFrame {
+    pub needs: Vec<GpuNeed> = []
+    /// Starts from a canvas of `clear`, `clear_z` and `clear_s`, not from the last frame.
+    pub fresh: bool = false
+    pub clear: [f32;4] = [0.0;4]
+    pub clear_z: f32 = 1.0
+    pub clear_s: u32 = 0
+    pub draws: Vec<GpuDraw> = []
+}
+
+priv fn stencil_words(s: Stencil) -> [u32;7] { [s.func,s.value,s.read,s.write,s.fail_op,s.zfail,s.pass_op] }
+priv fn Context.state_words(g: Context, s: State) -> [u32;45] {
+    let w: [u32;45] = [0;45]
+    let r = clip_rect(g.target,s)
+    for i in 0..4 { w[i] = s.viewport[i].to_u32() }
+    w[4] = r[0].to_u32()
+    w[5] = r[1].to_u32()
+    w[6] = std.num.max(r[2]-r[0],0).to_u32()
+    w[7] = std.num.max(r[3]-r[1],0).to_u32()
+    w[8] = s.near.to_bits()
+    w[9] = s.far.to_bits()
+    // Without a buffer there is no test.
+    let flags = [s.blend,s.depth && g.settings.depth,s.write_z,s.stencil && g.settings.stencil,s.cull,s.ccw,s.offset,s.alpha_coverage,
+        s.rgba[0],s.rgba[1],s.rgba[2],s.rgba[3] && !g.target.opaque]
+    for i in 0u32..12 { if flags[i] { w[10] |= 1u32 << i } }
+    let modes = [s.compare,s.face,s.src,s.dst,s.src_a,s.dst_a,s.eq,s.eq_a]
+    for i in 0..8 { w[11+i] = modes[i] }
+    for i in 0..4 { w[19+i] = s.constant[i].to_bits(); w[39+i] = clamp(s.clear[i]).to_bits() }
+    w[23] = s.factor.to_bits()
+    w[24] = s.units.to_bits()
+    let front = stencil_words(s.front)
+    let back = stencil_words(s.back)
+    for i in 0..7 { w[25+i] = front[i]; w[32+i] = back[i] }
+    w[43] = s.clear_z.to_bits()
+    w[44] = s.clear_s & 255
+    w
+}
+
+/// The slot that has `u` in the window. Asks for it first if there is none. 0 when there is no room.
+priv fn Context.slot_of(mut g: Context, u: Used, mut needs: Vec<GpuNeed>) -> u32 {
+    let list: [Slot] = if u.texture { g.log.textures } else { g.log.buffers }
+    let hint = if u.texture { g.tex.textures[u.id].slot } else { g.buffers[u.id].slot }
+    let at: Option<u64> = .None
+    if hint != 0 && list[hint-1].id == u.id && list[hint-1].version == u.version { at = .Some((hint-1).to_u64()) }
+    else { at = list.find_index({ s => s.id == u.id && s.version == u.version }) }
+    let pass = g.log.pass
+    if at is .Some(i) {
+        if u.texture { g.log.textures[i].pass = pass } else { g.log.buffers[i].pass = pass }
+        return i.to_u32()+1
+    }
+    let current = u.version == (if u.texture { g.tex.textures[u.id].version } else { g.buffers[u.id].version })
+    // What it was before may go, unless a logged draw needs that.
+    let reuse = current && hint != 0 && list[hint-1].id == u.id && !g.log.kept.any({ k => k.of.texture == u.texture && k.of.id == u.id && k.of.version == list[hint-1].version })
+    let i = if reuse { (hint-1).to_u64() } else { list.find_index({ s => s.id == 0 }) ?? list.len() }
+    if i >= LOG_SLOTS { return 0 }
+    let slot = i.to_u32()+1
+    let old = if i < list.len() { list[i] } else { Slot {} }
+    let next = Slot { id:u.id,version:u.version,pass }
+    if u.texture {
+        next.bytes = texture_bytes(g.texture_at(u.id,u.version))
+        needs.push(.Texture { slot,id:u.id,version:u.version })
+        if i < g.log.textures.len() { g.log.textures[i] = next } else { g.log.textures.push(next) }
+        if current { g.tex.textures[u.id].slot = slot }
+        return slot
+    }
+    let size = g.buffer_at(u.id,u.version).data.len()
+    let index = g.buffers[u.id].target == 34963 || g.buffer_at(u.id,u.version).target == 34963
+    next.bytes = size
+    // Copies on the GPU go in fours.
+    let low = g.buffers[u.id].low/4*4
+    let high = if g.buffers[u.id].high > size { size } else { std.num.min(size,(g.buffers[u.id].high+3)/4*4) }
+    let part = reuse && g.buffers[u.id].since == old.version && old.bytes == size && low < high && high%4 == 0
+    if part { needs.push(.Buffer { slot,id:u.id,version:u.version,size,from:low,to:high,index,fresh:false }) }
+    else { needs.push(.Buffer { slot,id:u.id,version:u.version,size,from:0,to:size,index,fresh:true }) }
+    if i < g.log.buffers.len() { g.log.buffers[i] = next } else { g.log.buffers.push(next) }
+    if current {
+        g.buffers[u.id].slot = slot
+        g.buffers[u.id].since = u.version
+        g.buffers[u.id].low = std.u64.MAX
+        g.buffers[u.id].high = 0
+    }
+    slot
+}
+priv fn Context.buffer_at(g: Context, id: u32, version: u64) -> view Buffer from { g } {
+    if g.buffers[id].version != version { for k in 0..g.log.kept.len() { if g.log.kept[k].of == (Used { texture:false,id,version }) { return g.log.kept[k].buffer } } }
+    g.buffers[id]
+}
+priv fn Context.texture_at(g: Context, id: u32, version: u64) -> view Texture from { g } {
+    if g.tex.textures[id].version != version { for k in 0..g.log.kept.len() { if g.log.kept[k].of == (Used { texture:true,id,version }) { return g.log.kept[k].texture } } }
+    g.tex.textures[id]
+}
+/// The bytes of a buffer a `GpuNeed` names.
+pub fn Context.gpu_buffer(g: Context, id: u32, version: u64) -> [u8] from { g } { g.buffer_at(id,version).data }
+/// How many levels a texture has, and whether its colours are sRGB.
+pub fn Context.gpu_levels(g: Context, id: u32, version: u64) -> (u32,bool) {
+    let t = g.texture_at(id,version)
+    (t.chain,t.chain != 0 && t.levels[t.base_level].format.srgb)
+}
+pub fn Context.gpu_level_size(g: Context, id: u32, version: u64, level: u32) -> (u32,u32) {
+    let t = g.texture_at(id,version)
+    (t.levels[t.base_level+level].w,t.levels[t.base_level+level].h)
+}
+/// Rows of RGBA, the first at t = 0.
+pub fn Context.gpu_level(g: Context, id: u32, version: u64, level: u32) -> [u8] from { g } {
+    let t = g.texture_at(id,version)
+    t.levels[t.base_level+level].rgba
+}
+pub fn Context.gpu_program(g: Context, id: u32) -> Option<view MslProgram> from { g } { if g.programs[id].msl is .Some(m) { .Some(m) } else { .None } }
+
+/// The window has nothing of this canvas any more.
+pub fn Context.gpu_forget(mut g: Context) {
+    g.log.buffers.clear()
+    g.log.textures.clear()
+    for i in 0..g.programs.len() { g.programs[i].sent = false }
+    for i in 0..g.buffers.len() { g.buffers[i].slot = 0; g.buffers[i].since = 0 }
+    for i in 0..g.tex.textures.len() { g.tex.textures[i].slot = 0 }
+    g.log.sent = 0
+    g.log.began = false
+}
+/// Bytes of the buffers and textures that the window has for this canvas.
+pub fn Context.gpu_bytes(g: Context) -> u64 {
+    let n: u64 = 0
+    for s in g.log.buffers { n += s.bytes }
+    for s in g.log.textures { n += s.bytes }
+    n
+}
+/// The window has a new, blank canvas of another size.
+pub fn Context.gpu_restart(mut g: Context) { g.log.sent = 0; g.log.began = false }
+
+/// What is new since the last frame. `None` when there is nothing, or when it doesn't fit: then this canvas is
+/// the CPU's from here on.
+pub fn Context.gpu_frame(mut g: Context) -> Option<GpuFrame> {
+    if !g.gpu_waits() { return .None }
+    let out = GpuFrame { fresh:!g.log.began }
+    let from = g.log.sent
+    g.log.pass += 1
+    if out.fresh {
+        if g.target.opaque { out.clear[3] = 1.0 }
+        if g.log.clears && !g.log.steps.is_empty() && from == 0 {
+            let s: view Step = g.log.steps[0]
+            for i in 0..4 { if i != 3 || !g.target.opaque { out.clear[i] = clamp(s.state.clear[i]) } }
+            if (s.clear & 256) != 0 { out.clear_z = s.state.clear_z }
+            if (s.clear & 1024) != 0 { out.clear_s = s.state.clear_s & 255 }
+            from = 1
+        }
+    }
+    let steps = std.mem.take(mut g.log.steps)
+    let full = false
+    for k in from..steps.len() {
+        let s: view Step = steps[k]
+        let d = GpuDraw { clear:s.clear,program:s.program,mode:s.args.u[0],first:s.first,count:s.count,instances:s.instances,index:s.index,index_slot:0
+            state:g.state_words(s.state),attributes:[],looks:[],words:s.words.clone() }
+        if s.clear != 0 { out.draws.push(move d); continue }
+        if !g.programs[s.program].sent { g.programs[s.program].sent = true; out.needs.push(.Program { id:s.program }) }
+        let slots: Vec<u32> = []
+        for u in s.uses {
+            let slot = g.slot_of(u,mut out.needs)
+            if slot == 0 { full = true }
+            slots.push(slot)
+        }
+        let n: u64 = 0
+        if g.programs[s.program].msl is .Some(m) {
+            for a in m.attributes {
+                let x = s.vao.attrs[a.location]
+                let v = s.generic[a.location]
+                let to = GpuAttribute { location:a.location,slot:0,offset:x.offset,stride:if x.stride == 0 { attribute_bytes(x) } else { x.stride },divisor:x.divisor
+                    kind:if x.enabled { x.kind } else { a.kind },size:x.size,normalized:x.normalized,integer:x.integer,value:[v[0].to_bits(),v[1].to_bits(),v[2].to_bits(),v[3].to_bits()] }
+                if x.enabled { to.slot = slots[n]; n += 1 }
+                d.attributes.push(to)
+            }
+        }
+        if s.index != 0 { d.index_slot = slots[n]; n += 1 }
+        for l in s.looks {
+            let to = GpuLook { vertex:l.vertex,index:l.index,slot:0,min:l.with.min,mag:l.with.mag,wrap:[l.with.wrap[0],l.with.wrap[1]],min_lod:l.with.min_lod,max_lod:l.with.max_lod }
+            if l.id != 0 { to.slot = slots[n]; n += 1 }
+            d.looks.push(to)
+        }
+        out.draws.push(move d)
+    }
+    g.log.steps = move steps
+    // Versions nobody will ask for again.
+    let bytes: u64 = 0
+    for i in 0..g.log.buffers.len() {
+        let s = g.log.buffers[i]
+        if s.id != 0 && s.pass != g.log.pass && g.buffers[s.id].version != s.version { g.log.buffers[i] = Slot {}; out.needs.push(.FreeBuffer { slot:i.to_u32()+1 }) }
+        bytes += g.log.buffers[i].bytes
+    }
+    for i in 0..g.log.textures.len() {
+        let s = g.log.textures[i]
+        if s.id != 0 && s.pass != g.log.pass && g.tex.textures[s.id].version != s.version { g.log.textures[i] = Slot {}; out.needs.push(.FreeTexture { slot:i.to_u32()+1 }) }
+        bytes += g.log.textures[i].bytes
+    }
+    if full || bytes > LOG_SENT { g.fall_back("too much for the GPU"); return .None }
+    g.log.sent = g.log.steps.len()
+    g.log.began = true
+    g.log.shown = true
+    .Some(move out)
+}

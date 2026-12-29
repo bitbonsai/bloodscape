@@ -1,0 +1,392 @@
+/// WebGL canvases: messages from a hostile page, and frames on the real GPU.
+namespace compositor
+
+/// What the translator in `webgl` writes for a program with a position, a colour and a texture that is multiplied in.
+priv const GL_SOURCE: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Uniforms { uint w[8]; };
+    struct Attributes {
+    float4 a0 [[attribute(0)]];
+    float4 a1 [[attribute(1)]];
+    };
+    struct Varyings {
+    float4 position [[position]];
+    float size [[point_size]];
+    float4 v0;
+    float4 v1;
+    };
+    struct Colors {
+    float4 c0 [[color(0)]];
+    };
+    vertex Varyings nv_vertex(Attributes in [[stage_in]], constant Uniforms &u [[buffer(16)]]) {
+    Varyings out;
+    out.position = float4(in.a0.x, -in.a0.y, (in.a0.z + 1.0f) * 0.5f, 1.0f);
+    out.size = 1.0f;
+    out.v0 = in.a1;
+    out.v1 = float4(in.a0.xy * 0.5f + 0.5f, 0.0f, 0.0f);
+    return out;
+    }
+    fragment Colors nv_fragment(Varyings in [[stage_in]], constant Uniforms &u [[buffer(16)]], texture2d<float> t0 [[texture(0)]], sampler s0 [[sampler(0)]]) {
+    Colors out;
+    out.c0 = in.v0 * t0.sample(s0, in.v1.xy) * as_type<float>(u.w[4]);
+    return out;
+    }
+
+    """
+
+priv fn gl_program() -> GlProgram {
+    GlProgram {
+        source: base.own(GL_SOURCE), uniforms: 32
+        inputs: [GlInput { location: 0, kind: 5126 }, GlInput { location: 1, kind: 5126 }], samplers: [GlSampler { vertex: false, index: 0 }]
+    }
+}
+priv fn gl_state(w: u32, h: u32) -> [u32; 45] {
+    let s: [u32; 45] = [0; 45]
+    s[2] = w
+    s[3] = h
+    s[6] = w
+    s[7] = h
+    s[9] = (1.0f32).to_bits()
+    // Front faces run counter-clockwise, all is written, depth too.
+    s[10] = 32 | 4 | 0xF00
+    s[11] = 513
+    s[12] = 1029
+    s[13] = 1
+    s[15] = 1
+    s[17] = 32774
+    s[18] = 32774
+    for at in [25u64, 32] { s[at] = 519; s[at + 2] = 255; s[at + 3] = 255; for i in 4u64..7u64 { s[at + i] = 7680 } }
+    s[43] = (1.0f32).to_bits()
+    s
+}
+/// Corners as x, y, z in buffer 1, and one colour for all.
+priv fn gl_shape(w: u32, h: u32, first: u32, count: u32, color: [f32; 4]) -> GlFrame {
+    let bits: [u32; 4] = [0; 4]
+    for i in 0u64..4u64 { bits[i] = color[i].to_bits() }
+    GlFrame {
+        cmds: [GlCmd { program: 1, first, count, attr_count: 2, look_count: 1, word_count: 8, state: gl_state(w, h) }]
+        attrs: [GlAttr { location: 0, slot: 1, stride: 12, size: 3 }, GlAttr { location: 1, value: bits }]
+        looks: [GlLook { vertex: 0, index: 0, slot: 1 }]
+        words: [0, 0, 0, 0, (1.0f32).to_bits(), 0, 0, 0]
+    }
+}
+priv fn gl_bytes_of(v: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for x in v { b.push_u32_le(x.to_bits()) }
+    b.into_vec()
+}
+/// A half of the canvas under its diagonal, then all of it as two triangles.
+priv fn gl_points() -> Vec<u8> {
+    gl_bytes_of([-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, -1.0, 1.0, 0.0, -1.0, -1.0, 0.5, 1.0, -1.0, 0.5, -1.0, 1.0, 0.5, -1.0, 1.0, 0.5, 1.0, -1.0, 0.5, 1.0, 1.0, 0.5])
+}
+/// Canvas 5 with its program, points and a white texture.
+priv fn gl_setup(w: u32, h: u32, flags: u32) -> Vec<Vec<u8>> {
+    [
+        encode_gl_canvas(Head {}, 5, w, h, flags), encode_gl_program(Head {}, 5, 1, gl_program())
+        encode_gl_buffer(Head {}, 5, 1, 108, 0, false, true, gl_points())
+        encode_gl_buffer(Head {}, 5, 2, 12, 0, true, true, [0u8, 0, 1, 0, 2, 0, 3, 0, 4, 0, 8, 0])
+        encode_gl_texture(Head {}, 5, 1, 1, 1, 1, false, 0, [255u8, 255, 255, 255])
+    ]
+}
+priv fn gl_refused(m: [u8]) -> Option<Bad> { match decode(m) { .Ok(_) => .None, .Err(why) => .Some(why) } }
+
+/// Takes a message as `Screen` does, without a GPU.
+priv fn take(mut c: Compositor, m: [u8]) -> Option<Bad> {
+    match decode(m) {
+        .Err(why) => .Some(why)
+        .Ok(x) => {
+            let Message { op, .. } = move x
+            let .Gl { id, op: what } = move op else { return .Some(.Form) }
+            let done = match move what { .Frame(f) => c.gl_frame(id, mut f), other => c.gl(id, other, m) }
+            if done is .Err(why) { .Some(why) } else { .None }
+        }
+    }
+}
+priv fn standing(flags: u32 = 0) -> Compositor {
+    let c = Compositor.new()
+    for m in gl_setup(32, 16, flags) { assert take(mut c, m).is_none() }
+    c
+}
+
+test "canvas messages come out as they went in" {
+    let h = Head { session: "S", epoch: 4, ack: 9 }
+    let f = gl_shape(32, 16, 0, 3, [0.5, 0.25, 1.0, 1.0])
+    f.start = GlStart { fresh: 0, stencil: 7, depth: 0.5, color: [0.1, 0.2, 0.3, 0.4] }
+    let sent = encode_gl_frame(h, 5, f)
+    let .Ok(m) = decode(sent) else { assert false; return }
+    assert m.head.ack == 9 && m.head.epoch == 4 && m.head.session == "S"
+    let .Gl { id, op } = m.op else { assert false; return }
+    let .Frame(got) = op else { assert false; return }
+    assert id == 5 && encode_gl_frame(h, 5, got) == sent
+    let p = encode_gl_program(h, 5, 3, gl_program())
+    let .Ok(m2) = decode(p) else { assert false; return }
+    assert m2.op is .Gl { id: _, op: o } && o is .Program { slot, program } && slot == 3 && encode_gl_program(h, 5, 3, program) == p
+    let .Ok(m3) = decode(encode_gl_buffer(h, 5, 2, 100, 96, true, false, [1u8, 2, 3, 4])) else { assert false; return }
+    assert m3.op is .Gl { id: _, op: o } && o is .Buffer { slot, size, from, index, fresh, len, .. } && slot == 2 && size == 100 && from == 96 && index && !fresh && len == 4
+    let .Ok(m4) = decode(encode_gl_free(h, 5, [(GL_BUFFER, 1u32), (GL_TEXTURE, 9u32)])) else { assert false; return }
+    assert m4.op is .Gl { id: _, op: o } && o is .Free(slots) && slots.len() == 2 && slots[1].1 == 9
+    // Cut short anywhere, or one byte longer.
+    for whole in [sent.clone(), encode_gl_canvas(h, 5, 8, 8, 5), encode_gl_free(h, 5, [(GL_BUFFER, 1u32)]), encode_gl_texture(h, 5, 1, 2, 2, 2, true, 1, [1u8, 2, 3, 4])] {
+        for n in 0..whole.len() { assert gl_refused(whole[0..n]).is_some() }
+        let long = whole.clone()
+        long.push(0)
+        assert gl_refused(long).is_some()
+    }
+}
+
+test "sources with anything the translator never writes are refused" {
+    assert gl_refused(encode_gl_program(Head {}, 5, 1, gl_program())).is_none()
+    for bad in ["#include \"/etc/passwd\"", "%:include <x>", "??=define A", "a \\\n b", "'a'", "\0"] {
+        let p = gl_program()
+        p.source.push(bad)
+        assert gl_refused(encode_gl_program(Head {}, 5, 1, p)) == .Some(.Form)
+    }
+    let p = gl_program()
+    p.source = "using namespace metal;"
+    assert gl_refused(encode_gl_program(Head {}, 5, 1, p)) == .Some(.Form)
+    p = gl_program()
+    p.uniforms = MAX_GL_UNIFORMS + 4
+    assert gl_refused(encode_gl_program(Head {}, 5, 1, p)) == .Some(.Range)
+}
+
+test "a draw can't reach past what the page has sent" {
+    let c = standing()
+    let good = gl_shape(32, 16, 0, 9, [1.0, 1.0, 1.0, 1.0])
+    assert take(mut c, encode_gl_frame(Head {}, 5, good)).is_none()
+    let tries: Vec<GlFrame> = []
+    for k in 0u32..18 {
+        let f = good.clone()
+        match k {
+            0 => f.cmds[0].count = 10
+            1 => f.cmds[0].first = 1
+            2 => f.attrs[0].offset = 4
+            3 => f.attrs[0].stride = 16
+            4 => f.attrs[0].slot = 7
+            5 => f.attrs[0].location = 2
+            6 => f.cmds[0].attr_count = 1
+            7 => f.cmds[0].word_count = 7
+            8 => f.cmds[0].program = 2
+            9 => f.looks[0].slot = 3
+            10 => f.looks[0].index = 1
+            11 => f.cmds[0].state[6] = 33
+            12 => { f.cmds[0].index = 2; f.cmds[0].index_slot = 1 }
+            13 => { f.cmds[0].index = 2; f.cmds[0].index_slot = 2; f.cmds[0].count = 7 }
+            14 => { f.cmds[0].index = 4; f.cmds[0].index_slot = 2; f.cmds[0].count = 3 }
+            15 => { f.attrs[0].divisor = 1; f.cmds[0].instances = 10 }
+            16 => f.start.fresh = 0
+            _ => f.attrs[0].flags = 2
+        }
+        tries.push(move f)
+    }
+    for i in 0..tries.len() { assert take(mut c, encode_gl_frame(Head {}, 5, tries[i])).is_some() }
+    // Six indices, the highest of them the last point there is.
+    let f = good.clone()
+    f.cmds[0].index = 2
+    f.cmds[0].index_slot = 2
+    f.cmds[0].count = 6
+    assert take(mut c, encode_gl_frame(Head {}, 5, f)).is_none()
+    // One more, and the same draw is wrong.
+    assert take(mut c, encode_gl_buffer(Head {}, 5, 2, 12, 8, true, false, [4u8, 0, 9, 0])).is_none()
+    assert take(mut c, encode_gl_frame(Head {}, 5, f)) == .Some(.Range)
+    // Uniforms are where any GPU can bind them.
+    let two = good.clone()
+    let again = two.cmds[0]
+    two.cmds.push(again)
+    assert c.gl_frame(5, mut two) is .Ok(_) && two.cmds[1].words == 64 && two.words[64 + 4] == (1.0f32).to_bits()
+}
+
+test "canvases, buffers and textures are counted, and go with their texture" {
+    let c = standing(GL_KEEP | GL_SMOOTH | GL_DEPTH)
+    assert c.gl_bytes() == gl_canvas_bytes(32, 16, GL_KEEP | GL_SMOOTH | GL_DEPTH) + 108 + 12 + 4 && c.texture_bytes == 0
+    assert take(mut c, encode_gl_canvas(Head {}, 5, 64, 16, 0)).is_none() && c.gl_bytes() == 64 * 16 * 4 + 124
+    assert take(mut c, encode_gl_free(Head {}, 5, [(GL_BUFFER, 1u32), (GL_BUFFER, 1u32), (GL_TEXTURE, 77u32)])).is_none() && c.gl_bytes() == 64 * 16 * 4 + 16
+    // The texture is the canvas's, and other pixels can't take its place.
+    assert c.upload(Upload.whole(5, 64, 16)) is .Err(.Id)
+    assert c.upload(Upload.whole(6, 4, 4)) is .Ok(true) && take(mut c, encode_gl_canvas(Head {}, 6, 4, 4, 0)) == .Some(.Id)
+    assert take(mut c, encode_gl_canvas(Head {}, 7, 8192, 8192, 0)) == .Some(.Memory)
+    for id in 10u32..25 { assert take(mut c, encode_gl_canvas(Head {}, id, 4, 4, 0)).is_none() == (id < 25) }
+    assert take(mut c, encode_gl_canvas(Head {}, 30, 4, 4, 0)) == .Some(.Count)
+    c.drop_texture(5)
+    assert c.canvas(5).is_none() && take(mut c, encode_gl_frame(Head {}, 5, GlFrame {})) == .Some(.Id)
+    c.clear()
+    assert c.gl_bytes() == 0 && c.canvases.is_empty()
+}
+
+test "bent canvas messages never trap" (seed: u64) {
+    let x = seed * 0x9E37_79B9 + 88172645463325252
+    let f = gl_shape(32, 16, 0, 6, [1.0, 0.5, 0.25, 1.0])
+    f.cmds[0].index = 2
+    f.cmds[0].index_slot = 2
+    f.cmds.push(GlCmd { clear: 17664, state: gl_state(32, 16) })
+    let good = gl_setup(32, 16, 15)
+    good.push(encode_gl_frame(Head { session: "S" }, 5, f))
+    good.push(encode_gl_free(Head {}, 5, [(GL_BUFFER, 3u32), (GL_TEXTURE, 3u32)]))
+    let c = standing(15)
+    let passed: u64 = 0
+    for round in 0..1500u64 {
+        let bent = good[round % good.len()].clone()
+        for _ in 0..1 + x % 3 {
+            x = x ^ ((x & 0x7_FFFF_FFFF_FFFF) << 13)
+            x = x ^ (x >> 7)
+            x = x ^ ((x & 0x7FFF_FFFF_FFFF) << 17)
+            let at = (x >> 8) % bent.len()
+            bent[at] = if x % 5 == 0 { 255 } else if x % 5 == 1 { 0 } else { (x >> 40).to_u8() }
+        }
+        if take(mut c, bent).is_none() { passed += 1 }
+        assert c.gl_bytes() <= MAX_GL_BYTES && c.canvases.len() <= MAX_CANVASES
+        if round % 50 == 49 { c = standing(15) }
+    }
+    assert passed > 0
+}
+
+// -- on the GPU -----------------------------------------------------------------------------------------------
+
+priv fn gl_open(w: u32, h: u32, flags: u32) -> Screen needs { Metal } {
+    let s = Screen.open()
+    assert s.gpu.why == ""
+    for m in gl_setup(w, h, flags) { assert s.receive(m) is .Ok(_) }
+    let r = Box4 { w: w.to_f32(), h: h.to_f32() }
+    assert s.receive(encode_commit(Head {}, Tree { layers: [Layer { id: 1, bounds: r, content: .Texture { id: 5, part: r } }] })) is .Ok(_)
+    s
+}
+priv fn gl_shot(mut s: Screen, f: GlFrame, w: u32, h: u32) -> Vec<u8> needs { Metal } {
+    assert s.receive(encode_gl_frame(Head { ack: 3 }, 5, f)) is .Ok(_)
+    assert s.failed.is_empty()
+    s.state.dirty = true
+    assert s.draw(w, h, 1.0, 1) is .Some(.Turn(_))
+    let _ = s.gpu.wait()
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    assert s.gpu.read(mut px) == px.len()
+    px
+}
+/// Red, green and blue.
+priv fn gl_at(px: [u8], w: u32, x: u32, y: u32) -> [i32; 3] {
+    let i = (y * w + x).to_u64() * 4
+    [px[i + 2].to_i32(), px[i + 1].to_i32(), px[i].to_i32()]
+}
+
+test "a canvas shows the right way up, with its edges smoothed" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        for flags in [0u32, GL_SMOOTH] {
+            let s = gl_open(32, 32, flags)
+            defer s.close()
+            let px = gl_shot(mut s, gl_shape(32, 32, 0, 3, [1.0, 0.0, 0.0, 1.0]), 32, 32)
+            // WebGL's bottom left is the window's bottom left. The rest shows the white behind.
+            assert gl_at(px, 32, 2, 29) == [255, 0, 0] && gl_at(px, 32, 29, 2) == [255, 255, 255] && gl_at(px, 32, 2, 12) == [255, 0, 0]
+            // Along the diagonal, half a pixel is covered.
+            let between: u32 = 0
+            for i in 0u32..32 { let c = gl_at(px, 32, i, i); if c[1] > 40 && c[1] < 215 { between += 1 } }
+            assert if flags == 0 { between == 0 } else { between >= 30 }
+        }
+    }
+}
+
+test "cull, blend, depth, scissor and clears on the GPU" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let s = gl_open(32, 32, GL_SMOOTH | GL_DEPTH | GL_STENCIL)
+        defer s.close()
+        // Counter-clockwise is the front, so culling the back keeps it, and calling clockwise front drops it.
+        let f = gl_shape(32, 32, 0, 3, [0.0, 0.0, 1.0, 1.0])
+        f.cmds[0].state[10] = f.cmds[0].state[10] | 16
+        assert gl_at(gl_shot(mut s, f, 32, 32), 32, 2, 29) == [0, 0, 255]
+        f.cmds[0].state[10] = f.cmds[0].state[10] & ~32u32
+        assert gl_at(gl_shot(mut s, f, 32, 32), 32, 2, 29) == [255, 255, 255]
+        // A near triangle, then the whole canvas behind it at half strength.
+        let both = gl_shape(32, 32, 0, 3, [1.0, 0.0, 0.0, 1.0])
+        both.cmds[0].state[10] = both.cmds[0].state[10] | 2
+        let back = both.cmds[0]
+        back.first = 3
+        back.count = 6
+        back.attrs = 2
+        back.state[10] = back.state[10] | 1
+        back.state[14] = 771
+        back.state[16] = 771
+        both.cmds.push(back)
+        both.attrs.push(both.attrs[0])
+        both.attrs.push(GlAttr { location: 1, value: [0, (0.5f32).to_bits(), 0, (0.5f32).to_bits()] })
+        let px = gl_shot(mut s, both, 32, 32)
+        assert gl_at(px, 32, 2, 29) == [255, 0, 0]
+        let c = gl_at(px, 32, 29, 2)
+        assert (c[0] - 127).abs() <= 1 && c[1] == 255 && (c[2] - 127).abs() <= 1
+        // A clear in the middle of a frame, of a part and without red.
+        let part = gl_shape(32, 32, 3, 6, [1.0, 1.0, 1.0, 1.0])
+        let wipe = GlCmd { clear: 16384, state: gl_state(32, 32) }
+        wipe.state[4] = 0
+        wipe.state[5] = 0
+        wipe.state[6] = 16
+        wipe.state[7] = 8
+        wipe.state[10] = 0xE00
+        wipe.state[42] = (1.0f32).to_bits()
+        part.cmds.push(wipe)
+        px = gl_shot(mut s, part, 32, 32)
+        assert gl_at(px, 32, 3, 30) == [255, 0, 0] && gl_at(px, 32, 3, 20) == [255, 255, 255] && gl_at(px, 32, 20, 30) == [255, 255, 255]
+    }
+}
+
+test "a canvas that keeps its frames goes on from the last, and colours that aren't multiplied are" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let s = gl_open(32, 32, GL_SMOOTH | GL_KEEP | GL_DEPTH)
+        defer s.close()
+        let _ = gl_shot(mut s, gl_shape(32, 32, 0, 3, [1.0, 0.0, 0.0, 1.0]), 32, 32)
+        let more = gl_shape(32, 32, 3, 3, [0.0, 0.0, 1.0, 1.0])
+        more.start.fresh = 0
+        more.cmds[0].state[4] = 0
+        more.cmds[0].state[6] = 8
+        let px = gl_shot(mut s, more, 32, 32)
+        assert gl_at(px, 32, 2, 29) == [0, 0, 255] && gl_at(px, 32, 12, 29) == [255, 0, 0]
+        let t = gl_open(32, 32, GL_STRAIGHT)
+        defer t.close()
+        let half = gl_shot(mut t, gl_shape(32, 32, 3, 6, [1.0, 0.0, 0.0, 0.5]), 32, 32)
+        let c = gl_at(half, 32, 16, 16)
+        assert c[0] == 255 && (c[1] - 127).abs() <= 1 && (c[2] - 127).abs() <= 1
+    }
+}
+
+test "geometry that changes, another size, and answers when the GPU is there" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let s = gl_open(32, 32, GL_SMOOTH)
+        defer s.close()
+        let f = gl_shape(32, 32, 0, 3, [0.0, 1.0, 0.0, 1.0])
+        assert gl_at(gl_shot(mut s, f, 32, 32), 32, 29, 2) == [255, 255, 255]
+        // Its last corner goes to the top right.
+        assert s.receive(encode_gl_buffer(Head {}, 5, 1, 108, 24, false, false, gl_bytes_of([1.0, 1.0]))) is .Ok(_)
+        let px = gl_shot(mut s, f, 32, 32)
+        assert gl_at(px, 32, 29, 4) == [0, 255, 0] && gl_at(px, 32, 2, 12) == [255, 255, 255]
+        // The canvas's frame came before the window's, which is done.
+        let _ = s.paid()
+        assert !s.owes()
+        assert s.gl_frames == 2
+        // The tree still names the old size, and shows all of the new canvas.
+        assert s.receive(encode_gl_canvas(Head {}, 5, 64, 64, GL_SMOOTH)) is .Ok(_)
+        px = gl_shot(mut s, gl_shape(64, 64, 3, 6, [0.0, 0.0, 1.0, 1.0]), 32, 32)
+        assert gl_at(px, 32, 1, 1) == [0, 0, 255] && gl_at(px, 32, 30, 30) == [0, 0, 255]
+    }
+}
+
+test "shaders that bind something else, or that Metal can't read, are the page's to draw" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let frame = gl_shape(32, 32, 0, 3, [1.0, 0.0, 0.0, 1.0])
+        let broken = [
+            GL_SOURCE.replace("in.v0 *", "nonsense *"), GL_SOURCE.replace("nv_fragment", "other")
+            // More uniforms than it says, a buffer nobody gave it, and a kind of texture that isn't there.
+            GL_SOURCE.replace("w[8]", "w[4096]").replace("u.w[4]", "u.w[4000]")
+            GL_SOURCE.replace("sampler s0 [[sampler(0)]])", "sampler s0 [[sampler(0)]], device const float4 *q [[buffer(3)]])").replace("in.v0 *", "q[99999] *")
+            GL_SOURCE.replace("texture2d<float> t0", "texturecube<float> t0").replace("in.v1.xy)", "in.v1.xyz)")
+        ]
+        for text in broken {
+            let s = gl_open(32, 32, 0)
+            defer s.close()
+            let p = gl_program()
+            p.source = text.clone()
+            assert s.receive(encode_gl_program(Head {}, 5, 1, p)) is .Ok(_)
+            assert s.receive(encode_gl_frame(Head {}, 5, frame)) is .Ok(_)
+            assert s.failed == [5u32]
+        }
+    }
+}

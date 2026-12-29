@@ -126,13 +126,15 @@ priv struct LayerCast {
     resync: bool = false
     /// Nothing could be sent the last time.
     failed: bool = false
+    /// Canvases the window draws: gl_cast.blood.
+    gl: Vec<GlCast> = []
 }
 
 /// What a try may change, to take it back when it fails.
-priv struct LayerSave { tiles: Vec<LayerTile>, taken: Vec<bool>, bytes: u64, morph: u64, root: Option<LayerShot>, pairs: Vec<LayerPair> }
+priv struct LayerSave { tiles: Vec<LayerTile>, taken: Vec<bool>, bytes: u64, morph: u64, root: Option<LayerShot>, pairs: Vec<LayerPair>, gl: Vec<GlCast> }
 
 priv fn LayerCast.save(l: LayerCast) -> LayerSave {
-    LayerSave { tiles: l.tiles.clone(), taken: l.taken.clone(), bytes: l.bytes, morph: l.morph, root: l.root.clone(), pairs: l.pairs.clone() }
+    LayerSave { tiles: l.tiles.clone(), taken: l.taken.clone(), bytes: l.bytes, morph: l.morph, root: l.root.clone(), pairs: l.pairs.clone(), gl: l.gl.clone() }
 }
 
 priv fn LayerCast.restore(mut l: LayerCast, s: LayerSave) {
@@ -142,6 +144,7 @@ priv fn LayerCast.restore(mut l: LayerCast, s: LayerSave) {
     l.morph = s.morph
     l.root = s.root.clone()
     l.pairs = s.pairs.clone()
+    l.gl = s.gl.clone()
     l.key = 0
     l.flat_at = .None
 }
@@ -155,6 +158,8 @@ priv struct LayerOut {
     ports: Option<str> = .None
     /// Times and sizes, for tests.
     painted: u32 = 0
+    /// Frames of canvases that wait for an answer.
+    gl_frames: u32 = 0
 }
 
 priv fn LayerCast.take_id(mut l: LayerCast) -> u32 {
@@ -169,6 +174,9 @@ priv fn LayerCast.free(mut l: LayerCast, id: u32, size: u64, mut gone: Vec<u32>)
     l.bytes = l.bytes.saturating_sub(size)
     gone.push(id)
 }
+
+priv fn layer_free(mut l: LayerCast, id: u32, size: u64, mut gone: Vec<u32>) { l.free(id, size, mut gone) }
+priv fn layer_take(mut l: LayerCast) -> u32 { l.take_id() }
 
 /// Tell the window what has gone. Before each upload, so that both sides count the same bytes at every message:
 /// the window ends a page that goes over its limit, even for a moment.
@@ -203,10 +211,11 @@ priv fn LayerCast.forget(mut l: LayerCast) {
     l.flat_till = 0
     l.flat_at = .None
     l.resync = false
+    l.gl.clear()
 }
 
 priv fn LayerCast.name(mut l: LayerCast, n: paint.LayerNode, index: u64, used: Set<u32>) -> u32 {
-    let kind: u64 = match n.kind { .Slice => 0, .Group => 1, .Clip => 2 }
+    let kind: u64 = match n.kind { .Slice => 0, .Group => 1, .Clip => 2, .Canvas => 3 }
     let key = (n.node.to_u64() << 32) | (n.part.to_u64() & 0xFFFFF) << 12 | (pseudo_code(n.pseudo) << 4) | kind
     if l.names.lookup(key) is .Some(id) { if !used.contains(id) { return id } }
     if l.names.len() > 8192 { l.names.clear() }
@@ -669,6 +678,13 @@ priv fn LayerCast.tree(mut l: LayerCast, moves: LayerMoves, background: base.Col
             t.layers.push(move layer)
             continue
         }
+        if n.kind is .Canvas {
+            // Nothing is there before its first frame.
+            if l.gl.find_index({ x => x.node == n.node }) is .Some(k) { layer.content = .Texture { id: l.gl[k].id, part: compositor.Box4 { w: 1.0, h: 1.0 } } }
+            if n.pin is .Some(p) { layer.sticky = .Some(sticky_of(p)) }
+            t.layers.push(move layer)
+            continue
+        }
         layer.radii = round
         layer.origin = [n.origin.x, n.origin.y, 0.0]
         layer.opacity = std.f32.clamp(n.opacity, 0.0, 1.0)
@@ -862,8 +878,15 @@ priv fn layer_turn(mut l: LayerCast, mut p: web.Page, session: str, ack: u64, pa
             l.free(id, had, mut gone)
         }
     }
+    // A frame of a canvas needs no new tree.
+    let news = !out.messages.is_empty() || !gone.is_empty()
+    // A canvas that takes the place of another may need the memory of that one.
+    if l.gl.any({ g => !g.told }) { flush_drops(mut out, head, mut gone) }
+    head.ack = ack
+    gl_send(mut l, mut p, head, mut out)
+    head.ack = 0
     let hash = std.hash.xxh64(bytes, 0)
-    if hash != l.commit || !out.messages.is_empty() || !gone.is_empty() {
+    if hash != l.commit || news {
         l.commit = hash
         head.ack = ack
         out.messages.push(compositor.encode_commit(head, t))
@@ -910,10 +933,12 @@ priv fn LayerCast.look(mut l: LayerCast, mut p: web.Page, head: compositor.Head,
     let changed = key != l.key || again
     let tree: Option<compositor.Tree> = .None
     let prepared = false
+    let live: Vec<web.GpuCanvas> = []
     for round in 0..4 {
         if changed {
             l.key = key
-            p.prepare_canvases()
+            live = gl_live(p)
+            p.prepare_canvases_but(live.map({ x => x.key }))
             p.host.prepare_pictures(port)
             web.paint_selection(mut p.host)
             prepared = true
@@ -928,15 +953,22 @@ priv fn LayerCast.look(mut l: LayerCast, mut p: web.Page, head: compositor.Head,
             for m in moves.list { moving.push(paint.LayerMotion { node: m.node, pseudo: m.pseudo, poses: m.poses.clone() }) }
             for w in l.warm { if !moving.any({ m => m.node == w.0 && m.pseudo == w.1 }) { moving.push(paint.LayerMotion { node: w.0, pseudo: w.1 }) } }
             l.plan = paint.plan_layers(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, p.host.pictures, scale,
-                base.Size { w: mx, h: my }, ports, moving, names, l.few)
+                base.Size { w: mx, h: my }, ports, moving, names, l.few, live.map({ x => paint.LiveCanvas { node: x.node, w: x.w, h: x.h } }))
             l.flat = !l.plan.ok
+        }
+        if changed {
+            if !gl_places(mut l, live, mut gone) { return .None }
+            let keys = gl_keys(l)
+            // The rest has to be painted after all.
+            if keys.len() != live.len() { p.prepare_canvases_but(keys); p.host.prepare_pictures(port) }
+            p.show_canvases(keys)
         }
         if l.flat { break }
         l.flat_at = .None
         paint.rest_pins(mut p.host.view.tree)
         let cells = l.cells(moves, scroll, now)
         if !prepared && cells.any({ c => if l.tile_of(c) is .Some(i) { l.tiles[i].stale } else { true } }) {
-            p.prepare_canvases()
+            p.prepare_canvases_but(gl_keys(l))
             p.host.prepare_pictures(port)
             web.paint_selection(mut p.host)
             prepared = true
@@ -1020,6 +1052,7 @@ priv fn LayerCast.ports_json(l: LayerCast) -> str {
 
 /// `cast_tick` for a window with a compositor.
 priv fn layer_tick(mut c: Cdp, mut p: web.Page, now: u64) -> u64 needs { std.tasks.Tasks } {
+    p.record_canvases()
     if c.nav.is_some() && c.frames[0].url == "about:blank" { return now + WINDOW_GAP_120 }
     if c.frames[0].url != "about:blank" && p.host.awaiting_first_paint() && now < c.frames[0].commit_ns + 500_000_000 { return now + WINDOW_GAP_120 }
     if c.casts[0].waiting >= c.casts[0].most { return now + CAST_GAP }
@@ -1042,7 +1075,7 @@ priv fn layer_tick(mut c: Cdp, mut p: web.Page, now: u64) -> u64 needs { std.tas
     let told = !c.casts[0].layers.failed && !c.casts[0].layers.resync && c.casts[0].layers.wheel == p.has_blocking_wheel_listener()
     let same = c.casts[0].sent > 0 && c.casts[0].marks == marks && !due && told
     let again = poll && now >= c.casts[0].at + CAST_LOOK
-    if !same || again || c.casts[0].layers.more { layer_cast(mut c, mut p, now, again) }
+    if !same || again || c.casts[0].layers.more { layer_cast(mut c, mut p, now, again) } else if p.canvases_wait() { gl_cast(mut c, mut p, now) }
     let l: view LayerCast = c.casts[0].layers
     if l.failed { return now + CAST_LOOK }
     let look = if l.more || (p.host.has_active_motion() && !l.handed) { now + WINDOW_GAP_120 } else { now + CAST_LOOK }
@@ -1061,15 +1094,20 @@ priv fn layer_cast(mut c: Cdp, mut p: web.Page, now: u64, force: bool) needs { s
     let out = layer_turn(mut l, mut p, sid, c.casts[0].sent + 1, c.frames[0].commit_ns + 1, size, now, force)
     p.host.o.scale = was
     c.casts[0].layers = move l
+    push_layers(mut c, session, out)
+    if out.ports is .Some(rects) { c.emit_to(session, "Page.navitaPorts", "{\"epoch\":${c.casts[0].layers.epoch},\"rects\":$rects}") }
+    if out.committed { c.casts[0].sent += 1; c.casts[0].waiting += 1 }
+    c.casts[0].at = now
+    if !c.casts[0].layers.failed { c.casts[0].marks = page_marks(mut p, true, false) }
+}
+
+priv fn push_layers(mut c: Cdp, session: u32, out: LayerOut) {
     // Room for all at once: growing by doubling would hold them twice.
     let room: u64 = 0
     for m in out.messages { room += m.len() + FRAME_HEAD }
     c.tx.reserve(room)
     for m in out.messages { push_frame(mut c.tx, FRAME_LAYERS, session, m) }
-    if out.ports is .Some(rects) { c.emit_to(session, "Page.navitaPorts", "{\"epoch\":${c.casts[0].layers.epoch},\"rects\":$rects}") }
-    if out.committed { c.casts[0].sent += 1; c.casts[0].waiting += 1 }
-    c.casts[0].at = now
-    if !c.casts[0].layers.failed { c.casts[0].marks = page_marks(mut p, true, false) }
+    if out.gl_frames > 0 { c.casts[0].sent += 1; c.casts[0].waiting += 1 }
 }
 
 /// The window has scrolled the page by itself and says where to: `{x, y, seq}`. Called after the wheel event, whose

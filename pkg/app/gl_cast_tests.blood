@@ -1,0 +1,186 @@
+/// Pages with a WebGL canvas, from the script that draws to the window that shows it.
+namespace app
+
+/// `draw(t)` clears and draws a quad in a gradient, half of it see-through, moved by `t`. The canvas is `c`.
+priv const GL_SCRIPT: str = """
+    <script>
+    const gl=c.getContext('webgl2',{antialias:false});
+    const p=gl.createProgram();
+    for(const [t,s] of [[gl.VERTEX_SHADER,'#version 300 es\\nin vec2 a;uniform vec2 at;out vec2 uv;void main(){uv=a;gl_Position=vec4(a*.8+at,0.,1.);}'],
+        [gl.FRAGMENT_SHADER,'#version 300 es\\nprecision highp float;in vec2 uv;uniform sampler2D m;out vec4 o;void main(){vec4 x=texture(m,uv*.5+.5);float k=uv.y>0.?1.:.5;o=vec4(vec3(uv*.5+.5,1.)*x.r*k,k);}']]){
+        const h=gl.createShader(t);gl.shaderSource(h,s);gl.compileShader(h);if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(h));gl.attachShader(p,h)}
+    gl.linkProgram(p);gl.useProgram(p);
+    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+    gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,2,2,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([255,0,0,255,128,0,0,255,200,0,0,255,255,0,0,255]));
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+    const at=gl.getUniformLocation(p,'at');
+    function draw(t){gl.clearColor(0,.25,0,.25);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.uniform2f(at,t,0);gl.drawArrays(gl.TRIANGLE_STRIP,0,4)}
+    draw(0);
+    </script>
+    """
+
+/// How often the CPU has drawn what was logged.
+priv fn gl_caught(mut p: web.Page) -> u64 {
+    let n: u64 = 0
+    for x in p.gpu_canvases() { let _ = p.edit_webgl(x.key) { mut g => n += g.caught_up() } }
+    n
+}
+/// A page in a window that was there before its scripts.
+priv fn gl_start(mut c: Cdp, mut p: web.Page, mut r: Receiver, body: str) needs { std.sys.Clock, std.tasks.Tasks } {
+    p.record_canvases()
+    let _ = p.set_content("<!doctype html><style>body{margin:0;background:white;font:20px sans-serif}canvas{display:block}</style>${body}${GL_SCRIPT}", "https://example.test/")
+    c.frames[0].commit_ns += 1
+    let _ = idle(mut c, mut p, mut r)
+}
+
+test "a canvas that is drawn on sends frames alone: no pixels, no tree, and nothing is drawn on the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<p>")
+        defer p.close()
+        let c = layer_cdp()
+        let r = receiver()
+        gl_start(mut c, mut p, mut r, "<p>before</p><canvas id=c width=100 height=60></canvas><p style='position:relative;margin-top:-30px'>over it</p>")
+        assert r.frames == 1 && r.c.canvases.len() == 1 && r.c.canvases[0].w == 100 && c.casts[0].layers.plan.ok && !c.casts[0].layers.flat
+        let id = r.c.canvases[0].id
+        assert r.c.tree.layers.any({ l => l.content is .Texture { id: t, .. } && t == id && l.bounds.w == 100.0 && l.bounds.h == 60.0 && l.scroll == 1 })
+        assert gl_caught(mut p) == 0
+        let uploads = r.uploads
+        let commits = r.commits
+        let resources = r.gl
+        for i in 1u32..6 {
+            let _ = p.evaluate("draw(${i}/20)")?
+            let _ = idle(mut c, mut p, mut r)
+        }
+        assert r.frames == 6 && r.uploads == uploads && r.commits == commits
+        // Geometry, texture and program went once.
+        assert r.gl == resources + 5
+        assert gl_caught(mut p) == 0
+        // Text beside it is the page's own business still.
+        let _ = p.evaluate("document.querySelector('p').textContent='after'")?
+        let _ = idle(mut c, mut p, mut r)
+        assert r.uploads > uploads && r.frames == 6 && gl_caught(mut p) == 0
+        // Somebody reads the pixels: once is enough, and the window needs nothing.
+        assert (p.evaluate("var b=new Uint8Array(4);gl.readPixels(50,45,1,1,gl.RGBA,gl.UNSIGNED_BYTE,b);b[3]+','+c.toDataURL().startsWith('data:image/png')+','+gl.getContextAttributes().antialias")?) == "\"255,true,false\""
+        assert gl_caught(mut p) == 1
+        // The same for another canvas that it is drawn on.
+        assert (p.evaluate("draw(0);var d=document.createElement('canvas').getContext('2d');d.drawImage(c,0,0);d.getImageData(50,15,1,1).data[3]")?) == "255"
+        assert gl_caught(mut p) == 2
+        let _ = idle(mut c, mut p, mut r)
+        r.frames -= 1
+        assert r.frames == 6
+    }
+}
+
+test "a canvas that grows, goes, comes back, and one the window has forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<p>")
+        defer p.close()
+        let c = layer_cdp()
+        let r = receiver()
+        gl_start(mut c, mut p, mut r, "<canvas id=c width=100 height=60></canvas>")
+        let _ = p.evaluate("c.width=140;gl.viewport(0,0,140,60);draw(0)")?
+        let _ = idle(mut c, mut p, mut r)
+        assert r.c.canvases.len() == 1 && r.c.canvases[0].w == 140 && r.c.tree.layers.any({ l => l.bounds.w == 140.0 })
+        let _ = p.evaluate("c.style.display='none'")?
+        let _ = idle(mut c, mut p, mut r)
+        assert r.c.canvases.is_empty() && r.c.gl_bytes() == 0
+        let _ = p.evaluate("c.style.display='block'")?
+        let _ = idle(mut c, mut p, mut r)
+        assert r.c.canvases.len() == 1 && r.c.canvases[0].w == 140
+        // A tab that slept: the window has cleared everything.
+        let _ = trim_memory(mut c, mut p)
+        let rx = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+        while take_frame(mut rx) is .Some(f) { if f.kind == FRAME_LAYERS { receive_all(mut r, [f.body.clone()]) } }
+        assert r.c.canvases.is_empty() && r.c.gl_bytes() == 0
+        let _ = cast_command(mut c, 1, "Page.startScreencast", std.json.Value.parse("{\"navitaLayers\":true,\"navitaEpoch\":2}") ?? .Null)?
+        let frames = r.frames
+        let _ = idle(mut c, mut p, mut r)
+        assert r.c.canvases.len() == 1 && r.frames == frames + 1 && gl_caught(mut p) == 0
+    }
+}
+
+test "a large canvas can take the place of another without the window holding both" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<p>")
+        defer p.close()
+        let c = layer_cdp()
+        let r = receiver()
+        gl_start(mut c, mut p, mut r, "<canvas id=c width=8 height=8></canvas>")
+        // 134 MB each, half of what the window takes. `Receiver` allows no more.
+        let _ = p.evaluate("var big;function next(){if(big)big.remove();big=document.body.appendChild(document.createElement('canvas'));big.width=big.height=4096;big.style='width:50px;height:50px';var g=big.getContext('webgl2',{preserveDrawingBuffer:true});g.clearColor(1,0,0,1);g.clear(16640)}next()")?
+        let _ = idle(mut c, mut p, mut r)
+        assert r.c.canvases.len() == 2 && r.c.gl_bytes() > 134_217_728
+        let had = r.c.gl_bytes()
+        let _ = p.evaluate("next()")?
+        let _ = idle(mut c, mut p, mut r)
+        assert r.c.canvases.len() == 2 && r.c.gl_bytes() == had && c.casts[0].layers.gl.len() == 2
+    }
+}
+
+test "what can't be a layer, or what Metal refuses, is painted with the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for way in 0u32..3 {
+            let p = layer_page(net.Handle.offline()?, "<p>")
+            defer p.close()
+            let c = layer_cdp()
+            let r = receiver()
+            gl_start(mut c, mut p, mut r, if way == 0 { "<div style='width:100px;clip-path:circle(40px)'><canvas id=c width=100 height=60></canvas></div>" } else { "<canvas id=c width=100 height=60></canvas>" })
+            assert r.c.canvases.len() == (if way == 0 { 0u64 } else { 1u64 })
+            if way == 1 { gl_failed(mut c, mut p, r.c.canvases[0].id) }
+            if way == 2 { let _ = p.evaluate("gl.drawArrays(gl.TRIANGLE_FAN,0,4)")? }
+            let _ = idle(mut c, mut p, mut r)
+            assert r.c.canvases.is_empty() && !c.casts[0].layers.flat && !r.c.tree.layers.is_empty()
+            let clip = base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }
+            let px = plain_shot(mut p, clip, []).px
+            let i = (15u64 * 400 + 50) * 4
+            assert px[i + 2] > 200 && px[i] < 200
+            // Frames after that are painted too.
+            let uploads = r.uploads
+            let _ = p.evaluate("draw(.3)")?
+            let _ = idle(mut c, mut p, mut r)
+            assert r.uploads > uploads
+        }
+    }
+}
+
+test "the window shows a canvas where the painter puts it, with the same pixels" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        for (style, most) in [
+            ("", 0u32), ("position:absolute;left:30px;top:20px", 0), ("opacity:.5", 0), ("position:fixed;right:10px;bottom:10px;z-index:-1", 0)
+            ("border-radius:20px;border:4px solid blue;background:yellow", 300), ("transform:rotate(10deg)", 900)
+            ("margin:10px;width:200px;height:200px;object-fit:contain", 900), ("width:80px;height:120px;object-fit:cover;padding:5px", 900)
+        ] {
+            let p = layer_page(net.Handle.offline()?, "<p>")
+            defer p.close()
+            let c = layer_cdp()
+            let r = receiver()
+            p.record_canvases()
+            let _ = p.set_content("<!doctype html><style>body{margin:0;background:#eee}canvas{display:block}b{display:block;width:60px;height:30px;margin-top:-20px;position:relative;background:rgba(255,0,0,.5)}</style><canvas id=c width=120 height=80 style='${style}'></canvas><b></b>${GL_SCRIPT}", "https://example.test/")
+            c.frames[0].commit_ns += 1
+            let messages: Vec<Vec<u8>> = []
+            for _ in 0..6 {
+                std.time.sleep(std.time.millis(9))
+                let _ = layer_tick(mut c, mut p, std.perf.now_ns())
+                let rx = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+                while take_frame(mut rx) is .Some(f) { if f.kind == FRAME_LAYERS { messages.push(f.body.clone()) } }
+                c.casts[0].waiting = 0
+            }
+            receive_all(mut r, messages)
+            assert r.c.canvases.len() == 1 && gl_caught(mut p) == 0
+            let s = compositor.Screen.open()
+            defer s.close()
+            let got = on_screen(mut s, messages, 400, 300, std.perf.now_ns())
+            assert s.failed.is_empty()
+            p.host.enter(p.top)
+            p.prepare_canvases()
+            let want = plain_shot(mut p, base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, []).px
+            let off: u32 = 0
+            for i in 0..want.len() / 4 { for k in 0u64..3 { if (got[i * 4 + k].to_i32() - want[i * 4 + k].to_i32()).abs() > 6 { off += 1; break } } }
+            // Filters and edges differ by a little where it is scaled or turned.
+            if off > most { dbg(style.clone()); dbg(off) }
+            assert off <= most
+        }
+    }
+}
