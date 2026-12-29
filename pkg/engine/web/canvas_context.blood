@@ -67,6 +67,8 @@ priv struct Drawing {
     layers: Vec<u64> = []
     path: raster.Path = raster.Path.new()
     settings: CanvasRenderingContext2DSettings = CanvasRenderingContext2DSettings {}
+    /// Goes up with all that may have changed the pixels: no document version does.
+    edits: u64 = 0
 }
 priv struct Pen {
     text: CanvasType = CanvasType {}
@@ -128,10 +130,13 @@ priv fn cv_slots(slots: Slots, r: Ref) -> view Drawing from { slots } {
 
 priv fn edit_cv(mut s: Slots, r: Ref, f: (mut Drawing) -> ()) {
     if r.cls == CLS_IMAGE_BITMAP_RENDERING_CONTEXT {
+        s.image_bitmap_rendering_context.at[r.ix].ctx.edits += 1
         f(mut s.image_bitmap_rendering_context.at[r.ix].ctx)
     } else if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
+        s.canvas_rendering_context2_d.at[r.ix].ctx.edits += 1
         f(mut s.canvas_rendering_context2_d.at[r.ix].ctx)
     } else {
+        s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.edits += 1
         f(mut s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx)
     }
 }
@@ -360,15 +365,32 @@ priv fn cv_sizes(h: Host, mut out: Map<u32, layout.Replaced>) {
 
 /// Outside dispatch the document’s slots live in its idle runtime.
 /// Read the owning realm directly instead of building a document-to-realm table.
-priv fn cv_prepare(mut p: Page) {
+priv fn cv_realm(p: Page, k: u64) -> Option<u64> {
+    let doc = k >> 32
+    if doc != p.host.at && doc >= p.host.parked.len() { return .None }
+    let realm = if doc == p.host.at { p.host.view.scripts.realm } else { p.host.parked[doc].view.scripts.realm }
+    if realm >= p.runtimes.len_linear() { return .None }
+    .Some(realm.to_u64())
+}
+
+/// Which canvases have been drawn on since: scripts do that without touching the document.
+priv fn cv_marks(p: Page, mut bytes: std.bytes.Bytes) {
     for k in p.host.canvases.nodes.keys_view() {
-        let doc = k >> 32
-        if doc != p.host.at && doc >= p.host.parked.len() { continue }
-        let n = base.NodeId { ix:k.to_u32() }
-        if doc == p.host.at && p.host.box_of(n).is_none() { continue }
         let .Some(r) = p.host.canvases.nodes.lookup(k) else { continue }
-        let realm = if doc == p.host.at { p.host.view.scripts.realm } else { p.host.parked[doc].view.scripts.realm }
-        if realm >= p.runtimes.len_linear() { continue }
+        let .Some(realm) = cv_realm(p, k) else { continue }
+        bytes.push_u64_le(k)
+        bytes.push_u64_le(cv(p.runtimes[realm], r).edits)
+    }
+}
+
+/// Give the painter the canvases as they are now. Whoever paints a page calls this after its layout and before
+/// `Host.prepare_pictures`, or they stay empty.
+pub fn Page.prepare_canvases(mut p: Page) {
+    for k in p.host.canvases.nodes.keys_view() {
+        let n = base.NodeId { ix:k.to_u32() }
+        if k >> 32 == p.host.at.to_u64() && p.host.box_of(n).is_none() { continue }
+        let .Some(r) = p.host.canvases.nodes.lookup(k) else { continue }
+        let .Some(realm) = cv_realm(p, k) else { continue }
         let picture = paint.Picture.Pixels(cv_srgb(cv(p.runtimes[realm], r)))
         if p.host.canvases.pictures.lookup(k) is .Some(i) && i < p.host.pictures.items.len() {
             p.host.pictures.items[i] = move picture
