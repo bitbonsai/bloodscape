@@ -137,22 +137,22 @@ priv fn gl_once(mut c: Cdp, mut p: web.Page, how: str, script: str) {
     c.frames[0].commit_ns += 1
 }
 
+/// Three bytes per colour. Metal requires four-byte vertex alignment.
+priv const GL_STRIDE_THREE: str = """
+    program('layout(location=0) in vec2 a;layout(location=1) in vec3 k;out vec3 v;void main(){v=k;gl_Position=vec4(a,0.,1.);}','precision highp float;in vec3 v;out vec4 o;void main(){o=vec4(v,1.);}');
+    quad();gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Uint8Array(12).map((_,i)=>i%3?0:255),gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.UNSIGNED_BYTE,true,0,0);
+    gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    """
+
 test "a canvas drawn once that the window can't take is painted without anything else changing" {
     if !(std.os.target() is .MacOs) { return }
     provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
         let p = layer_page(net.Handle.offline()?, "<p>")
         defer p.close()
         let c = layer_cdp()
-        // Colours of three bytes in a row: Metal wants vertices four bytes apart. Only the messages show that. It is
-        // drawn while hidden, so that showing it is the only change to a page that is at rest, and one that paints nothing
-        // else: a look that paints is followed by another anyway.
-        gl_once(mut c, mut p, "", """
-            c.style='display:none;position:absolute;left:0;top:0';
-            program('layout(location=0) in vec2 a;layout(location=1) in vec3 k;out vec3 v;void main(){v=k;gl_Position=vec4(a,0.,1.);}','precision highp float;in vec3 v;out vec4 o;void main(){o=vec4(v,1.);}');
-            quad();gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Uint8Array(12).map((_,i)=>i%3?0:255),gl.STATIC_DRAW);
-            gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.UNSIGNED_BYTE,true,0,0);
-            gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
-            """)
+        // Showing it is the only change and paints nothing else that would prompt another look.
+        gl_once(mut c, mut p, "", "c.style='display:none;position:absolute;left:0;top:0';${GL_STRIDE_THREE}")
         let messages = gl_said(mut c, mut p)
         assert p.gpu_canvases().len() == 1 && !c.casts[0].layers.more
         let _ = p.evaluate("c.style.display='block'")?
@@ -167,6 +167,37 @@ test "a canvas drawn once that the window can't take is painted without anything
         let got = on_screen(mut s, messages, 400, 300, std.perf.now_ns())
         assert got[(30 * 400 + 50) * 4] == 255 && got[(30 * 400 + 50) * 4 + 1] == 0 && got[(30 * 400 + 150) * 4 + 1] == 255
         assert (p.evaluate("gl.getError()")?) == "0"
+    }
+}
+
+test "an idle GPU canvas keeps its texture when the preceding canvas needs CPU paint" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        let p = layer_page(net.Handle.offline()?, "<p>")
+        defer p.close()
+        let c = layer_cdp()
+        gl_once(mut c, mut p, "", """
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            const b=document.body.appendChild(document.createElement('canvas'));
+            const g=b.getContext('webgl2');g.clearColor(0,1,0,1);g.clear(g.COLOR_BUFFER_BIT);
+            """)
+        let messages = gl_said(mut c, mut p)
+        let shown = c.casts[0].layers.gl
+        assert shown.len() == 2 && shown[0].told && shown[0].w == 100 && shown[1].told
+        let idle_id = shown[1].id
+        // Move the first canvas to force a layer turn rather than a canvas-only tick.
+        let _ = p.evaluate("c.style.marginLeft='10px';${GL_STRIDE_THREE}")?
+        std.time.sleep(std.time.millis(9))
+        let _ = layer_tick(mut c, mut p, std.perf.now_ns())
+        assert !c.casts[0].layers.more && c.casts[0].layers.replan
+        for m in gl_said(mut c, mut p) { messages.push(m.clone()) }
+        assert !c.casts[0].layers.replan && c.casts[0].layers.gl.len() == 1 && c.casts[0].layers.gl[0].id == idle_id
+        let s = compositor.Screen.open()
+        defer s.close()
+        let got = on_screen(mut s, messages, 400, 300, std.perf.now_ns())
+        let a: u64 = (30 * 400 + 50) * 4
+        let b: u64 = (90 * 400 + 50) * 4
+        assert got[a] == 255 && got[a + 1] == 0 && got[b] == 0 && got[b + 1] == 255
     }
 }
 
