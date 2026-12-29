@@ -9,6 +9,12 @@ pub struct Splitter {
     rx: std.bytes.Bytes
     /// How much of `rx` is known to have no end of a message.
     scanned: u64 = 0
+    /// True while draining a skippable oversized JSON message up to its NUL terminator.
+    dropping: bool = false
+    /// Reply `id` captured from the prefix of an oversized JSON reply being drained.
+    dropped_id: Option<u64> = .None
+    /// True when a non-skippable message (e.g. `Page.frameNavigated`) exceeded `MAX_MESSAGE`.
+    fatal_overflow: bool = false
 }
 
 pub fn Splitter.new() -> Splitter { Splitter { rx: std.bytes.Bytes.new() } }
@@ -20,36 +26,192 @@ priv fn binary_limit(lead: u8) -> Option<u64> {
     if lead == compositor.LEAD_BYTE { .Some(compositor.MAX_MESSAGE) } else { .None }
 }
 
+priv fn oversized_reply_bytes(id: u64) -> Vec<u8> {
+    std.slice.to_vec(std.bytes.of_str("{\"id\":$id,\"error\":{\"message\":\"response exceeded maximum message size\"}}"))
+}
+
+/// Scans a small JSON object prefix for a top-level numeric `"id": N` field without allocating a tree.
+priv fn extract_reply_id(bytes: [u8]) -> Option<u64> {
+    let lim = std.num.min(bytes.len(), 256)
+    let i: u64 = 0
+    while i < lim && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') { i += 1 }
+    if i >= lim || bytes[i] != '{' { return .None }
+    i += 1
+    let depth: u64 = 1
+    while i < lim {
+        while i < lim && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') { i += 1 }
+        if i >= lim || bytes[i] == '}' { return .None }
+        if depth == 1 && i + 4 <= lim && bytes[i] == '"' && bytes[i + 1] == 'i' && bytes[i + 2] == 'd' && bytes[i + 3] == '"' {
+            let j = i + 4
+            while j < lim && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r' || bytes[j] == '\n') { j += 1 }
+            if j < lim && bytes[j] == ':' {
+                j += 1
+                while j < lim && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r' || bytes[j] == '\n') { j += 1 }
+                let start = j
+                let val: u64 = 0
+                while j < lim && bytes[j] >= '0' && bytes[j] <= '9' && (j - start) < 19 {
+                    val = val * 10 + (bytes[j] - '0').to_u64()
+                    j += 1
+                }
+                if j > start && (j == lim || bytes[j] == ',' || bytes[j] == '}' || bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r' || bytes[j] == '\n') {
+                    return .Some(val)
+                }
+            }
+        }
+        // Skip string literal or track nested braces/brackets.
+        if bytes[i] == '"' {
+            i += 1
+            while i < lim {
+                if bytes[i] == '\\' { i += 2 } else if bytes[i] == '"' { i += 1; break } else { i += 1 }
+            }
+            continue
+        }
+        if bytes[i] == '{' || bytes[i] == '[' { depth += 1 }
+        else if bytes[i] == '}' || bytes[i] == ']' {
+            if depth <= 1 { return .None }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Scans a small JSON object prefix for a top-level string `"method": "..."` field without allocating a tree.
+priv fn extract_event_method(bytes: [u8]) -> str {
+    let lim = std.num.min(bytes.len(), 256)
+    let i: u64 = 0
+    while i < lim && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') { i += 1 }
+    if i >= lim || bytes[i] != '{' { return "" }
+    i += 1
+    let depth: u64 = 1
+    while i < lim {
+        while i < lim && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') { i += 1 }
+        if i >= lim || bytes[i] == '}' { return "" }
+        if depth == 1 && i + 8 <= lim && bytes[i] == '"' && bytes[i + 1] == 'm' && bytes[i + 2] == 'e' &&
+            bytes[i + 3] == 't' && bytes[i + 4] == 'h' && bytes[i + 5] == 'o' && bytes[i + 6] == 'd' && bytes[i + 7] == '"' {
+            let j = i + 8
+            while j < lim && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r' || bytes[j] == '\n') { j += 1 }
+            if j < lim && bytes[j] == ':' {
+                j += 1
+                while j < lim && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r' || bytes[j] == '\n') { j += 1 }
+                if j < lim && bytes[j] == '"' {
+                    j += 1
+                    let out = ""
+                    while j < lim && bytes[j] != '"' && bytes[j] != '\\' && out.len() < 64 {
+                        out.push_scalar(bytes[j].to_u32())
+                        j += 1
+                    }
+                    if j < lim && bytes[j] == '"' { return move out }
+                }
+            }
+        }
+        if bytes[i] == '"' {
+            i += 1
+            while i < lim {
+                if bytes[i] == '\\' { i += 2 } else if bytes[i] == '"' { i += 1; break } else { i += 1 }
+            }
+            continue
+        }
+        if bytes[i] == '{' || bytes[i] == '[' { depth += 1 }
+        else if bytes[i] == '}' || bytes[i] == ']' {
+            if depth <= 1 { return "" }
+            depth -= 1
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Only DevTools inspection events (`Runtime.*`, `Network.*`, `DOM.*`) may be dropped when oversized
+/// or over-complex. Critical browser events like `Page.frameNavigated` must remain fatal.
+priv fn is_skippable_devtools_event(bytes: [u8]) -> bool {
+    let m = extract_event_method(bytes)
+    m.starts_with("Runtime.") || m.starts_with("Network.") || m.starts_with("DOM.")
+}
+
 /// The next whole message without its zero byte (or a length-prefixed binary GPU frame).
+/// Oversized replies (> `MAX_MESSAGE`) emit a synthetic error reply; oversized DevTools events
+/// (`Runtime.*`, `Network.*`, `DOM.*`) are drained up to their NUL byte; any other oversized message
+/// marks `overflown()` so the child connection terminates safely.
 pub fn Splitter.next(mut s: Splitter) -> Option<Vec<u8>> {
-    let n = s.rx.len()
-    if n == 0 { return .None }
-    if binary_limit(s.rx.view_range(0, 1)[0]) is .Some(most) {
-        if n < 5 { return .None }
-        let len = std.bytes.load_u32_le(s.rx, 1).to_u64()
-        if len > most { return .None }
-        if n < 5 + len { return .None }
-        let body = std.slice.to_vec(s.rx.view_range(0, 5 + len))
-        s.rx.consume(5 + len)
+    if s.fatal_overflow { return .None }
+    loop {
+        let n = s.rx.len()
+        if n == 0 { return .None }
+        if s.dropping {
+            let end = std.bytes.find_byte(s.rx.view_range(0, n), 0, n, 0)
+            if end >= n {
+                s.rx.consume(n)
+                s.scanned = 0
+                return .None
+            }
+            s.rx.consume(end + 1)
+            s.scanned = 0
+            s.dropping = false
+            if std.mem.replace(mut s.dropped_id, .None) is .Some(id) {
+                return .Some(oversized_reply_bytes(id))
+            }
+            continue
+        }
+        if binary_limit(s.rx.view_range(0, 1)[0]) is .Some(most) {
+            if n < 5 { return .None }
+            let len = std.bytes.load_u32_le(s.rx, 1).to_u64()
+            if len > most { return .None }
+            if n < 5 + len { return .None }
+            let body = std.slice.to_vec(s.rx.view_range(0, 5 + len))
+            s.rx.consume(5 + len)
+            s.scanned = 0
+            return .Some(move body)
+        }
+        let end = std.bytes.find_byte(s.rx.view_range(0, n), s.scanned, n, 0)
+        if end >= n {
+            if n > MAX_MESSAGE {
+                let prefix = s.rx.view_range(0, std.num.min(n, 256))
+                let rid = extract_reply_id(prefix)
+                if rid.is_some() || is_skippable_devtools_event(prefix) {
+                    s.dropped_id = rid
+                    s.rx.consume(n)
+                    s.scanned = 0
+                    s.dropping = true
+                } else {
+                    s.fatal_overflow = true
+                }
+                return .None
+            }
+            s.scanned = n
+            return .None
+        }
+        if end > MAX_MESSAGE {
+            let prefix = s.rx.view_range(0, std.num.min(end, 256))
+            let rid = extract_reply_id(prefix)
+            if rid is .Some(id) {
+                s.rx.consume(end + 1)
+                s.scanned = 0
+                return .Some(oversized_reply_bytes(id))
+            }
+            if is_skippable_devtools_event(prefix) {
+                s.rx.consume(end + 1)
+                s.scanned = 0
+                continue
+            }
+            s.fatal_overflow = true
+            return .None
+        }
+        let body = std.slice.to_vec(s.rx.view_range(0, end))
+        s.rx.consume(end + 1)
         s.scanned = 0
         return .Some(move body)
     }
-    let end = std.bytes.find_byte(s.rx.view_range(0, n), s.scanned, n, 0)
-    if end >= n { s.scanned = n; return .None }
-    if end > MAX_MESSAGE { return .None }
-    let body = std.slice.to_vec(s.rx.view_range(0, end))
-    s.rx.consume(end + 1)
-    s.scanned = 0
-    .Some(move body)
 }
 
-/// Whether the message that is under way is longer than we take.
+/// Whether a binary frame header or a non-skippable JSON message exceeded its maximum size.
 pub fn Splitter.overflown(s: Splitter) -> bool {
+    if s.fatal_overflow { return true }
     let n = s.rx.len()
-    if n > 0 && binary_limit(s.rx.view_range(0, 1)[0]) is .Some(most) {
+    if !s.dropping && n > 0 && binary_limit(s.rx.view_range(0, 1)[0]) is .Some(most) {
         return n >= 5 && std.bytes.load_u32_le(s.rx, 1).to_u64() > most
     }
-    n > MAX_MESSAGE
+    false
 }
 
 /// `s` as a JSON string, quotes included.
@@ -90,6 +252,8 @@ pub enum Note {
     Event { method: str, session: str, params: std.json.Value }
     Picture { session: str, picture: Picture }
     Layers(LayerNote)
+    /// An oversized or overly complex non-reply event was dropped safely.
+    Skipped
     /// It closed its end, or said something that isn't DevTools.
     Gone { why: str }
 }
@@ -106,11 +270,20 @@ pub fn part_of(v: std.json.Value, key: str) -> std.json.Value {
     if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
 }
 
-/// Each collection and each extra element costs a node. Counting delimiters even inside
-/// strings gives a conservative bound without parsing the message twice.
+/// Counts structural JSON delimiters (`[`, `{`, `,`) outside string literals so long strings
+/// full of commas (e.g. `console.log(Array(20000).join(','))`) are not mistaken for huge JSON trees.
 priv fn too_complex(bytes: [u8]) -> bool {
     let count: u64 = 0
+    let in_str = false
+    let esc = false
     for c in bytes {
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+            continue
+        }
+        if c == '"' { in_str = true; continue }
         if c is '[' | '{' | ',' {
             count += 1
             if count > 16_384 { return true }
@@ -127,7 +300,15 @@ fn read_note_capped(bytes: [u8], pixel_cap: u64) -> Note {
         if bytes.len() < 5 || std.bytes.load_u32_le(bytes, 1).to_u64() != bytes.len() - 5 { return .Layers(LayerNote { bad: true }) }
         return .Layers(read_layers(bytes))
     }
-    if bytes.len() > MAX_MESSAGE || too_complex(bytes) { return .Gone { why: "it sent too large a message" } }
+    if bytes.len() > MAX_MESSAGE || too_complex(bytes) {
+        if extract_reply_id(bytes) is .Some(id) {
+            return .Reply { id, failed: true, body: std.json.Value.parse("{\"message\":\"response too large or complex\"}") ?? .Null }
+        }
+        if is_skippable_devtools_event(bytes) {
+            return .Skipped
+        }
+        return .Gone { why: "it sent too large a message" }
+    }
     let v = std.json.decode_value_bytes(bytes, 64) catch { std.json.Bad { .. } => return .Gone { why: "it sent a message that isn't JSON" } }
     if v.get_view("id") is .Some(id) {
         let failed = v.get_view("error").is_some()

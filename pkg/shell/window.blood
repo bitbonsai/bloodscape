@@ -94,6 +94,18 @@ pub enum Msg {
     PageContext { x: f32, y: f32 }
     /// Dismiss the download status toast.
     DismissDownload
+    /// In-window DevTools drawer controls (`Cmd+Opt+I` / `Ctrl+Shift+I` / `F12`).
+    DevToolsToggle
+    DevToolsClose
+    DevToolsInspect
+    DevToolsTab(DevToolsTab)
+    DevToolsClear
+    DevToolsRefreshDom
+    DevToolsReplEdit(ui.FieldChange)
+    DevToolsReplSubmit
+    DevToolsReplHistory { older: bool }
+    DevToolsSelectRequest { id: str }
+    DevToolsToggleNode { node_id: u64 }
     /// Time to look which tabs may sleep.
     Tick
 }
@@ -113,6 +125,8 @@ pub struct Scene {
     /// Find-in-page bar state and focus tracking.
     pub find: FindState = FindState {}
     pub finding: bool = false
+    /// Console REPL text input field for the DevTools drawer.
+    pub devtools_repl: ui.TextField = ui.TextField {}
     /// Set when `Cmd+V` or context-menu Paste targets the page; fulfilled in `Shown.turn`.
     pub pending_paste: bool = false
     /// Why what was typed can't be opened, "" for nothing.
@@ -162,10 +176,11 @@ pub fn Scene.new(view: View) -> Scene {
     move s
 }
 
-/// The page area of a window of this size: the sidebar takes its share.
+/// The page area of a window of this size: the sidebar, top bars, and open DevTools drawer take their share.
 fn Scene.page_view(s: Scene) -> View {
     let top = TOP + (if s.find.open { FIND_BAR } else { 0.0 })
-    view_of(if s.sidebar { s.wide - SIDEBAR } else { s.wide }, s.high, top, s.scale)
+    let bottom = devtools_drawer_height(s.high, top, s.browser.devtools.open)
+    view_of(if s.sidebar { s.wide - SIDEBAR } else { s.wide }, s.high - bottom, top, s.scale)
 }
 
 /// Applies `theme` to the window chrome and page emulation. Returns true when it changed.
@@ -255,6 +270,7 @@ pub fn act_of(e: ui.InputEvent) -> Option<Act> {
     }
 }
 
+const NO_MODS: ui.Mods = ui.Mods {}
 const CMD: ui.Mods = ui.Mods { cmd: true }
 const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
 const CMD_ALT: ui.Mods = ui.Mods { cmd: true, opt: true }
@@ -300,6 +316,7 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
         return match key {
             .Char { ch: ']' } | .Right => .Some(.StepProfile { forward: true })
             .Char { ch: '[' } | .Left => .Some(.StepProfile { forward: false })
+            .Char { ch: 'i' } | .Char { ch: 'I' } | .Char { ch: 0x02C6 } => .Some(.DevToolsToggle)
             _ => .None
         }
     }
@@ -309,6 +326,12 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
             .Left => .Some(.StepSpace { forward: false })
             _ => .None
         }
+    }
+    if mods == TAB_BACK {
+        if key is .Char { ch: 'i' } | .Char { ch: 'I' } { return .Some(.DevToolsToggle) }
+    }
+    if mods == NO_MODS && key is .F { n: 12 } {
+        return .Some(.DevToolsToggle)
     }
     if key is .Tab {
         if mods == TAB_ON { return .Some(.Step { forward: true }) }
@@ -335,6 +358,7 @@ priv fn main_id() -> ui.Id { ui.key("root").child("all").child("main") }
 priv fn page_id() -> ui.Id { main_id().child("page") }
 priv fn field_id() -> ui.Id { main_id().child("bar").child("address") }
 priv fn find_field_id() -> ui.Id { main_id().child("find_bar").child("find_input") }
+priv fn devtools_repl_id() -> ui.Id { main_id().child("devtools").child("dt_repl_bar").child("dt_repl_input") }
 
 priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
     let t = palette_of(s.theme)
@@ -560,6 +584,11 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
             if e.kind is .Focus { return .Send(.PageFocus) }
             if act_of(e) is .Some(a) { .Send(.Did(a)) } else { .Pass }
         }
+        if s.browser.devtools.open {
+            let win_h = if s.high > 0.0 { s.high } else { START_H }
+            let top = TOP + (if s.find.open { FIND_BAR } else { 0.0 })
+            draw_devtools(s, mut v, devtools_drawer_height(win_h, top, true))
+        }
     }
 }
 
@@ -578,6 +607,12 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
         for ch in CMD_SHIFT_KEYS { if window_key(.Char { ch }, CMD_SHIFT) is .Some(m) { v.key(.Char { ch }, CMD_SHIFT, move m) } }
         v.key(.Char { ch: '[' }, CMD_ALT, .StepProfile { forward: false })
         v.key(.Char { ch: ']' }, CMD_ALT, .StepProfile { forward: true })
+        v.key(.Char { ch: 'i' }, CMD_ALT, .DevToolsToggle)
+        v.key(.Char { ch: 'I' }, CMD_ALT, .DevToolsToggle)
+        v.key(.Char { ch: 0x02C6 }, CMD_ALT, .DevToolsToggle)
+        v.key(.Char { ch: 'i' }, TAB_BACK, .DevToolsToggle)
+        v.key(.Char { ch: 'I' }, TAB_BACK, .DevToolsToggle)
+        v.key(.F { n: 12 }, ui.Mods {}, .DevToolsToggle)
         v.key(.Left, CMD_ALT, .StepProfile { forward: false })
         v.key(.Right, CMD_ALT, .StepProfile { forward: true })
         v.key(.Left, CMD_CTRL, .StepSpace { forward: false })
@@ -592,8 +627,8 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
     }
 }
 
-/// Room for the parts of the window: a few hundred rows in the sidebar.
-priv const NODES: u64 = 4_096
+/// Room for the parts of the window: sidebar rows plus an open DevTools drawer.
+priv const NODES: u64 = 6_144
 
 pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     // In a window with tabs macOS leaves Cmd+W to us, and closes the window with Cmd+Shift+W.
@@ -813,6 +848,74 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .DismissDownload => s.browser.active_download = .None
+        .DevToolsToggle => {
+            if s.browser.devtools.open {
+                s.browser.devtools_close_drawer()
+                if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+                cmds.focus(page_id())
+            } else {
+                s.leave_bar()
+                s.browser.devtools_open_drawer(.None)
+                if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+                if s.browser.devtools.tab is .Console { cmds.focus(devtools_repl_id()) }
+            }
+        }
+        .DevToolsClose => {
+            if s.browser.devtools.open {
+                s.browser.devtools_close_drawer()
+                if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+                cmds.focus(page_id())
+            }
+        }
+        .DevToolsInspect => {
+            s.leave_bar()
+            let was_open = s.browser.devtools.open
+            s.browser.devtools_open_drawer(.Some(.Elements))
+            s.browser.devtools_refresh_dom()
+            if !was_open && s.wide > 0.0 { s.browser.resize(s.page_view()) }
+        }
+        .DevToolsTab(tab) => {
+            s.browser.devtools.tab = tab
+            s.browser.devtools.dirty = true
+            if tab is .Elements && s.browser.devtools.dom_root.is_none() {
+                s.browser.devtools_refresh_dom()
+            }
+            if tab is .Console { cmds.focus(devtools_repl_id()) }
+        }
+        .DevToolsClear => {
+            match s.browser.devtools.tab {
+                .Console => s.browser.devtools.clear_console()
+                .Network => s.browser.devtools.clear_network()
+                .Elements => {}
+            }
+        }
+        .DevToolsRefreshDom => s.browser.devtools_refresh_dom()
+        .DevToolsReplEdit(change) => {
+            let _ = s.devtools_repl.apply_change(change)
+        }
+        .DevToolsReplSubmit => {
+            let expr = s.devtools_repl.value.clone()
+            if expr.trim() != "" {
+                s.devtools_repl.set("")
+                s.browser.devtools_eval(expr)
+            }
+        }
+        .DevToolsReplHistory { older } => {
+            if s.browser.devtools.step_repl_history(s.devtools_repl.value, older) is .Some(next) {
+                let len = next.len()
+                s.devtools_repl.set(next)
+                s.devtools_repl.select(len, len)
+            }
+        }
+        .DevToolsSelectRequest { id } => {
+            if s.browser.devtools.selected_request == id {
+                s.browser.devtools.selected_request = ""
+            } else {
+                s.browser.devtools.selected_request = id
+            }
+            s.browser.devtools.dirty = true
+        }
+        .DevToolsToggleNode { node_id } => s.browser.devtools_toggle_node(node_id)
         .Tick => {
             s.browser.tick(s.setup.tick_secs, s.setup.life)
             s.save_due = true
@@ -1090,7 +1193,7 @@ priv fn clear_page_slot(mut runner: ui.app.Runner<WindowId, Msg>, face: u64) nee
 
 /// Whether a `.Note` from the child process requires an immediate window redraw on its own.
 /// `.Reply` carries no pixels; `.Layers` invalidates when a frame is bound.
-pub fn note_needs_redraw(n: Note) -> bool { !(n is .Reply { .. } | .Layers(_)) }
+pub fn note_needs_redraw(n: Note) -> bool { !(n is .Reply { .. } | .Layers(_) | .Skipped) }
 
 /// Writes the tabs down when they have changed.
 priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } {
@@ -1167,6 +1270,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if std.mem.replace(mut w.scene.browser.pending_find_result, .None) is .Some((seq, active, total)) {
         if w.scene.find.apply_result(seq, active, total) { changed = true }
     }
+    if std.mem.replace(mut w.scene.browser.devtools.dirty, false) { changed = true }
     if std.mem.replace(mut w.scene.browser.pending_clipboard_write, .None) is .Some(text) {
         let _ = w.runner.with_window(.Main, { mut sh => let _ = sh.clipboard_write(text) })
     }
@@ -1224,6 +1328,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
                         w.scene.browser.context_paste(info.css_x, info.css_y, text)
                     }
                 }
+                .Inspect => { let _ = w.runner.send(mut w.scene, .Main, .DevToolsInspect, update_scene) }
             }
             changed = true
         }
