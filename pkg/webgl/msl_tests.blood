@@ -1,0 +1,395 @@
+/// Shaders that together use everything the compiler can say. That Metal takes what comes out isn't checked here,
+/// where nothing depends on the system; `xcrun metal` has to be run on it by hand.
+namespace webgl
+
+/// Two shaders, and what has to be in their translation.
+priv struct MslCase { name: str, vs: str, fs: str, has: Vec<str> = [] }
+
+priv fn msl_program(vs: str, fs: str) -> Program fails { Bad } {
+    let v = Shader { vertex:true,source:base.own(vs) }
+    let f = Shader { source:base.own(fs) }
+    compile_shader(mut v)
+    compile_shader(mut f)
+    if !v.compiled { fail Bad { why:v.log.clone() } }
+    if !f.compiled { fail Bad { why:f.log.clone() } }
+    let shaders: Vec<Shader> = [Shader {}]
+    shaders.push(move v)
+    shaders.push(move f)
+    let p = Program { vs:1,fs:2 }
+    link(mut p,shaders)
+    if !p.linked { fail Bad { why:p.log.clone() } }
+    move p
+}
+priv fn msl_cases() -> Vec<MslCase> {
+    let quad = "attribute vec2 p;varying vec2 uv;void main(){uv=p*.5+.5;gl_Position=vec4(p,0.,1.);}"
+    let quad3 = "#version 300 es\nin vec2 p;out vec2 uv;void main(){uv=p*.5+.5;gl_Position=vec4(p,0.,1.);}"
+    [
+        MslCase { name:"ribbon",vs:"""
+            #version 300 es
+            in vec3 middle, away, normal; in float along;
+            uniform mat3 turn, own; uniform float size, grown, aspect, seam; uniform vec2 shift, stretch;
+            out vec3 n, at, local; out float t;
+            void main() {
+                float k = clamp((grown * 1.2 - along) / .2, 0., 1.);
+                k = sqrt(1. - (1. - k) * (1. - k));
+                float start = 1. - clamp(along / .05, 0., 1.);
+                k *= mix(sqrt(1. - start * start), 1., max(1. - seam, smoothstep(.9, 1., grown)));
+                local = middle + away * k;
+                at = turn * ((own * local) * stretch.xyx) * size + vec3(shift, 0.);
+                n = turn * (own * normal); t = along;
+                float d = 6.5 - at.z;
+                gl_Position = vec4(at.x * 5. / aspect, at.y * 5., (d - 3.) / 6. * d, d);
+            }
+            """,fs:"""
+            #version 300 es
+            precision highp float;
+            in vec3 n, at, local; in float t;
+            uniform vec3 stops[8]; uniform float by_t, alpha, shine, time;
+            out vec4 color;
+            vec3 ramp(float x) {
+                x = clamp(x, 0., 1.) * 7.; int i = int(min(floor(x), 6.));
+                return mix(stops[i], stops[i + 1], smoothstep(0., 1., x - float(i)));
+            }
+            vec3 film(float x) { return .5 + .5 * cos(6.2832 * (x + vec3(0., .33, .67))); }
+            void main() {
+                vec3 m = normalize(n), v = normalize(vec3(0., 0., 6.5) - at), sun = normalize(vec3(-.4, .8, .6));
+                vec3 base = ramp(mix(local.x / 2.5 + .5, t, by_t));
+                if (by_t > .5) {
+                    float far = length(local.xy - vec2(-.3, .2));
+                    base = mix(base, vec3(1., .3, .4), smoothstep(.48, .5, far) * max(step(.5, t), smoothstep(.2, .3, local.y)));
+                } else {
+                    float far = length(local.xy + vec2(1.1, .9));
+                    base = mix(base, vec3(0., .1, .9), (1. - smoothstep(.7, .8, far)) * exp(-max(.8 - far, 0.) / .1));
+                }
+                float face = max(dot(m, v), 0.), light = dot(m, sun) * .5 + .5, rim = pow(1. - face, 2.2);
+                vec3 c = mix(base * (.5 + .6 * light * light), mix(base, vec3(1.), .7), rim * .6);
+                c += pow(max(dot(m, normalize(sun + v)), 0.), 28.) * .2;
+                float band = exp(-pow((at.x * .8 + at.y * .6 - shine) / .3, 2.));
+                c += film(at.x + face + time * .1) * band * (.3 + rim);
+                color = vec4(c * alpha, alpha);
+            }
+            """,has:["min(","0.5f"] }
+        MslCase { name:"perspective and light",vs:"""
+            attribute vec3 position; attribute vec3 normal; attribute vec4 tint;
+            uniform mat4 projection, view; uniform mat3 turn;
+            varying vec3 n, at; varying vec4 paint;
+            void main() {
+                vec4 p = view * vec4(position, 1.);
+                at = p.xyz; n = normalize(turn * normal); paint = tint;
+                gl_Position = projection * p;
+            }
+            """,fs:"""
+            precision mediump float;
+            varying vec3 n, at; varying vec4 paint;
+            uniform vec3 sun, ambient; uniform float gloss;
+            void main() {
+                vec3 m = normalize(n), l = normalize(sun - at), r = reflect(-l, m), e = normalize(-at);
+                float shine = pow(max(dot(r, e), 0.), gloss);
+                vec3 c = paint.rgb * (ambient + max(dot(m, l), 0.)) + shine;
+                gl_FragColor = vec4(c, 1.) * paint.a;
+            }
+            """,has:["[[attribute(2)]]","pow("] }
+        MslCase { name:"discard, facing, place and slopes",vs:quad.clone(),fs:"""
+            #extension GL_OES_standard_derivatives : enable
+            precision highp float;
+            varying vec2 uv;
+            void main() {
+                if (mod(floor(gl_FragCoord.x), 4.) == 3.) discard;
+                float line = fwidth(uv.x) * 4. + abs(dFdx(uv.y)) + dFdy(uv.y) * 4.;
+                gl_FragColor = vec4(gl_FrontFacing ? .75 : .25, gl_FragCoord.y / 16., line, gl_FragCoord.z * gl_FragCoord.w);
+            }
+            """,has:["discard_fragment();","[[front_facing]]","dfdx(","dfdy("] }
+        MslCase { name:"loops, branches and returns",vs:quad3.clone(),fs:"""
+            #version 300 es
+            precision highp float; precision highp int;
+            in vec2 uv; uniform int turns; out vec4 o;
+            float pick(int i) {
+                switch (i) { case 0: return .1; case 1: case 2: return .2; default: break; }
+                for (int k = 0; k < 8; k++) { if (k == i) return float(k) * .05; if (k == 2) continue; }
+                return .9;
+            }
+            void main() {
+                float sum = 0.; int n = 0;
+                for (int i = 0; i < 6; i++) {
+                    if (i == 1) continue;
+                    if (uv.x * 6. < float(i)) break;
+                    for (int j = 0; j < 3; j++) { if (j > i) break; sum += pick(i + j) * .05; }
+                }
+                do { n++; if (uv.y > .5 && n == 3) break; } while (n < 5);
+                int w = 0; while (w < turns) { w += 2; }
+                do { do { n++; } while (n < 7); } while (n < 9);
+                o = vec4(sum, float(n) / 10., float(w) / 20., uv.x > .5 ? pick(1) : pick(7));
+            }
+            """,has:["do {","break;","++turns"] }
+        MslCase { name:"structs and arrays",vs:quad3.clone(),fs:"""
+            #version 300 es
+            precision highp float;
+            struct Light { vec3 at; vec3 color; float far; };
+            uniform Light lights[3]; uniform mat3 turns[2]; uniform int pick;
+            in vec2 uv; out vec4 o;
+            const float table[5] = float[5](.1, .3, .5, .2, .4);
+            void main() {
+                vec3 sum = vec3(0.); vec3 parts[4]; mat2 m = mat2(1.);
+                for (int i = 0; i < 3; i++) {
+                    float d = distance(lights[i].at.xy, uv);
+                    parts[i] = lights[i].color * max(0., 1. - d / (lights[i].far + .5));
+                    sum += parts[i];
+                }
+                int k = int(uv.x * 9.);
+                parts[k].y = .5; parts[pick + 100] = vec3(9.); m[k & 1][1] = .25;
+                o = vec4(sum.x * .3 + parts[k - 4].y * .2, (turns[pick & 1] * sum).y * .2, table[k] + m[0][1], m[1][1] * uv[k & 1]);
+            }
+            """,has:["uint m["," * 7u]"] }
+        MslCase { name:"textures",vs:quad.clone(),fs:"""
+            precision mediump float;
+            varying vec2 uv; uniform sampler2D near, smooth_one; uniform samplerCube sky;
+            void main() {
+                vec4 a = texture2D(near, uv * 1.5 - .25), b = texture2D(smooth_one, uv, .5);
+                gl_FragColor = a * .5 + b * .4 + texture2DProj(near, vec3(uv, 2.)) * .1 + textureCube(sky, vec3(uv, 1.)) * 0.;
+            }
+            """,has:["texture2d<float> t0 [[texture(0)]]","sampler s1 [[sampler(1)]]","bias(0.5f)"] }
+        MslCase { name:"every kind of texture",vs:"""
+            #version 300 es
+            in vec2 p; uniform sampler2D high; out vec2 uv; flat out ivec2 size;
+            void main() { size = textureSize(high, 0); uv = p + texture(high, p).xy + textureLod(high, p, 1.).xy + texelFetch(high, ivec2(gl_VertexID, 0), 0).xy; gl_Position = vec4(p, 0., 1.); }
+            """,fs:"""
+            #version 300 es
+            precision highp float; precision highp int;
+            precision highp sampler3D; precision highp sampler2DArray; precision highp sampler2DShadow;
+            precision highp isampler2D; precision highp usampler2D; precision highp usampler3D; precision highp isampler2DArray; precision highp usamplerCube;
+            precision highp samplerCubeShadow; precision highp sampler2DArrayShadow;
+            in vec2 uv; flat in ivec2 size;
+            uniform sampler2D a; uniform sampler3D b; uniform samplerCube c; uniform sampler2DArray d;
+            uniform sampler2DShadow e; uniform samplerCubeShadow f; uniform sampler2DArrayShadow g;
+            uniform isampler2D h; uniform usampler2D i; uniform usampler3D j; uniform isampler2DArray k; uniform usamplerCube l;
+            uniform sampler2D several[2];
+            out vec4 o;
+            void main() {
+                vec3 q = vec3(uv, .5);
+                o = texture(a, uv) + textureLod(a, uv, 2.) + textureGrad(a, uv, dFdx(uv), dFdy(uv)) + textureOffset(a, uv, ivec2(1, -2)) + textureProj(a, vec4(uv, 0., 2.));
+                o += texture(b, q, .5) + textureLod(b, q, 0.) + textureGrad(b, q, dFdx(q), dFdy(q)) + textureLodOffset(b, q, 0., ivec3(1, 2, -3));
+                o += texture(c, q) + textureLod(c, q, 1.) + textureGrad(c, q, dFdx(q), dFdy(q));
+                o += texture(d, q) + textureLod(d, q, 1.) + textureGrad(d, q, dFdx(uv), dFdy(uv)) + textureOffset(d, q, ivec2(3, 4));
+                o.x += texture(e, q) + textureLod(e, q, 0.) + textureGrad(e, q, dFdx(uv), dFdy(uv)) + textureOffset(e, q, ivec2(1, 1)) + textureProj(e, vec4(uv, .5, 1.));
+                o.y += texture(f, vec4(q, .5)) + texture(g, vec4(q, .5));
+                o += vec4(texture(h, uv)) + vec4(texture(i, uv)) + vec4(texture(j, q)) + vec4(texture(k, q)) + vec4(texture(l, q));
+                o += texelFetch(a, ivec2(1, 2), 0) + texelFetch(b, ivec3(1, 2, 3), 1) + texelFetch(d, ivec3(1, 2, 3), 0) + texelFetchOffset(a, size, 0, ivec2(-1, 1));
+                o += vec4(texelFetch(h, size, 0)) + vec4(texelFetch(j, ivec3(size, 1), 0)) + vec4(texelFetch(k, ivec3(size, 1), 0));
+                o.xyz += vec3(textureSize(b, 0)) + vec3(textureSize(d, 1)) + vec3(textureSize(c, 0), 1) + vec3(textureSize(e, 0), 1);
+                o += texture(several[0], uv) + texture(several[1], uv);
+            }
+            """,has:["texture3d<float>","texturecube<float>","texture2d_array<float>","depth2d<float>","depthcube<float>","depth2d_array<float>","texture2d<int>","texture3d<uint>","sample_compare(","gradient3d(","get_num_mip_levels()"] }
+        MslCase { name:"integers and bits",vs:quad3.clone(),fs:"""
+            #version 300 es
+            precision highp float; precision highp int;
+            in vec2 uv; uniform int zero; uniform uint big; uniform float nothing; out vec4 o;
+            void main() {
+                int a = int(uv.x * 40.) - 20, b = int(uv.y * 8.) - 4; uint c = uint(uv.x * 100.), d = uint(uv.y * 7.);
+                int q = a / b + a % b + (a << 3) + (a >> 1) - ~b + abs(a) + sign(b) + min(a, b) * max(a, b) + clamp(a, -3, 5);
+                uint r = c / (d + 1u) + c % (d + 1u) + (c >> 1) ^ (d & 5u) | (big >> 28);
+                int minus = uv.x > .5 ? -1 : -2; for (int i = 0; i < 3; i++) minus = minus * 3 - 1;
+                bool odd = isnan(nothing / nothing) || isinf(1. / nothing);
+                uint h = packHalf2x16(uv), s = packSnorm2x16(uv), t = packUnorm2x16(uv);
+                float back = unpackHalf2x16(h).x + unpackSnorm2x16(s).y + unpackUnorm2x16(t).x;
+                float same = intBitsToFloat(floatBitsToInt(uv.x)) + uintBitsToFloat(floatBitsToUint(uv.y));
+                o = vec4(float(q & 255) / 255., float(r & 63u) / 63., float(minus & 127) / 127. + (odd ? 0. : .1) + float(5 / zero) * 0., (back + same) * .2);
+            }
+            """,has:["nv_idiv(","nv_udiv(","nv_ftoi(","half2("] }
+        MslCase { name:"flat values, several colours and depth",vs:"""
+            #version 300 es
+            in vec4 p; in ivec4 whole_numbers; in uvec2 ids; in mat2 m;
+            flat out ivec3 i; flat out uint u; flat out float f; out vec4 many[2]; out float last;
+            void main() {
+                i = whole_numbers.xyz + gl_VertexID; u = ids.x + uint(gl_InstanceID); f = p.x; many[0] = p; many[1] = p.wzyx; last = m[1].x;
+                gl_Position = p; gl_PointSize = 5.;
+            }
+            """,fs:"""
+            #version 300 es
+            precision highp float; precision highp int;
+            flat in ivec3 i; flat in uint u; flat in float f; in vec4 many[2]; in float last;
+            layout(location = 0) out vec4 a; layout(location = 1) out ivec2 b; layout(location = 3) out uvec4 c; layout(location = 4) out vec2 d[2];
+            void main() {
+                a = vec4(f) + many[i.x & 1] + last; b = i.yz; c = uvec4(u); d[0] = gl_PointCoord; d[1] = vec2(1.);
+                gl_FragDepth = many[1].x + gl_DepthRange.diff;
+            }
+            """,has:["[[flat]]","[[vertex_id]]","[[instance_id]]","[[color(3)]]","[[color(5)]]","[[depth(any)]]","[[point_coord]]","int4 a1","uint4 a2"] }
+        MslCase { name:"uniform blocks",vs:"""
+            #version 300 es
+            layout(std140) uniform Scene { mat4 camera; vec3 eye; float far; } scene;
+            in vec3 p; out vec3 way;
+            void main() { way = p - scene.eye; gl_Position = scene.camera * vec4(p, 1.); }
+            """,fs:"""
+            #version 300 es
+            precision highp float;
+            struct Item { vec3 color; int kind; };
+            layout(std140) uniform Items { Item items[4]; bvec2 on; };
+            layout(std140) uniform Scene { mat4 camera; vec3 eye; float far; } scene;
+            in vec3 way; out vec4 o;
+            void main() { int i = int(way.x); o = vec4(items[i].color * float(items[i].kind), on.x ? scene.far : 0.); }
+            """,has:["u.w["] }
+        MslCase { name:"mathematics",vs:quad3.clone(),fs:"""
+            #version 300 es
+            precision highp float;
+            in vec2 uv; uniform float e; out vec4 o;
+            void main() {
+                float x = uv.x * .9 + .05, y = uv.y * .9 + .05; vec3 a = vec3(x, y, .5), b = vec3(y, .3, x); float part;
+                float s = sin(x) + cos(y) + tan(x) + asin(x) + acos(y) + atan(x) + atan(y, x) + atan(-y, -x);
+                s += sinh(x) + cosh(y) + tanh(x) + asinh(-x) + acosh(1. + y) + atanh(x);
+                float t = pow(x, y) + pow(x - .5, 2.) + pow(x - .5, 3.) + pow(x - .5, 4.) + exp(x) + exp2(y) + log(x) + log2(y) + sqrt(x) + inversesqrt(y);
+                t += pow(x, e) + modf(x * 5., part) + part + mod(-x, .3) + fract(-y) + round(x * 3.) + roundEven(y * 5.) + trunc(-x * 4.) + ceil(x) + floor(-y) + sign(x - .5) + abs(-y);
+                vec3 v = cross(a, b) + reflect(a, normalize(b)) + refract(normalize(a), normalize(b), .7) + faceforward(a, b, a) + mix(a, b, .3) + mix(a, b, lessThan(a, b)) + clamp(a, .2, .6) + step(.5, a) + smoothstep(.1, .8, b);
+                mat3 m = inverse(mat3(1., x, 0., 0., 1., y, x, 0., 1.)) * transpose(outerProduct(a, b));
+                float w = determinant(mat2(x, y, .1, .2)) + length(a) + distance(a, b) + radians(90.) * degrees(x) * .01 + dot(a, b);
+                o = vec4(fract(s * .37), fract(t * .11 + 1.), fract(dot(v, vec3(.13))), fract(w + dot(m * a, b)));
+            }
+            """,has:["atan2(","copysign(","rint(","sinh("] }
+        MslCase { name:"names that mean something to Metal",vs:"""
+            attribute vec2 as_type; uniform mat4 constant, u; uniform vec4 nv_vertex; varying vec2 thread, stage_in;
+            void main() { vec2 device = as_type; thread = device; stage_in = nv_vertex.xy; gl_Position = constant * u * vec4(device, 0., 1.); }
+            """,fs:"""
+            precision mediump float;
+            struct metal { float discard_fragment; vec2 kernel; };
+            uniform metal vertex[2]; uniform vec4 float4; uniform sampler2D t0, sampler; varying vec2 thread, stage_in;
+            float fragment(float using_namespace) { return using_namespace * 2.; }
+            void main() { vec4 r2 = texture2D(sampler, thread) + texture2D(t0, stage_in); gl_FragColor = r2 + fragment(vertex[1].discard_fragment) + float4 + vertex[0].kernel.x; }
+            """,has:["nv_fragment"] }
+    ]
+}
+/// The number after each `before`, 0 for what isn't one.
+priv fn msl_numbers(text: str, before: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    loop {
+        at = text.find_from(before,at) ?? return move out
+        at += before.len()
+        let end = at
+        while end < text.len() && digit(text.byte(end)) { end += 1 }
+        out.push(std.num.parse_u64(text[at..end]) ?? 0)
+    }
+}
+/// What must hold for any program: blocks that close, plain characters, and no place outside of an array. Places that
+/// aren't known are clamped, or compared before a write.
+priv fn msl_check(m: MslProgram) {
+    let depth: i32 = 0
+    for i in 0..m.source.len() {
+        let c = m.source.byte(i)
+        assert c == '\n' || (c >= ' ' && c < 127)
+        if c == '{' { depth += 1 }
+        if c == '}' { depth -= 1 }
+        assert depth >= 0
+    }
+    assert depth == 0
+    assert !m.source.contains("//") && !m.source.contains("/*") && !m.source.contains("\\")
+    let words = (m.uniforms_size/4).to_u64()
+    for n in msl_numbers(m.source,"u.w[") { assert n < words }
+    for line in m.source.lines() {
+        if line.starts_with("vertex ") || line.starts_with("fragment ") || line.starts_with("static ") { continue }
+        if line.starts_with("uint m[") { continue }
+        for name in ["u.w[","m["] {
+            let at = line.find(name) ?? continue
+            let end = line.find_from("]",at) ?? line.len()
+            if line[at..end].contains("*") { assert line[at..end].contains("min(") || line.contains(" < ") }
+        }
+    }
+}
+
+test "every shader becomes Metal source that stays inside its arrays" {
+    for c in msl_cases() {
+        for bottom_up in [true,false] {
+            let p = msl_program(c.vs,c.fs)?
+            let m = msl_emit(p,MslOptions { bottom_up })?
+            msl_check(m)
+            for part in c.has { if !m.source.contains(part) { assert c.name == "has $part" } }
+            assert m.source.contains("vertex Varyings nv_vertex(") && m.source.contains("fragment Colors nv_fragment(")
+        }
+    }
+}
+
+test "clip space, and both ways up" {
+    let p = msl_program("attribute vec4 p;void main(){gl_Position=p;}","precision highp float;void main(){gl_FragColor=vec4(gl_FragCoord.y);}")?
+    let down = msl_emit(p,MslOptions {})?
+    assert down.source.contains("out.position = float4(r2, -r3, (r4 + r5) * 0.5f, r5);")
+    assert down.source.contains("in.position.y") && !down.source.contains("u.w[3]")
+    let up = msl_emit(p,MslOptions { bottom_up:false,uniform_buffer:30 })?
+    assert up.source.contains("out.position = float4(r2, r3, (r4 + r5) * 0.5f, r5);")
+    assert up.source.contains("(as_type<float>(u.w[3]) - in.position.y)")
+    assert up.source.contains("[[buffer(30)]]")
+}
+
+test "names of the page don't get into the source" {
+    let p = msl_program("attribute vec2 zq_a;varying vec2 zq_v;void main(){vec2 zq_l=zq_a;zq_v=zq_l;gl_Position=vec4(zq_l,0.,1.);}",
+        "precision highp float;struct zq_s{vec2 zq_f;};uniform zq_s zq_u[2];uniform sampler2D zq_t;varying vec2 zq_v;vec4 zq_g(vec2 zq_p){return texture2D(zq_t,zq_p);}void main(){gl_FragColor=zq_g(zq_v+zq_u[1].zq_f);}")?
+    let m = msl_emit(p,MslOptions {})?
+    assert !m.source.contains("zq_")
+    assert m.textures.len() == 1 && !m.textures[0].vertex && m.textures[0].slot == 0 && m.textures[0].kind == FLOAT
+}
+
+test "uniforms are packed where the source reads them" {
+    let g = Context.new(Attributes { two:true },4,4)
+    g.programs.push(msl_program("uniform mat2 a;uniform float k;attribute vec2 p;void main(){gl_Position=vec4(a*p*k,0.,1.);}",
+        "#version 300 es\nprecision highp float;uniform float k;uniform vec2 list[3];uniform int i;uniform sampler2D t;layout(std140) uniform B{float x;vec2 y;};out vec4 o;void main(){o=vec4(list[i]*k,x,y.y)+texture(t,y);}")?)
+    let m = try { g.msl(1,MslOptions {})? } catch { MslUnsupported { why } => { assert why == ""; return } }
+    let out: Vec<u32> = []
+    // The block has no buffer yet.
+    assert !g.msl_uniforms(1,m,4,mut out)
+    let data: Vec<u8> = Vec.filled(16,0)
+    data[14] = 64
+    data[15] = 64
+    g.buffers.push(Buffer { data:move data })
+    g.bindings[0] = Range { buffer:1 }
+    let index = find_entry(g.programs[1].uniforms,"list").to_u32()+1
+    let e = uniform(mut g.programs[1],index | (1 << 10),[7.0,8.0],FLOAT,2,false)
+    assert e == 0
+    let unit = find_entry(g.programs[1].uniforms,"t").to_u32()+1
+    let e = uniform(mut g.programs[1],unit,[5.0],INT,1,false)
+    assert e == 0
+    assert g.msl_uniforms(1,m,4,mut out)
+    assert out.len()*4 == m.uniforms_size.to_u64()
+    assert out[0] == 0 && std.f32.from_bits(out[1]) == 1.0 && std.f32.from_bits(out[3]) == 4.0
+    assert g.msl_unit(1,m.textures[0]) == 5
+    let start: u64 = 0
+    for n in msl_numbers(m.source,"u.w[") { if m.source.contains("u.w[${n}u + min(") { start = n; break } }
+    assert start != 0
+    assert std.f32.from_bits(out[start+2]) == 7.0 && std.f32.from_bits(out[start+3]) == 8.0
+    let three = false
+    for x in out { if std.f32.from_bits(x) == 3.0 { three = true } }
+    assert three
+}
+
+test "what Metal can't do is refused with a reason" {
+    let p = Program {}
+    assert (try msl_emit(p,MslOptions {})).is_err()
+    let p = msl_program("void main(){gl_Position=vec4(0.);}","precision highp float;void main(){vec4 big[4096];int i=int(gl_FragCoord.x);big[i]=vec4(1.);gl_FragColor=big[i];}")?
+    match try msl_emit(p,MslOptions {}) { .Ok(_) => { assert false }, .Err(e) => { assert e.why == "arrays too large" } }
+    let g = Context.new(Attributes {},1,1)
+    assert (try g.msl(9,MslOptions {})).is_err()
+    // Jumps that cross can't come from the compiler.
+    let s = Stage { vertex:false,seed:Vec.filled(24,0.0),code:[Ins { op:.Skip,dst:2,a:21 },Ins { op:.Mov,dst:2,a:21 },Ins { op:.Mov,dst:3,a:21 },Ins { op:.Repeat,dst:1,a:21 }] }
+    let words: u32 = 0
+    let ranges: Vec<MslRange> = []
+    let m = msl_stage(s,true,mut words,mut ranges)?
+    match try msl_body(mut m,s) { .Ok(_) => { assert false }, .Err(e) => { assert e.why == "jump that doesn't nest" } }
+}
+
+test "mutated shaders never give broken source" {
+    let seed: u32 = 0x51a7e
+    let source = "precision highp float;uniform vec3 k[3];uniform int n;uniform sampler2D t;struct S{vec2 a;int b;};void main(){S s=S(vec2(1.,.5),2);vec3 v[3];for(int i=0;i<3;i++){v[i]=k[i]+sin(s.a.xyx);if(i==n)continue;s.b+=i;}if(v[1].x>.5)discard;gl_FragColor=vec4(v[n],1.)+texture2D(t,s.a);}"
+    let alphabet = " !%&()*+,-./0123456789:;<=>?[]^_abcikmnstvxyz{|}~"
+    let made: u32 = 0
+    for _ in 0..1500 {
+        let b = std.text.Builder.new()
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let at = (seed>>8).to_u64()%source.len()
+        for i in 0..source.len() {
+            if i != at { b.push_byte(source.byte(i)&127); continue }
+            for n in 0..(seed>>4).to_u64()%3 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+                b.push_byte(alphabet.byte((seed>>8).to_u64()%alphabet.len())&127)
+            }
+        }
+        if (try msl_program("void main(){gl_Position=vec4(0.);}",b.finish())) is .Ok(p) {
+            if (try msl_emit(p,MslOptions {})) is .Ok(m) { msl_check(m); made += 1 }
+        }
+    }
+    assert made > 20
+}
