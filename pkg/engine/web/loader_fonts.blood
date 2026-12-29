@@ -16,8 +16,14 @@ const FONT_WAIT_NS: u64 = 5_000_000_000
 /// index and leave the large glyph data on disk until layout needs it.
 priv const FONT_HEAD: u64 = 1_048_576
 priv const FONT_TAIL: u64 = 524_288
+/// A bitmap font this large is read in part at first: `fonts.FontDb.add_head`.
+priv const FAR_FONT: u64 = 16_777_216
 @derive(Copy)
-pub struct FontRead { pub ix: u32, pub sampled: bool }
+pub struct FontRead { pub ix: u32, pub sampled: bool, pub kind: FontReadKind = .File }
+
+/// The file, its start, or pieces of it: which ones is in `FontState.asked`.
+@derive(Copy, Eq)
+pub enum FontReadKind { File, Head, Parts(u32) }
 
 /// At most one reusable system index per worker. ListFonts must verify
 /// *all* source files again before even one entry can be used.
@@ -82,6 +88,11 @@ pub struct FontState {
     pub files: Vec<net.FontFile> = []
     /// How many of them haven't come yet.
     pub reading: u32 = 0
+    priv asked: Vec<Vec<fonts.FilePart>> = []
+    /// The page went on without pictures that are still being read.
+    priv late: bool = false
+    /// Read files as a whole.
+    priv whole: bool = false
     /// Web fonts asked for, for `Load.Font`.
     pub wants: Vec<FontWant> = []
 }
@@ -200,7 +211,21 @@ priv fn read_font_file(mut h: Host, ix: u32, sampled: bool = false) {
 pub fn Host.font_file_arrived(mut h: Host, read: FontRead, move bytes: Option<Vec<u8>>) {
     if h.font.reading > 0 { h.font.reading -= 1 }
     let ix = read.ix
+    if read.kind is .Parts(k) {
+        let parts = std.mem.take(mut h.font.asked[k])
+        h.db.add_parts(h.font.files[ix].path, parts, bytes)
+        if h.font.reading == 0 {
+            h.font.asked.clear()
+            if h.font.late { for d in 0..h.documents() { h.view_at(d) { mut v => v.layout_dirty = true } } }
+            h.font.late = false
+        }
+        return
+    }
     let data = (move bytes).unwrap_or([])
+    if read.kind is .Head {
+        if !h.db.add_head(h.font.files[ix].path, h.font.files[ix].size, move data) { read_font_file(mut h, ix) }
+        return
+    }
     if read.sampled || h.font.phase is .Indexing {
         let head = if read.sampled { FONT_HEAD } else { 0 }
         h.db.index_file(h.font.files[ix].path, h.font.files[ix].size, h.font.files[ix].mtime, data, head)
@@ -268,12 +293,54 @@ pub fn Host.load_missing_fonts(mut h: Host) -> bool {
     h.clock.start()
     for i in 0..paths.len() {
         for k in 0..h.font.files.len() {
-            if h.font.files[k].path == paths[i] { read_font_file(mut h, k.to_u32()) }
+            if h.font.files[k].path != paths[i] { continue }
+            if !h.font.whole && h.font.files[k].size >= FAR_FONT && h.db.worth_head(paths[i]) { read_font_head(mut h, k.to_u32()) }
+            else { read_font_file(mut h, k.to_u32()) }
         }
     }
     wait_fonts(mut h, false)
     h.clock.mark("font files")
     true
+}
+
+priv fn read_font_head(mut h: Host, ix: u32) {
+    let id = h.io.local_id()
+    h.loads.insert(id.raw, Pending { doc: 0, what: .FontFile(FontRead { ix, sampled: false, kind: .Head }) })
+    h.font.reading += 1
+    h.io.send(.ReadFile { id, path: h.font.files[ix].path.clone(), sample: .Some(net.FileSample { size: h.font.files[ix].size, head: FONT_HEAD, tail: 0 }) })
+}
+
+/// Get the emoji that painting found missing. True when what was painted lacks them and must be painted again; nothing
+/// that was laid out or cached is wrong. A file that has changed since is left to `load_missing_fonts`.
+pub fn Host.load_font_pictures(mut h: Host) -> bool {
+    let any = false
+    // Sizes, places, pictures, and what a picture stands for.
+    for _round in 0..12 {
+        let wants = h.db.picture_reads()
+        if wants.is_empty() { return any }
+        if !any { h.clock.start() }
+        any = true
+        for w in wants {
+            let .Some(ix) = h.font.files.find_index({ f => f.path == w.path }) else { return false }
+            let id = h.io.local_id()
+            h.loads.insert(id.raw, Pending { doc: 0, what: .FontFile(FontRead { ix: ix.to_u32(), sampled: false, kind: .Parts(h.font.asked.len().to_u32()) }) })
+            h.font.reading += 1
+            let parts: Vec<net.FilePart> = []
+            for x in w.parts { parts.push(net.FilePart { at: x.at, len: x.len }) }
+            h.font.asked.push(w.parts.clone())
+            h.io.send(.ReadParts { id, path: w.path.clone(), size: w.size, parts: move parts })
+        }
+        wait_fonts(mut h, false)
+        h.clock.mark("font pictures")
+        if h.font.reading > 0 { h.font.late = true; return false }
+    }
+    any
+}
+
+/// For output that is made in one go and can't ask for pictures as it draws.
+pub fn Host.whole_fonts(mut h: Host) {
+    h.font.whole = true
+    if h.db.whole_files() { let _ = h.load_missing_fonts() }
 }
 
 /// Ask for the web fonts that text of the current document wanted and that weren't asked for yet.

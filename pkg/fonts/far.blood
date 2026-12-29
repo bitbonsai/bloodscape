@@ -1,0 +1,184 @@
+/// Bitmap fonts whose pictures stay on disk.
+///
+/// Apple's emoji font is 192 MB, and all but one of them is PNG pictures at its end. A page draws a
+/// handful. Such a file comes as its first part only (`add_head`): enough to shape and measure. A picture
+/// that `bitmap` can't find turns up in `picture_reads`, and its bytes come in through `add_parts`. They
+/// are the same bytes the whole file would have given, so the pixels are the same too.
+namespace fonts
+
+/// A piece of a font file.
+@derive(Copy, Eq, Hash)
+pub struct FilePart { pub at: u64, pub len: u64 }
+
+/// Pieces that one file lacks.
+pub struct PartsWanted { pub path: str, pub size: u64, pub parts: Vec<FilePart> }
+
+/// What is known of a picture.
+priv enum FarPicture { Here(GlyphBitmap), Never, Wants(Vec<FilePart>) }
+
+@derive(Copy, Eq, Hash)
+priv struct PictureKey { face: u32, glyph: u32, size: u32 }
+
+/// The table of pictures as the font's directory has it, however much of the file is here.
+priv fn far_table(d: [u8], base: u64) -> Tab {
+    for i in 0..std.num.min(off16(d, base + 4), 4096) {
+        let r = base + 12 + i * 16
+        if rd32(d, r) == tag4("sbix") { return Tab { at: off32(d, r + 8), len: off32(d, r + 12) } }
+    }
+    Tab {}
+}
+
+/// Whether `d`, the start of a file of `size` bytes, holds all of the font at `base` but its pictures.
+priv fn head_suffices(d: [u8], base: u64, size: u64) -> bool {
+    let n = off16(d, base + 4)
+    if n == 0 || n > 4096 || base + 12 + n * 16 > d.len() { return false }
+    for i in 0..n {
+        let r = base + 12 + i * 16
+        if rd32(d, r) != tag4("sbix") && off32(d, r + 8) + off32(d, r + 12) > d.len() { return false }
+    }
+    let t = far_table(d, base)
+    let count = off32(d, t.at + 4)
+    t.len >= 8 && t.at + t.len <= size && count > 0 && count <= 1024 && t.at + 8 + 4 * count <= d.len()
+}
+
+/// Whether reading only the start of this indexed file is worth a try.
+pub fn FontDb.worth_head(db: FontDb, path: str) -> bool {
+    let .Some(ix) = db.by_path.lookup_str(path) else { return false }
+    !db.files[ix].whole && db.entries.any({ e => e.file == ix && e.info.color })
+}
+
+/// The first bytes of an indexed file of `size` bytes, instead of `add_file`. False, and nothing happens, when a face
+/// needs more than its pictures from the rest: then the whole file has to come.
+pub fn FontDb.add_head(mut db: FontDb, path: str, size: u64, move bytes: Vec<u8>) -> bool {
+    let .Some(ix) = db.by_path.lookup_str(path) else { return false }
+    if bytes.len() < 12 || bytes.len() >= size { return false }
+    let start = rd32(bytes, 0)
+    if start != tag4("ttcf") && start != 0x00010000 && start != tag4("true") { return false }
+    let any = false
+    for e in db.entries {
+        if e.file != ix { continue }
+        if !head_suffices(bytes, e.base, size) { return false }
+        any = true
+    }
+    if !any { return false }
+    db.add_file(path, move bytes)
+    db.files[ix].far = size
+    true
+}
+
+/// Read these files as a whole from now on. True when some were here in part: `missing` names them again.
+pub fn FontDb.whole_files(mut db: FontDb) -> bool {
+    let any = false
+    for i in 0..db.files.len() {
+        db.files[i].whole = true
+        if db.files[i].far == 0 { continue }
+        drop_file(mut db, i.to_u32())
+        db.files[i].wanted = true
+        any = true
+    }
+    any
+}
+
+/// Forget the bytes of a file and what was read out of them. It counts as never read.
+priv fn drop_file(mut db: FontDb, ix: u32) {
+    let f = ix.to_u64()
+    db.files[f].data = []
+    db.files[f].parts = Map.new()
+    db.files[f].far = 0
+    for i in 0..db.faces.len() { if db.faces[i].file == ix { db.faces[i].parsed = false } }
+    db.pictures = Set.new()
+}
+
+/// Whether `bitmap` has just said no only because the bytes aren't here yet.
+pub fn FontDb.picture_due(db: FontDb, id: FaceId, glyph: u32, size: f32) -> bool {
+    !db.pictures.is_empty() && db.pictures.contains(PictureKey { face: id.ix, glyph, size: std.f32.to_bits(size) })
+}
+
+/// Pieces to read for the pictures that `bitmap` couldn't give. A picture can take a few rounds: which sizes there
+/// are, where its glyphs are, the picture itself. Empty when all is here.
+pub fn FontDb.picture_reads(mut db: FontDb) -> Vec<PartsWanted> {
+    let out: Vec<PartsWanted> = []
+    if db.pictures.is_empty() { return out }
+    let left: Set<PictureKey> = Set.new()
+    let seen: Set<(u32, u64)> = Set.new()
+    let asked = std.mem.take(mut db.pictures)
+    for k in asked.items_view() {
+        if !db_ready(mut db, FaceId { ix: k.face }) { continue }
+        let file = db.faces[k.face].file
+        let .Wants(parts) = far_picture(db, k.face, k.glyph, std.f32.from_bits(k.size) * db.faces[k.face].size_adjust) else { continue }
+        left.insert(k)
+        let at = out.find_index({ x => x.path == db.files[file].path }) ?? out.len()
+        if at == out.len() { out.push(PartsWanted { path: base.own(db.files[file].path), size: db.files[file].far, parts: [] }) }
+        for x in parts { if seen.insert((file, x.at)) { out[at].parts.push(x) } }
+    }
+    db.pictures = move left
+    out
+}
+
+/// The bytes of `parts`, one after the other. `None`, or another length, means that the file isn't what it was: it's
+/// then read as a whole.
+pub fn FontDb.add_parts(mut db: FontDb, path: str, parts: Vec<FilePart>, bytes: Option<Vec<u8>>) {
+    let .Some(ix) = db.by_path.lookup_str(path) else { return }
+    if db.files[ix].far == 0 { return }
+    let total: u64 = 0
+    for x in parts { total += x.len }
+    if bytes is .Some(b) && b.len() == total {
+        let at: u64 = 0
+        for x in parts {
+            db.files[ix].parts.insert(x.at, std.slice.to_vec(b[at..at + x.len]))
+            at += x.len
+        }
+        return
+    }
+    drop_file(mut db, ix)
+    db.files[ix].whole = true
+    db.files[ix].wanted = true
+}
+
+/// `bitmap` for a face of which only the start is here.
+priv fn far_bitmap(mut db: FontDb, id: FaceId, glyph: u32, size: f32) -> Option<GlyphBitmap> {
+    match move far_picture(db, id.ix, glyph, size * db.faces[id.ix].size_adjust) {
+        .Here(b) => .Some(move b)
+        .Never => .None
+        .Wants(_) => { let _ = db.pictures.insert(PictureKey { face: id.ix, glyph, size: std.f32.to_bits(size) }); .None }
+    }
+}
+
+/// The same steps as in `bitmap`, over pieces.
+priv fn far_picture(db: FontDb, face: u32, glyph: u32, want: f32) -> FarPicture {
+    let n = db.faces[face].font.n_glyphs
+    let file: view FontFile = db.files[db.faces[face].file]
+    let d = file.data.view_of()
+    let sb = far_table(d, db.faces[face].base)
+    let end = sb.at + sb.len
+    let best: u32 = 0
+    let record: u64 = 0
+    let need: Vec<FilePart> = []
+    for i in 0..std.num.min(off32(d, sb.at + 4), 1024) {
+        let r = sb.at + off32(d, sb.at + 8 + 4 * i)
+        if r + 4 > end { continue }
+        let .Some(head) = file.parts.get_view(r) else { need.push(FilePart { at: r, len: 4 }); continue }
+        let px = rd16(head.view_of(), 0)
+        if better_strike(px, best, want) { best = px; record = r }
+    }
+    if !need.is_empty() { return .Wants(move need) }
+    let table = FilePart { at: record + 4, len: 4 * (n.to_u64() + 1) }
+    if best == 0 || table.at + table.len > end { return .Never }
+    let .Some(found) = file.parts.get_view(table.at) else { return .Wants([table]) }
+    let offsets = found.view_of()
+    let g = glyph
+    for _ in 0..8 {
+        if g >= n { return .Never }
+        let a = record + off32(offsets, 4 * g.to_u64())
+        let b = record + off32(offsets, 4 * g.to_u64() + 4)
+        if b < a + 8 || b > end || b - a > 16777216 { return .Never }
+        let .Some(got) = file.parts.get_view(a) else { return .Wants([FilePart { at: a, len: b - a }]) }
+        let x = got.view_of()
+        let kind = rd32(x, 4)
+        if kind == tag4("dupe") { g = rd16(x, 8); continue }
+        if kind != tag4("png ") { return .Never }
+        let h = std.num.min(rd32(x, 28), 65535)
+        return match move strike_png(x, 8, x.len(), best, rdi16(x, 0), rdi16(x, 2) + h.to_i32()) { .Some(p) => .Here(move p), .None => .Never }
+    }
+    .Never
+}
