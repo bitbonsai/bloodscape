@@ -506,6 +506,68 @@ test "only the listener changes, and the window still hears of it" {
     }
 }
 
+test "a trimmed page clears the window, holds no tiles, stays quiet, and comes back as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, """
+            <!doctype html><style>body{margin:0;height:4000px;background:linear-gradient(red,blue)}#f{position:fixed;top:0;width:90px;height:30px;background:green}</style>
+            <div id=f>f</div><input id=i><script>var kept={n:41}</script>
+            """)
+        defer p.close()
+        let c = layer_cdp()
+        let r = receiver()
+        let _ = p.evaluate("i.value='typed'; kept.n++; scrollTo(0,700)")?
+        assert idle(mut c, mut p, mut r) > 0
+        let had = c.casts[0].layers.bytes
+        let shown = r.c.tree.layers.len()
+        assert had > 0 && r.c.texture_bytes == had && !c.casts[0].layers.tiles.is_empty()
+        let clip = base.Rect { x: 0.0, y: 700.0, w: 400.0, h: 300.0 }
+        let before = plain_shot(mut p, clip, [])
+
+        assert trim_memory(mut c, mut p) == "{\"textureBytes\":$had}"
+        let l: view LayerCast = c.casts[0].layers
+        assert l.bytes == 0 && l.tiles.is_empty() && l.taken.is_empty() && !l.started
+        // One message, which leaves nothing in the window.
+        let rx = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+        let .Some(f) = take_frame(mut rx) else { assert false; return }
+        assert f.kind == FRAME_LAYERS && compositor.decode(f.body) is .Ok(m) && m.op is .Clear && m.head.session == "s1"
+        assert take_frame(mut rx) is .None
+        r.take([f.body.clone()])
+        assert r.c.texture_bytes == 0 && !r.c.ready
+        // Whatever the page does now, nothing is painted for it.
+        let _ = p.evaluate("document.body.style.color='red'")?
+        assert cast_tick(mut c, mut p) == std.u64.MAX && c.tx.is_empty()
+        let again = trim_memory(mut c, mut p)
+        assert again == "{\"textureBytes\":0}" && c.tx.is_empty()
+
+        let _ = p.evaluate("document.body.style.color=''")?
+        let _ = cast_command(mut c, 1, "Page.startScreencast", std.json.Value.parse("{\"navitaLayers\":true,\"navitaEpoch\":2}") ?? .Null)?
+        assert idle(mut c, mut p, mut r) > 0
+        assert r.c.texture_bytes == c.casts[0].layers.bytes
+        assert r.c.texture_bytes == had && r.c.tree.layers.len() == shown
+        assert r.c.tree.scrolls[0].y == 700.0
+        assert plain_shot(mut p, clip, []).px == before.px
+        assert p.evaluate("i.value+kept.n+','+scrollY")? == "\"typed42,700\""
+    }
+}
+
+test "a trimmed picture cast rests, and starts again with a whole picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<!doctype html><body style='background:teal'>x")
+        defer p.close()
+        let c = layer_cdp()
+        let start = std.json.Value.parse("{\"navitaRows\":true}") ?? .Null
+        let _ = cast_command(mut c, 1, "Page.startScreencast", start)?
+        let _ = cast_tick(mut c, mut p)
+        assert c.casts[0].sent == 1 && !c.casts[0].previous.is_empty()
+        c.tx.clear()
+        let _ = trim_memory(mut c, mut p)
+        assert c.casts[0].previous.is_empty() && cast_tick(mut c, mut p) == std.u64.MAX && c.tx.is_empty()
+        let _ = cast_command(mut c, 1, "Page.startScreencast", start)?
+        let _ = cast_tick(mut c, mut p)
+        assert c.casts[0].sent == 1 && std.bytes.find(c.tx.view_of(), 0, c.tx.len(), b"\"rows\":false") < c.tx.len()
+    }
+}
+
 test "page processes are started without macOS's cache of freed blocks" {
     let env: Vec<str> = ["HOME=/h"]
     page_extras(mut env)

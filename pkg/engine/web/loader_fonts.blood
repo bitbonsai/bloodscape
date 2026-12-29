@@ -21,9 +21,9 @@ priv const FAR_FONT: u64 = 16_777_216
 @derive(Copy)
 pub struct FontRead { pub ix: u32, pub sampled: bool, pub kind: FontReadKind = .File }
 
-/// The file, its start, or pieces of it: which ones is in `FontState.asked`.
+/// The file, its start, pieces of it (which ones is in `FontState.asked`), or a file that `trim_memory` let go.
 @derive(Copy, Eq)
-pub enum FontReadKind { File, Head, Parts(u32) }
+pub enum FontReadKind { File, Head, Parts(u32), Again }
 
 /// At most one reusable system index per worker. ListFonts must verify
 /// *all* source files again before even one entry can be used.
@@ -93,6 +93,8 @@ pub struct FontState {
     priv late: bool = false
     /// Read files as a whole.
     priv whole: bool = false
+    /// `trim_memory` let go of files.
+    priv shed: bool = false
     /// Web fonts asked for, for `Load.Font`.
     pub wants: Vec<FontWant> = []
 }
@@ -198,9 +200,9 @@ priv fn is_font_path(path: str) -> bool {
     p.ends_with(".ttf") || p.ends_with(".otf") || p.ends_with(".ttc") || p.ends_with(".otc") || p.ends_with(".dfont")
 }
 
-priv fn read_font_file(mut h: Host, ix: u32, sampled: bool = false) {
+priv fn read_font_file(mut h: Host, ix: u32, sampled: bool = false, kind: FontReadKind = .File) {
     let id = h.io.local_id()
-    h.loads.insert(id.raw, Pending { doc: 0, what: .FontFile(FontRead { ix, sampled }) })
+    h.loads.insert(id.raw, Pending { doc: 0, what: .FontFile(FontRead { ix, sampled, kind }) })
     h.font.reading += 1
     let sample: Option<net.FileSample> = if sampled {
         .Some(net.FileSample { size: h.font.files[ix].size, head: FONT_HEAD, tail: FONT_TAIL })
@@ -222,6 +224,7 @@ pub fn Host.font_file_arrived(mut h: Host, read: FontRead, move bytes: Option<Ve
         return
     }
     let data = (move bytes).unwrap_or([])
+    if read.kind is .Again { h.db.add_again(h.font.files[ix].path, move data); return }
     if read.kind is .Head {
         if !h.db.add_head(h.font.files[ix].path, h.font.files[ix].size, move data) { read_font_file(mut h, ix) }
         return
@@ -274,8 +277,31 @@ priv fn wait_fonts(mut h: Host, indexing: bool) {
     }
 }
 
+/// Bring back the font files that `trim_memory` let go, before anything is measured with them.
+pub fn Host.restore_fonts(mut h: Host) {
+    if !h.font.shed { return }
+    h.font.shed = false
+    h.clock.start()
+    let paths = h.db.shed_files()
+    for k in 0..h.font.files.len() {
+        if paths.contains(h.font.files[k].path) { read_font_file(mut h, k.to_u32(), false, .Again) }
+    }
+    wait_fonts(mut h, false)
+    h.clock.mark("font files")
+}
+
+/// Let go of everything that can be made or read again: decoded pictures, glyphs, scenes, installed fonts. The document, its
+/// scripts, styles, layout and scroll offsets stay, and so do the bytes of what was loaded. The next layout or
+/// painting brings back what it needs and gives the same pixels.
+pub fn Host.trim_memory(mut h: Host) {
+    h.paint_cache = paint.Cache.new()
+    h.canvases.decoded = []
+    if h.font.phase is .Ready && h.font.reading == 0 && h.io.waker.is_some() && h.db.shed() > 0 { h.font.shed = true }
+}
+
 /// Before the first layout: the index must be there.
 pub fn Host.fonts_ready(mut h: Host) {
+    h.restore_fonts()
     // Nonvisual jobs do not start an index at open. A geometry or canvas
     // measurement is the first point they need real faces. Offline JS heaps
     // have no I/O thread and must not wait on their dummy channel.
