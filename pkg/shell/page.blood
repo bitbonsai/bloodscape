@@ -55,6 +55,8 @@ pub struct Page {
     pub scroll_y: f64 = 0.0
     /// Per-tab zoom level in percent (50..=300, default 100).
     pub zoom_pct: u32 = ZOOM_DEFAULT
+    /// Whether CDP `Runtime`/`Network`/`DOM` subscriptions are enabled for this tab's DevTools.
+    pub devtools_enabled: bool = false
     /// Where a crashed page was, or was going to.
     lost: str = ""
 }
@@ -95,6 +97,10 @@ priv enum Ask {
     ClipboardCopy
     /// Right-click DOM hit-test reply.
     ContextHit { css_x: f32, css_y: f32 }
+    /// DevTools REPL `Runtime.evaluate` reply.
+    DevToolsEval
+    /// DevTools Elements `DOM.getDocument` reply.
+    DevToolsDom
 }
 
 /// An address the person asked for that didn't open.
@@ -185,6 +191,8 @@ pub struct Browser {
     pub pending_find_result: Option<(u64, u32, u32)> = .None
     /// Page right-click hit-test info awaiting native context menu popup in `Shown.turn`.
     pub pending_context_menu: Option<PageContextInfo> = .None
+    /// Native in-window DevTools drawer state (Console, Network, Elements).
+    pub devtools: DevToolsState = DevToolsState {}
     trip: u64 = 0
     history_gen: u64 = 0
     history_move_gen: u64 = 0
@@ -317,6 +325,73 @@ pub fn Browser.request_context_menu(mut b: Browser, x: f32, y: f32) {
     let css_x = x * inv
     let css_y = y * inv
     b.tell("Runtime.evaluate", eval_params(context_hit_test_js(css_x, css_y)), .ContextHit { css_x, css_y })
+}
+
+priv fn Browser.devtools_enable_domains(mut b: Browser) {
+    if !b.devtools.open || b.gone != "" || !(b.page.state is .Live) || b.page.devtools_enabled { return }
+    b.page.devtools_enabled = true
+    b.tell("Runtime.enable", "{}", .Nothing)
+    b.tell("Network.enable", "{}", .Nothing)
+    b.tell("DOM.enable", "{}", .Nothing)
+}
+
+/// Lazily enables CDP `Runtime`, `Network`, and `DOM` domains on the active live tab when DevTools is open.
+pub fn Browser.devtools_sync_tab(mut b: Browser) {
+    if !b.devtools.open || b.gone != "" || !(b.page.state is .Live) { return }
+    b.devtools_enable_domains()
+    if b.devtools.tab is .Elements && b.devtools.dom_root.is_none() {
+        b.devtools_refresh_dom()
+    }
+}
+
+/// Opens the in-window DevTools drawer (optionally selecting a tab) and enables CDP subscriptions.
+pub fn Browser.devtools_open_drawer(mut b: Browser, tab: Option<DevToolsTab>) {
+    b.devtools.open = true
+    if tab is .Some(t) { b.devtools.tab = t }
+    b.devtools.dirty = true
+    b.devtools_sync_tab()
+}
+
+/// Closes the in-window DevTools drawer and disables CDP subscriptions on the active tab for zero idle overhead.
+pub fn Browser.devtools_close_drawer(mut b: Browser) {
+    if !b.devtools.open { return }
+    b.devtools.open = false
+    b.devtools.dirty = true
+    if b.gone == "" && b.page.state is .Live && b.page.devtools_enabled {
+        b.page.devtools_enabled = false
+        b.tell("Runtime.disable", "{}", .Nothing)
+        b.tell("Network.disable", "{}", .Nothing)
+        b.tell("DOM.disable", "{}", .Nothing)
+    }
+}
+
+/// Evaluates a JavaScript expression from the DevTools Console REPL.
+pub fn Browser.devtools_eval(mut b: Browser, expr: str) {
+    let trimmed: str = expr.trim().clone()
+    if trimmed == "" { return }
+    let _ = b.devtools.record_repl_input(trimmed)
+    if b.gone != "" || !(b.page.state is .Live) {
+        b.devtools.push_console(.Error, "Page is not live", "")
+        return
+    }
+    b.devtools_sync_tab()
+    b.tell("Runtime.evaluate", devtools_eval_params(trimmed), .DevToolsEval)
+}
+
+/// Fetches the active document's DOM tree (`depth: 2`) for the Elements tab.
+pub fn Browser.devtools_refresh_dom(mut b: Browser) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    b.devtools_enable_domains()
+    b.tell("DOM.getDocument", "{\"depth\":2}", .DevToolsDom)
+}
+
+/// Expands or collapses a DOM node in the Elements tree, lazily requesting children via `DOM.requestChildNodes`.
+pub fn Browser.devtools_toggle_node(mut b: Browser, node_id: u64) {
+    if b.devtools.toggle_dom_node(node_id) {
+        if b.gone == "" && b.page.state is .Live {
+            b.tell("DOM.requestChildNodes", "{\"nodeId\":$node_id,\"depth\":1}", .Nothing)
+        }
+    }
 }
 
 /// Configures CDP `Browser.setDownloadBehavior` to save downloads into `dir` with progress events.
@@ -648,6 +723,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.start_cast()
             if b.page.adopted { b.tell("Page.getFrameTree", "{}", .Frames) }
             b.request_history()
+            if !b.aside && b.devtools.open { b.devtools_sync_tab() }
         }
         .Frames => {
             let .Some(tree) = body.get_view("frameTree") else { return }
@@ -721,6 +797,16 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
                     parsed
                 }
                 b.pending_context_menu = .Some(info)
+            }
+        }
+        .DevToolsEval => {
+            if !b.aside {
+                b.devtools.on_eval_reply(failed, body)
+            }
+        }
+        .DevToolsDom => {
+            if !b.aside && !failed {
+                b.devtools.on_dom_document(body)
             }
         }
         .Nothing | .Create | .Context { .. } | .SeedCookies { .. } | .SeedStorage { .. } | .SaveCookiesChunk { .. } | .SaveStorageChunk { .. } => {}
@@ -817,6 +903,15 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
         return
     }
     if method == "Page.navitaPorts" { b.hear_ports(params); return }
+    if !b.aside && b.devtools.open {
+        if method == "DOM.documentUpdated" {
+            b.devtools.dom_root = .None
+            b.devtools.dirty = true
+            if b.devtools.tab is .Elements { b.devtools_refresh_dom() }
+            return
+        }
+        if b.devtools.on_cdp_event(method, params) { return }
+    }
     if method == "Page.frameNavigated" {
         let .Some(frame) = params.get_view("frame") else { return }
         if text_of(frame, "id") == b.page.target { b.arrived(frame_address(frame)) }

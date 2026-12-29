@@ -1,0 +1,228 @@
+namespace shell
+
+priv fn json_of(raw: str) -> std.json.Value {
+    std.json.decode_value_bytes(std.bytes.of_str(raw), 64) catch { _ => .Null }
+}
+
+test "devtools_drawer_height returns 0 when closed and clamps safely on short windows" {
+    assert devtools_drawer_height(900.0, TOP, false) == 0.0
+    assert devtools_drawer_height(900.0, TOP, true) == DEVTOOLS_HEIGHT
+    // Short window: never consumes the entire page height
+    let short_h = devtools_drawer_height(260.0, TOP, true)
+    assert short_h > 0.0 && short_h < (260.0 - TOP)
+    // Degenerate window height
+    assert devtools_drawer_height(40.0, TOP, true) == 0.0
+}
+
+test "sanitize_devtools_text strips bidi overrides, replaces control chars, and bounds length" {
+    let hostile = "ok\nline2\t\x07\u{202E}evil\u{2066}end"
+    let clean = sanitize_devtools_text(hostile, 64)
+    assert clean == "ok line2  evilend"
+
+    let long = sanitize_devtools_text("abcdefghij", 5)
+    assert long == "abcde…"
+}
+
+test "parse_console_api_called parses levels, previews, and stack trace source" {
+    let p_warn = json_of("{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":\"careful\"},{\"type\":\"object\",\"subtype\":\"array\",\"description\":\"Array(2)\",\"preview\":{\"type\":\"object\",\"subtype\":\"array\",\"description\":\"Array(2)\",\"overflow\":false,\"properties\":[{\"name\":\"0\",\"type\":\"number\",\"value\":\"1\"},{\"name\":\"1\",\"type\":\"string\",\"value\":\"two\"}]}}],\"stackTrace\":{\"callFrames\":[{\"functionName\":\"fn\",\"url\":\"https://example.com/assets/app.js?v=1\",\"lineNumber\":41,\"columnNumber\":3}]}}")
+    let .Some((lvl, msg, src)) = parse_console_api_called(p_warn) else { assert false; return }
+    assert lvl == .Warn
+    assert msg == "careful [1, \"two\"]"
+    assert src == "app.js:42"
+
+    let p_obj = json_of("{\"type\":\"log\",\"args\":[{\"type\":\"object\",\"description\":\"Object\",\"preview\":{\"type\":\"object\",\"description\":\"Object\",\"overflow\":true,\"properties\":[{\"name\":\"a\",\"type\":\"number\",\"value\":\"7\"}]}}]}")
+    let .Some((lvl2, msg2, _)) = parse_console_api_called(p_obj) else { assert false; return }
+    assert lvl2 == .Log
+    assert msg2 == "{a: 7, …}"
+
+    let p_err = json_of("{\"type\":\"error\",\"args\":[{\"type\":\"number\",\"description\":\"404\"}]}")
+    let .Some((lvl3, msg3, _)) = parse_console_api_called(p_err) else { assert false; return }
+    assert lvl3 == .Error
+    assert msg3 == "404"
+}
+
+test "parse_exception_thrown formats uncaught exception details and location" {
+    let p = json_of("{\"timestamp\":123.4,\"exceptionDetails\":{\"exceptionId\":1,\"text\":\"Uncaught\",\"lineNumber\":9,\"columnNumber\":4,\"url\":\"https://example.com/main.js\",\"exception\":{\"type\":\"object\",\"subtype\":\"error\",\"description\":\"TypeError: boom\"}}}")
+    let .Some((msg, src)) = parse_exception_thrown(p) else { assert false; return }
+    assert msg == "Uncaught: TypeError: boom"
+    assert src == "main.js:10"
+}
+
+test "DevToolsState console ring buffer enforces DEVTOOLS_MAX_CONSOLE bound" {
+    let dt = DevToolsState {}
+    for i in 0u64..(DEVTOOLS_MAX_CONSOLE + 15) {
+        dt.push_console(.Log, "msg-$i", "")
+    }
+    assert dt.console.len() == DEVTOOLS_MAX_CONSOLE
+    assert dt.console[0].text == "msg-15"
+    assert dt.console[DEVTOOLS_MAX_CONSOLE - 1].text == "msg-${DEVTOOLS_MAX_CONSOLE + 14}"
+
+    dt.clear_console()
+    assert dt.console.is_empty()
+}
+
+test "DevToolsState REPL history navigates Up/Down, preserves draft, and formats eval replies" {
+    let dt = DevToolsState {}
+    let _ = dt.record_repl_input("1 + 1")
+    let _ = dt.record_repl_input("1 + 1") // consecutive duplicate not duplicated
+    let _ = dt.record_repl_input("document.title")
+    assert dt.repl_history.len() == 2
+
+    // Up saves current draft and steps backwards
+    assert dt.step_repl_history("draft", true) == .Some("document.title")
+    assert dt.step_repl_history("document.title", true) == .Some("1 + 1")
+    assert dt.step_repl_history("1 + 1", true) == .Some("1 + 1") // clamps at oldest
+
+    // Down steps forward and restores draft
+    assert dt.step_repl_history("1 + 1", false) == .Some("document.title")
+    assert dt.step_repl_history("document.title", false) == .Some("draft")
+    assert dt.step_repl_history("draft", false).is_none()
+
+    // Eval params & reply formatting
+    let params = devtools_eval_params("x.y")
+    assert params.contains("\"returnByValue\":false")
+    assert params.contains("\"generatePreview\":true")
+    assert params.contains("\"includeCommandLineAPI\":true")
+
+    let ok_reply = format_eval_reply(json_of("{\"result\":{\"type\":\"string\",\"value\":\"hello\"}}"), false)
+    assert ok_reply.0 == .Result && ok_reply.1 == "hello"
+
+    let ex_reply = format_eval_reply(json_of("{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"type\":\"object\",\"description\":\"ReferenceError: x\"}}}"), false)
+    assert ex_reply.0 == .Error && ex_reply.1 == "Uncaught: ReferenceError: x"
+
+    let err_reply = format_eval_reply(json_of("{\"message\":\"Execution context destroyed\"}"), true)
+    assert err_reply.0 == .Error && err_reply.1 == "Execution context destroyed"
+}
+
+test "DevToolsState parses Network lifecycle events and enforces DEVTOOLS_MAX_NETWORK ring buffer" {
+    let dt = DevToolsState {}
+    assert dt.on_cdp_event("Network.requestWillBeSent", json_of("{\"requestId\":\"r1\",\"timestamp\":10.0,\"type\":\"Fetch\",\"request\":{\"url\":\"https://api.example.com/v1/items?limit=10\",\"method\":\"POST\",\"headers\":{\"Accept\":\"application/json\"}}}"))
+    assert dt.on_cdp_event("Network.requestWillBeSentExtraInfo", json_of("{\"requestId\":\"r1\",\"headers\":{\"X-Test\":\"1\"}}"))
+    assert dt.on_cdp_event("Network.responseReceived", json_of("{\"requestId\":\"r1\",\"timestamp\":10.12,\"type\":\"Fetch\",\"response\":{\"status\":201,\"statusText\":\"Created\",\"mimeType\":\"application/json\",\"headers\":{\"Content-Type\":\"application/json\"}}}"))
+    assert dt.on_cdp_event("Network.loadingFinished", json_of("{\"requestId\":\"r1\",\"timestamp\":10.25,\"encodedDataLength\":2048}"))
+
+    assert dt.network.len() == 1
+    let r = dt.network[0]
+    assert r.method == "POST"
+    assert r.short_url == "items"
+    assert r.status_code == 201
+    assert r.mime_type == "application/json"
+    assert r.encoded_bytes == 2048
+    assert format_network_size(r.encoded_bytes) == "2 KB"
+    assert r.duration_ms == 250
+    assert r.state == .Finished
+    assert r.request_headers.len() == 2
+    assert r.response_headers.len() == 1
+
+    // Failed request
+    assert dt.on_cdp_event("Network.requestWillBeSent", json_of("{\"requestId\":\"r2\",\"timestamp\":11.0,\"type\":\"Script\",\"request\":{\"url\":\"https://cdn.example.com/bad.js\",\"method\":\"GET\"}}"))
+    assert dt.on_cdp_event("Network.loadingFailed", json_of("{\"requestId\":\"r2\",\"timestamp\":11.05,\"errorText\":\"net::ERR_BLOCKED_BY_CLIENT\"}"))
+    assert dt.network[1].state == .Failed
+    assert dt.network[1].error_text == "net::ERR_BLOCKED_BY_CLIENT"
+
+    // Ring buffer bound
+    dt.selected_request = "r1"
+    for i in 0u64..(DEVTOOLS_MAX_NETWORK + 5) {
+        let _ = dt.on_cdp_event("Network.requestWillBeSent", json_of("{\"requestId\":\"bulk-$i\",\"timestamp\":20.0,\"type\":\"Other\",\"request\":{\"url\":\"https://example.com/$i\",\"method\":\"GET\"}}"))
+    }
+    assert dt.network.len() == DEVTOOLS_MAX_NETWORK
+    assert dt.selected_request == "" // evicted selection cleared
+}
+
+test "DevToolsState parses DOM.getDocument tree and lazily expands via DOM.setChildNodes" {
+    let dt = DevToolsState {}
+    let doc = json_of("{\"root\":{\"nodeId\":1,\"nodeType\":9,\"nodeName\":\"#document\",\"childNodeCount\":1,\"children\":[{\"nodeId\":2,\"nodeType\":1,\"localName\":\"html\",\"nodeName\":\"HTML\",\"childNodeCount\":1,\"children\":[{\"nodeId\":3,\"nodeType\":1,\"localName\":\"body\",\"nodeName\":\"BODY\",\"attributes\":[\"id\",\"main\",\"class\",\"dark wide\",\"href\",\"/home\"],\"childNodeCount\":2}]}]}}")
+    dt.on_dom_document(doc)
+    let .Some(root) = dt.dom_root else { assert false; return }
+    let rows = flatten_dom_tree(root, 50)
+    assert rows.len() == 3
+    assert rows[0].label == "#document"
+    assert rows[1].label == "<html>"
+    assert rows[2].label == "<body#main.dark.wide href=\"/home\">"
+    assert rows[2].has_children && !rows[2].expanded
+
+    // First toggle on unloaded node requests child nodes
+    assert dt.toggle_dom_node(3)
+    // Supply children via DOM.setChildNodes
+    assert dt.on_cdp_event("DOM.setChildNodes", json_of("{\"parentId\":3,\"nodes\":[{\"nodeId\":4,\"nodeType\":1,\"localName\":\"h1\",\"nodeName\":\"H1\",\"childNodeCount\":0},{\"nodeId\":5,\"nodeType\":3,\"nodeName\":\"#text\",\"nodeValue\":\"Hello\"}]}"))
+    let .Some(root2) = dt.dom_root else { assert false; return }
+    let rows2 = flatten_dom_tree(root2, 50)
+    assert rows2.len() == 5
+    assert rows2[3].label == "<h1>"
+    assert rows2[4].label == "\"Hello\""
+
+    // Collapsing does not request child nodes
+    assert !dt.toggle_dom_node(3)
+    let .Some(root3) = dt.dom_root else { assert false; return }
+    assert flatten_dom_tree(root3, 50).len() == 3
+}
+
+test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect flow" {
+    assert window_key(.F { n: 12 }, ui.Mods {}) is .Some(.DevToolsToggle)
+    assert window_key(.Char { ch: 'i' }, ui.Mods { cmd: true, opt: true }) is .Some(.DevToolsToggle)
+    assert window_key(.Char { ch: 'I' }, ui.Mods { cmd: true, opt: true }) is .Some(.DevToolsToggle)
+    assert window_key(.Char { ch: 'i' }, ui.Mods { ctrl: true, shift: true }) is .Some(.DevToolsToggle)
+
+    let s = ready()
+    let attach_out = sent(mut s)
+    // Zero DevTools CDP subscriptions when closed
+    assert !attach_out.contains("Runtime.enable")
+    assert !attach_out.contains("Network.enable")
+    assert !attach_out.contains("DOM.enable")
+    let attach_rid = id_of(attach_out, "Emulation.setDeviceMetricsOverride")
+    heard(mut s, "{\"id\":$attach_rid,\"result\":{}}")
+    commit(mut s, "https://example.com/")
+    let _ = sent(mut s)
+
+    does(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 2.0, focused: true }))
+    let init_out = sent(mut s)
+    if init_out.contains("Emulation.setDeviceMetricsOverride") {
+        let rid = id_of(init_out, "Emulation.setDeviceMetricsOverride")
+        heard(mut s, "{\"id\":$rid,\"result\":{}}")
+    }
+    let full_h = s.page_view().h
+
+    // Incoming console event while closed is ignored
+    event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"ignored\"}]}")
+    assert s.browser.devtools.console.is_empty()
+
+    // Toggle open: enables Runtime/Network/DOM and shrinks page viewport
+    does(mut s, .DevToolsToggle)
+    assert s.browser.devtools.open
+    let open_out = sent(mut s)
+    assert open_out.contains("Runtime.enable")
+    assert open_out.contains("Network.enable")
+    assert open_out.contains("DOM.enable")
+    assert open_out.contains("Emulation.setDeviceMetricsOverride")
+    let open_rid = id_of(open_out, "Emulation.setDeviceMetricsOverride")
+    heard(mut s, "{\"id\":$open_rid,\"result\":{}}")
+    assert s.page_view().h < full_h
+
+    // Submit REPL expression and receive Runtime.evaluate reply
+    s.devtools_repl.set("2 + 2")
+    does(mut s, .DevToolsReplSubmit)
+    assert s.devtools_repl.value == ""
+    let eval_out = sent(mut s)
+    assert eval_out.contains("Runtime.evaluate")
+    let eval_id = id_of(eval_out, "Runtime.evaluate")
+    heard(mut s, "{\"id\":$eval_id,\"result\":{\"result\":{\"type\":\"number\",\"description\":\"4\"}}}")
+    assert s.browser.devtools.console.len() == 2
+    assert s.browser.devtools.console[0].level == .Input && s.browser.devtools.console[0].text == "2 + 2"
+    assert s.browser.devtools.console[1].level == .Result && s.browser.devtools.console[1].text == "4"
+
+    // Inspect switches to Elements tab and fetches DOM.getDocument
+    does(mut s, .DevToolsInspect)
+    assert s.browser.devtools.tab == .Elements
+    let dom_out = sent(mut s)
+    assert dom_out.contains("DOM.getDocument")
+
+    // Close disables domains and restores full page viewport
+    does(mut s, .DevToolsClose)
+    assert !s.browser.devtools.open
+    let close_out = sent(mut s)
+    assert close_out.contains("Runtime.disable")
+    assert close_out.contains("Network.disable")
+    assert close_out.contains("DOM.disable")
+    assert close_out.contains("Emulation.setDeviceMetricsOverride")
+    assert s.page_view().h == full_h
+}

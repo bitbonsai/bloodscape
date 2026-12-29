@@ -1,0 +1,1037 @@
+/// In-window DevTools drawer (Console + REPL, Network, Elements) backed by the
+/// child process's existing CDP pipes. Zero subscriptions when closed; bounded
+/// ring buffers when open.
+namespace shell
+
+pub const DEVTOOLS_HEIGHT: f32 = 280.0
+pub const DEVTOOLS_MAX_CONSOLE: u64 = 500
+pub const DEVTOOLS_MAX_NETWORK: u64 = 500
+pub const DEVTOOLS_MAX_HISTORY: u64 = 100
+pub const DEVTOOLS_MAX_RENDER_ROWS: u64 = 120
+pub const DEVTOOLS_MAX_TEXT: u64 = 512
+pub const DEVTOOLS_MAX_HEADERS: u64 = 64
+pub const DEVTOOLS_MAX_DOM_DEPTH: u32 = 32
+
+@derive(Copy, Eq, Show)
+pub enum DevToolsTab { Console, Network, Elements }
+
+@derive(Copy, Eq, Show)
+pub enum ConsoleLevel { Log, Info, Warn, Error, Debug, Input, Result }
+
+@derive(Eq, Show)
+pub struct ConsoleEntry {
+    pub id: u64
+    pub level: ConsoleLevel
+    pub text: str
+    pub source: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum NetworkStatus { Pending, Finished, Failed }
+
+@derive(Eq, Show)
+pub struct HeaderPair {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct NetworkEntry {
+    pub request_id: str
+    pub method: str
+    pub url: str
+    pub short_url: str
+    pub resource_type: str
+    pub status_code: u32 = 0
+    pub status_text: str = ""
+    pub mime_type: str = ""
+    pub encoded_bytes: u64 = 0
+    pub start_ts: f64 = 0.0
+    pub end_ts: f64 = 0.0
+    pub duration_ms: u64 = 0
+    pub state: NetworkStatus = .Pending
+    pub error_text: str = ""
+    pub request_headers: Vec<HeaderPair> = []
+    pub response_headers: Vec<HeaderPair> = []
+}
+
+@derive(Eq, Show)
+pub struct DomNode {
+    pub node_id: u64
+    pub node_type: u32
+    pub tag: str
+    pub id_attr: str = ""
+    pub class_attr: str = ""
+    pub attrs_summary: str = ""
+    pub text_value: str = ""
+    pub child_count: u64 = 0
+    pub children: Vec<DomNode> = []
+    pub children_loaded: bool = false
+    pub expanded: bool = false
+}
+
+@derive(Eq, Show)
+pub struct DomFlatRow {
+    pub node_id: u64
+    pub depth: u32
+    pub label: str
+    pub has_children: bool
+    pub expanded: bool
+    pub is_text: bool
+}
+
+pub struct DevToolsState {
+    pub open: bool = false
+    pub tab: DevToolsTab = .Console
+    pub console: Vec<ConsoleEntry> = []
+    pub console_next_id: u64 = 1
+    pub network: Vec<NetworkEntry> = []
+    pub selected_request: str = ""
+    pub dom_root: Option<DomNode> = .None
+    pub selected_node: u64 = 0
+    pub repl_history: Vec<str> = []
+    pub repl_cursor: Option<u64> = .None
+    pub repl_draft: str = ""
+    pub eval_seq: u64 = 0
+    pub dirty: bool = false
+}
+
+/// Height of the bottom-docked DevTools drawer in points, 0 when closed.
+/// Keeps at least half the available height for the page on short windows.
+pub fn devtools_drawer_height(window_h: f32, top: f32, open: bool) -> f32 {
+    if !open { return 0.0 }
+    let avail = window_h - top
+    if !(avail > 40.0) { return 0.0 }
+    if avail <= 240.0 { return avail * 0.5 }
+    std.f32.min(DEVTOOLS_HEIGHT, std.f32.max(120.0, avail * 0.45))
+}
+
+/// Sanitizes untrusted page-supplied text for safe single-line display: strips/replaces
+/// control characters and Unicode bidi overrides, and bounds character count.
+pub fn sanitize_devtools_text(raw: str, max_chars: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in raw.chars() {
+        if count >= max_chars {
+            out.push("…")
+            break
+        }
+        let bidi = c == 0x061C || c == 0x200E || c == 0x200F ||
+            (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+        let ctrl = c < 32 || (c >= 127 && c <= 159)
+        if bidi { continue }
+        out.push_scalar(if ctrl { 32 } else { c })
+        count += 1
+    }
+    move out
+}
+
+/// Short display path/name for a network URL in the request table.
+pub fn short_network_url(url: str) -> str {
+    let clean = sanitize_devtools_text(url, 256)
+    if clean == "" { return "(empty)" }
+    if clean.starts_with("data:") {
+        return if clean.len() > 40 { "${clean[..40]}…" } else { clean }
+    }
+    let after_scheme = match try clean.find("://") {
+        .Ok(i) => clean[i + 3..].clone()
+        .Err(_) => clean.clone()
+    }
+    let without_query = match try after_scheme.find("?") {
+        .Ok(q) => after_scheme[..q].clone()
+        .Err(_) => after_scheme.clone()
+    }
+    match try without_query.find("/") {
+        .Ok(slash) => {
+            let path: str = without_query[slash..].clone()
+            if path == "/" || path == "" {
+                without_query[..slash].clone()
+            } else {
+                match try path.rfind("/") {
+                    .Ok(last) => {
+                        let tail: str = path[last + 1..].clone()
+                        if tail != "" { tail } else { path }
+                    }
+                    .Err(_) => path
+                }
+            }
+        }
+        .Err(_) => without_query
+    }
+}
+
+/// Formats a byte count for the Network tab (`1.2 MB`, `42 KB`, `512 B`, or `—`).
+pub fn format_network_size(bytes: u64) -> str {
+    if bytes == 0 { return "0 B" }
+    if bytes >= 1_048_576 {
+        let mb = bytes / 1_048_576
+        let tenths = ((bytes % 1_048_576) * 10) / 1_048_576
+        "$mb.$tenths MB"
+    } else if bytes >= 1024 {
+        "${bytes / 1024} KB"
+    } else {
+        "$bytes B"
+    }
+}
+
+/// Formats a CDP `Runtime.RemoteObject` (including preview properties) into a readable string.
+pub fn format_remote_object(obj: std.json.Value) -> str {
+    if !obj.is_object() { return "undefined" }
+    let kind = text_of(obj, "type")
+    let subtype = text_of(obj, "subtype")
+    if kind == "undefined" { return "undefined" }
+    if subtype == "null" { return "null" }
+    let unserial = text_of(obj, "unserializableValue")
+    if unserial != "" { return sanitize_devtools_text(unserial, DEVTOOLS_MAX_TEXT) }
+    if kind == "string" {
+        if obj.get_view("value") is .Some(v) && v.as_str_view() is .Some(s) {
+            return sanitize_devtools_text(s.to_owned(), DEVTOOLS_MAX_TEXT)
+        }
+    }
+    if kind is "number" | "boolean" {
+        let desc = text_of(obj, "description")
+        if desc != "" { return sanitize_devtools_text(desc, DEVTOOLS_MAX_TEXT) }
+        if obj.get_view("value") is .Some(v) {
+            return sanitize_devtools_text(v.to_owned().encode(), DEVTOOLS_MAX_TEXT)
+        }
+    }
+    if obj.get_view("preview") is .Some(prev) && prev.is_object() {
+        let preview_text = format_object_preview(prev)
+        if preview_text != "" { return sanitize_devtools_text(preview_text, DEVTOOLS_MAX_TEXT) }
+    }
+    let desc = text_of(obj, "description")
+    if desc != "" { return sanitize_devtools_text(desc, DEVTOOLS_MAX_TEXT) }
+    let cls = text_of(obj, "className")
+    if cls != "" { return sanitize_devtools_text(cls, DEVTOOLS_MAX_TEXT) }
+    if obj.get_view("value") is .Some(v) && !v.is_null() {
+        return sanitize_devtools_text(v.to_owned().encode(), DEVTOOLS_MAX_TEXT)
+    }
+    if kind != "" { sanitize_devtools_text(kind, 64) } else { "undefined" }
+}
+
+priv fn format_object_preview(prev: std.json.Value) -> str {
+    let subtype = text_of(prev, "subtype")
+    let desc = text_of(prev, "description")
+    let overflow = if prev.get_view("overflow") is .Some(b) { b.as_bool() ?? false } else { false }
+    let parts: Vec<str> = []
+    if prev.get_view("properties") is .Some(props) && props.is_array() {
+        let n = std.num.min(props.len(), 8)
+        for i in 0..n {
+            let .Some(p) = props.at_view(i) else { continue }
+            let pname = text_of(p, "name")
+            let pval = text_of(p, "value")
+            let ptype = text_of(p, "type")
+            let shown = if ptype == "string" { "\"$pval\"" } else if pval != "" { pval } else { ptype }
+            if subtype == "array" {
+                parts.push(shown)
+            } else {
+                parts.push("$pname: $shown")
+            }
+        }
+    }
+    if overflow { parts.push("…") }
+    if parts.is_empty() { return desc }
+    if subtype == "array" {
+        "[${std.text.join(parts, ", ")}]"
+    } else if desc != "" && desc != "Object" {
+        "$desc {${std.text.join(parts, ", ")}}"
+    } else {
+        "{${std.text.join(parts, ", ")}}"
+    }
+}
+
+/// Formats a CDP `Runtime.ExceptionDetails` object into a single readable error line.
+pub fn format_exception_details(details: std.json.Value) -> str {
+    let text = text_of(details, "text")
+    let ex_desc = if details.get_view("exception") is .Some(ex) { format_remote_object(ex.to_owned()) } else { "" }
+    let base = if ex_desc != "" && ex_desc != "undefined" {
+        if text != "" && !ex_desc.contains(text) { "$text: $ex_desc" } else { ex_desc }
+    } else if text != "" {
+        text
+    } else {
+        "Uncaught exception"
+    }
+    sanitize_devtools_text(base, DEVTOOLS_MAX_TEXT)
+}
+
+priv fn console_source_from_trace(v: std.json.Value) -> str {
+    let .Some(st) = v.get_view("stackTrace") else { return "" }
+    let .Some(frames) = st.get_view("callFrames") else { return "" }
+    if !frames.is_array() || frames.len() == 0 { return "" }
+    let .Some(f0) = frames.at_view(0) else { return "" }
+    let url = text_of(f0.to_owned(), "url")
+    if url == "" { return "" }
+    let line = number_of(f0.to_owned(), "lineNumber").to_u64() + 1
+    "${short_network_url(url)}:$line"
+}
+
+/// Parses `Runtime.consoleAPICalled` params into `(level, formatted_message, source_location)`.
+pub fn parse_console_api_called(params: std.json.Value) -> Option<(ConsoleLevel, str, str)> {
+    if !params.is_object() { return .None }
+    let kind = text_of(params, "type")
+    let level = match kind {
+        "warning" | "warn" => ConsoleLevel.Warn
+        "error" | "assert" => ConsoleLevel.Error
+        "info" => ConsoleLevel.Info
+        "debug" | "trace" => ConsoleLevel.Debug
+        _ => ConsoleLevel.Log
+    }
+    let parts: Vec<str> = []
+    if params.get_view("args") is .Some(args) && args.is_array() {
+        let n = std.num.min(args.len(), 32)
+        for i in 0..n {
+            if args.at_view(i) is .Some(a) {
+                parts.push(format_remote_object(a.to_owned()))
+            }
+        }
+    }
+    let msg = sanitize_devtools_text(std.text.join(parts, " "), DEVTOOLS_MAX_TEXT)
+    let src = console_source_from_trace(params)
+    .Some((level, msg, src))
+}
+
+/// Parses `Runtime.exceptionThrown` params into `(formatted_message, source_location)`.
+pub fn parse_exception_thrown(params: std.json.Value) -> Option<(str, str)> {
+    if !params.is_object() { return .None }
+    let .Some(details) = params.get_view("exceptionDetails") else { return .None }
+    let owned = details.to_owned()
+    let msg = format_exception_details(owned)
+    let url = text_of(owned, "url")
+    let src = if url != "" {
+        let line = number_of(owned, "lineNumber").to_u64() + 1
+        "${short_network_url(url)}:$line"
+    } else {
+        console_source_from_trace(owned)
+    }
+    .Some((msg, src))
+}
+
+/// CDP `Runtime.evaluate` params for the DevTools REPL (with preview formatting and console helpers).
+pub fn devtools_eval_params(expr: str) -> str {
+    "{\"expression\":${quoted(expr)},\"returnByValue\":false,\"generatePreview\":true,\"includeCommandLineAPI\":true,\"objectGroup\":\"devtools-console\"}"
+}
+
+/// Formats a `Runtime.evaluate` reply into `(level, text)` for the console output stream.
+pub fn format_eval_reply(body: std.json.Value, failed: bool) -> (ConsoleLevel, str) {
+    if failed {
+        let msg = text_of(body, "message")
+        return (.Error, sanitize_devtools_text(if msg != "" { msg } else { "Evaluation failed" }, DEVTOOLS_MAX_TEXT))
+    }
+    if body.get_view("exceptionDetails") is .Some(details) && details.is_object() {
+        return (.Error, format_exception_details(details.to_owned()))
+    }
+    if body.get_view("result") is .Some(res) {
+        return (.Result, format_remote_object(res.to_owned()))
+    }
+    (.Result, "undefined")
+}
+
+priv fn parse_headers_object(v: std.json.Value) -> Vec<HeaderPair> {
+    let out: Vec<HeaderPair> = []
+    if v is .Object { keys, .. } {
+        let n = std.num.min(keys.len(), DEVTOOLS_MAX_HEADERS)
+        for i in 0..n {
+            let k: str = keys.get(i).clone()
+            let val = text_of(v, k)
+            out.push(HeaderPair {
+                name: sanitize_devtools_text(k, 80)
+                value: sanitize_devtools_text(val, 200)
+            })
+        }
+    }
+    out
+}
+
+priv fn merge_headers(mut dst: Vec<HeaderPair>, incoming: Vec<HeaderPair>) {
+    for h in incoming {
+        if dst.find_index({ x => std.text.eq_ignore_ascii_case(x.name, h.name) }) is .Some(ix) {
+            dst[ix].value = h.value.clone()
+        } else if dst.len() < DEVTOOLS_MAX_HEADERS {
+            dst.push(h.clone())
+        }
+    }
+}
+
+/// Parses a CDP `DOM.Node` JSON value recursively up to `DEVTOOLS_MAX_DOM_DEPTH`.
+pub fn parse_dom_node(v: std.json.Value, depth: u32) -> Option<DomNode> {
+    if !v.is_object() || depth > DEVTOOLS_MAX_DOM_DEPTH { return .None }
+    let node_id = number_of(v, "nodeId").to_u64()
+    if node_id == 0 { return .None }
+    let node_type = number_of(v, "nodeType").to_u32()
+    let local = text_of(v, "localName")
+    let raw_name = if local != "" { local } else { text_of(v, "nodeName") }
+    let tag = sanitize_devtools_text(raw_name, 80)
+    let id_attr = ""
+    let class_attr = ""
+    let extra_attrs: Vec<str> = []
+    if v.get_view("attributes") is .Some(attrs) && attrs.is_array() {
+        let i: u64 = 0
+        while i + 1 < attrs.len() && i < 64 {
+            let k = if attrs.at_view(i) is .Some(kv) { kv.as_str() ?? "" } else { "" }
+            let val = if attrs.at_view(i + 1) is .Some(vv) { vv.as_str() ?? "" } else { "" }
+            if k == "id" {
+                id_attr = sanitize_devtools_text(val, 64)
+            } else if k == "class" {
+                class_attr = sanitize_devtools_text(val, 80)
+            } else if extra_attrs.len() < 3 && (k is "href" | "src" | "type" | "name" | "role" | "aria-label" | "rel" | "alt" | "value") {
+                extra_attrs.push("${sanitize_devtools_text(k, 32)}=\"${sanitize_devtools_text(val, 48)}\"")
+            }
+            i += 2
+        }
+    }
+    let text_value = sanitize_devtools_text(text_of(v, "nodeValue").trim().clone(), 160)
+    let child_count = number_of(v, "childNodeCount").to_u64()
+    let children: Vec<DomNode> = []
+    let children_loaded = false
+    if v.get_view("children") is .Some(kids) && kids.is_array() {
+        children_loaded = true
+        let n = std.num.min(kids.len(), 200)
+        for i in 0..n {
+            if kids.at_view(i) is .Some(ch) {
+                if parse_dom_node(ch.to_owned(), depth + 1) is .Some(dn) {
+                    children.push(dn)
+                }
+            }
+        }
+        if children.len() > child_count { child_count = children.len() }
+    } else if child_count == 0 {
+        children_loaded = true
+    }
+    let expanded = depth < 2 && !children.is_empty()
+    .Some(DomNode {
+        node_id, node_type, tag, id_attr, class_attr
+        attrs_summary: std.text.join(extra_attrs, " ")
+        text_value, child_count, children, children_loaded, expanded
+    })
+}
+
+/// Formats one DOM node for the Elements tree view (e.g. `<div#app.main href="...">`, `"hello"`, `<!-- comment -->`).
+pub fn format_dom_node_label(node: DomNode) -> str {
+    if node.node_type == 3 {
+        return "\"${node.text_value}\""
+    }
+    if node.node_type == 8 {
+        return "<!-- ${node.text_value} -->"
+    }
+    if node.node_type == 9 {
+        return "#document"
+    }
+    if node.node_type == 10 {
+        return "<!DOCTYPE ${node.tag}>"
+    }
+    let out = "<${node.tag}"
+    if node.id_attr != "" { out.push("#${node.id_attr}") }
+    if node.class_attr != "" {
+        let parts: Vec<str> = []
+        for cls in node.class_attr.split(" ") {
+            let trimmed: str = cls.trim().clone()
+            if trimmed != "" && parts.len() < 3 { parts.push(".$trimmed") }
+        }
+        for p in parts { out.push(p) }
+    }
+    if node.attrs_summary != "" { out.push(" ${node.attrs_summary}") }
+    out.push(">")
+    move out
+}
+
+priv fn flatten_dom_walk(node: DomNode, depth: u32, max_rows: u64, mut out: Vec<DomFlatRow>) {
+    if out.len() >= max_rows || depth > DEVTOOLS_MAX_DOM_DEPTH { return }
+    let has_children = node.child_count > 0 || !node.children.is_empty()
+    out.push(DomFlatRow {
+        node_id: node.node_id
+        depth
+        label: format_dom_node_label(node)
+        has_children
+        expanded: node.expanded
+        is_text: node.node_type == 3 || node.node_type == 8
+    })
+    if node.expanded {
+        for ch in node.children {
+            if out.len() >= max_rows { break }
+            flatten_dom_walk(ch, depth + 1, max_rows, mut out)
+        }
+    }
+}
+
+/// Flattens the visible (expanded) DOM tree into display rows capped at `max_rows`.
+pub fn flatten_dom_tree(root: DomNode, max_rows: u64) -> Vec<DomFlatRow> {
+    let out: Vec<DomFlatRow> = []
+    flatten_dom_walk(root, 0, max_rows, mut out)
+    out
+}
+
+priv fn set_children_walk(mut node: DomNode, parent_id: u64, kids: Vec<DomNode>) -> bool {
+    if node.node_id == parent_id {
+        node.children = kids.clone()
+        node.child_count = node.children.len()
+        node.children_loaded = true
+        node.expanded = true
+        return true
+    }
+    for ch in mut node.children {
+        if set_children_walk(mut ch, parent_id, kids) { return true }
+    }
+    false
+}
+
+/// Toggles `node_id`'s expanded state. Returns `(found, needs_request_child_nodes)`.
+priv fn toggle_dom_walk(mut node: DomNode, node_id: u64) -> (bool, bool) {
+    if node.node_id == node_id {
+        if node.expanded {
+            node.expanded = false
+            return (true, false)
+        }
+        node.expanded = true
+        let needs_fetch = !node.children_loaded && node.child_count > 0
+        return (true, needs_fetch)
+    }
+    for ch in mut node.children {
+        let res = toggle_dom_walk(mut ch, node_id)
+        if res.0 { return res }
+    }
+    (false, false)
+}
+
+/// Pushes a console entry, evicting the oldest when exceeding `DEVTOOLS_MAX_CONSOLE`.
+pub fn DevToolsState.push_console(mut d: DevToolsState, level: ConsoleLevel, text: str, source: str) {
+    let id = d.console_next_id
+    d.console_next_id += 1
+    if d.console.len() >= DEVTOOLS_MAX_CONSOLE {
+        let _ = try d.console.remove(0)
+    }
+    d.console.push(ConsoleEntry {
+        id, level
+        text: sanitize_devtools_text(text, DEVTOOLS_MAX_TEXT)
+        source: sanitize_devtools_text(source, 96)
+    })
+    d.dirty = true
+}
+
+pub fn DevToolsState.clear_console(mut d: DevToolsState) {
+    d.console.clear()
+    d.dirty = true
+}
+
+/// Records a submitted REPL expression in history + console echo, returning the eval sequence number.
+pub fn DevToolsState.record_repl_input(mut d: DevToolsState, expr: str) -> u64 {
+    let trimmed: str = expr.trim().clone()
+    if trimmed != "" {
+        let dup_last = !d.repl_history.is_empty() && d.repl_history[d.repl_history.len() - 1] == trimmed
+        if !dup_last {
+            if d.repl_history.len() >= DEVTOOLS_MAX_HISTORY {
+                let _ = try d.repl_history.remove(0)
+            }
+            d.repl_history.push(trimmed.clone())
+        }
+    }
+    d.repl_cursor = .None
+    d.repl_draft = ""
+    d.push_console(.Input, trimmed, "")
+    d.eval_seq += 1
+    d.eval_seq
+}
+
+/// Navigates REPL command history (`older: true` for Up, `false` for Down).
+pub fn DevToolsState.step_repl_history(mut d: DevToolsState, current_text: str, older: bool) -> Option<str> {
+    let n = d.repl_history.len()
+    if n == 0 { return .None }
+    if older {
+        match d.repl_cursor {
+            .None => {
+                d.repl_draft = current_text.clone()
+                d.repl_cursor = .Some(n - 1)
+                .Some(d.repl_history[n - 1].clone())
+            }
+            .Some(ix) => {
+                let next = if ix > 0 { ix - 1 } else { 0 }
+                d.repl_cursor = .Some(next)
+                .Some(d.repl_history[next].clone())
+            }
+        }
+    } else {
+        match d.repl_cursor {
+            .None => .None
+            .Some(ix) => {
+                if ix + 1 < n {
+                    let next = ix + 1
+                    d.repl_cursor = .Some(next)
+                    .Some(d.repl_history[next].clone())
+                } else {
+                    d.repl_cursor = .None
+                    .Some(std.mem.take(mut d.repl_draft))
+                }
+            }
+        }
+    }
+}
+
+pub fn DevToolsState.on_console_api_called(mut d: DevToolsState, params: std.json.Value) {
+    if parse_console_api_called(params) is .Some((level, msg, src)) {
+        d.push_console(level, msg, src)
+    }
+}
+
+pub fn DevToolsState.on_exception_thrown(mut d: DevToolsState, params: std.json.Value) {
+    if parse_exception_thrown(params) is .Some((msg, src)) {
+        d.push_console(.Error, msg, src)
+    }
+}
+
+pub fn DevToolsState.on_eval_reply(mut d: DevToolsState, failed: bool, body: std.json.Value) {
+    let (level, text) = format_eval_reply(body, failed)
+    d.push_console(level, text, "")
+}
+
+pub fn DevToolsState.on_network_request(mut d: DevToolsState, params: std.json.Value) {
+    let req_id = text_of(params, "requestId")
+    if req_id == "" { return }
+    let req = part_of(params, "request")
+    let url = sanitize_devtools_text(text_of(req, "url"), DEVTOOLS_MAX_TEXT)
+    let method = sanitize_devtools_text(text_of(req, "method"), 16)
+    let rtype = sanitize_devtools_text(text_of(params, "type"), 24)
+    let ts = number_of(params, "timestamp")
+    let headers = parse_headers_object(part_of(req, "headers"))
+    let entry = NetworkEntry {
+        request_id: req_id.clone()
+        method: if method != "" { method } else { "GET" }
+        short_url: short_network_url(url)
+        url
+        resource_type: if rtype != "" { rtype } else { "Other" }
+        start_ts: ts
+        request_headers: headers
+    }
+    if d.network.find_index({ r => r.request_id == req_id }) is .Some(ix) {
+        d.network[ix] = entry
+    } else {
+        if d.network.len() >= DEVTOOLS_MAX_NETWORK {
+            let dropped = d.network[0].request_id.clone()
+            let _ = try d.network.remove(0)
+            if d.selected_request == dropped { d.selected_request = "" }
+        }
+        d.network.push(entry)
+    }
+    d.dirty = true
+}
+
+pub fn DevToolsState.on_network_request_extra(mut d: DevToolsState, params: std.json.Value) {
+    let req_id = text_of(params, "requestId")
+    if req_id == "" { return }
+    if d.network.find_index({ r => r.request_id == req_id }) is .Some(ix) {
+        merge_headers(mut d.network[ix].request_headers, parse_headers_object(part_of(params, "headers")))
+        d.dirty = true
+    }
+}
+
+pub fn DevToolsState.on_network_response(mut d: DevToolsState, params: std.json.Value) {
+    let req_id = text_of(params, "requestId")
+    if req_id == "" { return }
+    let resp = part_of(params, "response")
+    let status = number_of(resp, "status").to_u32()
+    let status_text = sanitize_devtools_text(text_of(resp, "statusText"), 64)
+    let mime = sanitize_devtools_text(text_of(resp, "mimeType"), 80)
+    let headers = parse_headers_object(part_of(resp, "headers"))
+    let rtype = sanitize_devtools_text(text_of(params, "type"), 24)
+    if d.network.find_index({ r => r.request_id == req_id }) is .Some(ix) {
+        d.network[ix].status_code = status
+        d.network[ix].status_text = status_text
+        d.network[ix].mime_type = mime
+        if rtype != "" { d.network[ix].resource_type = rtype }
+        merge_headers(mut d.network[ix].response_headers, headers)
+        d.dirty = true
+    }
+}
+
+pub fn DevToolsState.on_network_response_extra(mut d: DevToolsState, params: std.json.Value) {
+    let req_id = text_of(params, "requestId")
+    if req_id == "" { return }
+    if d.network.find_index({ r => r.request_id == req_id }) is .Some(ix) {
+        let sc = number_of(params, "statusCode").to_u32()
+        if sc > 0 && d.network[ix].status_code == 0 { d.network[ix].status_code = sc }
+        merge_headers(mut d.network[ix].response_headers, parse_headers_object(part_of(params, "headers")))
+        d.dirty = true
+    }
+}
+
+priv fn compute_duration_ms(start_ts: f64, end_ts: f64) -> u64 {
+    if !start_ts.is_finite() || !end_ts.is_finite() || end_ts < start_ts { return 0 }
+    ((end_ts - start_ts) * 1000.0).to_u64()
+}
+
+pub fn DevToolsState.on_network_finished(mut d: DevToolsState, params: std.json.Value) {
+    let req_id = text_of(params, "requestId")
+    if req_id == "" { return }
+    let ts = number_of(params, "timestamp")
+    let bytes = number_of(params, "encodedDataLength").to_u64()
+    if d.network.find_index({ r => r.request_id == req_id }) is .Some(ix) {
+        d.network[ix].encoded_bytes = bytes
+        d.network[ix].end_ts = ts
+        d.network[ix].duration_ms = compute_duration_ms(d.network[ix].start_ts, ts)
+        d.network[ix].state = .Finished
+        d.dirty = true
+    }
+}
+
+pub fn DevToolsState.on_network_failed(mut d: DevToolsState, params: std.json.Value) {
+    let req_id = text_of(params, "requestId")
+    if req_id == "" { return }
+    let ts = number_of(params, "timestamp")
+    let err = text_of(params, "errorText")
+    let blocked = text_of(params, "blockedReason")
+    let reason = if err != "" { err } else if blocked != "" { "blocked:$blocked" } else { "failed" }
+    if d.network.find_index({ r => r.request_id == req_id }) is .Some(ix) {
+        d.network[ix].end_ts = ts
+        d.network[ix].duration_ms = compute_duration_ms(d.network[ix].start_ts, ts)
+        d.network[ix].state = .Failed
+        d.network[ix].error_text = sanitize_devtools_text(reason, 128)
+        d.dirty = true
+    }
+}
+
+pub fn DevToolsState.clear_network(mut d: DevToolsState) {
+    d.network.clear()
+    d.selected_request = ""
+    d.dirty = true
+}
+
+pub fn DevToolsState.selected_network_entry(d: DevToolsState) -> Option<NetworkEntry> {
+    if d.selected_request == "" { return .None }
+    let ix = d.network.find_index({ r => r.request_id == d.selected_request })?
+    .Some(d.network[ix].clone())
+}
+
+pub fn DevToolsState.on_dom_document(mut d: DevToolsState, body: std.json.Value) {
+    let .Some(root) = body.get_view("root") else { return }
+    if parse_dom_node(root.to_owned(), 0) is .Some(tree) {
+        d.dom_root = .Some(tree)
+        d.dirty = true
+    }
+}
+
+pub fn DevToolsState.on_dom_set_child_nodes(mut d: DevToolsState, params: std.json.Value) {
+    let parent_id = number_of(params, "parentId").to_u64()
+    if parent_id == 0 { return }
+    let .Some(nodes_val) = params.get_view("nodes") else { return }
+    if !nodes_val.is_array() { return }
+    let kids: Vec<DomNode> = []
+    let n = std.num.min(nodes_val.len(), 200)
+    for i in 0..n {
+        if nodes_val.at_view(i) is .Some(ch) {
+            if parse_dom_node(ch.to_owned(), 2) is .Some(dn) {
+                kids.push(dn)
+            }
+        }
+    }
+    if std.mem.replace(mut d.dom_root, .None) is .Some(root) {
+        if set_children_walk(mut root, parent_id, kids) {
+            d.dirty = true
+        }
+        d.dom_root = .Some(root)
+    }
+}
+
+/// Toggles expand/collapse on `node_id`. Returns true if the caller should send `DOM.requestChildNodes`.
+pub fn DevToolsState.toggle_dom_node(mut d: DevToolsState, node_id: u64) -> bool {
+    d.selected_node = node_id
+    let needs_fetch = false
+    if std.mem.replace(mut d.dom_root, .None) is .Some(root) {
+        let res = toggle_dom_walk(mut root, node_id)
+        needs_fetch = res.1
+        if res.0 { d.dirty = true }
+        d.dom_root = .Some(root)
+    }
+    needs_fetch
+}
+
+/// Handles an incoming CDP event when DevTools is open. Returns true if the event was handled.
+pub fn DevToolsState.on_cdp_event(mut d: DevToolsState, method: str, params: std.json.Value) -> bool {
+    match method {
+        "Runtime.consoleAPICalled" => { d.on_console_api_called(params); true }
+        "Runtime.exceptionThrown" => { d.on_exception_thrown(params); true }
+        "Network.requestWillBeSent" => { d.on_network_request(params); true }
+        "Network.requestWillBeSentExtraInfo" => { d.on_network_request_extra(params); true }
+        "Network.responseReceived" => { d.on_network_response(params); true }
+        "Network.responseReceivedExtraInfo" => { d.on_network_response_extra(params); true }
+        "Network.loadingFinished" => { d.on_network_finished(params); true }
+        "Network.loadingFailed" => { d.on_network_failed(params); true }
+        "DOM.setChildNodes" => { d.on_dom_set_child_nodes(params); true }
+        _ => false
+    }
+}
+
+priv fn console_badge(level: ConsoleLevel) -> str {
+    match level {
+        .Log => "LOG"
+        .Info => "INF"
+        .Warn => "WRN"
+        .Error => "ERR"
+        .Debug => "DBG"
+        .Input => ">"
+        .Result => "<"
+    }
+}
+
+/// Draws the bottom-docked DevTools drawer (header tabs + active panel).
+pub fn draw_devtools(s: Scene, mut v: ui.View<Msg>, drawer_h: f32) {
+    if !(drawer_h > 1.0) { return }
+    let t = palette_of(s.theme)
+    let dt = s.browser.devtools
+    let shell_bg = v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), clip_children: true })
+    let header_bg = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets { left: 8.0, right: 8.0 }
+    })
+    let tab_on = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        text_align: .Some(.Center)
+        color: .Some(t.accent)
+        bg: .Some(t.bg)
+        radius: 5.0
+        border_w: 1.0
+        border: .Some(t.accent)
+    })
+    let tab_off = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        text_align: .Some(.Center)
+        color: .Some(t.muted)
+        hover_color: .Some(t.text)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.border)
+        radius: 5.0
+    })
+    let action_btn = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        text_align: .Some(.Center)
+        color: .Some(t.muted)
+        hover_color: .Some(t.text)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.border)
+        radius: 5.0
+    })
+    let close_btn = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        text_align: .Some(.Center)
+        color: .Some(t.muted)
+        hover_color: .Some(t.text)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.border)
+        radius: 5.0
+    })
+
+    v.col("devtools", ui.Box { w: .Fill, h: .Fixed(drawer_h), style: shell_bg }) { mut v =>
+        // Header bar: Console / Network / Elements tabs + Clear/Refresh + Close (×)
+        v.row("dt_header", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0, style: header_bg }) { mut v =>
+            v.button_box("tab_console", "Console", .Fixed(72.0), .Fixed(22.0), if dt.tab is .Console { tab_on } else { tab_off }, .DevToolsTab(.Console))
+            v.button_box("tab_network", "Network", .Fixed(72.0), .Fixed(22.0), if dt.tab is .Network { tab_on } else { tab_off }, .DevToolsTab(.Network))
+            v.button_box("tab_elements", "Elements", .Fixed(76.0), .Fixed(22.0), if dt.tab is .Elements { tab_on } else { tab_off }, .DevToolsTab(.Elements))
+            v.spacer("dt_gap", .Fill, .Fixed(1.0))
+            match dt.tab {
+                .Console => v.button_box("dt_clear", "Clear", .Fixed(52.0), .Fixed(22.0), action_btn, .DevToolsClear)
+                .Network => v.button_box("dt_clear", "Clear", .Fixed(52.0), .Fixed(22.0), action_btn, .DevToolsClear)
+                .Elements => v.button_box("dt_refresh", "Refresh", .Fixed(62.0), .Fixed(22.0), action_btn, .DevToolsRefreshDom)
+            }
+            v.button_box("dt_close", "×", .Fixed(24.0), .Fixed(22.0), close_btn, .DevToolsClose)
+        }
+        match dt.tab {
+            .Console => draw_devtools_console(s, mut v, t)
+            .Network => draw_devtools_network(s, mut v, t)
+            .Elements => draw_devtools_elements(s, mut v, t)
+        }
+    }
+}
+
+priv fn draw_devtools_console(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
+    let dt = s.browser.devtools
+    let text_log = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.text), clip_children: true })
+    let text_muted = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted), clip_children: true })
+    let text_input = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.accent), clip_children: true })
+    let badge_log = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.muted) })
+    let badge_info = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(ui.Color.from_rgb(0x3B82F6, 1.0)) })
+    let badge_warn = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(ui.Color.from_rgb(0xD97706, 1.0)) })
+    let badge_err = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(ui.Color.from_rgb(0xEF4444, 1.0)) })
+    let row_plain = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 8.0 } })
+    let row_warn = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xD97706, 0.12)), pad: ui.Insets { left: 8.0, right: 8.0 } })
+    let row_err = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xEF4444, 0.14)), pad: ui.Insets { left: 8.0, right: 8.0 } })
+    let repl_bar = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets { left: 8.0, right: 8.0 }
+    })
+    let repl_input = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+        bg: .Some(t.bg)
+        radius: 4.0
+        border_w: 1.0
+        border: .Some(t.border)
+        pressed_border: .Some(t.accent)
+        pad: ui.Insets { left: 6.0, right: 6.0 }
+    })
+
+    v.scroll("dt_console_list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        if dt.console.is_empty() {
+            v.row("empty", ui.Box { h: .Fixed(26.0), align: .Center, style: row_plain }) { mut v =>
+                v.text("msg", "Console is empty. Type JavaScript below or run page logs.", text_muted)
+            }
+        } else {
+            let total = dt.console.len()
+            let start = if total > DEVTOOLS_MAX_RENDER_ROWS { total - DEVTOOLS_MAX_RENDER_ROWS } else { 0 }
+            for i in start..total {
+                let entry = dt.console[i]
+                let row_st = match entry.level {
+                    .Warn => row_warn
+                    .Error => row_err
+                    _ => row_plain
+                }
+                let b_st = match entry.level {
+                    .Info => badge_info
+                    .Warn => badge_warn
+                    .Error => badge_err
+                    .Input => text_input
+                    _ => badge_log
+                }
+                let msg_st = match entry.level {
+                    .Error => badge_err
+                    .Input => text_input
+                    _ => text_log
+                }
+                v.row_at("clog", entry.id, ui.Box { h: .Fixed(22.0), align: .Center, gap: 6.0, style: row_st }) { mut v =>
+                    v.text_box("lvl", console_badge(entry.level), .Fixed(30.0), .Fixed(18.0), b_st)
+                    v.text_box("txt", entry.text, .Fill, .Fixed(18.0), msg_st)
+                    if entry.source != "" {
+                        v.text_box("src", entry.source, .Fixed(140.0), .Fixed(18.0), text_muted)
+                    }
+                }
+            }
+        }
+    }
+    v.row("dt_repl_bar", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0, style: repl_bar }) { mut v =>
+        v.text_box("prompt", ">", .Fixed(14.0), .Fixed(20.0), text_input)
+        v.text_field("dt_repl_input", "Evaluate JavaScript…", s.devtools_repl, ui.FieldSpec { h: .Fixed(24.0), style: repl_input }, { move c => .DevToolsReplEdit(c) })
+        v.on_key(.Enter, ui.Mods {}, .DevToolsReplSubmit)
+        v.on_key(.Up, ui.Mods {}, .DevToolsReplHistory { older: true })
+        v.on_key(.Down, ui.Mods {}, .DevToolsReplHistory { older: false })
+        v.on_key(.Escape, ui.Mods {}, .DevToolsClose)
+    }
+}
+
+priv fn draw_devtools_network(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
+    let dt = s.browser.devtools
+    let head_bg = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets { left: 8.0, right: 8.0 } })
+    let head_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted), clip_children: true })
+    let cell_txt = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.text), clip_children: true })
+    let cell_muted = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted), clip_children: true })
+    let cell_err = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0xEF4444, 1.0)), clip_children: true })
+    let cell_ok = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0x16A34A, 1.0)), clip_children: true })
+    let row_st = v.style(ui.Style { hover_bg: .Some(t.border.with_alpha(0.4)), pad: ui.Insets { left: 8.0, right: 8.0 } })
+    let row_sel = v.style(ui.Style { bg: .Some(t.border), pad: ui.Insets { left: 8.0, right: 8.0 } })
+    let detail_bg = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 } })
+
+    v.row("dt_net_head", ui.Box { h: .Fixed(22.0), align: .Center, gap: 6.0, style: head_bg }) { mut v =>
+        v.text_box("h_method", "Method", .Fixed(52.0), .Fixed(18.0), head_txt)
+        v.text_box("h_status", "Status", .Fixed(48.0), .Fixed(18.0), head_txt)
+        v.text_box("h_url", "Name / Path", .Fill, .Fixed(18.0), head_txt)
+        v.text_box("h_type", "Type", .Fixed(78.0), .Fixed(18.0), head_txt)
+        v.text_box("h_size", "Size", .Fixed(64.0), .Fixed(18.0), head_txt)
+        v.text_box("h_time", "Time", .Fixed(56.0), .Fixed(18.0), head_txt)
+    }
+    v.row("dt_net_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll("dt_net_list", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+            if dt.network.is_empty() {
+                v.row("empty", ui.Box { h: .Fixed(26.0), align: .Center, style: row_st }) { mut v =>
+                    v.text("msg", "No network requests recorded yet.", cell_muted)
+                }
+            } else {
+                let total = dt.network.len()
+                let start = if total > DEVTOOLS_MAX_RENDER_ROWS { total - DEVTOOLS_MAX_RENDER_ROWS } else { 0 }
+                for i in start..total {
+                    let req = dt.network[i]
+                    let is_sel = dt.selected_request == req.request_id
+                    let status_str = match req.state {
+                        .Failed => "ERR"
+                        .Pending => if req.status_code > 0 { "${req.status_code}" } else { "…" }
+                        .Finished => if req.status_code > 0 { "${req.status_code}" } else { "200" }
+                    }
+                    let status_style = if req.state is .Failed || req.status_code >= 400 {
+                        cell_err
+                    } else if req.status_code >= 200 && req.status_code < 300 {
+                        cell_ok
+                    } else {
+                        cell_muted
+                    }
+                    let time_str = if req.state is .Pending { "…" } else { "${req.duration_ms} ms" }
+                    let size_str = if req.state is .Failed { "—" } else { format_network_size(req.encoded_bytes) }
+                    v.row_ix(i, ui.Box { h: .Fixed(22.0), align: .Center, gap: 6.0, style: if is_sel { row_sel } else { row_st } }) { mut v =>
+                        v.on_click(.DevToolsSelectRequest { id: req.request_id.clone() })
+                        v.text_box("m", req.method, .Fixed(52.0), .Fixed(18.0), cell_txt)
+                        v.text_box("s", status_str, .Fixed(48.0), .Fixed(18.0), status_style)
+                        v.text_box("u", req.short_url, .Fill, .Fixed(18.0), cell_txt)
+                        v.text_box("t", req.resource_type, .Fixed(78.0), .Fixed(18.0), cell_muted)
+                        v.text_box("sz", size_str, .Fixed(64.0), .Fixed(18.0), cell_muted)
+                        v.text_box("tm", time_str, .Fixed(56.0), .Fixed(18.0), cell_muted)
+                    }
+                }
+            }
+        }
+        if dt.selected_network_entry() is .Some(sel) {
+            v.scroll("dt_net_detail", ui.Box { w: .Fixed(320.0), h: .Fill, gap: 3.0, style: detail_bg }) { mut v =>
+                v.text("d_title", "Request Details", head_txt)
+                v.text("d_url", "URL: ${sel.url}", cell_txt)
+                v.text("d_status", "Status: ${sel.status_code} ${sel.status_text}", cell_txt)
+                if sel.mime_type != "" { v.text("d_mime", "MIME: ${sel.mime_type}", cell_muted) }
+                if sel.error_text != "" { v.text("d_err", "Error: ${sel.error_text}", cell_err) }
+                if !sel.response_headers.is_empty() {
+                    v.text("d_rh", "Response Headers", head_txt)
+                    let limit = std.num.min(sel.response_headers.len(), 20)
+                    for i in 0..limit {
+                        let h = sel.response_headers[i]
+                        v.text_box("rh_$i", "${h.name}: ${h.value}", .Fill, .Fixed(16.0), cell_muted)
+                    }
+                }
+                if !sel.request_headers.is_empty() {
+                    v.text("d_qh", "Request Headers", head_txt)
+                    let limit = std.num.min(sel.request_headers.len(), 20)
+                    for i in 0..limit {
+                        let h = sel.request_headers[i]
+                        v.text_box("qh_$i", "${h.name}: ${h.value}", .Fill, .Fixed(16.0), cell_muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_devtools_elements(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
+    let dt = s.browser.devtools
+    let tag_txt = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.accent), clip_children: true })
+    let text_txt = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.text), clip_children: true })
+    let muted_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted), clip_children: true })
+    let row_st = v.style(ui.Style { hover_bg: .Some(t.border.with_alpha(0.4)), pad: ui.Insets { left: 8.0, right: 8.0 } })
+    let row_sel = v.style(ui.Style { bg: .Some(t.border), pad: ui.Insets { left: 8.0, right: 8.0 } })
+
+    v.scroll("dt_dom_tree", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        match dt.dom_root {
+            .None => {
+                v.row("empty", ui.Box { h: .Fixed(26.0), align: .Center, style: row_st }) { mut v =>
+                    v.text("msg", "DOM tree not loaded yet. Click Refresh.", muted_txt)
+                }
+            }
+            .Some(root) => {
+                let rows = flatten_dom_tree(root, DEVTOOLS_MAX_RENDER_ROWS)
+                for row in rows {
+                    let indent = std.f32.min(row.depth.to_f32() * 14.0, 224.0)
+                    let is_sel = dt.selected_node == row.node_id
+                    let glyph = if !row.has_children { " " } else if row.expanded { "▾" } else { "▸" }
+                    v.row_at("dom", row.node_id, ui.Box { h: .Fixed(22.0), align: .Center, gap: 4.0, style: if is_sel { row_sel } else { row_st } }) { mut v =>
+                        v.on_click(.DevToolsToggleNode { node_id: row.node_id })
+                        if indent > 0.0 { v.spacer("ind", .Fixed(indent), .Fixed(1.0)) }
+                        v.text_box("tw", glyph, .Fixed(12.0), .Fixed(18.0), muted_txt)
+                        v.text_box("lbl", row.label, .Fill, .Fixed(18.0), if row.is_text { text_txt } else { tag_txt })
+                    }
+                }
+            }
+        }
+    }
+}
