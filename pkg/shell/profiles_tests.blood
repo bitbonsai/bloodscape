@@ -325,6 +325,164 @@ test "rapid A->B->C keeps A only while it still stands on screen" {
     assert s.held.is_none() && s.transition.waiting
 }
 
+test "a Space switch slides by the order of the Spaces and trades the slots" {
+    let s = painted()
+    let one = s.browser.workspace.active_space_id ?? 0
+    let profile = s.browser.active_profile_id()
+    run_msg(mut s, .NewSpace)
+    let two = s.browser.workspace.active_space_id ?? 0
+    assert two != one && s.browser.active_profile_id() == profile
+    assert s.transition.active && s.transition.waiting && s.transition.in_profile && s.transition.dir is .Left
+    assert s.transition.offset_x == PROFILE_SLIDE_PT && s.transition.outgoing_offset_x() == 0.0
+    assert s.held == .Some(HeldPage { slot: LAYER_SLOTS[0], w: 980.0, h: 800.0 })
+    assert s.face == 1 && !s.layers_live && s.shown.is_none()
+    // The Profile stays, so its cookies aren't read again.
+    assert s.pending_profile_seed.is_none()
+
+    // The new page paints, the slide ends, and back it goes to the other side.
+    s.layers_live = true
+    s.shown = .Some((980.0, 800.0))
+    assert s.transition.step(1_000_000_000, s.has_arrived()) && s.transition.step(1_080_000_000, true)
+    assert s.transition.offset_x > 0.0 && s.transition.outgoing_offset_x() < 0.0
+    assert !s.transition.step(2_000_000_000, true)
+    run_msg(mut s, .PickSpace { id: one })
+    assert s.browser.workspace.active_space_id == .Some(one)
+    assert s.transition.waiting && s.transition.dir is .Right && s.transition.offset_x == 0.0 - PROFILE_SLIDE_PT
+    assert s.held == .Some(HeldPage { slot: LAYER_SLOTS[1], w: 980.0, h: 800.0 }) && s.face == 0
+    assert s.transition.step(3_000_000_000, true) && s.transition.step(3_080_000_000, true)
+    assert s.transition.offset_x < 0.0 && s.transition.outgoing_offset_x() > 0.0
+}
+
+test "Cmd+Ctrl+Left and Cmd+Ctrl+Right step through the Spaces, wherever the keyboard is" {
+    let keys = ui.Mods { cmd: true, ctrl: true }
+    for editing in [false, true] {
+        assert shortcut_key(.Right, keys, editing) is .Some(.StepSpace { forward: true })
+        assert shortcut_key(.Left, keys, editing) is .Some(.StepSpace { forward: false })
+    }
+    // Ctrl alone belongs to macOS, and the ones beside it keep what they had.
+    assert window_key(.Left, ui.Mods { ctrl: true }).is_none() && window_key(.Right, ui.Mods { ctrl: true }).is_none()
+    assert window_key(.Right, ui.Mods { cmd: true, opt: true }) is .Some(.StepProfile { forward: true })
+    assert shortcut_key(.Right, ui.Mods { cmd: true }, false) is .Some(.Forward)
+}
+
+test "stepping through the Spaces slides both ways, stops at the ends and stays in the Profile" {
+    let s = painted()
+    let p1 = s.browser.active_profile_id()
+    let one = s.browser.workspace.active_space_id ?? 0
+    // Spaces of another Profile lie in between.
+    run_msg(mut s, .NewProfile)
+    run_msg(mut s, .PickProfile { id: p1 })
+    run_msg(mut s, .NewSpace)
+    let two = s.browser.workspace.active_space_id ?? 0
+    s.transition = ProfileTransition {}
+    s.held = .None
+    s.layers_live = true
+    s.shown = .Some((980.0, 800.0))
+    let face = s.face
+
+    // Nothing after the last.
+    run_msg(mut s, .StepSpace { forward: true })
+    assert s.browser.workspace.active_space_id == .Some(two) && !s.transition.active && s.layers_live && s.face == face
+
+    run_msg(mut s, .StepSpace { forward: false })
+    assert s.browser.workspace.active_space_id == .Some(one) && s.browser.active_profile_id() == p1
+    assert s.transition.waiting && s.transition.in_profile && s.transition.dir is .Right
+    assert s.held == .Some(HeldPage { slot: LAYER_SLOTS[face], w: 980.0, h: 800.0 }) && s.face == 1 - face
+
+    // Nothing before the first: the slide that runs goes on.
+    run_msg(mut s, .StepSpace { forward: false })
+    assert s.browser.workspace.active_space_id == .Some(one) && s.transition.dir is .Right && s.held.is_some()
+
+    run_msg(mut s, .StepSpace { forward: true })
+    assert s.browser.workspace.active_space_id == .Some(two) && s.browser.active_profile_id() == p1
+    assert s.transition.waiting && s.transition.in_profile && s.transition.dir is .Left
+}
+
+test "picking the Space on show, or one that isn't there, moves nothing" {
+    let s = painted()
+    for id in [s.browser.workspace.active_space_id ?? 0, 9_999] {
+        run_msg(mut s, .PickSpace { id })
+        assert !s.transition.active && s.held.is_none() && s.face == 0 && s.layers_live && s.shown.is_some()
+    }
+}
+
+test "an empty Space slides in at once, and out of one the page comes alone" {
+    let s = painted()
+    let full = s.browser.workspace.active_space_id ?? 0
+    run_msg(mut s, .NewSpace)
+    let empty = s.browser.workspace.active_space_id ?? 0
+    // Nothing to wait for: the first step lets go, long before the timeout.
+    assert s.browser.is_empty() && s.held.is_some() && s.has_arrived()
+    assert s.transition.step(1_000_000_000, s.has_arrived()) && !s.transition.waiting
+    assert !s.transition.step(2_000_000_000, true)
+    s.held = .None
+
+    // The full one has no frame yet. Nothing goes out, and it slides in after the timeout at the latest.
+    run_msg(mut s, .PickSpace { id: full })
+    assert s.held.is_none() && s.transition.waiting && s.transition.dir is .Right && !s.has_arrived()
+    assert s.transition.step(3_000_000_000, false) && s.transition.waiting
+    assert s.transition.step(3_000_000_000 + PROFILE_WAIT_NS, false) && !s.transition.waiting
+    assert !s.transition.step(4_000_000_000, false)
+
+    // Between two empty ones.
+    run_msg(mut s, .PickSpace { id: empty })
+    run_msg(mut s, .NewSpace)
+    assert s.held.is_none() && s.transition.dir is .Left && s.has_arrived()
+}
+
+test "rapid Space switches never bring back a page that has left" {
+    let s = painted()
+    let a = s.browser.workspace.active_space_id ?? 0
+    run_msg(mut s, .NewSpace)
+    let page = s.held
+    assert page.is_some() && s.face == 1
+    // Still waiting: A stands there, so A goes out for C.
+    run_msg(mut s, .NewSpace)
+    assert s.held == page && s.face == 1 && s.transition.waiting
+    // C has painted and is halfway in, so C goes out for A, whose own slot is free to take.
+    assert s.transition.step(1_000_000_000, true) && s.transition.step(1_080_000_000, true)
+    s.layers_live = true
+    s.shown = .Some((980.0, 800.0))
+    run_msg(mut s, .PickSpace { id: a })
+    assert s.held == .Some(HeldPage { slot: LAYER_SLOTS[1], w: 980.0, h: 800.0 })
+    assert s.face == 0 && !s.layers_live && s.transition.waiting && s.transition.dir is .Right
+}
+
+test "Space and Profile switches take turns with the same two slots" {
+    let s = painted()
+    let p1 = s.browser.active_profile_id()
+    let one = s.browser.workspace.active_space_id ?? 0
+    run_msg(mut s, .NewSpace)
+    let page = s.held
+    // To a Profile while the Space still waits: the same page goes out, and the Spaces row goes along again.
+    run_msg(mut s, .NewProfile)
+    assert s.held == page && s.face == 1 && s.transition.waiting && !s.transition.in_profile
+    assert s.transition.step(1_000_000_000, true) && s.transition.step(1_080_000_000, true)
+    s.page_slot_live = true
+    s.shown = .Some((980.0, 800.0))
+    // Back in the middle of it, to the Space that showed last there, and on to the one beside it.
+    run_msg(mut s, .PickProfile { id: p1 })
+    let out: Option<HeldPage> = .Some(HeldPage { slot: PAGE_SLOTS[1], w: 980.0, h: 800.0 })
+    assert s.held == out && s.face == 0 && !s.page_slot_live && !s.transition.in_profile && s.transition.dir is .Right
+    run_msg(mut s, .PickSpace { id: one })
+    assert s.held == out && s.face == 0 && s.transition.in_profile && s.transition.dir is .Right
+    // The page on show never has the slot of the one that goes out.
+    assert out != .Some(HeldPage { slot: PAGE_SLOTS[s.face], w: 980.0, h: 800.0 })
+}
+
+test "an archived tab that comes back in another Space slides there" {
+    let s = painted()
+    let one = s.browser.workspace.active_space_id ?? 0
+    let _ = s.browser.open_tab("https://old.example/")
+    let _ = s.browser.open_tab("https://new.example/")
+    let _ = s.browser.workspace.tick_lifecycle(600, workspace.LifecycleConfig { sleep_after_secs: 10, archive_after_secs: 20 })
+    assert !s.browser.workspace.archived.is_empty()
+    run_msg(mut s, .NewSpace)
+    run_msg(mut s, .Unarchive { id: s.browser.workspace.archived[0].id })
+    assert s.browser.workspace.active_space_id == .Some(one)
+    assert s.transition.waiting && s.transition.in_profile && s.transition.dir is .Right
+}
+
 test "a page in trouble isn't held as if it still showed" {
     let s = painted()
     s.browser.page.state = .Crashed

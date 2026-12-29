@@ -9,11 +9,11 @@ pub const BAR: f32 = 36.0
 pub const TOP: f32 = STRIP + BAR
 pub const START_W: f32 = 1200.0
 pub const START_H: f32 = 864.0
-/// The page's picture among the window's textures. Only the tab on show has one, and a Profile switch leaves the
+/// The page's picture among the window's textures. Only the tab on show has one, and a Profile or Space switch leaves the
 /// outgoing page in the slot it was in while the incoming one takes the other, so no pixels are copied.
 const PAGE_SLOTS: [u32; 2] = [1, 3]
 
-/// The outgoing page of a Profile switch: the texture slot it still has, and its size in points.
+/// The outgoing page of a Profile or Space switch: the texture slot it still has, and its size in points.
 @derive(Copy, Eq)
 pub struct HeldPage { pub slot: u32, pub w: f32, pub h: f32 }
 
@@ -64,6 +64,8 @@ pub enum Msg {
     Folder { id: u64 }
     NewSpace
     PickSpace { id: u64 }
+    /// Cmd+Ctrl+Left and Cmd+Ctrl+Right.
+    StepSpace { forward: bool }
     // Profiles (same-window switch with slide + fade transition).
     NewProfile
     PickProfile { id: u64 }
@@ -109,11 +111,11 @@ pub struct Scene {
     pub menu: Option<TabMenu> = .None
     pub archive_open: bool = false
     pub setup: Setup = Setup {}
-    /// Same-window Profile switch horizontal slide + fade spring animation.
+    /// Same-window Profile and Space switch horizontal slide + fade spring animation.
     pub transition: ProfileTransition = ProfileTransition {}
     /// Which slot of `PAGE_SLOTS` and of `LAYER_SLOTS` the page on show has.
     pub face: u64 = 0
-    /// What slides out during `transition`, none when the outgoing Profile showed no page.
+    /// What slides out during `transition`, none when the outgoing Profile or Space showed no page.
     pub held: Option<HeldPage> = .None
     /// Persistent on-disk Profile store (when `setup.data_dir != ""`).
     pub profile_store: Option<workspace.ProfileDiskStore> = .None
@@ -232,6 +234,8 @@ pub fn act_of(e: ui.InputEvent) -> Option<Act> {
 const CMD: ui.Mods = ui.Mods { cmd: true }
 const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
 const CMD_ALT: ui.Mods = ui.Mods { cmd: true, opt: true }
+/// Ctrl with an arrow alone is macOS's own, for its desktops.
+const CMD_CTRL: ui.Mods = ui.Mods { cmd: true, ctrl: true }
 const TAB_ON: ui.Mods = ui.Mods { ctrl: true }
 const TAB_BACK: ui.Mods = ui.Mods { ctrl: true, shift: true }
 
@@ -265,6 +269,13 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
         return match key {
             .Char { ch: ']' } | .Right => .Some(.StepProfile { forward: true })
             .Char { ch: '[' } | .Left => .Some(.StepProfile { forward: false })
+            _ => .None
+        }
+    }
+    if mods == CMD_CTRL {
+        return match key {
+            .Right => .Some(.StepSpace { forward: true })
+            .Left => .Some(.StepSpace { forward: false })
             _ => .None
         }
     }
@@ -388,7 +399,7 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
         draw_bar(s, mut v)
         let trouble = s.trouble()
         v.stack("page", ui.Box { h: .Fill, style: page_bg }) { mut v =>
-            // The outgoing Profile's page. It stands still until the incoming one has something to show, then slides
+            // The outgoing Profile's or Space's page. It stands still until the incoming one has something to show, then slides
             // out and fades.
             if s.transition.active && s.held is .Some(old) && out_opacity > 0.01 {
                 if ui.ExternalSlot.new(old.slot) is .Some(slot) {
@@ -401,7 +412,7 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            // Incoming Profile's page sliding in (both directions genuinely translated) + fading in.
+            // Incoming page sliding in (both directions genuinely translated) + fading in.
             v.row("in_clip", ui.Box { w: .Fill, h: .Fill, justify: if in_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
                 if in_ox > 0.5 { v.spacer("in_l", .Fixed(in_ox), .Fixed(1.0)) }
                 v.stack("page_anim", ui.Box { w: .Fixed(page_w), h: .Fill, style: page_anim }) { mut v =>
@@ -451,6 +462,8 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
         v.key(.Char { ch: ']' }, CMD_ALT, .StepProfile { forward: true })
         v.key(.Left, CMD_ALT, .StepProfile { forward: false })
         v.key(.Right, CMD_ALT, .StepProfile { forward: true })
+        v.key(.Left, CMD_CTRL, .StepSpace { forward: false })
+        v.key(.Right, CMD_CTRL, .StepSpace { forward: true })
         v.key(.Tab, TAB_ON, .Step { forward: true })
         v.key(.Tab, TAB_BACK, .Step { forward: false })
         if !s.editing {
@@ -480,7 +493,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
 
 pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
     match move m {
-        // During a Profile switch the person still sees the page before, or this one out of its place. What they do
+        // During a Profile or Space switch the person still sees the page before, or this one out of its place. What they do
         // is meant for neither, and a click must not land on something they didn't see there.
         .Did(a) => if !s.transition.active || a is .Blur { s.browser.act(a) }
         .Changed(info) => {
@@ -560,8 +573,17 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .FileTab { id, folder } => { s.browser.file_tab(id, folder); s.settled(mut cmds) }
         .MoveTab { id, space } => { s.browser.move_tab(id, space); s.settled(mut cmds) }
         .Folder { id } => s.browser.toggle_folder(id)
-        .NewSpace => { s.browser.new_space(); s.settled(mut cmds) }
-        .PickSpace { id } => { s.browser.pick_space(id); s.settled(mut cmds) }
+        .NewSpace => s.change_space(mut cmds, { mut b => b.new_space() })
+        .PickSpace { id } => s.change_space(mut cmds, { mut b => b.pick_space(id) })
+        // It stops at the first and the last, as with Profiles.
+        .StepSpace { forward } => {
+            let all = s.space_order()
+            let now = s.browser.workspace.active_space_id ?? 0
+            if all.find_index({ x => x == now }) is .Some(cur) && (if forward { cur + 1 < all.len() } else { cur > 0 }) {
+                let id = all[if forward { cur + 1 } else { cur - 1 }]
+                s.change_space(mut cmds, { mut b => b.pick_space(id) })
+            }
+        }
         .NewProfile => {
             let chips = s.profile_chips()
             let cur_id = s.browser.active_profile_id()
@@ -598,7 +620,8 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .Archive => s.archive_open = !s.archive_open
-        .Unarchive { id } => { s.browser.restore_tab(id); s.settled(mut cmds) }
+        // It comes back in the Space it was in.
+        .Unarchive { id } => s.change_space(mut cmds, { mut b => b.restore_tab(id) })
         .Menu(m) => s.menu = .Some(m)
         .MenuGone => s.menu = .None
         .Sidebar => {
@@ -623,14 +646,50 @@ priv fn Scene.page_on_show(s: Scene) -> Option<HeldPage> {
     if s.page_slot_live { .Some(HeldPage { slot: PAGE_SLOTS[s.face], w, h }) } else { .None }
 }
 
-/// Whether the incoming Profile has something for the slide to bring in.
+/// Whether the incoming Profile or Space has something for the slide to bring in.
 fn Scene.has_arrived(s: Scene) -> bool {
     s.layers_live || s.page_slot_live || s.browser.is_empty() || s.trouble() != ""
 }
 
-/// Shared completion path for BOTH warm and lazily-loaded Profile switches: leaves the outgoing page `out` in its
-/// slot and gives the incoming one the other, begins the slide, queues lazy cookie/storage seeding, and settles
-/// the location bar + focus via `Scene.settled`.
+/// Leaves the outgoing page `out` in its slot, gives the incoming one the other, and begins the slide.
+priv fn Scene.begin_slide(mut s: Scene, out: Option<HeldPage>, from_ix: u64, to_ix: u64, from_c: u32, to_c: u32) {
+    if out is .Some(o) && (o.slot == LAYER_SLOTS[s.face] || o.slot == PAGE_SLOTS[s.face]) { s.face = 1 - s.face }
+    s.held = out
+    s.layers_live = false
+    s.page_slot_live = false
+    s.shown = .None
+    s.transition = ProfileTransition.begin(from_ix, to_ix, from_c, to_c)
+}
+
+/// The Spaces of the Profile on show, in the order the sidebar has them.
+priv fn Scene.space_order(s: Scene) -> Vec<u64> {
+    let pid = s.browser.active_profile_id()
+    let out: Vec<u64> = []
+    for x in s.browser.workspace.spaces { if x.profile_id == pid { out.push(x.id) } }
+    out
+}
+
+/// Does `run`, which may bring another Space to the front, and slides to that Space when it did. A Profile slides by
+/// `complete_profile_switch`.
+priv fn Scene.change_space(mut s: Scene, mut cmds: ui.Cmds<Msg>, run: (mut Browser) -> ()) {
+    let profile = s.browser.active_profile_id()
+    let from = s.browser.workspace.active_space_id ?? 0
+    let out = s.page_on_show()
+    run(mut s.browser)
+    let to = s.browser.workspace.active_space_id ?? 0
+    if to != from && s.browser.active_profile_id() == profile {
+        let all = s.space_order()
+        if all.find_index({ x => x == from }) is .Some(from_ix) && all.find_index({ x => x == to }) is .Some(to_ix) {
+            let color = if s.browser.active_profile() is .Some(p) { p.color } else { workspace.DEFAULT_PROFILE_COLOR }
+            s.begin_slide(out, from_ix, to_ix, color, color)
+            s.transition.in_profile = true
+        }
+    }
+    s.settled(mut cmds)
+}
+
+/// Shared completion path for BOTH warm and lazily-loaded Profile switches: begins the slide, queues lazy
+/// cookie/storage seeding, and settles the location bar + focus via `Scene.settled`.
 priv fn Scene.complete_profile_switch(
     mut s: Scene,
     target_pid: u64,
@@ -641,12 +700,7 @@ priv fn Scene.complete_profile_switch(
     to_c: u32,
     mut cmds: ui.Cmds<Msg>,
 ) {
-    if out is .Some(o) && (o.slot == LAYER_SLOTS[s.face] || o.slot == PAGE_SLOTS[s.face]) { s.face = 1 - s.face }
-    s.held = out
-    s.layers_live = false
-    s.page_slot_live = false
-    s.shown = .None
-    s.transition = ProfileTransition.begin(from_ix, to_ix, from_c, to_c)
+    s.begin_slide(out, from_ix, to_ix, from_c, to_c)
     s.pending_profile_seed = .Some(target_pid)
     s.settled(mut cmds)
 }
