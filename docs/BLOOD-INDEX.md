@@ -1,0 +1,68 @@
+# Navita Opportunity Index: Blood Ecosystem & Memory-Saving Playbook
+
+*Living index — updated whenever we check `anomalyco/blood` releases/packages, macOS frameworks, or memory-saving patterns. Check this before building new subsystems so we reuse Blood's std/pkg libraries and avoid Chromium-scale bloat.*
+
+**Last updated:** 2026-12-29  
+**Navita Blood toolchain:** `v0.0.25` (latest upstream release: **`v0.0.26`**, published 2026-12-28 — releases drop roughly daily!).
+
+---
+
+## 1. Blood First-Party Packages (`github.com/anomalyco/blood/tree/main/pkg`)
+
+Blood bundles first-party libraries directly in `anomalyco/blood/pkg/` (no external registry). High-value packages for Navita:
+
+| Package | What it gives us | Navita use case |
+|---|---|---|
+| **`pkg/bsqlite`** | Pure-Blood SQLite 3 reader, transaction engine, WAL writer | **Profiles on disk** (cookies, history, bookmarks, permissions, archive) — replaces the 16 MB JSON file with zero C deps |
+| **`pkg/cache`** | Pure-Blood O(1) LRU, Window-TinyLFU, **weighted byte-capacity bounds**, TTL/TTI expiration | **Memory caps** on decoded images, glyphs/fonts, HTTP cache, and tile caches in page & network processes |
+| **`pkg/objc`** | Objective-C interop handles, `MainThread`, `blood_objc_try` guards | Call macOS `AVFoundation`, `VideoToolbox`, `PDFKit`, `SecTrust`, `AuthenticationServices`, `NSAccessibility` from Blood without `.m` files |
+| **`pkg/ui`** | Retained Metal UI toolkit, `bind_external` (`.Surface` / video buffers), `watch_fd`, `ui.desktop` (Keychain, dialogs, notifications) | Window chrome, sidebar, tabs, spaces, zero-copy Metal compositor & video display |
+| **`pkg/motion`** | Pure-Blood springs, designer spring tokens, easing curves, combinators | Smooth 120 Hz Space switches, tab drag/reorder, peek previews |
+| **`pkg/pdf`** | Pure-Blood PDF 1.4–1.7 parser, page tree, text extraction, split/merge (`caps: []`, zero unsafe/FFI) | Safe PDF inspection/indexing + pair with macOS `PDFKit` for rendering (avoids bundling PDFium) |
+| **`pkg/quic`** | QUIC v1 transport (RFC 9000/9001/9002/9221) via `libngtcp2` + OpenSSL | **HTTP/3** support when we build the network process |
+| **`pkg/shader` + `pkg/abi`** | Pure-Blood WGSL subset → MSL 3.x emitter (`Shader.msl`) + `@derive(abi.Metal, abi.Wgsl, abi.Hlsl)` | Maintainable cross-GPU shaders (Metal / WebGPU / Linux Vulkan) & ABI-safe structs |
+| **`pkg/gpu`** | Pure-Blood zero-FFI GPU-host contract & deterministic primitives | Cross-platform GPU resource/lease helpers |
+| **`pkg/kv`** | Pure-Blood immutable SSTables, Bloom filters, Clock block cache, MVCC | Fast read-heavy indexes (e.g. content-blocker filter lists, URL/history autocomplete) |
+| **`pkg/audio`, `pkg/flac`, `pkg/ffv1`** | Pure-Blood zero-alloc audio DSP, FLAC, lossless FFV1 video | Audio utilities & test media (for H.264/HEVC/AV1/AAC playback, borrow macOS `AVFoundation` + `VideoToolbox`) |
+| **`pkg/brotli`, `pkg/lz4`, `pkg/xz`, `pkg/zip`** | Pure-Blood compression codecs | Fast HTTP decompression & compact tab-state / snapshot compression |
+| **`pkg/svg`, `pkg/image`, `pkg/bitmap`, `pkg/color`, `pkg/text`** | Pure-Blood graphics & text primitives | Shared image/color/text utilities |
+| **`pkg/mcp`, `pkg/jsonrpc`, `pkg/http`, `pkg/tls`, `pkg/watch`** | Networking, RPC, MCP, file watching | Agent space MCP control, local IPC, live config reload *(note: `pkg/tls` is unaudited — borrow macOS `SecTrust`/Network for real accounts)* |
+
+**Watchlist for upcoming Blood releases (`v0.0.26+`):**
+- `pkg/ui`: extra accessibility roles (links, headings, tables), file drop, custom macOS menus, Linux IME/Wayland improvements.
+- Compiler / runtime: incremental build speed & build-RAM reductions (currently ~16–20 GB for `app.main`), arena/allocator tuning.
+- New `pkg/` additions: check `gh api repos/anomalyco/blood/contents/pkg` and `gh api 'repos/anomalyco/blood/releases?per_page=5'` before each major wave.
+
+---
+
+## 2. macOS OS Frameworks to Borrow (Zero Binary Bloat)
+
+Instead of bundling multi-hundred-MB C++ libraries like Chromium:
+- **Video & Audio codecs:** `AVFoundation` + `VideoToolbox` in a sandboxed `pkg/media` process → zero-copy `CVPixelBuffer` / `IOSurface` straight into `ui.Window.bind_external`.
+- **PDF viewer:** `PDFKit` (paired with `pkg/pdf` if we want sandboxed parsing/search).
+- **Certificate trust & revocation:** `Security.framework` (`SecTrust`) + Keychain (`ui.desktop`).
+- **Passkeys:** `AuthenticationServices` via `pkg/objc`.
+- **DevTools UI:** Reuse Chrome's DevTools frontend over our existing CDP protocol (or a lightweight native Inspector pane) instead of writing a full DevTools suite.
+- **WebRTC:** Not in Blood or macOS WebKit-free APIs; if needed for video calls, isolate `libdatachannel`/`libwebrtc` in an on-demand sandboxed helper process so it costs **0 MiB** when no call is active.
+- **JS JIT:** Keep upstream interpreter as default; build the swappable JS engine seam (`t004`) so Boomkat (once JIT + Wasm land) or another JIT engine can plug in.
+
+---
+
+## 3. Memory-Saving Playbook (Lessons from myArc + Navita-Specific Wins)
+
+*Goal: keep Navita's RAM as low as possible without compromising responsiveness, tracked in `docs/benchmarks/bench1.md`, `bench2.md`, … after every wave.*
+
+### Patterns proven in `~/bit/myarc` (concepts only, no code copied)
+1. **Dormant-by-default tabs, Pins & Favorites:** Restored tabs and Pins start **dormant** (metadata only: URL, title, favicon, Space ID, scroll offset — **0 processes, 0 MiB RAM**) and spawn a page process only when clicked.
+2. **Lazy Profile loading (`spaces_index`):** Keep a tiny top-level index of `{profile_id → spaces[]}` so the sidebar shows other Profiles' Spaces without loading their cookies, SQLite DBs, caches, or network processes until the user actually switches to that Profile.
+3. **Auto-Archive with browser-open clock:** Automatically archive inactive temporary ("Today") tabs after a configurable interval measured only in **browser-open seconds** (monotonic clock, capped at 10 min per tick so a sleeping Mac doesn't expire tabs). Skip foreground/split tabs, audio-playing tabs, captured/PiP tabs, and `beforeunload` pages. Archiving kills the page process completely while keeping the tab searchable and 1-click restorable.
+4. **Sidebar virtualization & bounded parser allocations:** Virtualize long tab/archive lists and never spawn renderers for hidden Pins.
+
+### Navita-specific memory levers (beyond Chromium/myArc)
+1. **3-tier tab lifecycle:**
+   - **Active (foreground):** full Metal layer tree + page worker.
+   - **Warm / Background (immediate on tab hide):** immediately send `encode_clear` / drop Metal GPU textures (**saves ~24–64 MiB VRAM per hidden tab**), trim decoded bitmap & paint tile caches via `pkg/cache` weighted byte limits, and throttle timers — keeping DOM/JS state alive for instant switch-back.
+   - **Sleeping / Dormant (after idle timeout, e.g. 5–15 min, or under memory pressure):** serialize minimal state (URL, title, scroll position, session history, form drafts if safe) and **terminate the page worker process** — dropping tab RAM from ~140 MiB to **~0 MiB**!
+2. **Profile the `142 MiB` page worker (`bench1.md`):** Measure where those 142 MiB go on a simple page (`mauriciowolff.com`): font tables, decoded images, JS runtime startup heap, CSS/DOM arenas. Apply `pkg/cache` weighted byte caps so caches shrink automatically when idle.
+3. **Slim coordinator / network processes:** Keep the `33 MiB` coordinator and future network process strictly free of page-engine/font/raster heaps.
+4. **On-demand helper processes:** Media decoding (`pkg/media`), PDF viewing, and any future WebRTC helper spawn **only** when a tab uses them and exit shortly after the last consumer closes.
