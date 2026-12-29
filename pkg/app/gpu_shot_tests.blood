@@ -1,0 +1,98 @@
+/// `--gpu` without the processes: what a page asks for, and what it gets.
+namespace app
+
+/// As `shoot` does it.
+priv fn taken(mut p: web.Page) -> Vec<u8> needs { std.tasks.Tasks } {
+    let clip = try p.screenshot_clip(web.ShotOptions {})
+    let .Ok(area) = clip else { return [] }
+    match try screenshot(mut p, area, false) { .Ok(b) => b.px.clone(), .Err(_) => [] }
+}
+
+test "a headless page's canvases come from the GPU, and from the CPU when a script reads them" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        for antialias in [false, true] {
+            let p = layer_page(net.Handle.offline()?, "<p>")
+            defer p.close()
+            p.record_canvases(gl_smooth(false))
+            let _ = p.set_content("<!doctype html><style>body{margin:0;background:white}canvas{display:block}</style><canvas id=c width=100 height=60></canvas>${GL_SCRIPT.replace("antialias:false", "antialias:$antialias")}", "https://example.test/")
+            // Its sides are between pixels.
+            let _ = p.evaluate("draw(.013)")?
+            assert gl_caught(mut p) == 0
+            let (asked, request) = gpu_request(mut p)
+            assert asked.len() == 1 && asks_gpu(request)
+            let s = compositor.Screen.open()
+            defer s.close()
+            let answer = gpu_answer(mut s, request) ?? []
+            assert answer.len() == 24001 && answer[0] == 1
+            // Nothing of the page stays.
+            assert s.state.canvases.is_empty() && s.state.gl_bytes() == 0
+            gpu_take(mut p, asked, answer)
+            let got = taken(mut p)
+            assert gl_caught(mut p) == 0
+            // There is nothing to ask for until something changes.
+            assert gpu_request(mut p).0.is_empty()
+            // The CPU draws all of it for a script, with the depth the GPU has kept to itself.
+            let _ = p.evaluate("var b=new Uint8Array(4);gl.readPixels(50,30,1,1,gl.RGBA,gl.UNSIGNED_BYTE,b)")?
+            assert gl_caught(mut p) == 1
+            let want = taken(mut p)
+            assert want.len() > 0 && apart(want, Vec.filled(want.len(), 255u8), 9) > 9000
+            // Its edges are the GPU's when they are soft.
+            let off = apart(got, want, 6)
+            assert if antialias { off > 0 && off < 1200 } else { off == 0 }
+            let _ = p.evaluate("draw(.2)")?
+            assert gpu_request(mut p).0.len() == 1
+        }
+    }
+}
+
+test "a page that asks for something else gets nothing, and one the GPU can't serve draws for itself" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        let p = layer_page(net.Handle.offline()?, "<p>")
+        defer p.close()
+        p.record_canvases(gl_smooth(false))
+        let _ = p.set_content("<!doctype html><canvas id=c width=100 height=60></canvas>$GL_SCRIPT", "https://example.test/")
+        let (asked, request) = gpu_request(mut p)
+        let s = compositor.Screen.open()
+        defer s.close()
+        for n in 8..request.len() { if n % 97 == 0 || n < 64 { assert gpu_answer(mut s, request[0..n]).is_none() || n >= 20 } }
+        let bent = request.clone()
+        // How many canvases, and how large they are.
+        for (at, x) in [(4u64, 0u32), (4, 13), (4, 4294967295), (12, 0), (12, 16385), (16, 4294967295)] {
+            bent = request.clone()
+            bent.put_u32_le(at, x)
+            assert gpu_answer(mut s, bent).is_none()
+        }
+        // Another size than the canvas has, and a canvas that isn't there.
+        bent = request.clone()
+        bent.put_u32_le(12, 101)
+        assert gpu_answer(mut s, bent) is .Some(a) && a == [0u8]
+        bent = request.clone()
+        bent.put_u32_le(8, 900)
+        assert gpu_answer(mut s, bent) is .Some(a) && a == [0u8]
+        // Only what canvases need. A tree would stay for the next page.
+        for m in [compositor.encode_clear(compositor.Head {}), compositor.encode_gl_free(compositor.Head { epoch: 7 }, 1, [(compositor.GL_BUFFER, 1u32)])] {
+            bent = request.clone()
+            bent.push_u32_le(m.len().to_u32())
+            bent.push_bytes(m)
+            assert gpu_answer(mut s, bent).is_none()
+        }
+        // One that calls itself newer is newer than nobody but itself.
+        bent = request.clone()
+        let late = compositor.encode_gl_canvas(compositor.Head { epoch: 9 }, 1, 100, 60, 0)
+        bent.push_u32_le(late.len().to_u32())
+        bent.push_bytes(late)
+        assert (gpu_answer(mut s, bent) ?? []).len() == 24001
+        // The screen is as good as new after each of them.
+        assert (gpu_answer(mut s, request) ?? []).len() == 24001
+        // No device, or no answer at all.
+        let none = compositor.Screen { state: compositor.Compositor.new(), gpu: compositor.Gpu.none() }
+        let empty = gpu_answer(mut none, request) ?? []
+        assert empty == [0u8]
+        gpu_take(mut p, asked, empty)
+        gpu_take(mut p, asked, [])
+        assert p.host.notes.len() == 2 && p.host.notes[0].contains("--gpu")
+        assert taken(mut p).len() > 0 && gl_caught(mut p) == 1
+    }
+}

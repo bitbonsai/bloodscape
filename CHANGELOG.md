@@ -25,6 +25,8 @@ All notable changes to Blood Browser are documented in this file.
 ### Added
 
 - WebGL canvases in the macOS window are drawn by its GPU, with smooth edges, at up to 120 frames a second.
+  That includes cube, 3D, array, float, integer and depth textures, triangle fans and line loops.
+- `--gpu` for page commands on macOS draws the WebGL canvases of screenshots and PDFs on the GPU.
 - `--urls-file` for page commands reads URLs from a text file, one per line, or
   from standard input with `-`.
 - GitHub community files: issue forms for bugs, features, and site

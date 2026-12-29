@@ -1,0 +1,239 @@
+/// A linked program on its way to the window. The page sends the code its own CPU would run, never Metal source: the
+/// window checks every number of it and writes the source itself, with the same emitter.
+///
+/// All of it is little-endian words. `translate` trusts none of them: a register, jump, step or place outside of what
+/// is there, or more work than any shader the compiler lets through, and the whole program is refused.
+namespace webgl
+
+priv const IR_VERSION: u32 = 1
+priv const IR_REGISTERS: u64 = 65536
+priv const IR_LISTS: u64 = 65536
+/// Registers that all instructions together reach, each time the emitter looks.
+priv const IR_REACH: u64 = 4_194_304
+/// Numbers of the operations: their places here.
+priv const IR_OPS: [Op; 79] = [
+    .Mov, .Add, .Sub, .Mul, .Div, .Min, .Max, .Abs, .Sqrt, .Sel, .Lt, .Le, .Eq, .Ne
+    .Floor, .Ceil, .Round, .RoundEven, .Trunc, .Sin, .Cos, .Tan, .Asin, .Acos, .Atan, .Atan2
+    .Sinh, .Cosh, .Tanh, .Asinh, .Acosh, .Atanh, .Pow, .Exp, .Exp2, .Log, .Log2
+    .IAdd, .ISub, .IMul, .IDiv, .UDiv, .IMod, .UMod, .IMin, .IMax, .UMin, .UMax, .IAbs, .ISign
+    .ILt, .ILe, .ULt, .ULe, .IEq, .INe, .And, .Or, .Xor, .Shl, .Shr, .UShr
+    .FtoI, .FtoU, .ItoF, .UtoF, .Half, .Unhalf
+    .Mad, .Dx, .Dy, .Repeat, .Skip, .Stop, .Fill, .Load, .Store, .Sample, .Size
+]
+
+priv fn ir_flag(x: bool) -> u32 { if x { 1 } else { 0 } }
+
+priv fn ir_stage(mut b: std.bytes.Bytes, s: Stage) {
+    let vars: Vec<Var> = s.vars.filter({ v => (v.used && v.kind/100000 == 1) || v.kind/100000 == 4 })
+    let fields: u64 = 0
+    for k in s.blocks { fields += k.fields.len() }
+    for x in [s.seed.len(),s.code.len(),s.steps.len(),s.lookups.len(),vars.len(),fields] { b.push_u32_le(x.to_u32()) }
+    for x in [s.output,s.output_kind,ir_flag(s.sets_depth)] { b.push_u32_le(x) }
+    for x in s.seed { b.push_u32_le(x.to_bits()) }
+    for c in s.code {
+        b.push_u32_le((IR_OPS.find_index({ o => o == c.op }) ?? 0).to_u32())
+        for x in [c.dst,c.a,c.b,c.c] { b.push_u32_le(x) }
+    }
+    for t in s.steps { for x in [t.count,t.stride,t.mask] { b.push_u32_le(x) } }
+    for l in s.lookups {
+        for x in [l.slot,ir_flag(l.shadow),l.kind,l.unit,l.at,l.compare,l.how,l.lod,l.dx,l.dy] { b.push_u32_le(x) }
+        for x in l.offset { b.push_u32_le(x.to_u32()) }
+    }
+    for v in vars { for x in [v.kind/100000,v.loc.to_u32(),v.v.at,v.v.n,v.v.count,ir_flag(v.v.array),v.v.kind] { b.push_u32_le(x) } }
+    for k in s.blocks { for f in k.fields { for x in [f.v.at,f.v.total(),f.v.kind] { b.push_u32_le(x) } } }
+}
+/// A program that has linked, for `translate`.
+priv fn ir_program(p: Program) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256+(p.vertex.code.len()+p.fragment.code.len())*20+(p.vertex.seed.len()+p.fragment.seed.len())*4)
+    b.push_u32_le(IR_VERSION)
+    ir_stage(mut b,p.vertex)
+    ir_stage(mut b,p.fragment)
+    b.push_u32_le(p.attrs.len().to_u32())
+    b.push_u32_le(p.vary.len().to_u32())
+    for a in p.attrs { for x in [a.loc,a.kind,a.vs] { b.push_u32_le(x) } }
+    for v in p.vary { for x in [v.n*v.count,ir_flag(v.flat),ir_flag(whole(family(v.kind))),v.vs,v.fs] { b.push_u32_le(x) } }
+    b.into_vec()
+}
+
+/// Reads on as zeros after the end. `bad` stays set.
+priv struct IrReader { at: u64 = 0, bad: bool = false }
+priv fn ir_word(d: [u8], mut r: IrReader) -> u32 {
+    if r.bad || d.len()-r.at < 4 { r.bad = true; return 0 }
+    r.at += 4
+    std.bytes.load_u32_le(d,r.at-4)
+}
+priv fn ir_bool(d: [u8], mut r: IrReader) -> bool {
+    let x = ir_word(d,mut r)
+    if x > 1 { r.bad = true }
+    x == 1
+}
+/// Whether `n` registers from `at` are there.
+priv fn ir_has(regs: u64, at: u32, n: u64) -> bool { at.to_u64() <= regs && n <= regs-at.to_u64() }
+
+/// Every register an instruction names is there, and so is what it jumps to or looks up. Gives how many it reaches.
+priv fn ir_checked(s: Stage, c: Ins, k: u64) -> u64 fails { Bad } {
+    let regs = s.seed.len()
+    let wrong = Bad { why:"broken code" }
+    if !ir_has(regs,c.a,1) || !ir_has(regs,c.b,1) && !(c.op is .Fill) { fail wrong }
+    match c.op {
+        .Repeat => { if c.dst.to_u64() > k { fail wrong }; return 1 }
+        .Skip => { if c.dst.to_u64() <= k || c.dst.to_u64() > s.code.len() { fail wrong }; return 1 }
+        .Stop => return 1
+        .Fill => { if !ir_has(regs,c.dst,c.b.to_u64()) { fail wrong }; return c.b.to_u64()+1 }
+        .Load | .Store => {
+            if c.c.to_u64() >= s.steps.len() { fail wrong }
+            let t = s.steps[c.c]
+            let n = (t.count.to_u64()-1)*t.stride.to_u64()+1
+            if !ir_has(regs,if c.op is .Load { c.a } else { c.dst },n) || !ir_has(regs,c.dst,1) { fail wrong }
+            return n
+        }
+        .Sample | .Size => {
+            if c.c.to_u64() >= s.lookups.len() || !ir_has(regs,c.dst,4) { fail wrong }
+            return 4
+        }
+        .Sel | .Mad => { if !ir_has(regs,c.c,1) { fail wrong } }
+        _ => {}
+    }
+    if !ir_has(regs,c.dst,1) { fail wrong }
+    1
+}
+priv fn ir_read_stage(d: [u8], mut r: IrReader, vertex: bool) -> Stage fails { Bad } {
+    let wrong = Bad { why:"broken code" }
+    let n: [u64;6] = [0;6]
+    for i in 0..6 { n[i] = ir_word(d,mut r).to_u64() }
+    let s = Stage { vertex,seed:[] }
+    s.output = ir_word(d,mut r)
+    s.output_kind = ir_word(d,mut r)
+    s.sets_depth = ir_bool(d,mut r)
+    if r.bad || n[0] < 21 || n[0] > IR_REGISTERS || n[1] > MSL_CODE || n[2] > IR_LISTS || n[3] > IR_LISTS || n[4] > IR_LISTS || n[5] > IR_LISTS { fail wrong }
+    // All of it is there before anything is made for it.
+    if (d.len()-r.at)/4 < n[0]+n[1]*5+n[2]*3+n[3]*13+n[4]*7+n[5]*3 { fail wrong }
+    s.seed = Vec.with_capacity(n[0])
+    for _ in 0..n[0] { s.seed.push(as_bits(ir_word(d,mut r))) }
+    if !ir_has(n[0],s.output,4) || !(s.output_kind is FLOAT | INT | UINT) { fail wrong }
+    s.code = Vec.with_capacity(n[1])
+    for _ in 0..n[1] {
+        let op = ir_word(d,mut r).to_u64()
+        if op >= IR_OPS.len() { fail wrong }
+        let dst = ir_word(d,mut r)
+        let a = ir_word(d,mut r)
+        let b = ir_word(d,mut r)
+        s.code.push(Ins { op:IR_OPS[op],dst,a,b,c:ir_word(d,mut r) })
+    }
+    for _ in 0..n[2] {
+        let count = ir_word(d,mut r)
+        let stride = ir_word(d,mut r)
+        let mask = ir_word(d,mut r)
+        if count == 0 || count.to_u64() > IR_REGISTERS || stride == 0 || stride.to_u64() > IR_REGISTERS || !ir_has(n[0],mask,1) { fail wrong }
+        s.steps.push(Steps { count,stride,mask })
+    }
+    for _ in 0..n[3] {
+        let slot = ir_word(d,mut r)
+        let shadow = ir_bool(d,mut r)
+        let kind = ir_word(d,mut r)
+        let v: [u32;7] = [0;7]
+        for i in 0..7 { v[i] = ir_word(d,mut r) }
+        let l = Lookup { slot,shadow,kind,unit:v[0],at:v[1],compare:v[2],how:v[3],lod:v[4],dx:v[5],dy:v[6] }
+        for i in 0..3 {
+            l.offset[i] = ir_word(d,mut r).to_i32()
+            if l.offset[i] < -8 || l.offset[i] > 7 { fail wrong }
+        }
+        if slot > 3 || !(kind is FLOAT | INT | UINT) || (shadow && (slot == 2 || kind != FLOAT)) || l.how > 3 { fail wrong }
+        for x in [l.unit,l.compare,l.lod] { if !ir_has(n[0],x,1) { fail wrong } }
+        for x in [l.at,l.dx,l.dy] { if !ir_has(n[0],x,3) { fail wrong } }
+        s.lookups.push(l)
+    }
+    for _ in 0..n[4] {
+        let class = ir_word(d,mut r)
+        let loc = ir_word(d,mut r).to_i32()
+        let v = Val { at:ir_word(d,mut r),n:ir_word(d,mut r) }
+        v.count = ir_word(d,mut r)
+        v.array = ir_bool(d,mut r)
+        v.kind = ir_word(d,mut r)
+        if !(class is 1 | 4) || v.n == 0 || v.count == 0 || v.n.to_u64() > IR_REGISTERS || v.count.to_u64() > IR_REGISTERS { fail wrong }
+        // An output that isn't an array has room for four, whatever it declares.
+        let room = v.n.to_u64()*v.count.to_u64()
+        if class == 4 && !v.array { room = std.num.max(room,(v.count.to_u64()-1)*v.n.to_u64()+4) }
+        if !ir_has(n[0],v.at,room) || (class == 4 && !(v.kind is FLOAT | INT | UINT)) { fail wrong }
+        s.vars.push(Var { name:"",kind:class*100000,v,used:true,loc })
+    }
+    let block = Block { name:"" }
+    for _ in 0..n[5] {
+        let v = Val { at:ir_word(d,mut r),n:ir_word(d,mut r) }
+        v.kind = ir_word(d,mut r)
+        if !ir_has(n[0],v.at,v.n.to_u64()) { fail wrong }
+        block.fields.push(BlockField { name:"",v,offset:0,stride:0 })
+    }
+    if r.bad { fail wrong }
+    s.blocks.push(move block)
+    let all: u64 = 0
+    for k in 0..s.code.len() {
+        all += ir_checked(s,s.code[k],k)?
+        if all > IR_REACH { fail Bad { why:"shader too long" } }
+    }
+    // What the emitter goes over for each uniform and output.
+    let named: u64 = 0
+    for v in s.vars { named += v.v.total().to_u64() }
+    for f in s.blocks[0].fields { named += f.v.n.to_u64() }
+    if named > IR_REACH { fail Bad { why:"shader too long" } }
+    move s
+}
+priv fn ir_read(d: [u8]) -> Program fails { Bad } {
+    let wrong = Bad { why:"broken code" }
+    let r = IrReader {}
+    if ir_word(d,mut r) != IR_VERSION { fail wrong }
+    let vertex = ir_read_stage(d,mut r,true)?
+    let fragment = ir_read_stage(d,mut r,false)?
+    let attrs = ir_word(d,mut r)
+    let vary = ir_word(d,mut r)
+    if r.bad || attrs > 16 || vary > 64 { fail wrong }
+    let p = Program { linked:true,vertex:move vertex,fragment:move fragment }
+    let taken: u32 = 0
+    for _ in 0u32..attrs {
+        let loc = ir_word(d,mut r)
+        let kind = ir_word(d,mut r)
+        let vs = ir_word(d,mut r)
+        if r.bad || loc >= 16 || !(family(kind) is FLOAT | INT | UINT) || loc+cols(kind) > 16 || !ir_has(p.vertex.seed.len(),vs,width(kind).to_u64()) { fail wrong }
+        let mask = ((1u32 << cols(kind))-1) << loc
+        if (taken & mask) != 0 { fail wrong }
+        taken |= mask
+        p.attrs.push(Entry { name:"",kind,n:width(kind),count:1,loc,vs })
+    }
+    for _ in 0u32..vary {
+        let n = ir_word(d,mut r)
+        let flat = ir_bool(d,mut r)
+        let int = ir_bool(d,mut r)
+        let vs = ir_word(d,mut r)
+        let fs = ir_word(d,mut r)
+        if r.bad || n == 0 || n > 64 || p.components+n > 64 || !ir_has(p.vertex.seed.len(),vs,n.to_u64()) || !ir_has(p.fragment.seed.len(),fs,n.to_u64()) { fail wrong }
+        p.vary.push(Entry { name:"",kind:if int { INT } else { FLOAT },n,count:1,flat,loc:p.components,vs,fs })
+        p.components += n
+    }
+    if r.bad || r.at != d.len() { fail wrong }
+    move p
+}
+
+/// Metal source for a program that somebody has sent. Nothing of it is trusted.
+pub fn translate(code: [u8], options: MslOptions) -> MslProgram fails { MslUnsupported } {
+    match try { let p = ir_read(code)?; msl_emit(p,options)? } {
+        .Ok(m) => move m
+        .Err(e) => fail MslUnsupported { why:e.why.clone() }
+    }
+}
+/// What `translate` takes, of a program that has linked. Empty when it hasn't.
+pub fn Context.gpu_code(g: Context, program: u32) -> Vec<u8> {
+    if program.to_u64() >= g.programs.len() || !g.programs[program].linked { return [] }
+    ir_program(g.programs[program])
+}
+/// The same from two shaders. Attributes without a location get theirs in the order they are used.
+pub fn shader_code(vertex: str, fragment: str) -> Vec<u8> fails { MslUnsupported } {
+    let shaders: Vec<Shader> = [Shader {},Shader { vertex:true,source:base.own(vertex) },Shader { source:base.own(fragment) }]
+    for i in 1u64..3 {
+        compile_shader(mut shaders[i])
+        if !shaders[i].compiled { fail MslUnsupported { why:shaders[i].log.clone() } }
+    }
+    let p = Program { vs:1,fs:2 }
+    link(mut p,shaders)
+    if !p.linked { fail MslUnsupported { why:p.log.clone() } }
+    ir_program(p)
+}

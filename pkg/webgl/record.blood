@@ -17,6 +17,13 @@ priv const LOG_SENT: u64 = 100_663_296
 priv const LOG_SLOTS: u64 = 1024
 /// A buffer or one level of a texture has to fit a message.
 priv const LOG_LEVEL: u64 = 33_000_000
+/// The window stops a page at more vertices in a frame, and at more indices that it has to write itself.
+priv const LOG_VERTICES: u64 = 15_000_000
+priv const LOG_INDICES: u64 = 4_000_000
+/// Of a side or the depth of a 3D texture, and the layers of an array.
+priv const LOG_VOLUME: u32 = 2048
+/// What a program may take of a message.
+priv const LOG_CODE: u64 = 1_000_000
 
 /// Words of `GpuDraw.state`, as `compositor.GlStep.state` has them.
 pub const GPU_STATE: u64 = 45
@@ -26,7 +33,7 @@ pub const GPU_STATE: u64 = 45
 priv struct Used { texture: bool, id: u32, version: u64 }
 /// `id` is what the GPU reads, 0 for black. `bound` is what the page had bound, which may be incomplete.
 @derive(Copy)
-priv struct Look { vertex: bool, index: u32, id: u32, bound: u32, with: Sampler }
+priv struct Look { vertex: bool, index: u32, id: u32, bound: u32, with: Sampler, shadow: bool = false, fetch: bool = false }
 priv struct Step {
     /// What `clear` clears, 0 for a draw.
     clear: u32 = 0
@@ -67,6 +74,8 @@ priv struct Log {
     steps: Vec<Step> = []
     kept: Vec<Kept> = []
     words: u64 = 0
+    vertices: u64 = 0
+    indices: u64 = 0
     kept_bytes: u64 = 0
     /// Goes up with each new log, so that a buffer knows if this one needs it.
     run: u64 = 1
@@ -88,6 +97,8 @@ priv struct Log {
     changes: u64 = 0
     /// How often the CPU had to draw what was logged.
     caught: u64 = 0
+    /// `changes` when the pixels here were the GPU's: `take_pixels`. Its depth and stencil aren't here.
+    lent: u64 = 0
     buffers: Vec<Slot> = []
     textures: Vec<Slot> = []
     pass: u64 = 0
@@ -116,7 +127,21 @@ pub fn Context.gpu_refused(g: Context) -> view str from { g } { g.log.why }
 /// Whether the window hasn't got everything yet.
 pub fn Context.gpu_waits(g: Context) -> bool { g.gpu_ready() && (!g.log.began || g.log.sent < g.log.steps.len()) }
 /// Whether pixels read now would be old ones.
-pub fn Context.behind(g: Context) -> bool { g.log.on && g.log.blank && (!g.log.based || g.log.done < g.log.steps.len()) }
+pub fn Context.behind(g: Context) -> bool { g.log.lent != g.log.changes && g.undrawn() }
+/// Whether the CPU hasn't drawn all of the log itself.
+priv fn Context.undrawn(g: Context) -> bool { g.log.on && g.log.blank && (!g.log.based || g.log.done < g.log.steps.len()) }
+/// The canvas as the GPU has drawn it, for a page without a window: rows of RGBA, the bottom one first. They stand until
+/// something changes. Then, or when a script reads pixels, the CPU draws the whole log, which has more than colours.
+pub fn Context.take_pixels(mut g: Context, move pixels: Vec<u8>) -> bool {
+    if !g.gpu_ready() || pixels.len() != g.target.color.len() { return false }
+    g.target.color = move pixels
+    g.target.dirty = true
+    g.log.based = false
+    g.log.done = 0
+    // Changes begin at one, as making a canvas is one.
+    g.log.lent = g.log.changes
+    true
+}
 
 /// Does here what was only logged, for somebody who reads the pixels. The log stays as it is.
 pub fn Context.catch_up(mut g: Context, pool: Option<Pool>) {
@@ -143,6 +168,8 @@ priv fn Context.wipe(mut g: Context) {
     g.log.steps.clear()
     g.log.kept.clear()
     g.log.words = 0
+    g.log.vertices = 0
+    g.log.indices = 0
     g.log.kept_bytes = 0
     g.log.run += 1
     g.log.done = 0
@@ -234,13 +261,14 @@ priv fn Context.draw_error(mut g: Context, src: Source) -> u32 {
 }
 priv fn attribute_bytes(a: Attribute) -> u32 { if a.kind == 36255 || a.kind == 33640 { 4 } else { component_size(a.kind)*a.size } }
 
-/// Makes the program's Metal source if that hasn't been tried. Gives the reason when there is none.
+/// Translates the program as the window will, if that hasn't been tried. Gives the reason when that can't be done.
 priv fn Context.translated(mut g: Context, id: u32) -> str {
     if g.programs[id].msl.is_none() && g.programs[id].msl_why == "" {
-        match try g.msl(id,MslOptions {}) {
+        let code = g.gpu_code(id)
+        match try translate(code,MslOptions {}) {
             .Ok(m) => {
-                if m.outputs.len() != 1 || m.outputs[0].index != 0 || m.outputs[0].kind != FLOAT { g.programs[id].msl_why = "outputs a canvas doesn't have" }
-                else if m.textures.any({ t => t.slot != 0 || t.shadow || t.kind != FLOAT }) { g.programs[id].msl_why = "a kind of sampler" }
+                if !m.fits_canvas() { g.programs[id].msl_why = "outputs a canvas doesn't have" }
+                else if code.len() > LOG_CODE { g.programs[id].msl_why = "shader too long" }
                 else { g.programs[id].msl = .Some(move m) }
             }
             .Err(e) => g.programs[id].msl_why = e.why.clone()
@@ -271,8 +299,6 @@ priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
     if stream.active && !stream.paused { return "transform feedback" }
     if g.counters.occlusion != 0 { return "an occlusion query" }
     if g.state.sample_coverage { return "sample coverage" }
-    if src.mode == 2 || src.mode == 6 { return "line loops and triangle fans" }
-    if src.index == 1 { return "indices of one byte" }
     let id = g.program
     let why = g.translated(id)
     if why != "" { return why }
@@ -280,8 +306,8 @@ priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
     let s = Step { state:g.state,program:id,vao:src.vao,generic:src.generic,whole:src.whole,units:g.tex.units,args,
         count:src.count,first:src.first,index:src.index,instances:src.instances }
     let height = g.target.h
+    let flat = m.flat
     if !g.msl_uniforms(id,m,height,mut s.words) { why = "uniforms without a buffer" }
-    if m.flat && src.mode != 0 { why = "flat varyings" }
     for a in m.attributes { if src.vao.attrs[a.location].enabled && g.buffers[src.vao.attrs[a.location].buffer].data.len() > LOG_LEVEL { why = "a buffer that is too large" } }
     if src.index != 0 && g.buffers[src.vao.index].data.len() > LOG_LEVEL { why = "a buffer that is too large" }
     for a in m.attributes {
@@ -291,29 +317,32 @@ priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
     if src.index != 0 { s.uses.push(Used { texture:false,id:src.vao.index,version:g.buffers[src.vao.index].version }) }
     for t in m.textures {
         let unit = g.msl_unit(id,t)
-        let tex: u32 = if unit < 32 { g.tex.units[unit][0] } else { 0 }
+        let tex: u32 = if unit < 32 { g.tex.units[unit][t.slot] } else { 0 }
         let own: u32 = if unit < 32 { g.tex.sampler[unit] } else { 0 }
         let with = if own != 0 && own < g.tex.samplers.len() { g.tex.samplers[own] } else { g.tex.textures[tex].with }
         let bound = tex
         let from: view Texture = g.tex.textures[tex]
         for o in s.looks { if o.bound == bound && bound != 0 && !same_sampler(o.with,with) { why = "one texture sampled in two ways" } }
         // Black, as here. It may be completed later, and this draw still has to read black.
-        if from.chain == 0 || (with.min >= 9984 && from.chain < from.whole) {
+        if from.chain == 0 || (!t.fetch && g.unfiltered(from,with)) {
             if bound != 0 { s.holds.push(Used { texture:true,id:bound,version:from.version }) }
             tex = 0
         }
         if tex != 0 {
-            let l: view Level = from.levels[from.base_level]
-            if l.format.store != 0 { why = "a texture that isn't bytes" }
-            if l.rgba.len() > LOG_LEVEL { why = "a texture that is too large" }
+            let unfit = texture_unfit(from,t,with)
+            if unfit != "" { why = unfit }
+            if t.shadow && first_level(from).format.depth == 32 { s.words[4] = s.words[4] | t.place() }
             s.uses.push(Used { texture:true,id:tex,version:from.version })
         }
-        s.looks.push(Look { vertex:t.vertex,index:t.index,id:tex,bound,with })
+        s.looks.push(Look { vertex:t.vertex,index:t.index,id:tex,bound,with,shadow:t.shadow,fetch:t.fetch })
     }
     g.programs[id].msl = .Some(move m)
     if why != "" { return why }
     g.log.words += s.words.len()
-    if g.log.steps.len() >= LOG_STEPS || g.log.words > LOG_WORDS { return "too many steps" }
+    g.log.vertices += src.count.to_u64()*src.instances.to_u64()
+    // The window makes lists of these: up to three indices for each.
+    if src.index == 1 || src.mode == 2 || src.mode == 6 || (flat && src.mode != 0) { g.log.indices += src.count.to_u64()*3 }
+    if g.log.steps.len() >= LOG_STEPS || g.log.words > LOG_WORDS || g.log.vertices > LOG_VERTICES || g.log.indices > LOG_INDICES { return "too many steps" }
     for u in s.uses { if u.texture { g.tex.textures[u.id].used_in = g.log.run } else { g.buffers[u.id].used_in = g.log.run } }
     for u in s.holds { g.tex.textures[u.id].used_in = g.log.run }
     g.programs[id].used_in = g.log.run
@@ -325,7 +354,30 @@ priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
     ""
 }
 priv fn same_sampler(a: Sampler, b: Sampler) -> bool {
-    a.min == b.min && a.mag == b.mag && a.wrap == b.wrap && a.min_lod == b.min_lod && a.max_lod == b.max_lod
+    a.min == b.min && a.mag == b.mag && a.wrap == b.wrap && a.min_lod == b.min_lod && a.max_lod == b.max_lod && a.mode == b.mode && a.compare == b.compare
+}
+priv fn first_level(t: Texture) -> view Level from { t } { t.levels[t.base_level*faces_of(t)] }
+priv fn faces_of(t: Texture) -> u32 { if t.target == 34067 { 6 } else { 1 } }
+/// Whether a texture lacks the levels a filter asks for, or is of a kind that can't be filtered so. `lookup` has the same.
+priv fn Context.unfiltered(g: Context, t: Texture, with: Sampler) -> bool {
+    let store = first_level(t).format.store
+    let smooth = with.mag == 9729 || !(with.min == 9728 || with.min == 9984)
+    (with.min >= 9984 && t.chain < t.whole) || (smooth && (store == 4 || (store == 1 && !g.tex.float_linear) || (store == 3 && with.mode == 0)))
+}
+/// Why the GPU wouldn't read the same from a texture that is complete, "" when it would.
+priv fn texture_unfit(t: Texture, m: MslTexture, with: Sampler) -> str {
+    let l: view Level = first_level(t)
+    let store = l.format.store
+    // GL leaves these open, and here they give numbers.
+    if (if store == 4 { l.format.kind } else { FLOAT }) != m.kind { return "a sampler of another type than its texture" }
+    if m.shadow && (store != 3 || (with.mode == 0 && !m.fetch)) { return "a shadow sampler with nothing to compare" }
+    if !m.shadow && store == 3 && !m.fetch && (with.mag == 9729 || !(with.min is 9728 | 9984)) { return "a depth texture that is filtered" }
+    if m.slot == 2 && store == 3 { return "a depth texture with depth" }
+    if m.slot == 1 && l.w != l.h { return "a cube that isn't square" }
+    if m.slot == 2 && (l.w > LOG_VOLUME || l.h > LOG_VOLUME) { return "a texture that is too large" }
+    // One layer has to fit a message.
+    if l.w.to_u64()*l.h.to_u64()*texel_bytes(gpu_format(l.format)) > LOG_LEVEL { return "a texture that is too large" }
+    ""
 }
 
 // -- what changes under the log -------------------------------------------------------------------------------
@@ -382,7 +434,8 @@ fn Context.touch_program(mut g: Context, i: u32) {
 // -- doing it here after all ----------------------------------------------------------------------------------
 
 priv fn replay(mut g: Context, schedule: (mut Context, move DrawArgs) -> Reply) {
-    if !g.behind() { return }
+    if !g.undrawn() { return }
+    g.log.lent = 0
     let steps = std.mem.take(mut g.log.steps)
     let kept = (g.state,g.program,g.vaos[g.vao],g.generic,g.whole,g.tex.units,g.tex.sampler,g.error)
     let deadline = g.deadline_ns
@@ -489,7 +542,31 @@ pub struct GpuAttribute {
 }
 /// A texture and its sampler, by the place the program reads it from. Without a slot it is black.
 @derive(Copy)
-pub struct GpuLook { pub vertex: bool, pub index: u32, pub slot: u32, pub min: u32, pub mag: u32, pub wrap: [u32;2], pub min_lod: f32, pub max_lod: f32 }
+pub struct GpuLook {
+    pub vertex: bool
+    pub index: u32
+    pub slot: u32
+    pub min: u32
+    pub mag: u32
+    pub wrap: [u32;3]
+    /// GL enum of what a shadow sampler does, 0 for others.
+    pub compare: u32
+    pub min_lod: f32
+    pub max_lod: f32
+}
+/// The first level of a texture and how many there are.
+@derive(Copy, Eq, Show)
+pub struct GpuTexture {
+    pub w: u32
+    pub h: u32
+    /// Faces of a cube, layers of an array or depth.
+    pub d: u32
+    /// 0 2D, 1 cube, 2 3D, 3 2D array.
+    pub shape: u32
+    /// 0 bytes, 1 bytes of sRGB, 2 halves, 3 floats, 4 depth, 5 and 6 integers with and without sign.
+    pub format: u32
+    pub levels: u32
+}
 pub struct GpuDraw {
     /// What a clear clears, 0 for a draw.
     pub clear: u32
@@ -603,20 +680,43 @@ priv fn Context.texture_at(g: Context, id: u32, version: u64) -> view Texture fr
 }
 /// The bytes of a buffer a `GpuNeed` names.
 pub fn Context.gpu_buffer(g: Context, id: u32, version: u64) -> [u8] from { g } { g.buffer_at(id,version).data }
-/// How many levels a texture has, and whether its colours are sRGB.
-pub fn Context.gpu_levels(g: Context, id: u32, version: u64) -> (u32,bool) {
+pub fn Context.gpu_texture(g: Context, id: u32, version: u64) -> GpuTexture {
     let t = g.texture_at(id,version)
-    (t.chain,t.chain != 0 && t.levels[t.base_level].format.srgb)
+    if t.chain == 0 { return GpuTexture { w:0,h:0,d:0,shape:0,format:0,levels:0 } }
+    let l: view Level = first_level(t)
+    GpuTexture { w:l.w,h:l.h,d:if t.target == 34067 { 6 } else { l.d },shape:tex_slot(t.target),format:gpu_format(l.format),levels:t.chain }
 }
-pub fn Context.gpu_level_size(g: Context, id: u32, version: u64, level: u32) -> (u32,u32) {
+/// Layers `z` to `z+n` of a level, or that face of a cube: rows of texels, the first at t = 0. `None` when they aren't kept
+/// as the GPU takes them, for `gpu_converted`.
+pub fn Context.gpu_layers(g: Context, id: u32, version: u64, level: u32, z: u32, n: u32) -> Option<[u8]> from { g } {
     let t = g.texture_at(id,version)
-    (t.levels[t.base_level+level].w,t.levels[t.base_level+level].h)
+    let (key,at) = layer_place(t,level,z)
+    if t.levels[key].format.store != 0 { return .None }
+    let size = t.levels[key].w.to_u64()*t.levels[key].h.to_u64()*4
+    .Some(t.levels[key].rgba.view_of()[at.to_u64()*size..(at+n).to_u64()*size])
 }
-/// Rows of RGBA, the first at t = 0.
-pub fn Context.gpu_level(g: Context, id: u32, version: u64, level: u32) -> [u8] from { g } {
+pub fn Context.gpu_converted(g: Context, id: u32, version: u64, level: u32, z: u32, n: u32) -> Vec<u8> {
     let t = g.texture_at(id,version)
-    t.levels[t.base_level+level].rgba
+    let (key,at) = layer_place(t,level,z)
+    let l: view Level = t.levels[key]
+    let size = l.w.to_u64()*l.h.to_u64()*(if l.format.store == 3 { 1u64 } else { 4u64 })
+    let from: [f32] = if l.format.store == 3 { l.depth } else { l.fp }
+    let out = std.bytes.Bytes.with_capacity(size*n.to_u64()*4)
+    for x in from[at.to_u64()*size..(at+n).to_u64()*size] {
+        if l.format.store == 2 { out.push_u16_le(x.to_f16().to_bits()) } else { out.push_u32_le(x.to_bits()) }
+    }
+    out.into_vec()
 }
+/// Where layer `z` of a level is: the index of the level's picture, and the layer in that.
+priv fn layer_place(t: Texture, level: u32, z: u32) -> (u32,u32) {
+    if t.target == 34067 { ((t.base_level+level)*6+z,0) } else { (t.base_level+level,z) }
+}
+/// `GpuTexture.format`.
+priv fn gpu_format(f: Format) -> u32 {
+    match f.store { 0 => if f.srgb { 1 } else { 0 }, 1 => 3, 2 => 2, 3 => 4, _ => if f.kind == INT { 5 } else { 6 } }
+}
+/// Bytes of a texel on the GPU.
+priv fn texel_bytes(format: u32) -> u64 { match format { 0 | 1 | 4 => 4, 2 => 8, _ => 16 } }
 pub fn Context.gpu_program(g: Context, id: u32) -> Option<view MslProgram> from { g } { if g.programs[id].msl is .Some(m) { .Some(m) } else { .None } }
 
 /// The window has nothing of this canvas any more.
@@ -684,7 +784,8 @@ pub fn Context.gpu_frame(mut g: Context) -> Option<GpuFrame> {
         }
         if s.index != 0 { d.index_slot = slots[n]; n += 1 }
         for l in s.looks {
-            let to = GpuLook { vertex:l.vertex,index:l.index,slot:0,min:l.with.min,mag:l.with.mag,wrap:[l.with.wrap[0],l.with.wrap[1]],min_lod:l.with.min_lod,max_lod:l.with.max_lod }
+            let to = GpuLook { vertex:l.vertex,index:l.index,slot:0,min:if l.fetch { 9728 } else { l.with.min },mag:if l.fetch { 9728 } else { l.with.mag },wrap:l.with.wrap
+                compare:if l.shadow { l.with.compare } else { 0 },min_lod:l.with.min_lod,max_lod:l.with.max_lod }
             if l.id != 0 { to.slot = slots[n]; n += 1 }
             d.looks.push(to)
         }

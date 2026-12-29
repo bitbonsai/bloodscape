@@ -5,11 +5,11 @@ namespace app
 /// the service calls this only in a worker process.
 pub fn render(job: Job) -> Output needs { std.sys.Host, std.tasks.Tasks, std.sys.Env } {
     let single = web.WorkerFonts.new(false)
-    render_worker(job.clone(), mut single)
+    render_worker(job.clone(), mut single, -1, { _ => [] })
 }
 
-/// `link`: the socket to the network process, -1 when the network is in this process.
-priv fn render_worker(job: Job, mut cache: web.WorkerFonts, link: i32 = -1) -> Output needs { std.sys.Host, std.tasks.Tasks, std.sys.Env } {
+/// `link`: the socket to the network process, -1 when the network is in this process. `gpu` is for `draw_canvases`.
+priv fn render_worker(job: Job, mut cache: web.WorkerFonts, link: i32, gpu: [u8] -> Vec<u8>) -> Output needs { std.sys.Host, std.tasks.Tasks, std.sys.Env } {
     if job.width == 0 || job.height == 0 || job.width > 1_000_000 || job.height > 1_000_000
         || !(job.scale.to_f32() > 0.01 && job.scale.to_f32() < 100.0) {
         return Output.failed(.BadJob, "invalid viewport or device scale")
@@ -35,7 +35,7 @@ priv fn render_worker(job: Job, mut cache: web.WorkerFonts, link: i32 = -1) -> O
         let (ua, parse_us) = move prepared
         cache.prime(move ua)
         let up = std.perf.now_ns()
-        let (r,finished_io) = run_job(job, timezone.clone(), move io, mut cache,false,replay,replay_io,trace_turns,cap)
+        let (r,finished_io) = run_job(job, timezone.clone(), move io, mut cache,false,replay,replay_io,trace_turns,cap,gpu)
         finished_io.close()
         if job.timings {
             if prime { r.timings.push(Timing { stage: "ua prepare", us:parse_us }) }
@@ -51,7 +51,7 @@ priv fn render_worker(job: Job, mut cache: web.WorkerFonts, link: i32 = -1) -> O
 }
 
 /// A job on a page of its own. Holds no host service: everything outside goes through `io`.
-priv fn run_job(job: Job, timezone: str, move io: net.Handle, mut cache: web.WorkerFonts, retained:bool, replay:bool, replay_io:bool, trace_turns:bool, cap:u64 = 150) -> (Output,net.Handle) needs { std.tasks.Tasks } {
+priv fn run_job(job: Job, timezone: str, move io: net.Handle, mut cache: web.WorkerFonts, retained:bool, replay:bool, replay_io:bool, trace_turns:bool, cap:u64, gpu: [u8] -> Vec<u8>) -> (Output,net.Handle) needs { std.tasks.Tasks } {
     let share = !job.prefer_markdown && job.session_jar.is_some() && !job.insecure && job.proxy.is_empty() && job.headers.is_empty()
     if share && !retained && !job.session_cache.is_empty() { io.send(.RestoreHttp(job.session_cache.clone())) }
     if job.session_jar is .Some(jar) { io.send(.LoadCookies(jar.clone())) }
@@ -72,10 +72,11 @@ priv fn run_job(job: Job, timezone: str, move io: net.Handle, mut cache: web.Wor
     // Use the same identity in script feature selection and HTTP requests.
     page.host.tools.agent = job.user_agent.clone()
     page.host.borrow_fonts(mut cache)
+    if job.gpu { page.record_canvases(gl_smooth(false)) }
     let reuse = cache.scripts.enabled && job.session_ticket != 0 && share && job.cookies.is_empty()
     if reuse { std.mem.swap(mut page.host.script_cache, mut cache.scripts) }
     if job.timings { page.host.clock.add("page setup", (std.perf.now_ns() - opened) / 1000) }
-    let out = render_page(mut page,job,timezone)
+    let out = render_page(mut page,job,timezone,gpu)
     let at = page.loaded()
     out.url = at.url.clone()
     out.status = at.status
@@ -101,18 +102,18 @@ priv fn run_job(job: Job, timezone: str, move io: net.Handle, mut cache: web.Wor
     (move out,move pipe)
 }
 
-priv fn render_page(mut page: web.Page, job: Job, timezone: str) -> Output needs { std.tasks.Tasks } {
+priv fn render_page(mut page: web.Page, job: Job, timezone: str, gpu: [u8] -> Vec<u8>) -> Output needs { std.tasks.Tasks } {
     if page.host.o.visuals && job.scripts && std.tasks.Tasks.width() >= 4 {
         webgl.with_pool({ move pool =>
             let old = std.mem.replace(mut page.host.gl_pool,.Some(move pool))
             if move old is .Some(prior) { prior.close() }
-            finish_job(mut page,job,timezone)
+            finish_job(mut page,job,timezone,gpu)
         })
-    } else { finish_job(mut page,job,timezone) }
+    } else { finish_job(mut page,job,timezone,gpu) }
 }
 
-priv fn finish_job(mut page: web.Page, job: Job, timezone: str) -> Output needs { std.tasks.Tasks } {
-    work(mut page,job,timezone) catch { web.LoadError { kind, message } => Output.failed(fail_kind(kind), message) }
+priv fn finish_job(mut page: web.Page, job: Job, timezone: str, gpu: [u8] -> Vec<u8>) -> Output needs { std.tasks.Tasks } {
+    work(mut page,job,timezone,gpu) catch { web.LoadError { kind, message } => Output.failed(fail_kind(kind), message) }
 }
 
 /// Unlike a one-shot CLI job the service has an I/O task standing by.
@@ -131,7 +132,7 @@ priv fn render_pooled(job:Job, timezone:str, move io:net.Handle, mut cache:web.W
     // Parsed author data never crosses a session or network-policy boundary.
     cache.begin_assets(hit,job.session_ticket!=0 && job.session_jar.is_some())
     let replay = cache.replay_tasks && job.clock_ms > 0.0 && !job.seed.is_empty()
-    let (out,done) = run_job(job,timezone,move io,mut cache,hit,replay,false,false)
+    let (out,done) = run_job(job,timezone,move io,mut cache,hit,replay,false,false,150,{ _ => [] })
     let pipe = move done
     let keep = out.ok() && out.session_jar.is_some()
     pipe.send(.ParkPage(if keep { job.session_ticket } else { 0 }))
@@ -172,7 +173,7 @@ priv fn page_options(job: Job) -> web.PageOptions {
     }
 }
 
-priv fn work(mut page: web.Page, job: Job, timezone: str) -> Output needs { std.tasks.Tasks } fails { web.LoadError } {
+priv fn work(mut page: web.Page, job: Job, timezone: str, gpu: [u8] -> Vec<u8>) -> Output needs { std.tasks.Tasks } fails { web.LoadError } {
     let until = web.deadline_in(job.timeout_ms)
     page.host.deadline = until
     if !timezone.is_empty() && !page.set_zone(timezone) { return Output.failed(.BadJob, "invalid timezone") }
@@ -228,6 +229,8 @@ priv fn work(mut page: web.Page, job: Job, timezone: str) -> Output needs { std.
         job.what is .Render && (job.outputs.is_empty() || job.outputs.contains(.Screenshot))) {
         page.host.snapshot_fonts(until)
     }
+    let pictured = job.what is .Screenshot | .Pdf || (job.what is .Render && (job.outputs.is_empty() || job.outputs.contains(.Screenshot)))
+    if job.gpu && pictured { draw_canvases(mut page, gpu) }
     one_output(mut page, job, job.what, until)?
 }
 
