@@ -14,11 +14,13 @@ priv struct DeskPage {
     /// The privileged commands for its loop. Only the browser process's words go in here.
     say: std.sync.Sink<Cmd>
     waker: Option<std.sys.Waker>
+    /// `Io.exposed` and `Io.trusted`, for the page processes it opens.
     exposed: bool
+    trusted: Vec<str>
 }
 
 /// A page process that is to be served, without its socket yet.
-priv struct Arrival { id: u32, keep: bool, exposed: bool, config: Config, cmds: std.sync.Channel<Cmd> }
+priv struct Arrival { id: u32, keep: bool, exposed: bool, trusted: Vec<str>, config: Config, cmds: std.sync.Channel<Cmd> }
 
 pub linear struct Desk {
     /// The browser process's socket. One, or none once that is gone.
@@ -29,6 +31,11 @@ pub linear struct Desk {
     /// The main thread's.
     waker: std.sys.Waker
     gone: bool = false
+    /// What is under the masks that page processes have (`masks.blood`).
+    secrets: Secrets
+    untold: Vec<Secret> = []
+    count: u64 = 0
+    key: [u8; 32]
 }
 
 
@@ -62,6 +69,11 @@ pub fn Desk.say(mut d: Desk, s: HostSay) needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
+/// Before anything goes to a page process: what is under the masks in it.
+pub fn Desk.tell_secrets(mut d: Desk) needs { std.sys.Net, std.sys.Clock } {
+    for x in std.mem.take(mut d.untold) { d.say(.Secret(x.clone())) }
+}
+
 pub fn Desk.tell(mut d: Desk, id: u32, move c: Cmd) {
     for p in d.pages.view_linear() {
         if p.id != id { continue }
@@ -90,9 +102,12 @@ pub fn Desk.hear(mut d: Desk, jar: std.sync.Shared<std.sync.Mutex<Jar>>, now: i6
     }
 }
 
-pub fn Desk.shows_public(d: Desk, id: u32) -> bool {
-    for p in d.pages.view_linear() { if p.id == id { return p.exposed } }
-    false
+/// What a page process may do at home that page process `opener` opened; 0 when the user did. One that
+/// isn't here any more could have shown anything.
+priv fn Desk.standing(d: Desk, opener: u32) -> (bool, Vec<str>) {
+    if opener == 0 { return (false, []) }
+    for p in d.pages.view_linear() { if p.id == opener { return (p.exposed, p.trusted.clone()) } }
+    (true, [])
 }
 
 priv fn put_lines(mut jar: Jar, lines: Vec<(str, str)>, now: i64) {
@@ -103,12 +118,12 @@ pub fn Desk.act(mut d: Desk, move c: HostCmd, jar: std.sync.Shared<std.sync.Mute
     match move c {
         .Attach { link, keep, opener, config } => {
             let cmds = std.sync.Channel.unbounded<Cmd>()
-            let exposed = d.shows_public(opener)
+            let (exposed, trusted) = d.standing(opener)
             // Files are read in page processes, under their lock, or not at all.
             config.allow_file = false
             config.link = -1
-            d.pages.push_linear(DeskPage { id: link, say: cmds.sink(), waker: .None, exposed })
-            d.arrivals.push_linear(Arrival { id: link, keep, exposed, config: move config, cmds: move cmds })
+            d.pages.push_linear(DeskPage { id: link, say: cmds.sink(), waker: .None, exposed, trusted: trusted.clone() })
+            d.arrivals.push_linear(Arrival { id: link, keep, exposed, trusted, config: move config, cmds: move cmds })
             d.waker.wake()
         }
         .Begin { link, previous, config, cookies, lines, http } => {
@@ -132,6 +147,7 @@ pub fn Desk.act(mut d: Desk, move c: HostCmd, jar: std.sync.Shared<std.sync.Mute
         .AllowNavigation { link, url } => d.tell(link, .AllowNavigation(move url))
         .AllowHistory(link) => d.tell(link, .AllowHistory)
         .Windows { link, count } => d.tell(link, .Windows(count))
+        .Secret(x) => d.secrets.put(x)
     }
 }
 
@@ -141,12 +157,12 @@ pub fn Io.hear_browser(mut io: Io) needs { std.sys.Net, std.sys.Clock } {
     io.desk[0].with_mutex({ mut d => d.hear(io.jar, now) })
 }
 
-/// Report changed cookies, before any answer that could let somebody notice.
+/// Report changed cookies, and the masks, before any answer that could let somebody notice.
 pub fn Io.tell_cookies(mut io: Io) needs { std.sys.Net, std.sys.Clock } {
     if io.desk.is_empty_linear() { return }
     let now = io.unix
     // Both locks, in the order `hear` takes them, so that an older list never follows a newer one.
-    io.desk[0].with_mutex({ mut d => { if io.jar.with_mutex({ mut j => j.news(now) }) is .Some(list) { d.say(.Cookies(list.clone())) } } })
+    io.desk[0].with_mutex({ mut d => { d.tell_secrets(); if io.jar.with_mutex({ mut j => j.news(now) }) is .Some(list) { d.say(.Cookies(list.clone())) } } })
 }
 
 /// What a new thread needs, which only a channel may carry there.
@@ -173,7 +189,7 @@ priv fn start_page(starts: std.sync.Channel<Start>, move desk: std.sync.Shared<s
 /// The loop for one page process, until it or the browser process has gone.
 priv fn serve_page(move a: Arrival, move fd: std.os.Fd, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move jar: std.sync.Shared<std.sync.Mutex<Jar>>, boot: std.sync.Channel<Boot>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
-    let Arrival { id, keep, exposed, config, cmds } = move a
+    let Arrival { id, keep, exposed, trusted, config, cmds } = move a
     let events = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     match move (try io_open(config, to, boot)) {
@@ -183,6 +199,7 @@ priv fn serve_page(move a: Arrival, move fd: std.os.Fd, move desk: std.sync.Shar
             io.desk.push_linear(desk.share())
             io.link_id = id
             io.exposed = exposed
+            io.trusted = trusted.clone()
             let link = Link.new(move fd, true)
             link.keep = keep
             link.over = keep
@@ -218,13 +235,16 @@ pub fn serve_network(move control: std.os.Fd, sockets: std.sync.Channel<i32>) ->
         .Ok(w) => move w
         .Err(_) => { let _ = try std.sys.Poll.close(mut poller); std.sys.Net.close_quiet(move control); return false }
     }
+    let rng = Entropy { pool: [], at: 0 }
+    let key: [u8; 32] = [0u8; 32]
+    rng.take(mut key)
     let ok = (try std.sys.Net.set_nonblocking(control, true)).is_ok()
         && (try std.sys.Poll.register_fd(mut poller, control.borrow(), std.sys.Token { raw: TOKEN_LINK }, std.sys.Interest.of(.Readable))).is_ok()
     let fds = Vec.new_linear<std.os.Fd>()
     fds.push_linear(move control)
     let jar: std.sync.Shared<std.sync.Mutex<Jar>> = std.sync.Shared.new_mutex(Jar.new())
     let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex(Desk {
-        control: move fds, rx: std.bytes.Bytes.new(), pages: Vec.new_linear<DeskPage>(), arrivals: Vec.new_linear<Arrival>(), waker: move waker, gone: !ok
+        control: move fds, rx: std.bytes.Bytes.new(), pages: Vec.new_linear<DeskPage>(), arrivals: Vec.new_linear<Arrival>(), waker: move waker, gone: !ok, secrets: Secrets.new(), key
     })
     let boots = std.sync.Channel.unbounded<Boot>()
     let starts = std.sync.Channel.unbounded<Start>()

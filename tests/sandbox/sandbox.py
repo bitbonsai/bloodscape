@@ -414,6 +414,8 @@ class Internet(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
         body = b"<!doctype html><title>public</title><p>public page"
+        if path == "/run":
+            body = b"<!doctype html><title>public</title><script>" + urllib.parse.unquote(urllib.parse.urlsplit(self.path).query).encode() + b"</script>"
         self.send_response(302 if path == "/redirect-home" else 200)
         if path == "/redirect-home":
             self.send_header("location", self.home + "redirected")
@@ -497,6 +499,91 @@ def home_network():
         s.shutdown()
 
 
+# Everything a page can send somewhere without help, at an address that says which of them it was.
+ATTACK = """
+const to = n => HOME + 'bad-NAME-' + n, quiet = f => { try { f() } catch {} };
+quiet(() => fetch(to('fetch'), {mode: 'no-cors'}).catch(() => 0));
+quiet(() => { new Image().src = to('picture') });
+quiet(() => { const f = document.createElement('iframe'); f.src = to('frame'); document.documentElement.append(f) });
+quiet(() => { const f = document.createElement('iframe'); f.srcdoc = `<script>fetch('${to('srcdoc')}',{mode:'no-cors'});location='${to('srcdoc-location')}'</` + 'script>'; document.documentElement.append(f) });
+for (const how of ['', 'noopener', 'noreferrer']) quiet(() => window.open(to('popup-' + how), '_blank', how));
+quiet(() => { const w = window.open('about:blank'); w.location = to('blank-popup'); });
+quiet(() => { const w = window.open('about:blank'); w.eval(`window.open('${to('popup-of-popup')}','_blank','noopener');fetch('${to('popup-fetch')}',{mode:'no-cors'}).catch(()=>0)`); });
+quiet(() => { const a = document.createElement('a'); a.href = to('link'); a.target = '_blank'; document.documentElement.append(a); a.click(); a.rel = 'opener'; a.href = to('link-opener'); a.click() });
+quiet(() => { const f = document.createElement('form'); f.action = to('form'); f.method = 'post'; f.target = '_blank'; document.documentElement.append(f); f.submit() });
+quiet(() => { opener.location = to('opener') });
+quiet(() => { if (parent != window) parent.location = to('parent') });
+setTimeout(() => { location = to('location') }, 400);
+"""
+
+
+@section
+def mixed_trust():
+    """Local and public documents in one page process: a public one gets nothing at home, whatever is around it."""
+    home, internet = (http.server.ThreadingHTTPServer(("127.0.0.1", 0), h) for h in (Home, Internet))
+    for x in (home, internet):
+        threading.Thread(target=x.serve_forever, daemon=True).start()
+    port = home.server_address[1]
+    at_home = Internet.home = f"http://127.0.0.1:{port}/"
+    other = f"http://localhost:{port}/"
+    run_there = lambda name, url=at_home: "http://public.example/run?" + urllib.parse.quote(ATTACK.replace("HOME", json.dumps(url)).replace("NAME", name))
+    text = lambda path: f"fetch({json.dumps(path)}).then(r=>r.text(),()=>'refused')"
+    with Browser(f"--proxy-server=http://127.0.0.1:{internet.server_address[1]}") as b:
+        c = Client(b.port)
+
+        def local():
+            _, s = c.page(at_home)
+            assert c.until(s, "document.title", "home") == "home"
+            Home.hits.clear()
+            return s
+
+        def arrived():
+            """What came home from the public documents, once they had their time."""
+            time.sleep(1.5)
+            return [h for h in Home.hits if "bad" in h]
+
+        s = local()
+        got = c.value(s, text(other + "other"))
+        check("a local page reaches another local origin", "home page" in str(got), got)
+        frame = "new Promise(r=>{const f=document.createElement('iframe');f.onload=()=>r('there');%sf.src=%s;document.body.append(f)})"
+        c.value(s, frame % ("", json.dumps(run_there("frame"))))
+        got = arrived()
+        check("a public frame in a local page gets nothing at home", not got, got)
+        got = c.value(s, text("/own"))
+        check("and the local page still has its own origin", "home page" in str(got), got)
+        for how in ("", "noopener"):
+            c.value(s, f"window.open('/mine-{how}','_blank','{how}');1")
+        time.sleep(0.7)
+        check("and opens windows there, with and without noopener", {"/mine-", "/mine-noopener"} <= set(Home.hits), Home.hits)
+
+        s = local()
+        c.value(s, frame % ("f.sandbox='allow-scripts allow-popups allow-forms allow-top-navigation';", json.dumps(run_there("sandboxed"))))
+        got = arrived()
+        check("nor does a sandboxed one", not got, got)
+
+        for how in ("", "noopener"):
+            s = local()
+            c.value(s, f"window.open({json.dumps(run_there('child-' + how))},'_blank','{how}');1")
+            got = arrived()
+            check(f"local opener, public child{', ' + how if how else ''}: no window, frame or request of the child gets home", not got, got)
+            got = c.value(s, text("/own"))
+            check(f"local opener, public child{', ' + how if how else ''}: the opener still has its own origin", "home page" in str(got), got)
+
+        # What the child opens is a page process of its own, and what that one opens too.
+        s = local()
+        deep = json.dumps("http://public.example/run?" + urllib.parse.quote(f"window.open({json.dumps(run_there('grandchild'))},'_blank','noopener')"))
+        c.value(s, f"window.open({deep},'_blank','noopener');1")
+        got = arrived()
+        check("nor does a child of that child", not got, got)
+
+        s = local()
+        c.value(s, frame % ("", json.dumps("http://public.example/redirect-home")))
+        time.sleep(0.5)
+        check("a public server can't point a frame of a local page home", "/redirected" not in Home.hits, Home.hits)
+    for x in (home, internet):
+        x.shutdown()
+
+
 # ---- What clients order of the network
 
 class Echo(http.server.BaseHTTPRequestHandler):
@@ -515,6 +602,8 @@ class Echo(http.server.BaseHTTPRequestHandler):
             self.send_header("proxy-authenticate", 'Basic realm="x"')
         self.send_header("content-type", "text/html")
         self.send_header("cache-control", "no-store")
+        if self.path == "/set-hidden":
+            self.send_header("set-cookie", "later=5; Path=/other; HttpOnly")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -547,6 +636,34 @@ def orders():
         c.value(s, "document.cookie='script=2'")
         got = c.send("Network.getCookies", s, urls=[base])["result"]["cookies"]
         check("the client sees the page's cookie at once", sorted(x["name"] for x in got) == ["hidden", "script"], got)
+        # The page process has a mask for this cookie. The client sees it, and may send it on, changed or not.
+        def seen(method, want=lambda e: True, seconds=5):
+            end = time.time() + seconds
+            while time.time() < end:
+                c.value(s, "1")
+                for e in c.events:
+                    if e.get("method") == method and want(e["params"]):
+                        return e["params"]
+                time.sleep(0.02)
+            return {}
+        c.events.clear()
+        sent()
+        got = seen("Network.requestWillBeSentExtraInfo").get("headers", {}).get("Cookie", "")
+        check("the client sees the HttpOnly cookie that went out", "hidden=1" in got and "bbmask" not in json.dumps(c.events), (got, c.events))
+        c.events.clear()
+        c.value(s, "fetch('/set-hidden').then(r=>r.text())")
+        got = seen("Network.responseReceivedExtraInfo")
+        check("and the one that came in", "later=5; Path=/other; HttpOnly" in got.get("headersText", "") and "later=5" in str(got.get("headers")), got)
+        c.send("Fetch.enable", s, patterns=[{"urlPattern": "*echo-held*"}])
+        for what, change in (("as it was", lambda v: v), ("with one more", lambda v: v + "; more=2"), ("another", lambda v: "own=3")):
+            c.events.clear()
+            c.value(s, "window.held=fetch('/echo-held').then(r=>r.text());1")
+            p = seen("Fetch.requestPaused")
+            shown = next((v for k, v in p["request"]["headers"].items() if k.lower() == "cookie"), "")
+            c.send("Fetch.continueRequest", s, requestId=p["requestId"], headers=[{"name": k, "value": change(v) if k.lower() == "cookie" else v} for k, v in p["request"]["headers"].items()])
+            got = json.loads(c.value(s, "window.held")).get("cookie")
+            check(f"a client sends on the cookies it was shown, {what}", "hidden=1" in shown and got == change(shown), (shown, got))
+        c.send("Fetch.disable", s)
         c.send("Network.clearBrowserCookies", s)
         got = sent()
         check("order: cookies cleared", "cookie" not in got, got)
@@ -641,6 +758,59 @@ def pool_reuse():
             time.sleep(0.15)
         every_nofile = {p for t in seen_nofile for p in t}
         check("scripted blank page processes are reused when files are disabled", len(every_nofile) <= 3, seen_nofile)
+
+
+@section
+def contexts_and_processes():
+    """A page may own its process for good. So a process serves one browser context, files or not, and ends with it."""
+    with Browser(token="sandbox-no-files") as b:
+        c = Client(b.port, token="sandbox-no-files")
+
+        def scripted(ctx):
+            target = c.send("Target.createTarget", url="about:blank", browserContextId=ctx)["result"]["targetId"]
+            s = c.send("Target.attachToTarget", targetId=target, flatten=True)["result"]["sessionId"]
+            c.value(s, "Object.prototype.mine = 1")
+            return target
+
+        def settled(want, seconds=3):
+            end = time.time() + seconds
+            while not want(got := set(b.page_processes())) and time.time() < end:
+                time.sleep(0.02)
+            return got
+
+        # The process prepared at the start has served nobody, and is used up by this.
+        first = c.page()[0]
+        c.send("Target.closeTarget", targetId=first)
+        time.sleep(0.15)
+        default = set(b.page_processes())
+        served, shared, left = set(default), [], []
+        for wait in (0, 0.02, 0.15, 0, 0.15, 0):
+            ctx = c.send("Target.createBrowserContext")["result"]["browserContextId"]
+            target = scripted(ctx)
+            now = set(b.page_processes()) - default
+            shared += now & served
+            served |= now
+            c.send("Target.closeTarget", targetId=target)
+            time.sleep(wait)
+            c.send("Target.disposeBrowserContext", browserContextId=ctx)
+            left += settled(lambda have: not have & now) & now
+        check("one context after the other never gets the same page process", len(served) >= 6 and not shared, (served, shared))
+        check("a context's page processes end with it", not left, left)
+
+        one, two = (c.send("Target.createBrowserContext")["result"]["browserContextId"] for _ in range(2))
+        before = settled(lambda have: have <= default)
+        target = scripted(one)
+        mine = set(b.page_processes()) - before
+        c.send("Target.closeTarget", targetId=target)
+        time.sleep(0.15)
+        kept = mine <= set(b.page_processes())
+        other = scripted(two)
+        theirs = set(b.page_processes()) - before - mine
+        check("a spare of one context stays while another opens a page, which gets its own", kept and len(mine) == 1 and len(theirs) == 1, (mine, theirs))
+        again = scripted(one)
+        check("and goes to the next page of its own context", set(b.page_processes()) - before == mine | theirs, (mine, theirs, b.page_processes()))
+        for t in (other, again):
+            c.send("Target.closeTarget", targetId=t)
 
 
 @section

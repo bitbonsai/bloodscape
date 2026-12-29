@@ -1,0 +1,85 @@
+/// Cookies on their way to a page process: it gets a mask in place of each (`pkg/net/secrets.blood`), and the
+/// browser process hears first what is under it. Only the network process does this. Where the page process
+/// has the network itself it has the cookies too.
+namespace net
+
+pub fn Io.masks(io: Io) -> bool { !io.desk.is_empty_linear() }
+
+/// A mask for the cookies `value`, which are from or for `origin`.
+pub fn Io.mask(io: Io, origin: str, value: str) -> str {
+    if !io.masks() || value.is_empty() { return base.own(value) }
+    io.desk[0].with_mutex({ mut d => d.mask(origin, value) })
+}
+
+pub fn Desk.mask(mut d: Desk, origin: str, value: str) -> str {
+    if d.secrets.known(origin, value) is .Some(m) { return m }
+    d.count += 1
+    let x = Secret { mask: mask_named(d.key, "${d.count}"), origin: base.own(origin), value: base.own(value), sure: true }
+    d.secrets.put(x)
+    // Whoever writes to a page next says all of these first: `Io.tell_cookies`.
+    d.untold.push(x.clone())
+    x.mask.clone()
+}
+
+priv fn holds_cookies(name: str) -> bool {
+    for n in ["cookie", "set-cookie", "set-cookie2", "proxy-authorization"] { if std.text.eq_ignore_ascii_case(n, name) { return true } }
+    false
+}
+
+/// Headers as a page process may have them.
+pub fn Io.mask_headers(io: Io, u: std.url.Url, headers: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let origin = home_origin(u.text)
+    for h in headers { out.push(if holds_cookies(h.name) { Header { name: h.name.clone(), value: io.mask(origin, h.value) } } else { h.clone() }) }
+    out
+}
+
+priv fn header_bytes(headers: Vec<Header>) -> u64 {
+    let n: u64 = 0
+    for h in headers { n += h.name.len() + h.value.len() + 4 }
+    n
+}
+
+/// The same for the head of a message, as it is on the wire.
+pub fn Io.mask_head(io: Io, u: std.url.Url, raw: str) -> str {
+    if !io.masks() { return base.own(raw) }
+    let origin = home_origin(u.text)
+    let out: Vec<str> = []
+    for line in raw.split("\n") {
+        let colon = line.find(":") ?? line.len()
+        if !holds_cookies(line[..colon].trim()) { out.push(base.own(line)); continue }
+        let value = base.own(line[std.num.min(colon + 1, line.len())..].trim())
+        out.push("${line[..colon]}: ${io.mask(origin, value)}${if line.ends_with("\r") { "\r" } else { "" }}")
+    }
+    std.text.join(out, "\n")
+}
+
+/// The cookies for a request that says itself which it takes with it. `None` for a mask that isn't for that
+/// server: then it takes what any request does.
+pub fn Io.named_cookies(io: Io, u: std.url.Url, named: str) -> Option<str> {
+    if !io.masks() || !is_mask(named) { return .Some(base.own(named)) }
+    let x = io.desk[0].with_mutex({ mut d => d.secrets.find(named) }) ?? return .None
+    if x.origin != home_origin(u.text) { return .None }
+    if x.sure { return .Some(x.value.clone()) }
+    let now = io.unix
+    .Some(io.jar.with_mutex({ mut jar => jar.without_strays(u, x.value, now) }))
+}
+
+/// A `Cookie` header without cookies of the jar that are for other servers than that of `u`.
+pub fn Jar.without_strays(jar: Jar, u: std.url.Url, line: str, now: i64) -> str {
+    let out: Vec<str> = []
+    for part in line.split(";") {
+        let pair = base.own(part.trim())
+        let eq = pair.find("=") ?? pair.len()
+        let name = base.own(pair[..eq])
+        let value = if eq < pair.len() { base.own(pair[eq + 1..]) } else { "" }
+        let stray = false
+        for c in jar.list {
+            if c.name != name || c.value != value || value.is_empty() || stale(c, now) { continue }
+            if u.host == c.domain || !c.host_only && matches_domain(u.host, c.domain) { stray = false; break }
+            stray = true
+        }
+        if !stray { out.push(move pair) }
+    }
+    std.text.join(out, "; ")
+}

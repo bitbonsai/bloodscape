@@ -25,7 +25,9 @@ client ── WebSocket or pipe ── front process ── socket pair ── p
 
 ## Page process lifetime
 
-By default CDP and WebDriver may sequentially reuse an automation process.
+By default CDP and WebDriver may sequentially reuse an automation process
+for pages of the same browser context. A process never serves a second
+context, and disposing a context ends its idle processes.
 Pass `--process-per-page` to the browser or driver (including `serve --cdp`,
 `serve --webdriver` and launch via port or pipe) to disable both reuse and
 the experimental fork launcher. Reachable popups still share the opener's
@@ -35,7 +37,7 @@ The pool holds at most two workers, including those still cleaning up.
 At startup, before serving clients, the front launches one unused worker
 alongside any initial target. It can accept its first open while it prepares
 its offline HTML Window image. Each assignment gets its own private copy,
-not a reset of the last client's realm. There is no synchronous wait for
+not a reset of the last page's realm. There is no synchronous wait for
 warmup and no background replenishment of an expired spare. The opt-out
 also skips this preparation.
 
@@ -52,10 +54,11 @@ expire after 10 s; a drained private service or driver uses a short grace.
 The OS may retain allocator pages; this is not a memory wipe. See the
 [process decision](ARCHITECTURE.md#pages-popups-and-processes).
 
-To stress reuse on Linux: `timeout 300 node tests/cdp/reuse.mjs BIN 256 17`.
-The last two arguments are the number of fresh contexts and a deterministic
-fuzz seed. This also checks alternating existing contexts on one PID,
-replacement and the opt-out. For split headers, large commands and the
+To stress reuse: `timeout 300 node tests/cdp/reuse.mjs BIN 256 17`.
+The last two arguments are the number of pages and a deterministic fuzz seed.
+They run once in one context, on few processes, and once with a fresh context
+and process each. This also checks two contexts that take turns, replacement
+and the opt-out. For split headers, large commands and the
 dialog-to-retirement write barrier run `python3 tests/cdp/page-wire.py BIN` on Linux.
 
 ## Files

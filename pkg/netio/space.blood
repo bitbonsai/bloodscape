@@ -4,10 +4,17 @@
 /// not through a redirect, and not through a name of its own that points there. The user may go there: an
 /// address they open is allowed, and a page of the home network may use the home network.
 ///
-/// Each request is judged by itself. A frame from the internet in a local page is told apart by the
-/// address of the frame that asks, which the page process says. What the page process says is not enough
-/// once it has shown a public document: from then on nothing at home is allowed (`Io.exposed`), except an
-/// address the browser process has named (`Cmd.AllowNavigation`).
+/// Who asks is what the page process says: `Request.referrer`, and `Request.initiator` for a navigation.
+/// Its word is enough while everything in it came from home. Once it has shown a document from the internet,
+/// in whatever frame or window, it may be in anyone's hands (`Io.exposed`). From then on what it may do at
+/// home is only what these allow:
+///
+/// - An address the browser process has named (`Cmd.AllowNavigation`), because the user went there.
+/// - A local page that is still there may use its own origin: `Io.trusted` has the origins of documents
+///   from home that came before the first public one, or by the user's hand. A public frame beside it that
+///   lies about who it is gets that far and no farther.
+///
+/// A page process that a page opened starts with what its opener had (`Desk.standing`).
 namespace net
 
 /// Where a host is. `Unknown` until a connection has asked for its addresses.
@@ -45,18 +52,29 @@ priv fn asking_host(client: str) -> str {
     if u.scheme is "http" | "https" | "ws" | "wss" { u.host.clone() } else { "" }
 }
 
-/// Whether a request by the page `client` to `host` must keep out of the home network.
-pub fn Io.guards(io: Io, client: str, host: str) -> bool {
-    if !io.config.guard_home { return false }
-    if io.exposed { return true }
-    let from = asking_host(client)
-    if from.is_empty() { return false }
-    match io.host_space(from) {
-        .Home => false
-        .Public => true
-        // The caller gave the page's text and says it is from there. It may still ask its own host.
-        .Unknown => space_name(from) != space_name(host)
+/// The origin of an address; a WebSocket's is that of the page it belongs to. "" for one without a host.
+priv fn home_origin(address: str) -> str {
+    let text: view str = if address.starts_with("blob:") { address[5..] } else { address }
+    let .Some(u) = (try std.url.parse(text)).ok() else { return "" }
+    match u.scheme {
+        "http" | "https" => u.origin()
+        "ws" => "http${u.origin()[2..]}"
+        "wss" => "https${u.origin()[3..]}"
+        _ => ""
     }
+}
+
+priv fn Io.trusts(io: Io, address: str) -> bool { io.trusted.contains(home_origin(address)) }
+
+/// Whether a request by the page `client` to `to` must keep out of the home network.
+pub fn Io.guards(mut io: Io, client: str, to: std.url.Url) -> bool {
+    if !io.config.guard_home { return false }
+    let from = asking_host(client)
+    // Such a document can be here without having come over the network now: out of the page cache.
+    if !from.is_empty() && io.host_space(from) == .Public { io.set_exposed(true) }
+    if io.exposed { return !(io.trusts(client) && io.trusts(to.text)) }
+    // The caller gave the text of a page of unknown whereabouts. It may still ask its own host.
+    !from.is_empty() && io.host_space(from) != .Home && space_name(from) != space_name(to.host)
 }
 
 priv fn take_text(mut list: Vec<str>, what: str) -> bool {
@@ -67,16 +85,26 @@ priv fn take_text(mut list: Vec<str>, what: str) -> bool {
 
 priv fn address_text(u: std.url.Url) -> str { "${u.scheme}://${url_authority(u)}${url_target(u)}" }
 
-/// The same for a request that begins now, which may be the navigation somebody allowed.
-pub fn Io.start_guarded(mut io: Io, req: Request, to: std.url.Url) -> bool {
-    if !io.config.guard_home { return false }
-    if req.dest != .Document { return io.guards(req.referrer, to.host) }
+priv fn opens_document(req: Request) -> bool { req.dest is .Document | .Frame }
+
+/// What a request that begins now may do. `granted` says that the browser process named the address.
+@derive(Copy, Eq, Show)
+pub struct Standing { pub guarded: bool = false, pub granted: bool = false }
+
+pub fn Io.judge(mut io: Io, req: Request, to: std.url.Url) -> Standing {
+    if !io.config.guard_home { return Standing {} }
+    if !opens_document(req) { return Standing { guarded: io.guards(req.referrer, to) } }
     // The next hop of a redirect that a public server sent, which comes back to us through the page.
-    if take_text(mut io.public_hops, address_text(to)) { return true }
+    if take_text(mut io.public_hops, address_text(to)) { return Standing { guarded: true } }
     let origin = to.origin()
-    let allowed = take_text(mut io.grants, origin) || io.back && io.homes.contains(origin)
-    io.back = false
-    io.exposed && !allowed
+    let granted = take_text(mut io.grants, origin)
+    if req.dest == .Document {
+        if io.back && io.homes.contains(origin) { granted = true }
+        io.back = false
+    }
+    if granted { return Standing { granted } }
+    // Not `referrer`: that is the page the user comes from, or the one around a frame.
+    Standing { guarded: io.guards(req.initiator, to) }
 }
 
 pub fn Io.allow_navigation(mut io: Io, url: str) {
@@ -85,17 +113,20 @@ pub fn Io.allow_navigation(mut io: Io, url: str) {
     io.grants = [u.origin()]
 }
 
-/// A server sends a request on to `to`. The user named the first address of a navigation, not this one:
-/// a public server can't point it at the home network.
+/// A server sends a request on to `to`. Whoever asked named the first address, not this one: a public
+/// server can't point a window or a frame at the home network, and nobody gets past his own origin with
+/// the help of a server there.
 pub fn Io.guard_redirect(mut io: Io, ji: u64, to: std.url.Url) {
-    if !io.config.guard_home || io.jobs[ji].req.dest != .Document { return }
-    if io.jobs[ji].guarded || io.host_space(io.jobs[ji].url.host) != .Home { io.jobs[ji].guarded = true }
-    if !io.jobs[ji].req.inspect { return }
+    if !io.config.guard_home { return }
+    let shown = opens_document(io.jobs[ji].req)
+    if shown && io.host_space(io.jobs[ji].url.host) != .Home { io.jobs[ji].guarded = true }
+    if io.exposed && !io.jobs[ji].granted && !io.trusts(to.text) { io.jobs[ji].guarded = true }
+    if !shown || !io.jobs[ji].req.inspect { return }
     // The page sends the next hop itself, so remember what was decided about it.
     if io.jobs[ji].guarded {
         if io.public_hops.len() >= 32 { io.public_hops.clear() }
         io.public_hops.push(address_text(to))
-    } else { io.grants = [to.origin()] }
+    } else if io.jobs[ji].granted { io.grants = [to.origin()] }
 }
 
 /// Whether the browser shows such an answer, and so runs what is in it.
@@ -104,30 +135,39 @@ priv fn shows(status: u16, headers: Vec<Header>) -> bool {
     !std.text.eq_ignore_ascii_case(header_all(headers, "content-disposition").split(";")[0].trim(), "attachment")
 }
 
-/// The head of an answer. A document from the internet ends what this page process may do at home, and
-/// one from home that the user went to gives it back.
+/// The head of an answer. A document from the internet ends what this page process may do at home, whether
+/// it is a window's or a frame's. One from home that the user went to gives it back, if nothing else is there.
 pub fn Io.arrived(mut io: Io, ji: u64, status: u16, headers: Vec<Header>) {
-    if io.jobs[ji].req.dest != .Document || !shows(status, headers) { return }
-    if io.host_space(io.jobs[ji].url.host) == .Home {
-        let origin = io.jobs[ji].url.origin()
-        if !io.homes.contains(origin) && io.homes.len() < 256 { io.homes.push(origin) }
-        if io.windows <= 1 { io.set_exposed(false) }
+    if !opens_document(io.jobs[ji].req) || !shows(status, headers) { return }
+    let window = io.jobs[ji].req.dest == .Document
+    // The browser process counts the windows. What the only one showed until now is gone.
+    let only = window && io.windows <= 1
+    let origin = io.jobs[ji].url.origin()
+    if io.host_space(io.jobs[ji].url.host) != .Home {
+        io.stand(true, if only { [] } else { io.trusted.clone() })
         return
     }
-    // In a window beside a local page, the addresses of the pages tell them apart.
-    if io.windows <= 1 { io.set_exposed(true) }
+    if window && !io.homes.contains(origin) && io.homes.len() < 256 { io.homes.push(origin.clone()) }
+    let granted = io.jobs[ji].granted
+    let trusted: Vec<str> = if only { [] } else { io.trusted.clone() }
+    if (!io.exposed || granted || io.trusted.contains(origin)) && !trusted.contains(origin) && trusted.len() < 256 { trusted.push(origin) }
+    io.stand(io.exposed && !(only && granted), trusted)
 }
 
-pub fn Io.set_exposed(mut io: Io, exposed: bool) {
-    if io.exposed == exposed { return }
+pub fn Io.set_exposed(mut io: Io, exposed: bool) { io.stand(exposed, io.trusted.clone()) }
+
+/// Remember it here, and at the desk for the page processes this one opens.
+priv fn Io.stand(mut io: Io, exposed: bool, trusted: Vec<str>) {
+    if io.exposed == exposed && io.trusted == trusted { return }
     io.exposed = exposed
+    io.trusted = trusted.clone()
     if io.desk.is_empty_linear() { return }
     let id = io.link_id
-    io.desk[0].with_mutex({ mut d => for i in 0..d.pages.len_linear() { if d.pages[i].id == id { d.pages[i].exposed = exposed } } })
+    io.desk[0].with_mutex({ mut d => for i in 0..d.pages.len_linear() { if d.pages[i].id == id { d.pages[i].exposed = exposed; d.pages[i].trusted = trusted.clone() } } })
 }
 
 pub fn Io.forget_space(mut io: Io) {
-    io.set_exposed(false)
+    io.stand(false, [])
     io.windows = 1
     io.grants.clear()
     io.public_hops.clear()

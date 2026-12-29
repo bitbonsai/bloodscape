@@ -1,0 +1,92 @@
+/// The home network behind a SOCKS proxy that takes addresses: we look names up, so we judge them too.
+namespace net
+
+/// A SOCKS5 proxy and, behind it, one server for every address. Says which addresses it was asked for.
+priv fn serve_socks(listener: std.os.Fd, asked: std.sync.Channel<str>) needs { std.sys.Net } {
+    while true {
+        let c = match move (try std.sys.Net.accept(listener)) { .Ok(c) => move c, .Err(_) => return }
+        let rx = std.bytes.Bytes.new()
+        while rx.len() < 3 { if (std.sys.Net.recv_upto(c, mut rx, 3 - rx.len()) ?? 0) == 0 { break } }
+        if rx.len() < 3 || rx.view_of()[0] != 5 { std.sys.Net.close_quiet(move c); return }
+        let _ = try std.sys.Net.send(c, b"\x05\x00")
+        rx.clear()
+        while rx.len() < 10 { if (std.sys.Net.recv_upto(c, mut rx, 10 - rx.len()) ?? 0) == 0 { break } }
+        if rx.len() == 10 {
+            let b = rx.view_of()
+            let _ = asked.send(if b[3] == 1 { "${b[4]}.${b[5]}.${b[6]}.${b[7]}" } else { "kind ${b[3]}" })
+            let _ = try std.sys.Net.send(c, b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            rx.clear()
+            while std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n") == rx.len() { if (std.sys.Net.recv_upto(c, mut rx, 65536) ?? 0) == 0 { break } }
+            let _ = try std.sys.Net.send(c, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+        }
+        std.sys.Net.close_quiet(move c)
+    }
+}
+
+/// `run`, but these names are known already.
+priv fn run_knowing(config: Config, names: Vec<(str, Vec<std.sys.IpAddr>)>, cmds: std.sync.Channel<Cmd>, events: std.sync.Sink<Event>, boot: std.sync.Channel<Boot>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    match move (try io_open(config, events, boot)) {
+        .Ok(opened) => {
+            let io = opened
+            for n in names { io.dns.remember(n.0, n.1, 3600, io.now) }
+            io_loop(mut io, cmds)
+            io.close()
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn v4(a: u8, b: u8, c: u8, d: u8) -> std.sys.IpAddr {
+    .V4(std.sys.Ipv4Addr { addr: a.to_u32() << 24 | b.to_u32() << 16 | c.to_u32() << 8 | d.to_u32() })
+}
+
+test "a SOCKS proxy that takes addresses is never sent to the home network for a public page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = Config { proxy: .Some(Proxy { scheme: "socks5", host: "127.0.0.1", port }) }
+        let names: Vec<(str, Vec<std.sys.IpAddr>)> = [
+            ("page.test", [v4(93, 184, 216, 34)]), ("trap.test", [v4(10, 0, 0, 5)])
+            ("both.test", [v4(192, 168, 1, 1), v4(93, 184, 216, 35)]), ("intranet.test", [v4(10, 0, 0, 6)])
+        ]
+        let asked = std.sync.Channel.unbounded<str>()
+        let cmds: std.sync.Channel<Cmd> = std.sync.Channel.unbounded()
+        let evs: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        let into = evs.sink()
+        let boot: std.sync.Channel<Boot> = std.sync.Channel.unbounded()
+        let tx = cmds.sink()
+        let seen: Vec<str> = []
+        scope {
+            let proxy = fork { serve_socks(listener, asked) }
+            let io = fork { run_knowing(config, names, cmds, into, boot) }
+            let b = match move (try boot.recv()) { .Ok(b) => b, .Err(_) => Boot.disabled(0.0, [0u8; 32]) }
+            let h = Handle.make(move tx, move evs, move b)
+            // The user may open a name of the home network through the proxy.
+            seen.push(fetched(mut h, document("http://intranet.test/")))
+            seen.push(fetched(mut h, fetch_from("http://intranet.test/", "http://intranet.test/api")))
+            seen.push(fetched(mut h, document("http://page.test/")))
+            for url in ["http://trap.test/", "http://intranet.test/", "http://10.0.0.7/"] {
+                seen.push(if refused_home(fetched(mut h, fetch_from("http://page.test/", url))) { "refused" } else { "reached $url" })
+            }
+            let id = h.fresh_id()
+            h.send(.WsOpen { inspect: false, id, url: "ws://trap.test/", protocols: [], origin: "http://page.test" })
+            seen.push(if h.next(5_000_000_000) is .Some(.Failed { kind: .Blocked, message, .. }) && message.starts_with("home network: blocked") { "refused" } else { "a WebSocket got through" })
+            // With a public address among them, that one is used.
+            seen.push(fetched(mut h, fetch_from("http://page.test/", "http://both.test/")))
+            h.close()
+            std.tasks.Task.join_ok(move io)
+            if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(c) { std.sys.Net.close_quiet(move c) }
+            std.tasks.Task.join_ok(move proxy)
+        }
+        let went: Vec<str> = []
+        while asked.try_recv() is .Ok(a) { went.push(a) }
+        into.release()
+        cmds.release()
+        asked.release()
+        std.sync.Channel.close_drain(move boot, { move b => b.release() })
+        assert seen == ["ok", "ok", "ok", "refused", "refused", "refused", "refused", "ok"]
+        assert went == ["10.0.0.6", "10.0.0.6", "93.184.216.34", "93.184.216.35"]
+    }
+}
