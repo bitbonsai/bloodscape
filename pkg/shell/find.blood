@@ -1,0 +1,86 @@
+/// Find-in-page state, highlight/navigation JavaScript, and result parsing.
+namespace shell
+
+pub const FIND_BAR: f32 = 34.0
+
+/// State of the in-window Find-in-page bar.
+pub struct FindState {
+    pub open: bool = false
+    pub field: ui.TextField = ui.TextField {}
+    pub query: str = ""
+    pub active: u32 = 0
+    pub total: u32 = 0
+    /// Monotonic counter so stale async `Runtime.evaluate` replies are ignored.
+    pub seq: u64 = 0
+}
+
+pub fn FindState.open_bar(mut f: FindState) {
+    f.open = true
+    f.field.select_all()
+}
+
+pub fn FindState.close_bar(mut f: FindState) {
+    f.open = false
+    f.active = 0
+    f.total = 0
+    f.query = ""
+    f.seq += 1
+}
+
+pub fn FindState.next_seq(mut f: FindState) -> u64 {
+    f.seq += 1
+    f.seq
+}
+
+/// Human-readable match counter (`"3 / 12"`, `"0 / 0"` when no matches, `""` when query is empty).
+pub fn FindState.status_text(f: FindState) -> str {
+    if f.field.value == "" { return "" }
+    if f.total == 0 { return "0 / 0" }
+    "${f.active} / ${f.total}"
+}
+
+/// Applies an async find result if it matches the latest request and the bar is still open.
+pub fn FindState.apply_result(mut f: FindState, seq: u64, active: u32, total: u32) -> bool {
+    if !f.open || seq != f.seq { return false }
+    f.total = total
+    f.active = if total == 0 { 0 } else if active > total { total } else if active == 0 { 1 } else { active }
+    true
+}
+
+/// Extracts the string value returned by `Runtime.evaluate` with `returnByValue: true`.
+pub fn eval_string_value(body: std.json.Value) -> Option<str> {
+    let .Some(res) = body.get_view("result") else { return .None }
+    let .Some(val) = res.get_view("value") else { return .None }
+    val.as_str()
+}
+
+/// Parses the JSON payload `{"active":N,"total":M}` returned by `find_js`.
+pub fn parse_find_result(body: std.json.Value) -> Option<(u32, u32)> {
+    let raw = eval_string_value(body)?
+    let v = std.json.decode_value_bytes(std.bytes.of_str(raw), 16) catch { _ => return .None }
+    let active = number_of(v, "active")
+    let total = number_of(v, "total")
+    if !active.is_finite() || !total.is_finite() || active < 0.0 || total < 0.0 { return .None }
+    .Some((active.to_u32(), total.to_u32()))
+}
+
+/// CDP `Runtime.evaluate` params wrapping a JavaScript expression with `returnByValue: true`.
+pub fn eval_params(expr: str) -> str {
+    "{\"expression\":${quoted(expr)},\"returnByValue\":true}"
+}
+
+/// JavaScript that removes all Bloodscape find-in-page highlight `<mark>` elements,
+/// restoring the original `Text` node objects so live frameworks never hold detached nodes.
+pub fn find_clear_js() -> str {
+    "(function(){var st=window.__bloodscapeFind;if(st&&st.records){for(var r=st.records.length-1;r>=0;r--){var rec=st.records[r],anchor=null;for(var j=0;j<rec.nodes.length;j++){if(rec.nodes[j].parentNode===rec.p){anchor=rec.nodes[j];break;}}if(anchor){rec.p.insertBefore(rec.orig,anchor);for(var j=0;j<rec.nodes.length;j++){if(rec.nodes[j].parentNode===rec.p)rec.p.removeChild(rec.nodes[j]);}}}}var ms=document.querySelectorAll('mark[data-bloodscape-find]');for(var i=0;i<ms.length;i++){var m=ms[i],p=m.parentNode;if(p){while(m.firstChild)p.insertBefore(m.firstChild,m);p.removeChild(m);}}window.__bloodscapeFind=null;return '{\"active\":0,\"total\":0}';})()"
+}
+
+/// JavaScript that highlights case-insensitive matches of `query` (skipping `contenteditable`
+/// subtrees), steps in `direction` (`0` = fresh search, `1` = next match, `-1` = previous match),
+/// scrolls the active match into view, and returns JSON `{"active":N,"total":M}`.
+pub fn find_js(query: str, direction: i32) -> str {
+    if query == "" { return find_clear_js() }
+    let q = quoted(query)
+    let dir = if direction < 0 { "-1" } else if direction > 0 { "1" } else { "0" }
+    "(function(q,dir){function clear(){var st=window.__bloodscapeFind;if(st&&st.records){for(var r=st.records.length-1;r>=0;r--){var rec=st.records[r],anchor=null;for(var j=0;j<rec.nodes.length;j++){if(rec.nodes[j].parentNode===rec.p){anchor=rec.nodes[j];break;}}if(anchor){rec.p.insertBefore(rec.orig,anchor);for(var j=0;j<rec.nodes.length;j++){if(rec.nodes[j].parentNode===rec.p)rec.p.removeChild(rec.nodes[j]);}}}}var ms=document.querySelectorAll('mark[data-bloodscape-find]');for(var i=0;i<ms.length;i++){var m=ms[i],p=m.parentNode;if(p){while(m.firstChild)p.insertBefore(m.firstChild,m);p.removeChild(m);}}window.__bloodscapeFind=null;}function inEd(n){for(var c=n;c;c=c.parentElement){if(c.isContentEditable)return true;}return false;}function paint(st){var n=st.marks.length;for(var i=0;i<n;i++){var m=st.marks[i];m.style.backgroundColor=(i===st.idx)?'#ff9632':'#ffe066';m.style.color='#111';}if(n>0&&st.marks[st.idx]&&st.marks[st.idx].scrollIntoView){st.marks[st.idx].scrollIntoView({block:'center',inline:'nearest'});}}var low=q.toLowerCase();var st=window.__bloodscapeFind;if(st&&st.query===low&&st.marks.length>0&&st.marks[0].isConnected&&dir!==0){st.idx=(st.idx+dir+st.marks.length)%st.marks.length;paint(st);return JSON.stringify({active:st.idx+1,total:st.marks.length});}clear();if(!document.body||!low)return JSON.stringify({active:0,total:0});var skip={SCRIPT:1,STYLE:1,NOSCRIPT:1,TEXTAREA:1,INPUT:1,SELECT:1};var nodes=[];var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,null);var cur;while((cur=tw.nextNode())){var p=cur.parentNode;if(!p||skip[p.nodeName]||inEd(p))continue;if(cur.nodeValue&&cur.nodeValue.toLowerCase().indexOf(low)!==-1)nodes.push(cur);}var marks=[];var records=[];var maxM=2000;for(var ni=0;ni<nodes.length&&marks.length<maxM;ni++){var tn=nodes[ni],parent=tn.parentNode;if(!parent)continue;var txt=tn.nodeValue,tl=txt.toLowerCase(),pos=0,ix,inserted=[];var frag=document.createDocumentFragment();while((ix=tl.indexOf(low,pos))!==-1&&marks.length<maxM){if(ix>pos){var b=document.createTextNode(txt.slice(pos,ix));frag.appendChild(b);inserted.push(b);}var mk=document.createElement('mark');mk.setAttribute('data-bloodscape-find','1');mk.style.padding='0';mk.style.borderRadius='2px';mk.textContent=txt.slice(ix,ix+low.length);frag.appendChild(mk);inserted.push(mk);marks.push(mk);pos=ix+low.length;}if(pos<txt.length){var a=document.createTextNode(txt.slice(pos));frag.appendChild(a);inserted.push(a);}records.push({p:parent,orig:tn,nodes:inserted});parent.replaceChild(frag,tn);}var idx=marks.length>0?(dir<0?marks.length-1:0):0;st={query:low,idx:idx,marks:marks,records:records};window.__bloodscapeFind=st;paint(st);return JSON.stringify({active:marks.length>0?idx+1:0,total:marks.length});})($q,$dir)"
+}

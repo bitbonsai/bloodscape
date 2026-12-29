@@ -1,0 +1,144 @@
+/// Downloads manager helpers: safe filename sanitization, collision numbering,
+/// CDP download behavior params, toast formatting, and macOS `com.apple.quarantine` xattr.
+namespace shell
+
+pub const QUARANTINE_XATTR: str = "com.apple.quarantine"
+
+/// macOS `setxattr(2)` from `libSystem`, used to mark downloaded files with `com.apple.quarantine`.
+pub shareable extern service MacXattr {
+    @target(os: "macos")
+    fn setxattr(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], size: u64, position: u32, options: i32) -> i32 = "setxattr";
+}
+
+@derive(Copy, Eq, Show)
+pub enum DownloadState { InProgress, Completed, Canceled }
+
+pub struct DownloadItem {
+    pub guid: str
+    pub filename: str
+    pub file_path: str = ""
+    pub received: u64 = 0
+    pub total: u64 = 0
+    pub state: DownloadState = .InProgress
+    pub quarantined: bool = false
+}
+
+/// Default user downloads directory (`~/Downloads`, falling back to `/tmp`).
+pub fn default_downloads_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) && home != "" {
+        return "$home/Downloads"
+    }
+    "/tmp"
+}
+
+/// Sanitizes an untrusted download filename so it cannot traverse directories, hide as a dotfile,
+/// or contain control characters.
+pub fn sanitize_download_name(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if out.len() >= 200 { break }
+        if c < 32 || c == 127 { continue }
+        if c == '/' || c == '\\' || c == ':' {
+            out.push("_")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    let trimmed: str = out.trim().clone()
+    // Strip leading dots to prevent hidden files or "." / ".." traversal names.
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed.byte(start) == '.' { start += 1 }
+    let clean: str = trimmed[start..].trim().clone()
+    if clean == "" { "download" } else { clean }
+}
+
+/// Picks a non-colliding filename in a directory listing using `file (1).ext`, `file (2).ext`, ...
+pub fn unique_download_name(raw_name: str, existing: [str]) -> str {
+    let base = sanitize_download_name(raw_name)
+    if !existing.any({ e => e == base }) { return base }
+    let dot = base.rfind(".") ?? base.len()
+    let split = if dot > 0 && dot < base.len() { dot } else { base.len() }
+    let stem: str = base[..split].clone()
+    let ext: str = base[split..].clone()
+    for n in 1u64..10_000u64 {
+        let candidate = "$stem ($n)$ext"
+        if !existing.any({ e => e == candidate }) { return candidate }
+    }
+    "$stem (9999)$ext"
+}
+
+priv fn hex_u64(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let rev: Vec<u8> = []
+    let n = v
+    while n > 0 {
+        rev.push(digits.byte(n & 0xF))
+        n = n >> 4
+    }
+    let out = ""
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_scalar(rev[i].to_u32())
+    }
+    move out
+}
+
+/// Formats a macOS `com.apple.quarantine` extended attribute value for a Bloodscape download.
+/// `0083` marks the file as downloaded from the internet without prior Gatekeeper approval.
+pub fn quarantine_xattr_value(timestamp_secs: u64) -> str {
+    "0083;${hex_u64(timestamp_secs)};Bloodscape;"
+}
+
+priv fn c_bytes(s: str) -> Vec<u8> {
+    let b = std.slice.to_vec(std.bytes.of_str(s))
+    b.push(0u8)
+    b
+}
+
+/// Applies the macOS `com.apple.quarantine` xattr to `path`. No-op returning `false` on non-macOS.
+pub fn apply_quarantine_mark(path: str, timestamp_secs: u64) -> bool needs { MacXattr } {
+    if !(std.os.target() is .MacOs) || path == "" { return false }
+    let c_path = c_bytes(path)
+    let c_name = c_bytes(QUARANTINE_XATTR)
+    let val = quarantine_xattr_value(timestamp_secs)
+    let val_bytes = std.bytes.of_str(val)
+    MacXattr.setxattr(c_path, c_name, val_bytes, val_bytes.len(), 0u32, 0i32) == 0
+}
+
+/// CDP params for `Browser.setDownloadBehavior`.
+pub fn download_behavior_params(dir: str, browser_context_id: str) -> str {
+    let ctx = if browser_context_id == "" { "" } else { ",\"browserContextId\":${quoted(browser_context_id)}" }
+    "{\"behavior\":\"allow\",\"downloadPath\":${quoted(dir)},\"eventsEnabled\":true$ctx}"
+}
+
+priv fn human_bytes(n: u64) -> str {
+    if n >= 1_048_576 {
+        let mb = n / 1_048_576
+        let tenths = ((n % 1_048_576) * 10) / 1_048_576
+        "$mb.$tenths MB"
+    } else if n >= 1024 {
+        "${n / 1024} KB"
+    } else {
+        "$n B"
+    }
+}
+
+/// Short status line for the shell download toast.
+pub fn format_download_status(d: DownloadItem) -> str {
+    match d.state {
+        .InProgress => {
+            if d.total > 0 {
+                let pct = std.num.min(100u64, (d.received * 100u64) / d.total)
+                "Downloading ${d.filename} ($pct%)"
+            } else if d.received > 0 {
+                "Downloading ${d.filename} (${human_bytes(d.received)})"
+            } else {
+                "Downloading ${d.filename}…"
+            }
+        }
+        .Completed => "Downloaded ${d.filename}"
+        .Canceled => "Download canceled: ${d.filename}"
+    }
+}

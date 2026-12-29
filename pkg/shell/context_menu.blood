@@ -1,0 +1,163 @@
+/// Right-click context menu for web pages: DOM hit-testing, menu item construction,
+/// wire encoding, and macOS `NSMenu` FFI bridge.
+namespace shell
+
+pub const CTX_BACK: u32 = 1
+pub const CTX_FORWARD: u32 = 2
+pub const CTX_RELOAD: u32 = 3
+pub const CTX_COPY: u32 = 4
+pub const CTX_COPY_LINK: u32 = 5
+pub const CTX_OPEN_LINK_TAB: u32 = 6
+pub const CTX_PASTE: u32 = 7
+
+@derive(Copy, Eq, Show)
+pub enum ContextAction {
+    Back
+    Forward
+    Reload
+    Copy
+    CopyLink
+    OpenLinkNewTab
+    Paste
+}
+
+@derive(Eq, Show)
+pub struct ContextMenuItem {
+    pub id: u32 = 0
+    pub label: str = ""
+    pub enabled: bool = true
+    pub separator: bool = false
+}
+
+pub struct PageContextInfo {
+    pub can_back: bool = false
+    pub can_forward: bool = false
+    pub can_reload: bool = true
+    pub has_selection: bool = false
+    pub selection: str = ""
+    pub link_url: str = ""
+    pub is_editable: bool = false
+    pub css_x: f32 = 0.0
+    pub css_y: f32 = 0.0
+}
+
+/// True only when the user opened a local file in this tab AND the page currently shown is still a `file:` URL.
+pub fn page_can_open_file_links(p: Page) -> bool {
+    p.files && is_file_url(p.url)
+}
+
+/// Validates a page-supplied link URL for "Open Link in New Tab".
+/// Allows only `http:`/`https:`, or `file:` strictly when the originating page is currently a `file:` page.
+pub fn context_link_target(link_url: str, page_allows_files: bool) -> Option<str> {
+    let trimmed: str = link_url.trim().clone()
+    let low = trimmed.ascii_lower_str()
+    if !(low.starts_with("http://") || low.starts_with("https://") || low.starts_with("file:/")) {
+        return .None
+    }
+    let .Go { url } = read_address(trimmed) else { return .None }
+    if is_file_url(url) {
+        if page_allows_files { .Some(url) } else { .None }
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        .Some(url)
+    } else {
+        .None
+    }
+}
+
+/// Minimal macOS FFI bridge to `NSMenu` (`context_menu_mac.m`).
+pub shareable extern service NativeContextMenu {
+    @target(os: "macos")
+    fn show(spec: [u8]) -> u32 = "bloodscape_show_context_menu";
+}
+
+/// Builds the context menu entries for a page right-click based on navigation and hit-test state.
+pub fn build_context_menu_items(info: PageContextInfo) -> Vec<ContextMenuItem> {
+    let items: Vec<ContextMenuItem> = [
+        ContextMenuItem { id: CTX_BACK, label: "Back", enabled: info.can_back }
+        ContextMenuItem { id: CTX_FORWARD, label: "Forward", enabled: info.can_forward }
+        ContextMenuItem { id: CTX_RELOAD, label: "Reload", enabled: info.can_reload }
+    ]
+    let has_context_actions = info.has_selection || info.link_url != "" || info.is_editable
+    if has_context_actions {
+        items.push(ContextMenuItem { separator: true })
+    }
+    if info.has_selection {
+        items.push(ContextMenuItem { id: CTX_COPY, label: "Copy", enabled: true })
+    }
+    if info.link_url != "" {
+        items.push(ContextMenuItem { id: CTX_OPEN_LINK_TAB, label: "Open Link in New Tab", enabled: true })
+        items.push(ContextMenuItem { id: CTX_COPY_LINK, label: "Copy Link Address", enabled: true })
+    }
+    if info.is_editable {
+        items.push(ContextMenuItem { id: CTX_PASTE, label: "Paste", enabled: true })
+    }
+    items
+}
+
+/// Encodes menu items into the newline/tab spec consumed by `bloodscape_show_context_menu`.
+pub fn encode_context_menu_spec(items: [ContextMenuItem]) -> str {
+    let out = ""
+    for item in items {
+        if out != "" { out.push("\n") }
+        if item.separator {
+            out.push("-")
+        } else {
+            let en = if item.enabled { "1" } else { "0" }
+            let clean = item.label.replace("\t", " ").replace("\n", " ")
+            out.push("${item.id}\t$en\t$clean")
+        }
+    }
+    move out
+}
+
+pub fn decode_context_action(id: u32) -> Option<ContextAction> {
+    match id {
+        CTX_BACK => .Some(.Back)
+        CTX_FORWARD => .Some(.Forward)
+        CTX_RELOAD => .Some(.Reload)
+        CTX_COPY => .Some(.Copy)
+        CTX_COPY_LINK => .Some(.CopyLink)
+        CTX_OPEN_LINK_TAB => .Some(.OpenLinkNewTab)
+        CTX_PASTE => .Some(.Paste)
+        _ => .None
+    }
+}
+
+/// Shows the native macOS context menu at the current mouse position and returns the chosen action.
+/// On non-macOS targets, returns `.None`.
+pub fn show_native_context_menu(items: [ContextMenuItem]) -> Option<ContextAction> needs { NativeContextMenu } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let spec = encode_context_menu_spec(items)
+    if spec == "" { return .None }
+    let chosen = NativeContextMenu.show(std.bytes.of_str(spec))
+    decode_context_action(chosen)
+}
+
+/// JavaScript that inspects the DOM at CSS coordinates `(x, y)` for selection, enclosing link, and editability.
+/// Never reads selection text from `<input type="password">`.
+pub fn context_hit_test_js(x: f32, y: f32) -> str {
+    let sx = number(x.to_f64())
+    let sy = number(y.to_f64())
+    "(function(x,y){var el=document.elementFromPoint?document.elementFromPoint(x,y):null;var link='';var cur=el;while(cur){if(cur.tagName==='A'&&cur.href){link=String(cur.href);break;}cur=cur.parentElement;}var ae=document.activeElement;var editable=false;function isEd(n){if(!n)return false;if(n.isContentEditable)return true;if(n.tagName==='TEXTAREA'&&!n.readOnly&&!n.disabled)return true;if(n.tagName==='INPUT'&&!n.readOnly&&!n.disabled){var t=(n.type||'text').toLowerCase();return t==='text'||t==='search'||t==='url'||t==='email'||t==='tel'||t==='password'||t==='number';}return false;}if(isEd(el)||isEd(ae))editable=true;var selTxt='';var isPw=ae&&ae.tagName==='INPUT'&&String(ae.type||'').toLowerCase()==='password';if(!isPw){if(ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA')){try{if(typeof ae.selectionStart==='number'&&typeof ae.selectionEnd==='number')selTxt=ae.value.slice(ae.selectionStart,ae.selectionEnd);}catch(e){}}if(!selTxt&&window.getSelection){selTxt=window.getSelection().toString();}}return JSON.stringify({hasSelection:selTxt.length>0,selection:selTxt,linkUrl:link,isEditable:editable});})($sx,$sy)"
+}
+
+/// JavaScript that focuses the editable element (or outermost `contentEditable` editing host)
+/// under CSS coordinates `(x, y)` before context-menu Paste.
+pub fn focus_editable_at_js(x: f32, y: f32) -> str {
+    let sx = number(x.to_f64())
+    let sy = number(y.to_f64())
+    "(function(x,y){var el=document.elementFromPoint?document.elementFromPoint(x,y):null;function isEd(n){if(!n)return false;if(n.isContentEditable)return true;if(n.tagName==='TEXTAREA'&&!n.readOnly&&!n.disabled)return true;if(n.tagName==='INPUT'&&!n.readOnly&&!n.disabled){var t=(n.type||'text').toLowerCase();return t==='text'||t==='search'||t==='url'||t==='email'||t==='tel'||t==='password'||t==='number';}return false;}var target=null;for(var c=el;c;c=c.parentElement){if(isEd(c)){target=c;break;}}if(target&&target.isContentEditable){while(target.parentElement&&target.parentElement.isContentEditable){target=target.parentElement;}}if(target&&document.activeElement!==target&&typeof target.focus==='function'){target.focus();}return target?'focused':'none';})($sx,$sy)"
+}
+
+/// Parses the JSON result of `context_hit_test_js` into `PageContextInfo`.
+pub fn parse_context_hit_result(body: std.json.Value, can_back: bool, can_forward: bool, can_reload: bool) -> PageContextInfo {
+    let info = PageContextInfo { can_back, can_forward, can_reload }
+    let .Some(raw) = eval_string_value(body) else { return info }
+    let v = std.json.decode_value_bytes(std.bytes.of_str(raw), 16) catch { _ => return info }
+    let sel = text_of(v, "selection")
+    info.selection = sel.clone()
+    info.has_selection = sel != "" || (if v.get_view("hasSelection") is .Some(b) { b.as_bool() ?? false } else { false })
+    info.link_url = text_of(v, "linkUrl")
+    info.is_editable = if v.get_view("isEditable") is .Some(b) { b.as_bool() ?? false } else { false }
+    info
+}

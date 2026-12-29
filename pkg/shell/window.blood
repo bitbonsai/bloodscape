@@ -76,6 +76,24 @@ pub enum Msg {
     Menu(TabMenu)
     MenuGone
     Sidebar
+    /// Find-in-page bar controls (`Cmd+F`, `Cmd+G`, `Cmd+Shift+G`, `Esc`).
+    FindOpen
+    FindClose
+    FindEdit(ui.FieldChange)
+    FindStep { forward: bool }
+    /// Per-tab page zoom (`Cmd++`/`Cmd+=`, `Cmd+-`, `Cmd+0`).
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    /// Page clipboard actions (`Cmd+C`, `Cmd+X`, `Cmd+V`, `Cmd+A` when page has focus).
+    Copy
+    Cut
+    Paste
+    SelectAll
+    /// Page right-click context menu at page-local coordinates.
+    PageContext { x: f32, y: f32 }
+    /// Dismiss the download status toast.
+    DismissDownload
     /// Time to look which tabs may sleep.
     Tick
 }
@@ -92,6 +110,11 @@ pub struct Scene {
     /// The location bar's text. While `editing` it's the person's, otherwise it follows the page.
     pub bar: ui.TextField = ui.TextField {}
     pub editing: bool = false
+    /// Find-in-page bar state and focus tracking.
+    pub find: FindState = FindState {}
+    pub finding: bool = false
+    /// Set when `Cmd+V` or context-menu Paste targets the page; fulfilled in `Shown.turn`.
+    pub pending_paste: bool = false
     /// Why what was typed can't be opened, "" for nothing.
     pub note: str = ""
     /// Active appearance for window chrome and page `prefers-color-scheme`.
@@ -141,7 +164,8 @@ pub fn Scene.new(view: View) -> Scene {
 
 /// The page area of a window of this size: the sidebar takes its share.
 fn Scene.page_view(s: Scene) -> View {
-    view_of(if s.sidebar { s.wide - SIDEBAR } else { s.wide }, s.high, TOP, s.scale)
+    let top = TOP + (if s.find.open { FIND_BAR } else { 0.0 })
+    view_of(if s.sidebar { s.wide - SIDEBAR } else { s.wide }, s.high, top, s.scale)
 }
 
 /// Applies `theme` to the window chrome and page emulation. Returns true when it changed.
@@ -249,6 +273,11 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
             .Char { ch: 'd' } => .Some(.PinThis)
             .Char { ch: 's' } | .Char { ch: '\\' } => .Some(.Sidebar)
             .Char { ch: 'l' } => .Some(.Locate)
+            .Char { ch: 'f' } => .Some(.FindOpen)
+            .Char { ch: 'g' } => .Some(.FindStep { forward: true })
+            .Char { ch: '=' } | .Char { ch: '+' } => .Some(.ZoomIn)
+            .Char { ch: '-' } => .Some(.ZoomOut)
+            .Char { ch: '0' } => .Some(.ZoomReset)
             .Char { ch: '[' } => .Some(.Back)
             .Char { ch: ']' } => .Some(.Forward)
             .Char { ch: 'r' } => .Some(.Reload { hard: false })
@@ -260,6 +289,8 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
         return match key {
             .Char { ch: 'r' } | .Char { ch: 'R' } => .Some(.Reload { hard: true })
             .Char { ch: 'w' } | .Char { ch: 'W' } => .Some(.Close)
+            .Char { ch: 'g' } | .Char { ch: 'G' } => .Some(.FindStep { forward: false })
+            .Char { ch: '=' } | .Char { ch: '+' } => .Some(.ZoomIn)
             .Char { ch: ']' } | .Char { ch: '}' } => .Some(.Step { forward: true })
             .Char { ch: '[' } | .Char { ch: '{' } => .Some(.Step { forward: false })
             _ => .None
@@ -303,6 +334,7 @@ pub fn shortcut_key(key: ui.KeyIn, mods: ui.Mods, editing: bool) -> Option<Msg> 
 priv fn main_id() -> ui.Id { ui.key("root").child("all").child("main") }
 priv fn page_id() -> ui.Id { main_id().child("page") }
 priv fn field_id() -> ui.Id { main_id().child("bar").child("address") }
+priv fn find_field_id() -> ui.Id { main_id().child("find_bar").child("find_input") }
 
 priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
     let t = palette_of(s.theme)
@@ -365,6 +397,57 @@ priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
         v.on_input { move e =>
             if !s.editing && e.kind is .Down { button: .Left, .. } { .Send(.Locate) } else { .Pass }
         }
+        let z_text = zoom_label(s.browser.zoom_pct())
+        if z_text != "" {
+            let z_pill = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                text_align: .Some(.Center)
+                color: .Some(t.accent)
+                bg: .Some(t.surface)
+                hover_bg: .Some(t.border)
+                pressed_bg: .Some(t.border)
+                radius: 6.0
+                border_w: 1.0
+                border: .Some(t.border)
+            })
+            v.button_box("zoom_badge", z_text, .Fixed(48.0), .Fixed(26.0), z_pill, .ZoomReset)
+        }
+    }
+}
+
+priv fn draw_find_bar(s: Scene, mut v: ui.View<Msg>) {
+    let t = palette_of(s.theme)
+    let row_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets { left: 12.0, right: 12.0 }
+    })
+    let input_style = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), bg: .Some(t.bg)
+        radius: 5.0, border_w: 1.0, border: .Some(t.border), pressed_border: .Some(t.accent)
+        pad: ui.Insets { left: 8.0, right: 8.0 }
+    })
+    let count_style = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted), text_align: .Some(.Center)
+    })
+    let btn_style = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center)
+        color: .Some(t.text), bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border)
+        radius: 5.0
+    })
+    v.row("find_bar", ui.Box { h: .Fixed(FIND_BAR), align: .Center, gap: 6.0, style: row_style }) { mut v =>
+        v.text_field("find_input", "Find in page…", s.find.field, ui.FieldSpec { w: .Fixed(240.0), h: .Fixed(24.0), style: input_style }, { move c => .FindEdit(c) })
+        v.on_key(.Enter, ui.Mods {}, .FindStep { forward: true })
+        v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { forward: false })
+        v.on_key(.Escape, ui.Mods {}, .FindClose)
+        let status = s.find.status_text()
+        if status != "" {
+            v.text_box("find_count", status, .Fixed(64.0), .Fixed(20.0), count_style)
+        }
+        v.button_box("find_prev", "↑", .Fixed(24.0), .Fixed(24.0), btn_style, .FindStep { forward: false })
+        v.button_box("find_next", "↓", .Fixed(24.0), .Fixed(24.0), btn_style, .FindStep { forward: true })
+        v.button_box("find_close", "×", .Fixed(24.0), .Fixed(24.0), btn_style, .FindClose)
     }
 }
 
@@ -397,6 +480,7 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
             if message == "" { v.text("title", s.title(), name) } else { v.text("message", message, quiet) }
         }
         draw_bar(s, mut v)
+        if s.find.open { draw_find_bar(s, mut v) }
         let trouble = s.trouble()
         v.stack("page", ui.Box { h: .Fill, style: page_bg }) { mut v =>
             // The outgoing Profile's or Space's page. It stands still until the incoming one has something to show, then slides
@@ -433,11 +517,45 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
                 }
                 if in_ox < -0.5 { v.spacer("in_r", .Fixed(0.0 - in_ox), .Fixed(1.0)) }
             }
+            if s.browser.active_download is .Some(dl) {
+                let toast_bg = v.style(ui.Style {
+                    bg: .Some(t.surface)
+                    border_w: 1.0
+                    border: .Some(t.border)
+                    radius: 8.0
+                    pad: ui.Insets { left: 10.0, right: 6.0, top: 6.0, bottom: 6.0 }
+                })
+                let toast_text = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                let toast_x = v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center)
+                    color: .Some(t.muted), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 4.0
+                })
+                v.col("dl_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start }) { mut v =>
+                    v.row("dl_pad", ui.Box { h: .Hug, pad: ui.Insets { left: 12.0, bottom: 12.0 } }) { mut v =>
+                        v.row("dl_toast", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 8.0, style: toast_bg }) { mut v =>
+                            v.text("dl_label", format_download_status(dl), toast_text)
+                            v.button_box("dl_close", "×", .Fixed(20.0), .Fixed(20.0), toast_x, .DismissDownload)
+                        }
+                    }
+                }
+            }
         }
         v.on_input { move e =>
             if e.kind is .Key { key, .. } {
                 if shortcut_key(key, e.mods, false) is .Some(m) { return .Send(move m) }
+                if route_clipboard_key(key, e.mods, .Page) is .Some(ca) {
+                    return match ca {
+                        .Copy => .Send(.Copy)
+                        .Cut => .Send(.Cut)
+                        .Paste => .Send(.Paste)
+                        .SelectAll => .Send(.SelectAll)
+                    }
+                }
+                if key is .Escape && s.find.open { return .Send(.FindClose) }
                 if key is .Escape && s.browser.failure.is_some() { return .Send(.Restore) }
+            }
+            if e.kind is .Down { button: .Right, .. } {
+                return .Send(.PageContext { x: e.x, y: e.y })
             }
             if e.kind is .Focus { return .Send(.PageFocus) }
             if act_of(e) is .Some(a) { .Send(.Did(a)) } else { .Pass }
@@ -446,8 +564,8 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
 }
 
 /// Letters that mean something to the window with Cmd, and with Cmd and Shift.
-priv const CMD_KEYS: [u32; 20] = ['l', 'w', 'q', '[', ']', 'r', 't', 'd', 's', '\\', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' ']
-priv const CMD_SHIFT_KEYS: [u32; 8] = ['r', 'R', 'w', 'W', '[', ']', '{', '}']
+priv const CMD_KEYS: [u32; 26] = ['l', 'f', 'g', '=', '+', '-', '0', 'w', 'q', '[', ']', 'r', 't', 'd', 's', '\\', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' ']
+priv const CMD_SHIFT_KEYS: [u32; 12] = ['r', 'R', 'w', 'W', 'g', 'G', '=', '+', '[', ']', '{', '}']
 
 pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -560,7 +678,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
                 cmds.focus(page_id())
             }
         }
-        .PageFocus => s.leave_bar()
+        .PageFocus => { s.leave_bar(); s.finding = false }
         .NewTab => { let _ = s.browser.open_tab(BLANK); s.settled(mut cmds) }
         .CloseTab { id } => { let _ = s.browser.close_tab(id); s.settled(mut cmds) }
         .CloseThis => { let _ = s.browser.close_tab(s.browser.tab); s.settled(mut cmds) }
@@ -629,6 +747,72 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.menu = .None
             if s.wide > 0.0 { s.browser.resize(s.page_view()) }
         }
+        .FindOpen => {
+            let was_open = s.find.open
+            s.leave_bar()
+            s.find.open_bar()
+            s.finding = true
+            if !was_open && s.wide > 0.0 { s.browser.resize(s.page_view()) }
+            if s.find.field.value != "" {
+                let seq = s.find.next_seq()
+                s.find.query = s.find.field.value.clone()
+                s.browser.find_in_page(s.find.query, 0, seq)
+            }
+            cmds.focus(find_field_id())
+        }
+        .FindClose => {
+            if s.find.open {
+                s.find.close_bar()
+                s.finding = false
+                s.browser.clear_find()
+                if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+                cmds.focus(page_id())
+            }
+        }
+        .FindEdit(change) => {
+            s.finding = true
+            let _ = s.find.field.apply_change(change)
+            let q = s.find.field.value.clone()
+            if q != s.find.query {
+                s.find.query = q.clone()
+                let seq = s.find.next_seq()
+                if q == "" {
+                    s.find.active = 0
+                    s.find.total = 0
+                    s.browser.clear_find()
+                } else {
+                    s.browser.find_in_page(q, 0, seq)
+                }
+            }
+        }
+        .FindStep { forward } => {
+            if !s.find.open {
+                s.find.open_bar()
+                s.finding = true
+                if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+                cmds.focus(find_field_id())
+            }
+            let q = s.find.field.value.clone()
+            if q != "" {
+                s.find.query = q.clone()
+                let seq = s.find.next_seq()
+                s.browser.find_in_page(q, if forward { 1 } else { -1 }, seq)
+            }
+        }
+        .ZoomIn => s.browser.zoom_in()
+        .ZoomOut => s.browser.zoom_out()
+        .ZoomReset => s.browser.zoom_reset()
+        .Copy => s.browser.copy_selection()
+        .Cut => s.browser.cut_selection()
+        .Paste => s.pending_paste = true
+        .SelectAll => s.browser.select_all()
+        .PageContext { x, y } => {
+            s.menu = .None
+            if !s.transition.active {
+                s.browser.request_context_menu(x, y)
+            }
+        }
+        .DismissDownload => s.browser.active_download = .None
         .Tick => {
             s.browser.tick(s.setup.tick_secs, s.setup.life)
             s.save_due = true
@@ -819,10 +1003,11 @@ priv fn flush_profile_db_saves(mut scene: Scene) needs { std.sys.Fs, std.sys.Ran
 }
 
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
-pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup) -> Shown needs { CoreFoundation, compositor.Metal, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Threads, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } fails { std.os.Errno } {
+pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup) -> Shown needs { CoreFoundation, compositor.Metal, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Threads, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } fails { std.os.Errno } {
     let view = view_of(if setup.bare { START_W } else { START_W - SIDEBAR }, START_H, TOP, 2.0)
     let child = Child.start(child_args(program, view.w, view.h))?
     let scene = Scene.new(view)
+    scene.browser.enable_downloads(default_downloads_dir())
     let screen = compositor.Screen.open()
     if screen.gpu.is_open() { scene.browser.screen = .Some(move screen) } else { screen.close() }
     let _ = scene.set_theme(system_appearance())
@@ -927,7 +1112,7 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
 
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
-pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, compositor.Metal, media.AV, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } {
+pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, NativeContextMenu, MacXattr, compositor.Metal, media.AV, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } {
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
     took = .None
     let changed = false
@@ -979,6 +1164,70 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         if w.scene.browser.gone != "" { break }
     }
     flush_profile_db_saves(mut w.scene)
+    if std.mem.replace(mut w.scene.browser.pending_find_result, .None) is .Some((seq, active, total)) {
+        if w.scene.find.apply_result(seq, active, total) { changed = true }
+    }
+    if std.mem.replace(mut w.scene.browser.pending_clipboard_write, .None) is .Some(text) {
+        let _ = w.runner.with_window(.Main, { mut sh => let _ = sh.clipboard_write(text) })
+    }
+    if std.mem.replace(mut w.scene.pending_paste, false) {
+        let clip: Option<str> = .None
+        let _ = w.runner.with_window(.Main, { mut sh => clip = sh.clipboard_read() })
+        if clip is .Some(text) && text != "" {
+            w.scene.browser.paste_text(text)
+        }
+    }
+    if !w.scene.browser.pending_quarantine.is_empty() {
+        let paths = std.mem.take(mut w.scene.browser.pending_quarantine)
+        let wall_ns = std.sys.Clock.wall().ns
+        let now_secs = if wall_ns > 0 { (wall_ns / 1_000_000_000).to_u64() } else { 0u64 }
+        for path in paths {
+            let ok = apply_quarantine_mark(path, now_secs)
+            if ok {
+                for i in 0..w.scene.browser.downloads.len() {
+                    if w.scene.browser.downloads[i].file_path == path {
+                        w.scene.browser.downloads[i].quarantined = true
+                    }
+                }
+            }
+        }
+        changed = true
+    }
+    if std.mem.replace(mut w.scene.browser.pending_context_menu, .None) is .Some(info) {
+        let items = build_context_menu_items(info)
+        if show_native_context_menu(items) is .Some(action) {
+            match action {
+                .Back => { let _ = w.runner.send(mut w.scene, .Main, .Back, update_scene) }
+                .Forward => { let _ = w.runner.send(mut w.scene, .Main, .Forward, update_scene) }
+                .Reload => { let _ = w.runner.send(mut w.scene, .Main, .Reload { hard: false }, update_scene) }
+                .Copy => {
+                    if info.selection != "" {
+                        let _ = w.runner.with_window(.Main, { mut sh => let _ = sh.clipboard_write(info.selection) })
+                    }
+                }
+                .CopyLink => {
+                    if info.link_url != "" {
+                        let _ = w.runner.with_window(.Main, { mut sh => let _ = sh.clipboard_write(info.link_url) })
+                    }
+                }
+                .OpenLinkNewTab => {
+                    if context_link_target(info.link_url, page_can_open_file_links(w.scene.browser.page)) is .Some(url) {
+                        let _ = w.runner.send(mut w.scene, .Main, .NewTab, update_scene)
+                        w.scene.browser.go(url)
+                        w.scene.leave_bar()
+                    }
+                }
+                .Paste => {
+                    let clip: Option<str> = .None
+                    let _ = w.runner.with_window(.Main, { mut sh => clip = sh.clipboard_read() })
+                    if clip is .Some(text) && text != "" {
+                        w.scene.browser.context_paste(info.css_x, info.css_y, text)
+                    }
+                }
+            }
+            changed = true
+        }
+    }
     if w.scene.browser.gone != "" {
         w.scene.shown = .None
         w.scene.page_slot_live = false
@@ -1008,7 +1257,8 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
             if ui.ExternalSlot.new(PAGE_SLOTS[w.scene.face]) is .Some(slot) { ok = sh.upload_external(slot, p.rgba, p.w, p.h, .Rgba8) }
         })
         if ok {
-            w.scene.shown = .Some((p.wide, p.high))
+            let z = zoom_factor(w.scene.browser.zoom_pct())
+            w.scene.shown = .Some((p.wide * z, p.high * z))
             w.scene.page_slot_live = true
             w.scene.scroll_y = p.scroll_y
             took = .Some(p.scroll_y)
