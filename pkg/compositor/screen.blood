@@ -8,11 +8,17 @@ pub struct Screen {
     pub failed: Vec<u32> = []
     /// Answers to frames of canvases, each with the turn it waits for: `paid`.
     owed: Vec<(u64, u64)> = []
+    /// The last frame of a canvas that may still fail, 0 for none.
+    watch: u64 = 0
     /// Frames of canvases so far, for reports.
     pub gl_frames: u64 = 0
 }
 
-pub fn Screen.open() -> Screen needs { Metal } { Screen { state: Compositor.new(), gpu: Gpu.open() } }
+pub fn Screen.open() -> Screen needs { Metal } {
+    let s = Screen { state: Compositor.new(), gpu: Gpu.open() }
+    s.state.tiled = s.gpu.gl_tiled()
+    s
+}
 
 pub fn Screen.close(mut s: Screen) needs { Metal } { s.gpu.close() }
 
@@ -23,23 +29,35 @@ pub fn Screen.clear(mut s: Screen) needs { Metal } {
     s.state.clear()
     s.failed.clear()
     s.owed.clear()
+    s.watch = 0
 }
 
 /// Frames of canvases that may wait on the GPU before the page is asked to.
 priv const GL_AHEAD: u64 = 1
 
 /// The `Head.ack`s of canvas frames that the GPU has got to. Later than their arrival, so that a page whose shaders
-/// take long draws less often and not ahead of the screen.
+/// take long draws less often and not ahead of the screen. Also finds the canvases the GPU has failed at.
 pub fn Screen.paid(mut s: Screen) -> Vec<u64> needs { Metal } {
     let out: Vec<u64> = []
-    if s.owed.is_empty() { return out }
+    if !s.owes() { return out }
     let done = s.gpu.gl_done()
+    let bad: Vec<u32> = []
+    for i in 0..s.state.canvases.len() { if s.gpu.gl_broken(s.state.canvases[i].id) { bad.push(s.state.canvases[i].id) } }
+    for id in bad { s.quarantine(id) }
+    if done >= s.watch { s.watch = 0 }
     s.owed.retain { x => { if x.1 <= done + GL_AHEAD { out.push(x.0); false } else { true } } }
     out
 }
-pub fn Screen.owes(s: Screen) -> bool { !s.owed.is_empty() }
+/// Whether to ask again soon.
+pub fn Screen.owes(s: Screen) -> bool { !s.owed.is_empty() || s.watch != 0 }
 
-priv fn Screen.fail(mut s: Screen, id: u32) { if !s.failed.contains(id) && s.failed.len() < MAX_CANVASES { s.failed.push(id) } }
+/// The GPU couldn't do something for a canvas, so it doesn't have what the page has sent and no draw can be checked any
+/// more. All of it goes, and whatever still comes for it is ignored until the page, which hears of it, drops it.
+priv fn Screen.quarantine(mut s: Screen, id: u32) needs { Metal } {
+    s.gpu.free_texture(id)
+    s.state.quarantine(id)
+    if !s.failed.contains(id) && s.failed.len() < MAX_CANVASES { s.failed.push(id) }
+}
 
 /// The window has gone to another site. Messages of older epochs do nothing from here on.
 pub fn Screen.begin(mut s: Screen, epoch: u32) needs { Metal } {
@@ -75,16 +93,24 @@ pub fn Screen.receive(mut s: Screen, message: [u8]) -> Result<Head, Bad> needs {
         .Commit(t) => s.state.commit(move t)
         .Gl { id, op } => match move op {
             .Frame(f) => {
-                if s.state.gl_frame(id, mut f) is .Err(why) { s.clear(); return .Err(why) }
-                s.gl_frames += 1
-                match s.gpu.gl_frame(id, f) {
-                    .Turn(turn) => if m.head.ack != 0 { s.owed.push((m.head.ack, turn)) }
-                    _ => { s.fail(id); if m.head.ack != 0 { s.owed.push((m.head.ack, 0)) } }
+                // Turn 0 is always done: a frame that isn't drawn is answered at once.
+                let turn: u64 = 0
+                if !s.state.is_quarantined(id) {
+                    if s.state.gl_frame(id, mut f) is .Err(why) { s.clear(); return .Err(why) }
+                    match s.gpu.gl_frame(id, f) {
+                        .Turn(t) => { turn = t; s.watch = t; s.gl_frames += 1 }
+                        _ => s.quarantine(id)
+                    }
                 }
+                if m.head.ack != 0 { s.owed.push((m.head.ack, turn)) }
             }
-            other => {
+            other => if !s.state.is_quarantined(id) {
                 if s.state.gl(id, other, message) is .Err(why) { s.clear(); return .Err(why) }
-                if !s.gpu.gl(id, other, message) { s.fail(id) }
+                // Draws are checked against the window's copy of indices. A copy on the GPU could fail later than
+                // that, so the GPU gets them whole, and at once.
+                let ok = if other is .Buffer { slot, index, fresh, .. } && index && !fresh { s.gpu.gl_buffer(id, slot, s.state.indices(id, slot)) }
+                    else { s.gpu.gl(id, other, message) }
+                if !ok { s.quarantine(id) }
             }
         }
     }

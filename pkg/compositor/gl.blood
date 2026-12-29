@@ -16,6 +16,8 @@ pub const MAX_GL_UNIFORMS: u32 = 65_536
 /// A frame's message.
 pub const MAX_GL_FRAME: u64 = 8_388_608
 pub const MAX_GL_LEVELS: u32 = 14
+/// Uniforms of a frame where Metal can bind them, 256 bytes apart. All words a message holds, each used once, fit.
+pub const MAX_GL_ALIGNED: u64 = 9_437_184
 
 pub const GL_DEPTH: u32 = 1
 pub const GL_STENCIL: u32 = 2
@@ -139,14 +141,14 @@ pub struct GlFrame {
     pub words: Vec<u32> = []
 }
 
-/// Bytes of a canvas on the GPU. The samples of one that doesn't keep them never leave the tile memory of an Apple GPU.
-pub fn gl_canvas_bytes(w: u32, h: u32, flags: u32) -> u64 {
-    let pixels = w.to_u64() * h.to_u64()
-    if (flags & GL_KEEP) == 0 { return pixels * 4 }
-    let samples: u64 = if (flags & GL_SMOOTH) != 0 { 4 } else { 1 }
-    let color: u64 = if samples == 4 { 4 } else { 0 }
-    pixels * (4 + samples * (color + (if (flags & GL_DEPTH) != 0 { 4u64 } else { 0 }) + (if (flags & GL_STENCIL) != 0 { 5u64 } else { 0 })))
+/// Bytes a pixel of a canvas takes on the GPU. `tiled`: samples and depth that aren't kept never leave its tile memory.
+pub fn gl_pixel_bytes(flags: u32, tiled: bool) -> u64 {
+    if tiled && (flags & GL_KEEP) == 0 { return 4 }
+    // Stencil comes with a depth, asked for or not, and the two are padded to eight.
+    let deep: u64 = if (flags & GL_STENCIL) != 0 { 8 } else if (flags & GL_DEPTH) != 0 { 4 } else { 0 }
+    if (flags & GL_SMOOTH) != 0 { 4 + 4 * (4 + deep) } else { 4 + deep }
 }
+pub fn gl_canvas_bytes(w: u32, h: u32, flags: u32, tiled: bool) -> u64 { w.to_u64() * h.to_u64() * gl_pixel_bytes(flags, tiled) }
 
 // -- on the wire ----------------------------------------------------------------------------------------------
 
@@ -430,6 +432,8 @@ pub struct GlCanvas {
     /// Something has been drawn, so a frame may go on from there.
     priv drawn: bool = false
     pub bytes: u64 = 0
+    /// `Screen.quarantine`.
+    priv dead: bool = false
 }
 
 priv fn image_bytes(t: GlImage) -> u64 {
@@ -439,6 +443,23 @@ priv fn image_bytes(t: GlImage) -> u64 {
 }
 
 pub fn Compositor.canvas(c: Compositor, id: u32) -> Option<u64> { c.canvases.find_index({ x => x.id == id }) }
+
+/// Forgets all of a canvas but that it was there, so that what the page has under way for it is no mistake.
+fn Compositor.quarantine(mut c: Compositor, id: u32) {
+    let i = c.canvas(id) ?? return
+    c.canvases[i] = GlCanvas { id, w: 0, h: 0, flags: 0, dead: true }
+    // Shows nothing, and no other pixels take its place.
+    c.textures[id.to_u64()] = Texture { gl: true }
+    c.dirty = true
+}
+fn Compositor.is_quarantined(c: Compositor, id: u32) -> bool { if c.canvas(id) is .Some(i) { c.canvases[i].dead } else { false } }
+
+/// The indices of a buffer as the page has sent them.
+fn Compositor.indices(c: Compositor, id: u32, slot: u32) -> [u8] from { c } {
+    let i = c.canvas(id) ?? return []
+    if slot.to_u64() >= c.canvases[i].buffers.len() { return [] }
+    c.canvases[i].buffers[slot].bytes
+}
 
 /// All canvases together.
 pub fn Compositor.gl_bytes(c: Compositor) -> u64 {
@@ -455,8 +476,8 @@ pub fn Compositor.gl(mut c: Compositor, id: u32, op: GlOp, message: [u8]) -> Res
         let now = c.textures[id.to_u64()]
         if now.w != 0 && !now.gl { return .Err(.Id) }
         if at.is_none() && c.canvases.len() >= MAX_CANVASES { return .Err(.Count) }
-        let had: u64 = if at is .Some(k) { gl_canvas_bytes(c.canvases[k].w, c.canvases[k].h, c.canvases[k].flags) } else { 0 }
-        let need = gl_canvas_bytes(w, h, flags)
+        let had: u64 = if at is .Some(k) { gl_canvas_bytes(c.canvases[k].w, c.canvases[k].h, c.canvases[k].flags, c.tiled) } else { 0 }
+        let need = gl_canvas_bytes(w, h, flags, c.tiled)
         if others - had + need > MAX_GL_BYTES { return .Err(.Memory) }
         let i = at ?? c.canvases.len()
         if at.is_none() { c.canvases.push(GlCanvas { id, w: 0, h: 0, flags: 0 }) }
@@ -529,7 +550,13 @@ pub fn Compositor.gl_frame(mut c: Compositor, id: u32, mut f: GlFrame) -> Result
 
 /// Checks a frame against what is there.
 priv fn GlCanvas.admit(mut g: GlCanvas, mut f: GlFrame) -> Result<(), Bad> {
-    let words: Vec<u32> = Vec.with_capacity(f.words.len() + f.cmds.len() * 64)
+    // Draws may name the same words, so what they come to is counted before anything is copied.
+    let aligned: u64 = 0
+    for c in f.cmds {
+        if c.clear == 0 { aligned += (c.word_count.to_u64() + 63) / 64 * 256 }
+        if aligned > MAX_GL_ALIGNED { return .Err(.Count) }
+    }
+    let words: Vec<u32> = Vec.with_capacity(aligned / 4)
     for k in 0..f.cmds.len() {
         let c = f.cmds[k]
         let s = c.state

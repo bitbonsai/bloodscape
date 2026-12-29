@@ -55,6 +55,8 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 40 && sizeof(GlCmd) == 
 @interface NavitaCanvas : NSObject {
 @public
     uint32_t w, h, flags;
+    // The GPU gave up on an upload or a frame, so what is in here isn't what the page has sent.
+    _Atomic bool broken;
     id<MTLTexture> smooth, depth;
     id<MTLBuffer> buffers[GL_SLOTS];
     id<MTLTexture> textures[GL_SLOTS];
@@ -347,6 +349,27 @@ uint64_t navita_gpu_read(uint64_t handle, uint8_t *into, size_t len) {
 
 static NavitaCanvas *canvas_of(NavitaGpu *g, uint32_t slot) { return g->canvases[@(slot)]; }
 
+static void gl_ended(NavitaCanvas *c, bool failed) { if (failed) atomic_store(&c->broken, true); }
+static void gl_watch(NavitaCanvas *c, id<MTLCommandBuffer> cb) {
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { gl_ended(c, b.status == MTLCommandBufferStatusError); }];
+}
+
+// Whether something the GPU did for a canvas has failed since. Known once the work is done.
+uint64_t navita_gpu_gl_broken(uint64_t handle, uint32_t slot) {
+    if (!handle) return 0;
+    NavitaCanvas *c = canvas_of(gpu_of(handle), slot);
+    return c && atomic_load(&c->broken) ? 1 : 0;
+}
+// For tests: as if its last command buffer had ended in an error.
+void navita_gpu_gl_break(uint64_t handle, uint32_t slot) {
+    if (!handle) return;
+    NavitaCanvas *c = canvas_of(gpu_of(handle), slot);
+    if (c) gl_ended(c, true);
+}
+// Whether samples and depth of a canvas that doesn't keep them take no memory of their own.
+static bool tiled(NavitaGpu *g) { return [g->device supportsFamily:MTLGPUFamilyApple1]; }
+uint64_t navita_gpu_gl_tiled(uint64_t handle) { return handle && tiled(gpu_of(handle)) ? 1 : 0; }
+
 // Makes the canvas of a slot, or gives it another size. It is blank until its first frame.
 uint64_t navita_gpu_gl_canvas(uint64_t handle, uint32_t slot, uint32_t w, uint32_t h, uint32_t flags) {
     if (!handle || slot == 0 || slot >= FIRST_TARGET || w == 0 || h == 0 || w > 16384 || h > 16384) return 0;
@@ -371,7 +394,7 @@ uint64_t navita_gpu_gl_canvas(uint64_t handle, uint32_t slot, uint32_t w, uint32
         id<MTLTexture> shown = [g->device newTextureWithDescriptor:d];
         g->slots[slot] = shown;
         // Samples and depth that no later frame needs stay in the tile memory of an Apple GPU.
-        MTLStorageMode mode = !(flags & GL_KEEP) && [g->device supportsFamily:MTLGPUFamilyApple1] ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+        MTLStorageMode mode = !(flags & GL_KEEP) && tiled(g) ? MTLStorageModeMemoryless : MTLStorageModePrivate;
         d.usage = MTLTextureUsageRenderTarget;
         d.storageMode = mode;
         if (flags & GL_SMOOTH) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = 4; }
@@ -387,7 +410,10 @@ uint64_t navita_gpu_gl_canvas(uint64_t handle, uint32_t slot, uint32_t w, uint32
         p.colorAttachments[0].loadAction = MTLLoadActionClear;
         p.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLCommandBuffer> cb = [g->queue commandBuffer];
-        [[cb renderCommandEncoderWithDescriptor:p] endEncoding];
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+        if (!e) return 0;
+        [e endEncoding];
+        gl_watch(c, cb);
         [cb commit];
         return 1;
     }
@@ -418,6 +444,7 @@ uint64_t navita_gpu_gl_buffer(uint64_t handle, uint32_t slot, uint32_t id_, uint
         if (!b || !e) return 0;
         [e copyFromBuffer:b sourceOffset:0 toBuffer:to destinationOffset:from size:len];
         [e endEncoding];
+        gl_watch(c, cb);
         [cb commit];
         return 1;
     }
@@ -449,6 +476,7 @@ uint64_t navita_gpu_gl_texture(uint64_t handle, uint32_t slot, uint32_t id_, uin
         [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:lw * 4 sourceBytesPerImage:len sourceSize:MTLSizeMake(lw, lh, 1)
                 toTexture:t destinationSlice:0 destinationLevel:level destinationOrigin:MTLOriginMake(0, 0, 0)];
         [e endEncoding];
+        gl_watch(c, cb);
         [cb commit];
         return 1;
     }
@@ -756,7 +784,7 @@ uint64_t navita_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *star
         NavitaGpu *g = gpu_of(handle);
         NavitaCanvas *c = canvas_of(g, slot);
         id<MTLTexture> shown = slot < FIRST_TARGET ? g->slots[slot] : nil;
-        if (!c || !shown) return FAILED;
+        if (!c || !shown || atomic_load(&c->broken)) return FAILED;
         if (!g->gl_clear) g->gl_clear = [g->device newLibraryWithSource:CLEAR_MSL options:nil error:nil];
         if (!g->black) {
             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
@@ -862,7 +890,10 @@ uint64_t navita_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *star
         g->gl_last = cb;
         NavitaTurns *turns = g->turns;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
-            if (b.status != MTLCommandBufferStatusError) atomic_store(&turns->gl_ns, (uint64_t)((b.GPUEndTime - b.GPUStartTime) * 1e9));
+            bool failed = b.status == MTLCommandBufferStatusError;
+            if (!failed) atomic_store(&turns->gl_ns, (uint64_t)((b.GPUEndTime - b.GPUStartTime) * 1e9));
+            // First, so that whoever hears of the turn also finds the error.
+            gl_ended(c, failed);
             raise_to(&turns->gl_done, turn);
         }];
         [cb commit];
@@ -870,7 +901,7 @@ uint64_t navita_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *star
     }
 }
 
-// The last turn of a canvas's frame that the GPU is through with.
+// The last turn of a canvas's frame that the GPU is through with, whether it worked or not.
 uint64_t navita_gpu_gl_done(uint64_t handle) { return handle ? atomic_load(&gpu_of(handle)->turns->gl_done) : 0; }
 
 // How long the GPU took for it.

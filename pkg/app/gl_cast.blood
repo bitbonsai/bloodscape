@@ -5,29 +5,44 @@ namespace app
 /// All canvases of a page in the window with their buffers and textures. The window stops at `compositor.MAX_GL_BYTES`.
 priv const GL_BUDGET: u64 = 201_326_592
 priv const GL_CANVASES: u64 = 12
-/// A canvas that keeps its samples from frame to frame has them only up to this many bytes.
+/// A canvas has four samples a pixel only up to this many bytes. One that would take more has one, and says so.
 priv const GL_KEPT_SMOOTH: u64 = 100_663_296
 
 /// A canvas in the window, by the texture it is there.
 @derive(Copy)
 priv struct GlCast { key: u64, node: u32, id: u32, told: bool = false, w: u32 = 0, h: u32 = 0, flags: u32 = 0, bytes: u64 = 0 }
 
-priv fn gl_flags(s: webgl.Attributes, w: u32, h: u32) -> u32 {
+/// How many pixels a canvas of each `web.smooth_kind` may have for that.
+priv fn gl_smooth(tiled: bool) -> [u64; 8] {
+    let out: [u64; 8] = [0; 8]
+    for depth in [false, true] {
+        for stencil in [false, true] {
+            for preserve in [false, true] {
+                let s = webgl.Attributes { depth, stencil, preserve }
+                out[web.smooth_kind(s)] = GL_KEPT_SMOOTH / compositor.gl_pixel_bytes(gl_flags(s, 4), tiled)
+            }
+        }
+    }
+    out
+}
+
+/// `samples` is `webgl.Context.samples`, which scripts are told too.
+priv fn gl_flags(s: webgl.Attributes, samples: u32) -> u32 {
     let f: u32 = 0
     if s.depth { f = f | compositor.GL_DEPTH }
     if s.stencil { f = f | compositor.GL_STENCIL }
     if s.preserve { f = f | compositor.GL_KEEP }
     if s.alpha && !s.premultiplied { f = f | compositor.GL_STRAIGHT }
-    if s.antialias && compositor.gl_canvas_bytes(w, h, f | compositor.GL_SMOOTH) <= GL_KEPT_SMOOTH { f = f | compositor.GL_SMOOTH }
+    if samples == 4 { f = f | compositor.GL_SMOOTH }
     f
 }
 
 /// Canvases the window could take, for the plan.
-priv fn gl_live(p: web.Page) -> Vec<web.GpuCanvas> {
+priv fn gl_live(p: web.Page, tiled: bool) -> Vec<web.GpuCanvas> {
     let out: Vec<web.GpuCanvas> = []
     for x in p.gpu_canvases() {
         if out.len() >= GL_CANVASES || x.w > compositor.MAX_SIDE || x.h > compositor.MAX_SIDE { continue }
-        if compositor.gl_canvas_bytes(x.w, x.h, gl_flags(x.settings, x.w, x.h)) > GL_BUDGET { continue }
+        if compositor.gl_canvas_bytes(x.w, x.h, gl_flags(x.settings, x.samples), tiled) > GL_BUDGET { continue }
         out.push(x)
     }
     out
@@ -56,25 +71,28 @@ priv fn gl_places(mut l: LayerCast, live: [web.GpuCanvas], mut gone: Vec<u32>) -
 priv fn gl_keys(l: LayerCast) -> Vec<u64> { l.gl.map({ g => g.key }) }
 
 /// Tells the window what is new on its canvases. The last frame is answered with `head.ack` once the GPU has got to it.
+/// A canvas that can't go there after all sets `replan`: the plan at hand has left it out of the page's own pixels.
 priv fn gl_send(mut l: LayerCast, mut p: web.Page, head: compositor.Head, mut out: LayerOut) {
     let quiet = compositor.Head { session: head.session.clone(), epoch: head.epoch }
     let last: Option<u64> = .None
+    let tiled = l.tiled
+    let refused = false
     for i in 0..l.gl.len() {
         let others: u64 = 0
         for k in 0..l.gl.len() { if k != i { others += l.gl[k].bytes } }
         let x = l.gl[i]
         let _ = p.edit_webgl(x.key) { mut g =>
-            if !g.gpu_ready() { return }
+            if !g.gpu_ready() { refused = true; return }
             let (w, h) = (g.width(), g.height())
-            let flags = gl_flags(g.settings, w, h)
+            let flags = gl_flags(g.settings, g.samples())
             let begins = !x.told || x.w != w || x.h != h || x.flags != flags
             if begins { if x.told { g.gpu_restart() } else { g.gpu_forget() } }
-            let .Some(f) = g.gpu_frame() else { return }
-            let bytes = compositor.gl_canvas_bytes(w, h, flags) + g.gpu_bytes()
-            if others + bytes > GL_BUDGET { g.fall_back("too much for the GPU"); return }
+            let .Some(f) = g.gpu_frame() else { refused = !g.gpu_ready(); return }
+            let bytes = compositor.gl_canvas_bytes(w, h, flags, tiled) + g.gpu_bytes()
+            if others + bytes > GL_BUDGET { g.fall_back("too much for the GPU"); refused = true; return }
             let messages = gl_messages(g, quiet, x.id, f)
             // The window ends a page whose messages it can't take, so this side looks first.
-            for m in messages { if compositor.decode(m) is .Err(_) { g.fall_back("something Metal can't do"); return } }
+            for m in messages { if compositor.decode(m) is .Err(_) { g.fall_back("something Metal can't do"); refused = true; return } }
             if begins { out.messages.push(compositor.encode_gl_canvas(quiet, x.id, w, h, flags)) }
             for m in move messages { out.messages.push(move m) }
             last = .Some(out.messages.len() - 1)
@@ -86,6 +104,7 @@ priv fn gl_send(mut l: LayerCast, mut p: web.Page, head: compositor.Head, mut ou
         }
         l.gl[i] = x
     }
+    if refused { l.replan = true }
     if last is .Some(k) {
         // The only number in a head that is told apart: eight bytes after version, operation, session and epoch.
         let at = 8 + std.num.min(std.bytes.of_str(head.session).len(), compositor.MAX_SESSION)
@@ -164,6 +183,8 @@ priv fn gl_cast(mut c: Cdp, mut p: web.Page, now: u64) {
 /// `Page.navitaCanvasFailed`: the window's GPU can't draw a canvas after all.
 priv fn gl_failed(mut c: Cdp, mut p: web.Page, id: u32) {
     for i in 0..c.casts.len() {
-        for x in c.casts[i].layers.gl { if x.id == id { let _ = p.edit_webgl(x.key) { mut g => g.fall_back("Metal refused it") } } }
+        let keys: Vec<u64> = []
+        for x in c.casts[i].layers.gl { if x.id == id { keys.push(x.key) } }
+        for k in keys { let _ = p.edit_webgl(k) { mut g => g.fall_back("Metal refused it") }; c.casts[i].layers.replan = true }
     }
 }

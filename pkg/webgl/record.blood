@@ -24,8 +24,9 @@ pub const GPU_STATE: u64 = 45
 /// A buffer or texture as a draw saw it.
 @derive(Copy, Eq)
 priv struct Used { texture: bool, id: u32, version: u64 }
+/// `id` is what the GPU reads, 0 for black. `bound` is what the page had bound, which may be incomplete.
 @derive(Copy)
-priv struct Look { vertex: bool, index: u32, id: u32, version: u64, with: Sampler }
+priv struct Look { vertex: bool, index: u32, id: u32, bound: u32, with: Sampler }
 priv struct Step {
     /// What `clear` clears, 0 for a draw.
     clear: u32 = 0
@@ -43,6 +44,8 @@ priv struct Step {
     /// `Context.msl_uniforms`.
     words: Vec<u32> = []
     uses: Vec<Used> = []
+    /// What only a draw here needs: textures that were incomplete, as they were.
+    holds: Vec<Used> = []
     looks: Vec<Look> = []
 }
 /// What a buffer or texture was before it changed.
@@ -55,6 +58,8 @@ priv struct Log {
     on: bool = false
     /// Why the GPU can't have this canvas.
     why: str = ""
+    /// Four samples a pixel up to this many pixels.
+    most: u64 = 0
     /// The steps begin on a blank canvas. Otherwise the CPU's pixels are what counts, until it is cleared.
     blank: bool = true
     /// The first step clears all there is.
@@ -90,8 +95,15 @@ priv struct Log {
 
 // -- for the page ---------------------------------------------------------------------------------------------
 
-/// From here on draws are logged where that is possible.
-pub fn Context.record(mut g: Context) { if g.log.why == "" { g.log.on = true } }
+/// From here on draws are logged where that is possible. The window smooths edges of a canvas of up to `most` pixels.
+pub fn Context.record(mut g: Context, most: u64 = 18_446_744_073_709_551_615) {
+    if g.log.why == "" { g.log.on = true }
+    g.log.most = most
+}
+/// Samples of a pixel, for the window that makes the canvas as for the page that asks. The CPU has one, told as 0.
+pub fn Context.samples(g: Context) -> u32 {
+    if g.log.on && g.settings.antialias && g.target.w.to_u64()*g.target.h.to_u64() <= g.log.most { 4 } else { 0 }
+}
 pub fn Context.records(g: Context) -> bool { g.log.on }
 /// A number that changes with what the canvas shows, for as long as nothing is drawn here.
 pub fn Context.changes(g: Context) -> u64 { g.log.changes }
@@ -282,23 +294,28 @@ priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
         let tex: u32 = if unit < 32 { g.tex.units[unit][0] } else { 0 }
         let own: u32 = if unit < 32 { g.tex.sampler[unit] } else { 0 }
         let with = if own != 0 && own < g.tex.samplers.len() { g.tex.samplers[own] } else { g.tex.textures[tex].with }
+        let bound = tex
         let from: view Texture = g.tex.textures[tex]
-        // Black, as here.
-        if from.chain == 0 || (with.min >= 9984 && from.chain < from.whole) { tex = 0 }
+        for o in s.looks { if o.bound == bound && bound != 0 && !same_sampler(o.with,with) { why = "one texture sampled in two ways" } }
+        // Black, as here. It may be completed later, and this draw still has to read black.
+        if from.chain == 0 || (with.min >= 9984 && from.chain < from.whole) {
+            if bound != 0 { s.holds.push(Used { texture:true,id:bound,version:from.version }) }
+            tex = 0
+        }
         if tex != 0 {
             let l: view Level = from.levels[from.base_level]
             if l.format.store != 0 { why = "a texture that isn't bytes" }
             if l.rgba.len() > LOG_LEVEL { why = "a texture that is too large" }
-            for o in s.looks { if o.id == tex && !same_sampler(o.with,with) { why = "one texture sampled in two ways" } }
             s.uses.push(Used { texture:true,id:tex,version:from.version })
         }
-        s.looks.push(Look { vertex:t.vertex,index:t.index,id:tex,version:g.tex.textures[tex].version,with })
+        s.looks.push(Look { vertex:t.vertex,index:t.index,id:tex,bound,with })
     }
     g.programs[id].msl = .Some(move m)
     if why != "" { return why }
     g.log.words += s.words.len()
     if g.log.steps.len() >= LOG_STEPS || g.log.words > LOG_WORDS { return "too many steps" }
     for u in s.uses { if u.texture { g.tex.textures[u.id].used_in = g.log.run } else { g.buffers[u.id].used_in = g.log.run } }
+    for u in s.holds { g.tex.textures[u.id].used_in = g.log.run }
     g.programs[id].used_in = g.log.run
     if g.state.depth && g.state.write_z { g.log.deep = true }
     if g.state.stencil { g.log.stenciled = true }
@@ -407,7 +424,7 @@ priv fn replay_draw(mut g: Context, s: Step, schedule: (mut Context, move DrawAr
     g.tex.units = s.units
     swap_kept(mut g,s)
     let with: Vec<Sampler> = []
-    for l in s.looks { with.push(g.tex.textures[l.id].with); if l.id != 0 { g.tex.textures[l.id].with = l.with } }
+    for l in s.looks { with.push(g.tex.textures[l.bound].with); if l.bound != 0 { g.tex.textures[l.bound].with = l.with } }
     let vertex = g.programs[p].vertex.seed.clone()
     let fragment = g.programs[p].fragment.seed.clone()
     if std.mem.replace(mut g.programs[p].msl,.None) is .Some(m) {
@@ -424,13 +441,14 @@ priv fn replay_draw(mut g: Context, s: Step, schedule: (mut Context, move DrawAr
     g.programs[p].vertex.seed = move vertex
     g.programs[p].fragment.seed = move fragment
     let k = s.looks.len()
-    while k > 0 { k -= 1; if s.looks[k].id != 0 { g.tex.textures[s.looks[k].id].with = with[k] } }
+    while k > 0 { k -= 1; if s.looks[k].bound != 0 { g.tex.textures[s.looks[k].bound].with = with[k] } }
     swap_kept(mut g,s)
 }
 /// Puts what the step saw in its place, or back again.
 priv fn swap_kept(mut g: Context, s: Step) {
     let seen: Vec<Used> = []
-    for u in s.uses {
+    for i in 0..s.uses.len()+s.holds.len() {
+        let u = if i < s.uses.len() { s.uses[i] } else { s.holds[i-s.uses.len()] }
         if seen.contains(u) { continue }
         seen.push(u)
         for k in 0..g.log.kept.len() {
@@ -504,10 +522,13 @@ priv fn Context.state_words(g: Context, s: State) -> [u32;45] {
     let w: [u32;45] = [0;45]
     let r = clip_rect(g.target,s)
     for i in 0..4 { w[i] = s.viewport[i].to_u32() }
-    w[4] = r[0].to_u32()
-    w[5] = r[1].to_u32()
-    w[6] = std.num.max(r[2]-r[0],0).to_u32()
-    w[7] = std.num.max(r[3]-r[1],0).to_u32()
+    // One beside the canvas lets nothing through, wherever it is.
+    if r[0] < r[2] && r[1] < r[3] {
+        w[4] = r[0].to_u32()
+        w[5] = r[1].to_u32()
+        w[6] = (r[2]-r[0]).to_u32()
+        w[7] = (r[3]-r[1]).to_u32()
+    }
     w[8] = s.near.to_bits()
     w[9] = s.far.to_bits()
     // Without a buffer there is no test.
@@ -631,7 +652,8 @@ pub fn Context.gpu_frame(mut g: Context) -> Option<GpuFrame> {
             let s: view Step = g.log.steps[0]
             for i in 0..4 { if i != 3 || !g.target.opaque { out.clear[i] = clamp(s.state.clear[i]) } }
             if (s.clear & 256) != 0 { out.clear_z = s.state.clear_z }
-            if (s.clear & 1024) != 0 { out.clear_s = s.state.clear_s & 255 }
+            // The mask holds for clears too, and what it keeps was 0.
+            if (s.clear & 1024) != 0 { out.clear_s = s.state.clear_s & s.state.front.write & 255 }
             from = 1
         }
     }

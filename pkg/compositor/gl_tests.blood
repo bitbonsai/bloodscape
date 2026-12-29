@@ -198,7 +198,7 @@ test "a draw can't reach past what the page has sent" {
 
 test "canvases, buffers and textures are counted, and go with their texture" {
     let c = standing(GL_KEEP | GL_SMOOTH | GL_DEPTH)
-    assert c.gl_bytes() == gl_canvas_bytes(32, 16, GL_KEEP | GL_SMOOTH | GL_DEPTH) + 108 + 12 + 4 && c.texture_bytes == 0
+    assert c.gl_bytes() == gl_canvas_bytes(32, 16, GL_KEEP | GL_SMOOTH | GL_DEPTH, false) + 108 + 12 + 4 && c.texture_bytes == 0
     assert take(mut c, encode_gl_canvas(Head {}, 5, 64, 16, 0)).is_none() && c.gl_bytes() == 64 * 16 * 4 + 124
     assert take(mut c, encode_gl_free(Head {}, 5, [(GL_BUFFER, 1u32), (GL_BUFFER, 1u32), (GL_TEXTURE, 77u32)])).is_none() && c.gl_bytes() == 64 * 16 * 4 + 16
     // The texture is the canvas's, and other pixels can't take its place.
@@ -211,6 +211,45 @@ test "canvases, buffers and textures are counted, and go with their texture" {
     assert c.canvas(5).is_none() && take(mut c, encode_gl_frame(Head {}, 5, GlFrame {})) == .Some(.Id)
     c.clear()
     assert c.gl_bytes() == 0 && c.canvases.is_empty()
+}
+
+test "samples and depth count when they take memory, and stencil brings a depth" {
+    assert gl_canvas_bytes(10, 10, 0, false) == 400 && gl_canvas_bytes(10, 10, GL_DEPTH, false) == 800
+    assert gl_canvas_bytes(10, 10, GL_STENCIL, false) == 1200 && gl_canvas_bytes(10, 10, GL_STENCIL | GL_DEPTH, false) == 1200
+    assert gl_canvas_bytes(10, 10, GL_SMOOTH | GL_DEPTH, false) == 3600 && gl_canvas_bytes(10, 10, GL_SMOOTH | GL_STENCIL, false) == 5200
+    // In tile memory they are free, unless the next frame needs them.
+    assert gl_canvas_bytes(10, 10, GL_SMOOTH | GL_STENCIL, true) == 400 && gl_canvas_bytes(10, 10, GL_SMOOTH | GL_STENCIL | GL_KEEP, true) == 5200
+    // 201 MB with its samples: one fits, and on an Apple GPU many do.
+    let c = Compositor.new()
+    assert take(mut c, encode_gl_canvas(Head {}, 5, 2048, 2048, GL_SMOOTH | GL_DEPTH)).is_none() && c.gl_bytes() == 150_994_944
+    assert take(mut c, encode_gl_canvas(Head {}, 6, 2048, 2048, GL_SMOOTH | GL_DEPTH)) == .Some(.Memory)
+    c.tiled = true
+    c.clear()
+    for id in 5u32..9 { assert take(mut c, encode_gl_canvas(Head {}, id, 2048, 2048, GL_SMOOTH | GL_DEPTH)).is_none() }
+}
+
+/// Draws that all name the same words.
+priv fn sharing(n: u64, program: u32, words: u32) -> GlFrame {
+    let f = GlFrame { words: Vec.filled(MAX_GL_UNIFORMS.to_u64() / 4, 7u32) }
+    for _ in 0..n { f.cmds.push(GlCmd { program, count: 3, word_count: words, state: gl_state(8, 8) }) }
+    f
+}
+
+test "draws that share their uniforms can't make a small message a large frame" {
+    let c = Compositor.new()
+    assert take(mut c, encode_gl_canvas(Head {}, 5, 8, 8, 0)).is_none()
+    for (slot, size) in [(1u32, MAX_GL_UNIFORMS), (2u32, 4u32)] {
+        let p = GlProgram { source: "#include <metal_stdlib>\nusing namespace metal;\n", uniforms: size }
+        assert take(mut c, encode_gl_program(Head {}, 5, slot, p)).is_none()
+    }
+    let most = MAX_GL_ALIGNED / MAX_GL_UNIFORMS.to_u64()
+    let full = sharing(most, 1, 16384)
+    assert c.gl_frame(5, mut full) is .Ok(_) && full.words.len() * 4 == MAX_GL_ALIGNED
+    assert take(mut c, encode_gl_frame(Head {}, 5, sharing(most + 1, 1, 16384))) == .Some(.Count)
+    assert take(mut c, encode_gl_frame(Head {}, 5, sharing(MAX_GL_STEPS, 1, 16384))) == .Some(.Count)
+    // What is only rounded up always fits.
+    let small = sharing(MAX_GL_STEPS, 2, 1)
+    assert c.gl_frame(5, mut small) is .Ok(_) && small.words.len() == MAX_GL_STEPS * 64
 }
 
 test "bent canvas messages never trap" (seed: u64) {
@@ -358,13 +397,96 @@ test "geometry that changes, another size, and answers when the GPU is there" {
         let px = gl_shot(mut s, f, 32, 32)
         assert gl_at(px, 32, 29, 4) == [0, 255, 0] && gl_at(px, 32, 2, 12) == [255, 255, 255]
         // The canvas's frame came before the window's, which is done.
-        let _ = s.paid()
-        assert !s.owes()
+        for _ in 0..1_000_000 { let _ = s.paid(); if !s.owes() { break } }
+        assert !s.owes() && s.failed.is_empty()
         assert s.gl_frames == 2
         // The tree still names the old size, and shows all of the new canvas.
         assert s.receive(encode_gl_canvas(Head {}, 5, 64, 64, GL_SMOOTH)) is .Ok(_)
         px = gl_shot(mut s, gl_shape(64, 64, 3, 6, [0.0, 0.0, 1.0, 1.0]), 32, 32)
         assert gl_at(px, 32, 1, 1) == [0, 0, 255] && gl_at(px, 32, 30, 30) == [0, 0, 255]
+    }
+}
+
+test "an upload that fails takes the canvas out of use before the next draw" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        for way in 0u32..7 {
+            let s = gl_open(32, 32, GL_SMOOTH)
+            defer s.close()
+            let f = gl_shape(32, 32, 0, 3, [1.0, 0.0, 0.0, 1.0])
+            f.cmds[0].index = 2
+            f.cmds[0].index_slot = 2
+            // Metal has lost what the window believes it has, so its next call for that says no.
+            if way == 1 { assert s.gpu.gl(5, .Free([(GL_BUFFER, 1u32)]), []) } else { s.gpu.free_texture(5) }
+            let failing = match way {
+                0 => encode_gl_buffer(Head {}, 5, 1, 108, 0, false, true, gl_points())
+                1 => encode_gl_buffer(Head {}, 5, 1, 108, 24, false, false, gl_bytes_of([1.0, 1.0]))
+                // Longer than the one before: draws checked against it would reach past that.
+                2 => encode_gl_buffer(Head {}, 5, 1, 4096, 0, false, true, Vec.filled(4096, 0u8))
+                3 => encode_gl_buffer(Head {}, 5, 2, 12, 0, true, true, [0u8, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0])
+                4 => encode_gl_buffer(Head {}, 5, 2, 12, 8, true, false, [0u8, 0, 0, 0])
+                5 => encode_gl_texture(Head {}, 5, 1, 1, 1, 1, false, 0, [1u8, 2, 3, 4])
+                _ => encode_gl_canvas(Head {}, 5, 64, 64, GL_SMOOTH)
+            }
+            assert s.receive(failing) is .Ok(_)
+            if way == 6 {
+                // Metal could make that one anew, without anything the page had sent before: the draw finds out.
+                assert s.receive(encode_gl_frame(Head { ack: 8 }, 5, gl_shape(64, 64, 0, 3, [1.0, 0.0, 0.0, 1.0]))) is .Ok(_)
+            }
+            assert s.failed == [5u32] && s.state.gl_bytes() == 0
+            // The rest of the batch: nothing of it is a mistake, nothing is drawn, and every answer comes.
+            for m in [encode_gl_frame(Head { ack: 9 }, 5, f), encode_gl_free(Head {}, 5, [(GL_BUFFER, 1u32)]), encode_gl_canvas(Head {}, 5, 16, 16, 0)
+                encode_gl_program(Head {}, 5, 1, gl_program()), encode_gl_frame(Head { ack: 10 }, 5, f)] { assert s.receive(m) is .Ok(_) }
+            assert s.gl_frames == 0 && s.failed == [5u32] && s.state.gl_bytes() == 0
+            let acks = s.paid()
+            assert acks[acks.len() - 2] == 9 && acks[acks.len() - 1] == 10 && !s.owes()
+            s.state.dirty = true
+            assert s.draw(32, 32, 1.0, 1) is .Some(.Turn(_))
+            // Once the page has dropped it, its number is good for another.
+            s.failed.clear()
+            assert s.receive(encode_drop(Head {}, [5u32])) is .Ok(_)
+            for m in gl_setup(32, 32, 0) { assert s.receive(m) is .Ok(_) }
+            assert gl_at(gl_shot(mut s, gl_shape(32, 32, 0, 3, [1.0, 0.0, 0.0, 1.0]), 32, 32), 32, 2, 29) == [255, 0, 0]
+        }
+    }
+}
+
+test "a frame that ends in an error on the GPU is a failure, not a frame" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let s = gl_open(32, 32, GL_SMOOTH)
+        defer s.close()
+        let f = gl_shape(32, 32, 0, 3, [1.0, 0.0, 0.0, 1.0])
+        let _ = gl_shot(mut s, f, 32, 32)
+        // Its answer may be out already, but the window looks until the frame is done.
+        assert s.owes()
+        s.gpu.gl_break(5)
+        assert s.paid() == [3u64] && s.failed == [5u32] && s.state.gl_bytes() == 0
+        assert s.receive(encode_gl_frame(Head { ack: 4 }, 5, f)) is .Ok(_)
+        assert s.gl_frames == 1 && s.paid() == [4u64]
+        // One that is found only by the next frame.
+        let t = gl_open(32, 32, 0)
+        defer t.close()
+        t.gpu.gl_break(5)
+        assert t.receive(encode_gl_frame(Head { ack: 6 }, 5, f)) is .Ok(_)
+        assert t.failed == [5u32] && t.gl_frames == 0 && t.paid() == [6u64]
+    }
+}
+
+test "indices that change in part are the ones the GPU draws with" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let s = gl_open(32, 32, 0)
+        defer s.close()
+        let f = gl_shape(32, 32, 0, 3, [0.0, 0.0, 1.0, 1.0])
+        f.cmds[0].index = 2
+        f.cmds[0].index_slot = 2
+        assert gl_at(gl_shot(mut s, f, 32, 32), 32, 2, 29) == [0, 0, 255]
+        // 6, 7, 8 is the other half.
+        assert s.receive(encode_gl_buffer(Head {}, 5, 2, 12, 0, true, false, [6u8, 0, 7, 0])) is .Ok(_)
+        assert s.receive(encode_gl_buffer(Head {}, 5, 2, 12, 4, true, false, [8u8, 0, 3, 0])) is .Ok(_)
+        let px = gl_shot(mut s, f, 32, 32)
+        assert gl_at(px, 32, 2, 29) == [255, 255, 255] && gl_at(px, 32, 29, 2) == [0, 0, 255]
     }
 }
 

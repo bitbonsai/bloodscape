@@ -28,7 +28,7 @@ priv fn gl_caught(mut p: web.Page) -> u64 {
 }
 /// A page in a window that was there before its scripts.
 priv fn gl_start(mut c: Cdp, mut p: web.Page, mut r: Receiver, body: str) needs { std.sys.Clock, std.tasks.Tasks } {
-    p.record_canvases()
+    p.record_canvases(gl_smooth(false))
     let _ = p.set_content("<!doctype html><style>body{margin:0;background:white;font:20px sans-serif}canvas{display:block}</style>${body}${GL_SCRIPT}", "https://example.test/")
     c.frames[0].commit_ns += 1
     let _ = idle(mut c, mut p, mut r)
@@ -118,6 +118,123 @@ test "a large canvas can take the place of another without the window holding bo
     }
 }
 
+/// What the page sends in a few looks, none of which finds a change after the first.
+priv fn gl_said(mut c: Cdp, mut p: web.Page) -> Vec<Vec<u8>> needs { std.sys.Clock, std.tasks.Tasks } {
+    let messages: Vec<Vec<u8>> = []
+    for _ in 0..6 {
+        std.time.sleep(std.time.millis(9))
+        let _ = layer_tick(mut c, mut p, std.perf.now_ns())
+        let rx = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+        while take_frame(mut rx) is .Some(f) { if f.kind == FRAME_LAYERS { messages.push(f.body.clone()) } }
+        c.casts[0].waiting = 0
+    }
+    messages
+}
+/// A page whose script draws on the 100 by 60 canvas `c` once. `program(vs, fs)` links and uses.
+priv fn gl_once(mut c: Cdp, mut p: web.Page, how: str, script: str) {
+    p.record_canvases(gl_smooth(false))
+    let _ = p.set_content("<!doctype html><style>body{margin:0;background:white}canvas{display:block}</style><canvas id=c width=100 height=60></canvas><script>const gl=c.getContext('webgl2',{antialias:false,${how}});function program(v,f){const p=gl.createProgram();[v,f].forEach((s,i)=>{const h=gl.createShader(i?gl.FRAGMENT_SHADER:gl.VERTEX_SHADER);gl.shaderSource(h,'#version 300 es\\n'+s);gl.compileShader(h);gl.attachShader(p,h)});gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));gl.useProgram(p);return p}function quad(){gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0)}${script}</script>", "https://example.test/")
+    c.frames[0].commit_ns += 1
+}
+
+test "a canvas drawn once that the window can't take is painted without anything else changing" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        let p = layer_page(net.Handle.offline()?, "<p>")
+        defer p.close()
+        let c = layer_cdp()
+        // Colours of three bytes in a row: Metal wants vertices four bytes apart. Only the messages show that. It is
+        // drawn while hidden, so that showing it is the only change to a page that is at rest, and one that paints nothing
+        // else: a look that paints is followed by another anyway.
+        gl_once(mut c, mut p, "", """
+            c.style='display:none;position:absolute;left:0;top:0';
+            program('layout(location=0) in vec2 a;layout(location=1) in vec3 k;out vec3 v;void main(){v=k;gl_Position=vec4(a,0.,1.);}','precision highp float;in vec3 v;out vec4 o;void main(){o=vec4(v,1.);}');
+            quad();gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Uint8Array(12).map((_,i)=>i%3?0:255),gl.STATIC_DRAW);
+            gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.UNSIGNED_BYTE,true,0,0);
+            gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+            """)
+        let messages = gl_said(mut c, mut p)
+        assert p.gpu_canvases().len() == 1 && !c.casts[0].layers.more
+        let _ = p.evaluate("c.style.display='block'")?
+        std.time.sleep(std.time.millis(9))
+        let _ = layer_tick(mut c, mut p, std.perf.now_ns())
+        assert !c.casts[0].layers.more && c.casts[0].layers.replan
+        for m in gl_said(mut c, mut p) { messages.push(m.clone()) }
+        assert p.gpu_canvases().is_empty() && c.casts[0].layers.gl.is_empty() && !c.casts[0].layers.replan
+        for m in messages { assert compositor.decode(m) is .Ok(x) && !(x.op is .Gl { .. }) }
+        let s = compositor.Screen.open()
+        defer s.close()
+        let got = on_screen(mut s, messages, 400, 300, std.perf.now_ns())
+        assert got[(30 * 400 + 50) * 4] == 255 && got[(30 * 400 + 50) * 4 + 1] == 0 && got[(30 * 400 + 150) * 4 + 1] == 255
+        assert (p.evaluate("gl.getError()")?) == "0"
+    }
+}
+
+test "scissors beside the canvas, stencil masks and textures completed later look the same on both" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        let plain = "program('layout(location=0) in vec2 a;void main(){gl_Position=vec4(a*.8,0.,1.);}','precision highp float;out vec4 o;void main(){o=vec4(0.,.5,1.,1.);}');quad();gl.clearColor(1,0,0,1);"
+        let texture = "program('layout(location=0) in vec2 a;out vec2 v;void main(){v=a;gl_Position=vec4(a*.8,0.,1.);}','precision highp float;in vec2 v;uniform sampler2D m;out vec4 o;void main(){o=texture(m,v);}');quad();gl.clearColor(1,0,0,1);gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,2,2,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(16).fill(255));gl.clear(16640);gl.drawArrays(5,0,4);"
+        // Red and green at the middle of the canvas.
+        for (script, red, green) in [
+            ("${plain}gl.clear(16640);gl.enable(gl.SCISSOR_TEST);gl.scissor(140,0,1,1);gl.drawArrays(5,0,4)", 255u8, 0u8)
+            ("${plain}gl.clear(16640);gl.enable(gl.SCISSOR_TEST);gl.scissor(0,-20,9,9);gl.clearColor(0,1,0,1);gl.clear(16640);gl.drawArrays(5,0,4)", 255, 0)
+            // The mask keeps the zero, so a draw where the stencil is five draws nothing.
+            ("${plain}gl.clearStencil(5);gl.stencilMask(0);gl.clear(17664);gl.enable(gl.STENCIL_TEST);gl.stencilFunc(gl.EQUAL,5,255);gl.drawArrays(5,0,4)", 255, 0)
+            ("${plain}gl.clearStencil(5);gl.stencilMask(4);gl.clear(17664);gl.enable(gl.STENCIL_TEST);gl.stencilFunc(gl.EQUAL,4,255);gl.drawArrays(5,0,4)", 0, 128)
+            // Black when it was drawn, white if it were drawn now.
+            ("${texture}gl.generateMipmap(gl.TEXTURE_2D)", 0, 0)
+            ("${texture}gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST)", 0, 0)
+        ] {
+            let p = layer_page(net.Handle.offline()?, "<p>")
+            defer p.close()
+            let c = layer_cdp()
+            gl_once(mut c, mut p, "stencil:true", script)
+            assert (p.evaluate("gl.getError()")?) == "0"
+            let messages = gl_said(mut c, mut p)
+            // Through all of the window's checks, which end a page that fails one.
+            let r = receiver()
+            receive_all(mut r, messages)
+            assert r.c.canvases.len() == 1 && gl_caught(mut p) == 0
+            let s = compositor.Screen.open()
+            defer s.close()
+            let got = on_screen(mut s, messages, 400, 300, std.perf.now_ns())
+            let i: u64 = (30 * 400 + 50) * 4
+            assert s.failed.is_empty() && got[i] == red && (got[i + 1].to_i32() - green.to_i32()).abs() <= 1
+            assert (p.evaluate("var b=new Uint8Array(4);gl.readPixels(50,30,1,1,gl.RGBA,gl.UNSIGNED_BYTE,b);b[0]+','+(Math.abs(b[1]-${green})<2)")?) == "\"${red},true\""
+            p.host.enter(p.top)
+            p.prepare_canvases()
+            let want = plain_shot(mut p, base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, []).px
+            assert apart(got, want, 1) == 0
+        }
+    }
+}
+
+test "scripts hear of the samples the window's canvas has" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<p>")
+        defer p.close()
+        let c = layer_cdp()
+        let r = receiver()
+        gl_start(mut c, mut p, mut r, "<canvas id=c width=8 height=8></canvas>")
+        // 2048 by 2048 with samples and depth that stay is 151 MB.
+        let ask = "g.getParameter(g.SAMPLES)+','+g.getParameter(g.SAMPLE_BUFFERS)+','+g.getContextAttributes().antialias"
+        assert (p.evaluate("var d=document.body.appendChild(document.createElement('canvas'));d.width=d.height=2048;d.style='width:50px;height:50px';var g=d.getContext('webgl2',{preserveDrawingBuffer:true});g.clear(16640);${ask}")?) == "\"0,0,false\""
+        let _ = idle(mut c, mut p, mut r)
+        let i = r.c.canvases.find_index({ x => x.w == 2048 }) ?? 9
+        assert r.c.canvases.len() == 2 && (r.c.canvases[i].flags & compositor.GL_SMOOTH) == 0
+        // Small enough, both change.
+        assert (p.evaluate("d.width=d.height=64;g.clear(16640);${ask}")?) == "\"4,1,true\""
+        let _ = idle(mut c, mut p, mut r)
+        i = r.c.canvases.find_index({ x => x.w == 64 }) ?? 9
+        assert r.c.canvases.len() == 2 && (r.c.canvases[i].flags & compositor.GL_SMOOTH) != 0
+        // With tile memory only what stays counts.
+        for k in 0u64..8 { assert (gl_smooth(true)[k] == gl_smooth(false)[k]) == (k >= 4) && gl_smooth(true)[k] >= gl_smooth(false)[k] }
+        let _ = cast_command(mut c, 1, "Page.startScreencast", std.json.Value.parse("{\"navitaLayers\":true,\"navitaEpoch\":2,\"navitaTiled\":true}") ?? .Null)?
+        assert c.casts[0].layers.tiled
+    }
+}
+
 test "what can't be a layer, or what Metal refuses, is painted with the page" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         for way in 0u32..3 {
@@ -156,7 +273,7 @@ test "the window shows a canvas where the painter puts it, with the same pixels"
             defer p.close()
             let c = layer_cdp()
             let r = receiver()
-            p.record_canvases()
+            p.record_canvases(gl_smooth(false))
             let _ = p.set_content("<!doctype html><style>body{margin:0;background:#eee}canvas{display:block}b{display:block;width:60px;height:30px;margin-top:-20px;position:relative;background:rgba(255,0,0,.5)}</style><canvas id=c width=120 height=80 style='${style}'></canvas><b></b>${GL_SCRIPT}", "https://example.test/")
             c.frames[0].commit_ns += 1
             let messages: Vec<Vec<u8>> = []
