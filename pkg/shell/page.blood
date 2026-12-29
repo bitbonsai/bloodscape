@@ -75,9 +75,12 @@ priv enum Ask {
     Create
     /// A browser context for a Profile.
     Context { profile: u64 }
-    /// Snapshotting cookies / localStorage of a Profile for SQLite persistence.
-    SaveCookies { profile: u64 }
-    SaveStorage { profile: u64 }
+    /// Seeding cookies / localStorage into a Profile's browser context.
+    SeedCookies { profile: u64 }
+    SeedStorage { profile: u64 }
+    /// Chunked base64 snapshot of cookies / localStorage for SQLite persistence.
+    SaveCookiesChunk { profile: u64, seq: u64 }
+    SaveStorageChunk { profile: u64, seq: u64 }
     /// The frames of a page that was on its way before we listened.
     Frames
     History { gen: u64 }
@@ -114,13 +117,21 @@ pub struct Browser {
     /// The person pressed something in the page, which lets it open one popup.
     gesture: bool = false
     home_profile: u64 = 0
+    /// Actual CDP `browserContextId` of the default/home browser context (from initial targetInfo).
+    pub home_context: str = ""
     jars: Vec<Jar> = []
-    /// Profiles whose cookies/storage have already been seeded into their browser context.
+    /// Last active Space ID per Profile so switching back restores the Space you were in.
+    last_space_by_profile: Vec<(u64, u64)> = []
+    /// Profiles whose cookies/storage have been verified seeded into their browser context.
     pub seeded_profiles: Vec<u64> = []
+    /// Profiles whose seed reply failed (must block writeback so disk is never clobbered).
+    pub seed_failed_profiles: Vec<u64> = []
     /// Queued cookie/storage seed payloads waiting for `Target.createBrowserContext` to reply.
     pending_seeds: Vec<PendingSeed> = []
-    /// Cookies & localStorage received from `Storage.getCookies` / `Storage.navitaGetStorage`,
-    /// drained by `Shown` into `profile.sqlite`.
+    /// In-flight chunked base64 cookie/storage pulls.
+    chunk_pulls: Vec<ChunkPull> = []
+    chunk_seq: u64 = 0
+    /// Complete validated cookies & localStorage snapshots ready to be written to `profile.sqlite`.
     pub pending_cookie_saves: Vec<(u64, Vec<workspace.StoredCookie>)> = []
     pub pending_storage_saves: Vec<(u64, Vec<workspace.StoredOriginStorage>)> = []
     /// Why there is no browser any more, "" while there is one.
@@ -498,8 +509,10 @@ pub fn Browser.hear(mut b: Browser, move note: Note) {
             match w.ask {
                 .Create => b.target_came(w.tab, failed, body)
                 .Context { profile } => b.context_came(w.tab, profile, failed, body)
-                .SaveCookies { profile } => if !failed { b.pending_cookie_saves.push((profile, cookies_from_cdp(body))) }
-                .SaveStorage { profile } => if !failed { b.pending_storage_saves.push((profile, storage_from_cdp(body))) }
+                .SeedCookies { profile } => b.seed_replied(profile, failed)
+                .SeedStorage { profile } => b.seed_replied(profile, failed)
+                .SaveCookiesChunk { profile, seq } => b.chunk_came(profile, true, seq, failed, body)
+                .SaveStorageChunk { profile, seq } => b.chunk_came(profile, false, seq, failed, body)
                 // What a closed tab asked for is nobody's any more.
                 _ => { let _ = b.at_tab(w.tab, { mut b => b.answered(w.ask, failed, body) }) }
             }
@@ -577,7 +590,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.page.bound = ""
             b.hint = "${short_place(place_of(b.asked))} sent a file or nothing to show. Downloads aren't there yet."
         }
-        .Nothing | .Create | .Context { .. } | .SaveCookies { .. } | .SaveStorage { .. } => {}
+        .Nothing | .Create | .Context { .. } | .SeedCookies { .. } | .SeedStorage { .. } | .SaveCookiesChunk { .. } | .SaveStorageChunk { .. } => {}
     }
 }
 

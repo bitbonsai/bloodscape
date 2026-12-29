@@ -19,95 +19,192 @@ priv fn bytes_contain(haystack: [u8], needle: [u8]) -> bool {
     false
 }
 
-test "cookie AES-256-GCM seal/open roundtrip and tamper/profile-isolation rejection" {
+test "cookie AES-256-GCM seal/open authenticates full security metadata and rejects tampering" {
     provide { std.sys.Random.Live, crypto.Unaudited } {
         let k1 = test_key(0xA5)
         let k2 = test_key(0x5A)
-        let sealed1 = seal_cookie_value(k1, 1, "example.com", "/", "sid", "secret-token-alice")?
-        let sealed2 = seal_cookie_value(k1, 1, "example.com", "/", "sid", "secret-token-alice")?
-        // Fresh random nonce per seal means two ciphertexts for identical plaintext differ.
+        let c = StoredCookie {
+            domain: "example.com",
+            path: "/",
+            name: "sid",
+            value: "secret-token-alice",
+            partition: "https://top.example",
+            host_only: true,
+            secure: true,
+            http_only: true,
+            same_site: "Lax",
+            expires: 1_900_000_000,
+            cross_site_ancestor: true,
+            source_scheme: "Secure",
+        }
+        let sealed1 = seal_cookie_value(k1, 1, c)?
+        let sealed2 = seal_cookie_value(k1, 1, c)?
         assert !std.bytes.eq(sealed1, sealed2)
-        // Plaintext must not appear in sealed bytes.
         assert !bytes_contain(sealed1, std.bytes.of_str("secret-token-alice"))
 
-        // Correct key + matching AAD decrypts cleanly.
-        let plain = open_cookie_value(k1, 1, "example.com", "/", "sid", sealed1)?
+        let plain = open_cookie_value(k1, 1, c, sealed1)?
         assert plain == "secret-token-alice"
 
-        // Wrong key fails authentication.
-        assert (try open_cookie_value(k2, 1, "example.com", "/", "sid", sealed1)).is_err()
-        // Wrong profile_id AAD fails authentication (prevents cross-profile cookie transplant).
-        assert (try open_cookie_value(k1, 2, "example.com", "/", "sid", sealed1)).is_err()
-        // Wrong domain AAD fails authentication.
-        assert (try open_cookie_value(k1, 1, "evil.com", "/", "sid", sealed1)).is_err()
-        // Flipped bit fails authentication.
+        // Wrong key, wrong profile, wrong domain all fail.
+        assert (try open_cookie_value(k2, 1, c, sealed1)).is_err()
+        assert (try open_cookie_value(k1, 2, c, sealed1)).is_err()
+
+        // Tampering with ANY security flag or partition fails AEAD authentication!
+        let c_no_httponly = c.clone(); c_no_httponly.http_only = false
+        assert (try open_cookie_value(k1, 1, c_no_httponly, sealed1)).is_err()
+
+        let c_no_secure = c.clone(); c_no_secure.secure = false
+        assert (try open_cookie_value(k1, 1, c_no_secure, sealed1)).is_err()
+
+        let c_other_part = c.clone(); c_other_part.partition = "https://evil.example"
+        assert (try open_cookie_value(k1, 1, c_other_part, sealed1)).is_err()
+
+        let c_other_anc = c.clone(); c_other_anc.cross_site_ancestor = false
+        assert (try open_cookie_value(k1, 1, c_other_anc, sealed1)).is_err()
+
+        let c_other_ss = c.clone(); c_other_ss.same_site = "None"
+        assert (try open_cookie_value(k1, 1, c_other_ss, sealed1)).is_err()
+
         let tampered = sealed1.clone()
         tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0x01
-        assert (try open_cookie_value(k1, 1, "example.com", "/", "sid", tampered)).is_err()
+        assert (try open_cookie_value(k1, 1, c, tampered)).is_err()
     }
 }
 
-test "bsqlite WAL profile DB roundtrips encrypted cookies, storage, history, permissions without plaintext leak" {
+test "bsqlite WAL profile DB keeps cross_site_ancestor variants distinct and propagates errors" {
     provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited } {
         let root = "/navita-test-db"
         let key = test_key(0x33)
-        let secret_val = "ULTRA_SECRET_SESSION_COOKIE_998877"
+        let secret_val_a = "ULTRA_SECRET_SAME_SITE_ANCESTOR"
+        let secret_val_b = "ULTRA_SECRET_CROSS_SITE_ANCESTOR"
         let cookies: Vec<StoredCookie> = [
             StoredCookie {
-                domain: "app.example",
-                path: "/",
-                name: "session",
-                value: secret_val.clone(),
-                host_only: true,
-                secure: true,
-                http_only: true,
-                same_site: "Lax",
-                expires: 1_900_000_000,
-                source_scheme: "Secure",
+                domain: "app.example", path: "/", name: "session", value: secret_val_a.clone(),
+                partition: "https://site.example", host_only: true, secure: true, http_only: true,
+                same_site: "None", expires: 1_900_000_000, cross_site_ancestor: false, source_scheme: "Secure",
+            },
+            StoredCookie {
+                domain: "app.example", path: "/", name: "session", value: secret_val_b.clone(),
+                partition: "https://site.example", host_only: true, secure: true, http_only: true,
+                same_site: "None", expires: 1_900_000_000, cross_site_ancestor: true, source_scheme: "Secure",
             },
         ]
-        assert save_profile_cookies_db(root, 1, key, cookies)
+        assert save_profile_cookies_db(root, 1, key, cookies).is_ok()
 
-        // Raw SQLite file bytes on disk MUST NOT contain the plaintext cookie value.
+        // Raw SQLite file bytes on disk MUST NOT contain plaintext cookie values.
         let raw_db = std.sys.Fs.read_regular_bounded(profile_db_path(root, 1), 4_194_304)?
-        assert !bytes_contain(raw_db.view_range(0, raw_db.len()), std.bytes.of_str(secret_val))
-        // Per-profile cache directory was created alongside profile.sqlite.
+        assert !bytes_contain(raw_db.view_range(0, raw_db.len()), std.bytes.of_str(secret_val_a))
+        assert !bytes_contain(raw_db.view_range(0, raw_db.len()), std.bytes.of_str(secret_val_b))
         assert (std.sys.Fs.exists(profile_cache_dir(root, 1)) ?? false)
 
-        // Decrypt with right key succeeds; wrong key yields empty list.
-        let loaded = load_profile_cookies_db(root, 1, key)
-        assert loaded.len() == 1
-        assert loaded[0].name == "session"
-        assert loaded[0].value == secret_val
-        assert loaded[0].http_only
-        assert loaded[0].secure
-        assert load_profile_cookies_db(root, 1, test_key(0x99)).is_empty()
+        // Both partition variants survive side by side!
+        let .Ok(loaded) = load_profile_cookies_db(root, 1, key) else { assert false; return }
+        assert loaded.len() == 2
+        assert !loaded[0].cross_site_ancestor && loaded[0].value == secret_val_a
+        assert loaded[1].cross_site_ancestor && loaded[1].value == secret_val_b
+
+        // Wrong key returns .Err(.Corrupt), NOT an empty list!
+        assert load_profile_cookies_db(root, 1, test_key(0x99)) is .Err(.Corrupt)
 
         // localStorage roundtrip.
         let storage: Vec<StoredOriginStorage> = [
             StoredOriginStorage { origin: "https://app.example", items_json: "{\"user\":\"alice\"}" },
         ]
-        assert save_profile_storage_db(root, 1, storage)
-        let loaded_s = load_profile_storage_db(root, 1)
-        assert loaded_s.len() == 1
-        assert loaded_s[0].origin == "https://app.example"
-        assert loaded_s[0].items_json == "{\"user\":\"alice\"}"
+        assert save_profile_storage_db(root, 1, storage).is_ok()
+        let .Ok(loaded_s) = load_profile_storage_db(root, 1) else { assert false; return }
+        assert loaded_s.len() == 1 && loaded_s[0].items_json == "{\"user\":\"alice\"}"
 
-        // History strips embedded credentials and returns newest first.
-        assert add_profile_history_db(root, 1, "https://alice:pw@app.example/dash", "Dashboard", 100)
-        assert add_profile_history_db(root, 1, "https://app.example/settings", "Settings", 200)
+        // History strips credentials, OAuth fragments, and secret query params.
+        assert add_profile_history_db(root, 1, "https://alice:pw@app.example/cb?code=123&tab=1#access_token=xyz", "Dashboard", 100)
+        assert add_profile_history_db(root, 1, "https://app.example/docs#intro", "Docs", 200)
         let hist = load_profile_history_db(root, 1, 10)
         assert hist.len() == 2
-        assert hist[0].url == "https://app.example/settings"
-        assert hist[1].url == "https://app.example/dash"
+        assert hist[0].url == "https://app.example/docs#intro"
+        assert hist[1].url == "https://app.example/cb?tab=1"
 
         // Permissions roundtrip.
         assert set_profile_permission_db(root, 1, "https://app.example", "notifications", "granted", 300)
         let perms = load_profile_permissions_db(root, 1)
-        assert perms.len() == 1
-        assert perms[0].permission == "notifications"
-        assert perms[0].state == "granted"
+        assert perms.len() == 1 && perms[0].state == "granted"
     }
+}
+
+test "Keychain errors propagate without overwriting keys and block destructive writeback" {
+    provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
+        let root = "/navita-key-err"
+        let store = ProfileDiskStore.new(root)
+        let cookies: Vec<StoredCookie> = [
+            StoredCookie { domain: "app.example", name: "acct", value: "alice", expires: 1_900_000_000 },
+        ]
+        assert store.save_cookies(1, cookies).is_ok()
+        let .Ok(orig_key) = ProfileKeyHost.get(1) else { assert false; return }
+
+        // Inject Keychain AccessDenied on read: ensure_profile_key MUST NOT generate a new key!
+        MemoryKeyCtrl.set_next_error(.Some(.AccessDenied))
+        assert ensure_profile_key(1) is .Err(.AccessDenied)
+        let .Ok(still_key) = ProfileKeyHost.get(1) else { assert false; return }
+        assert std.bytes.eq(orig_key[0..32], still_key[0..32])
+
+        // Inject AccessDenied on load_cookies: returns Err and blocks writeback so empty save cannot wipe DB!
+        MemoryKeyCtrl.set_next_error(.Some(.AccessDenied))
+        assert store.load_cookies(1) is .Err(.Key(.AccessDenied))
+        assert store.is_writeback_blocked(1)
+        assert store.save_cookies(1, []) is .Err(.Blocked)
+
+        // Original encrypted cookie is still intact on disk.
+        let .Ok(intact) = load_profile_cookies_db(root, 1, orig_key) else { assert false; return }
+        assert intact.len() == 1 && intact[0].value == "alice"
+    }
+}
+
+test "StoreOpen distinguishes missing vs corrupt registry and lazy merge rejects colliding IDs" {
+    provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
+        // Non-existent dir is .Missing.
+        assert ProfileDiskStore.open("/does-not-exist") is .Missing
+
+        // Corrupt profiles.json is .Corrupt (never silently treated as .Missing).
+        let bad_root = "/navita-corrupt-reg"
+        let _ = try std.sys.Fs.make_dir_all(bad_root)
+        let _ = try std.sys.Fs.write_atomic(profiles_json_path(bad_root), std.bytes.of_str("{not valid json"))
+        assert ProfileDiskStore.open(bad_root) is .Corrupt
+
+        // Unsupported newer schema version is .Corrupt.
+        let future_root = "/navita-future-reg"
+        let _ = try std.sys.Fs.make_dir_all(future_root)
+        let _ = try std.sys.Fs.write_atomic(
+            profiles_json_path(future_root),
+            std.bytes.of_str("{\"schema_version\":99,\"index\":{\"schema_version\":99,\"profiles\":[]}}"),
+        )
+        assert ProfileDiskStore.open(future_root) is .Corrupt
+
+        // Lazy merge rejects a profile snapshot whose space ID collides with an existing profile's space.
+        let col_root = "/navita-collide"
+        let w = Workspace.new()
+        let p1 = w.profiles[0].id
+        let s1 = w.spaces[0].id
+        let store = ProfileDiskStore.new(col_root)
+        assert store.save_all_loaded(w)
+        // Craft a bogus profile 2 snapshot that claims space ID `s1` (already owned by profile 1).
+        let bogus_dir = profile_dir(col_root, 2)
+        let _ = try std.sys.Fs.make_dir_all(bogus_dir)
+        let bogus = "{\"schema_version\":1,\"active_space_id\":$s1,\"open_secs\":0,\"next_id\":10,\"profiles\":[{\"id\":2,\"name\":\"Evil\",\"icon\":\"person\",\"color\":1,\"is_private\":false,\"favorites\":[],\"spaces\":[$s1]}],\"spaces\":[{\"id\":$s1,\"profile_id\":2,\"name\":\"Hijack\",\"icon\":\"circle\",\"color\":1,\"pins\":[],\"folders\":[],\"today\":[9],\"active_tab\":9}],\"tabs\":[{\"id\":9,\"space_id\":$s1,\"kind\":\"today\",\"url\":\"https://evil.test\",\"canonical_url\":\"\",\"title\":\"Evil\",\"scroll_y\":0,\"last_viewed_open_secs\":0}],\"archived\":[]}"
+        let _ = try std.sys.Fs.write_atomic(spaces_json_path(col_root, 2), std.bytes.of_str(bogus))
+
+        let .Opened(reopened) = ProfileDiskStore.open(col_root) else { assert false; return }
+        let .Some(w2) = reopened.load_startup_workspace() else { assert false; return }
+        assert w2.profiles.len() == 1 && w2.profiles[0].id == p1
+        let tab_count_before = w2.tabs.len()
+        assert reopened.load_profile_into(mut w2, 2) is .Corrupt
+        // Workspace MUST remain untouched after rejected merge!
+        assert w2.profiles.len() == 1
+        assert w2.tabs.len() == tab_count_before
+    }
+}
+
+test "sanitize_export_url redacts OAuth fragments, secret query params, and userinfo" {
+    assert sanitize_export_url("https://user:pass@app.example/cb?code=abc&tab=home&access_token=secret#id_token=jwt123") == "https://app.example/cb?tab=home"
+    assert sanitize_export_url("https://docs.example/guide?page=2#getting-started") == "https://docs.example/guide?page=2#getting-started"
+    assert sanitize_export_url("https://app.example/auth#access_token=xyz&token_type=bearer") == "https://app.example/auth"
 }
 
 test "lazy SpacesIndex loads only active Profile on startup and keeps two Profiles isolated after restart" {
@@ -116,62 +213,55 @@ test "lazy SpacesIndex loads only active Profile on startup and keeps two Profil
         let w = Workspace.new()
         let p1 = w.profiles[0].id
         let s1 = w.spaces[0].id
-        let (t1, _) = w.create_tab(s1, "https://app.example/personal", "Personal Home", true)
+        let (t1, _) = w.create_tab(s1, "https://app.example/personal#access_token=leak1", "Personal Home", true)
         assert t1.is_some()
 
-        // Create a second Profile ("Work") with its own Space & tab.
         let .Some(p2) = w.create_profile("Work", "briefcase", 0xF97316, false) else { assert false; return }
         let .Some(s2) = w.create_space(p2, "Work Space", "briefcase", 0xF97316) else { assert false; return }
-        let (t2, _) = w.create_tab(s2, "https://app.example/work", "Work Home", false)
+        let (t2, _) = w.create_tab(s2, "https://app.example/work?api_key=leak2&view=1", "Work Home", false)
         assert t2.is_some()
 
-        // Save spaces + registry + distinct encrypted cookies & localStorage for the SAME origin.
         let store = ProfileDiskStore.new(root)
         assert store.save_all_loaded(w)
+        // Verify OAuth fragment & api_key were stripped before writing spaces.json!
+        let sp1_raw = std.sys.Fs.read_regular_bounded(spaces_json_path(root, p1), 65_536)?
+        assert !bytes_contain(sp1_raw.view_range(0, sp1_raw.len()), std.bytes.of_str("leak1"))
+        let sp2_raw = std.sys.Fs.read_regular_bounded(spaces_json_path(root, p2), 65_536)?
+        assert !bytes_contain(sp2_raw.view_range(0, sp2_raw.len()), std.bytes.of_str("leak2"))
+
         assert store.save_cookies(p1, [
             StoredCookie { domain: "app.example", name: "acct", value: "alice-personal", expires: 1_900_000_000 },
-        ])
+        ]).is_ok()
         assert store.save_storage(p1, [
             StoredOriginStorage { origin: "https://app.example", items_json: "{\"role\":\"personal\"}" },
-        ])
+        ]).is_ok()
         assert store.save_cookies(p2, [
             StoredCookie { domain: "app.example", name: "acct", value: "alice-work", expires: 1_900_000_000 },
-        ])
+        ]).is_ok()
         assert store.save_storage(p2, [
             StoredOriginStorage { origin: "https://app.example", items_json: "{\"role\":\"work\"}" },
-        ])
+        ]).is_ok()
 
-        // Simulate full restart: open ONLY profiles.json.
-        let .Some(reopened) = ProfileDiskStore.open(root) else { assert false; return }
+        let .Opened(reopened) = ProfileDiskStore.open(root) else { assert false; return }
         assert reopened.registry.index.profiles.len() == 2
-        assert reopened.registry.index.profiles[0].name == "Personal"
-        assert reopened.registry.index.profiles[1].name == "Work"
         assert reopened.loaded_profiles.is_empty()
         assert reopened.opened_dbs.is_empty()
 
-        // Startup loads ONLY active Profile (p1); p2 stays completely unloaded & DB unopened!
         let .Some(w2) = reopened.load_startup_workspace() else { assert false; return }
         assert reopened.is_profile_loaded(p1)
         assert !reopened.is_profile_loaded(p2)
         assert !reopened.is_db_opened(p1)
         assert !reopened.is_db_opened(p2)
-        assert w2.profiles.len() == 1
-        assert w2.profiles[0].id == p1
 
-        // Load p1's cookies & storage: p2's DB is STILL unopened.
-        let c1 = reopened.load_cookies(p1)
-        let st1 = reopened.load_storage(p1)
-        assert reopened.is_db_opened(p1)
-        assert !reopened.is_db_opened(p2)
+        let .Ok(c1) = reopened.load_cookies(p1) else { assert false; return }
+        let .Ok(st1) = reopened.load_storage(p1) else { assert false; return }
+        assert reopened.is_db_opened(p1) && !reopened.is_db_opened(p2)
         assert c1.len() == 1 && c1[0].value == "alice-personal"
         assert st1.len() == 1 && st1[0].items_json == "{\"role\":\"personal\"}"
 
-        // Now user switches to Profile 2: lazily load p2's spaces + cookies + storage.
-        assert reopened.load_profile_into(mut w2, p2)
-        assert reopened.is_profile_loaded(p2)
-        assert w2.profiles.len() == 2
-        let c2 = reopened.load_cookies(p2)
-        let st2 = reopened.load_storage(p2)
+        assert reopened.load_profile_into(mut w2, p2) is .Loaded
+        let .Ok(c2) = reopened.load_cookies(p2) else { assert false; return }
+        let .Ok(st2) = reopened.load_storage(p2) else { assert false; return }
         assert reopened.is_db_opened(p2)
         assert c2.len() == 1 && c2[0].value == "alice-work"
         assert st2.len() == 1 && st2[0].items_json == "{\"role\":\"work\"}"

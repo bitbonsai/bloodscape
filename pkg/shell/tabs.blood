@@ -32,6 +32,16 @@ priv struct PendingSeed {
     storage: Vec<workspace.StoredOriginStorage>
 }
 
+/// Accumulates base64-encoded chunks of a Profile's cookies or localStorage snapshot.
+priv struct ChunkPull {
+    profile: u64
+    is_cookies: bool
+    seq: u64
+    total: u64
+    started: bool = false
+    buf: Vec<u8> = []
+}
+
 fn Browser.held_ix(b: Browser, tab: u64) -> Option<u64> { b.held.find_index({ h => h.tab == tab }) }
 
 /// The tab whose page is `target`, 0 for none.
@@ -140,16 +150,50 @@ priv fn Browser.flush_pending_seed(mut b: Browser, profile: u64, context: str) {
     while i < b.pending_seeds.len() {
         if b.pending_seeds[i].profile == profile {
             let seed = b.pending_seeds.remove(i) catch { _ => break }
-            if !seed.cookies.is_empty() {
-                b.ask_for(0, "", "Storage.setCookies", cookies_to_cdp_params(context, seed.cookies), .Nothing)
-            }
-            if !seed.storage.is_empty() {
-                b.ask_for(0, "", "Storage.navitaSetStorage", storage_to_cdp_params(context, seed.storage), .Nothing)
-            }
-            if !b.seeded_profiles.contains(profile) { b.seeded_profiles.push(profile) }
+            b.send_seed(profile, context, seed.cookies, seed.storage)
             continue
         }
         i += 1
+    }
+}
+
+priv fn Browser.send_seed(
+    mut b: Browser,
+    profile: u64,
+    context: str,
+    cookies: Vec<workspace.StoredCookie>,
+    storage: Vec<workspace.StoredOriginStorage>,
+) {
+    let sent = false
+    if !cookies.is_empty() {
+        b.ask_for(0, "", "Storage.setCookies", cookies_to_cdp_params(context, cookies), .SeedCookies { profile })
+        sent = true
+    }
+    if !storage.is_empty() {
+        b.ask_for(0, "", "Storage.navitaSetStorage", storage_to_cdp_params(context, storage), .SeedStorage { profile })
+        sent = true
+    }
+    // Only mark immediately seeded when there was nothing to send; otherwise wait for reply verification.
+    if !sent && !b.seeded_profiles.contains(profile) { b.seeded_profiles.push(profile) }
+}
+
+/// Handle `Storage.setCookies` / `Storage.navitaSetStorage` seed replies.
+/// Marks the Profile seeded only when ALL seed requests succeed; on failure records the Profile
+/// in `seed_failed_profiles` so disk writeback is blocked.
+fn Browser.seed_replied(mut b: Browser, profile: u64, failed: bool) {
+    if failed {
+        b.seeded_profiles.retain { p => p != profile }
+        if !b.seed_failed_profiles.contains(profile) { b.seed_failed_profiles.push(profile) }
+        b.hint = "Some saved logins could not be restored for this Profile. Saving is paused to protect your data."
+        return
+    }
+    if b.seed_failed_profiles.contains(profile) { return }
+    let still_pending = b.waits.any { w =>
+        (w.ask is .SeedCookies { profile: p } && p == profile)
+            || (w.ask is .SeedStorage { profile: p } && p == profile)
+    }
+    if !still_pending && !b.seeded_profiles.contains(profile) {
+        b.seeded_profiles.push(profile)
     }
 }
 
@@ -164,6 +208,17 @@ pub fn Browser.context_of_profile(b: Browser, profile_id: u64) -> Option<str> {
     .None
 }
 
+/// Actual CDP `browserContextId` string expected on targets belonging to `profile_id`,
+/// including the home Profile's real default context ID.
+pub fn Browser.expected_context_id(b: Browser, profile_id: u64) -> str {
+    if profile_id == 0 { return "" }
+    if profile_id == b.home_profile { return b.home_context.clone() }
+    if b.jars.find_index({ j => j.profile == profile_id }) is .Some(i) {
+        return b.jars[i].context.clone()
+    }
+    ""
+}
+
 /// Seed a Profile's cookies and `localStorage` into its isolated browser context.
 /// If the context does not exist yet (lazy Profile), queues the seed until `Target.createBrowserContext` replies.
 pub fn Browser.seed_profile_data(
@@ -174,27 +229,97 @@ pub fn Browser.seed_profile_data(
 ) {
     if profile_id == 0 || b.seeded_profiles.contains(profile_id) { return }
     if b.context_of_profile(profile_id) is .Some(ctx) {
-        if !cookies.is_empty() {
-            b.ask_for(0, "", "Storage.setCookies", cookies_to_cdp_params(ctx, cookies), .Nothing)
-        }
-        if !storage.is_empty() {
-            b.ask_for(0, "", "Storage.navitaSetStorage", storage_to_cdp_params(ctx, storage), .Nothing)
-        }
-        b.seeded_profiles.push(profile_id)
+        b.send_seed(profile_id, ctx, cookies, storage)
         return
     }
     b.pending_seeds.retain { s => s.profile != profile_id }
     b.pending_seeds.push(PendingSeed { profile: profile_id, cookies: cookies.clone(), storage: storage.clone() })
 }
 
-/// Ask the child browser process for `profile_id`'s current cookies and `localStorage`.
-/// Only queries Profiles whose browser context has actually been created (never spawns contexts lazily).
+priv fn chunk_req_params(ctx: str, offset: u64) -> str {
+    if ctx == "" {
+        "{\"offset\":$offset,\"limit\":$SNAPSHOT_CHUNK_BYTES}"
+    } else {
+        "{\"browserContextId\":${quoted(ctx)},\"offset\":$offset,\"limit\":$SNAPSHOT_CHUNK_BYTES}"
+    }
+}
+
+/// Ask the child browser process for `profile_id`'s current cookies and `localStorage` in bounded
+/// base64 chunks so arbitrarily large strings or commas never exceed `wire.blood` limits.
 pub fn Browser.request_profile_sync(mut b: Browser, profile_id: u64) {
     if b.gone != "" { return }
     let .Some(ctx) = b.context_of_profile(profile_id) else { return }
-    let params = if ctx == "" { "{}" } else { "{\"browserContextId\":${quoted(ctx)}}" }
-    b.ask_for(0, "", "Storage.getCookies", params.clone(), .SaveCookies { profile: profile_id })
-    b.ask_for(0, "", "Storage.navitaGetStorage", params, .SaveStorage { profile: profile_id })
+    // Cookies chunk pull.
+    b.chunk_seq += 1
+    let cseq = b.chunk_seq
+    b.chunk_pulls.retain { p => !(p.profile == profile_id && p.is_cookies) }
+    b.chunk_pulls.push(ChunkPull { profile: profile_id, is_cookies: true, seq: cseq, total: 0 })
+    b.ask_for(0, "", "Storage.navitaGetCookiesChunk", chunk_req_params(ctx, 0), .SaveCookiesChunk { profile: profile_id, seq: cseq })
+    // Storage chunk pull.
+    b.chunk_seq += 1
+    let sseq = b.chunk_seq
+    b.chunk_pulls.retain { p => !(p.profile == profile_id && !p.is_cookies) }
+    b.chunk_pulls.push(ChunkPull { profile: profile_id, is_cookies: false, seq: sseq, total: 0 })
+    b.ask_for(0, "", "Storage.navitaGetStorageChunk", chunk_req_params(ctx, 0), .SaveStorageChunk { profile: profile_id, seq: sseq })
+}
+
+/// Process one base64 chunk of cookies or localStorage; validates complete snapshot before queueing save.
+fn Browser.chunk_came(mut b: Browser, profile: u64, is_cookies: bool, seq: u64, failed: bool, body: std.json.Value) {
+    let .Some(pi) = b.chunk_pulls.find_index({ p => p.profile == profile && p.is_cookies == is_cookies && p.seq == seq }) else { return }
+    if failed {
+        let _ = try b.chunk_pulls.remove(pi)
+        return
+    }
+    let chunk_b64 = text_of(body, "chunk")
+    let total = number_of(body, "totalBytes").to_u64()
+    let next_off = number_of(body, "nextOffset").to_u64()
+    let done = if body.get_view("done") is .Some(v) { v.as_bool() ?? false } else { false }
+    if total > workspace.MAX_SNAPSHOT_BYTES {
+        let _ = try b.chunk_pulls.remove(pi)
+        return
+    }
+    let decoded: Vec<u8> = if chunk_b64 == "" {
+        []
+    } else {
+        std.enc.base64_decode_vec(std.bytes.of_str(chunk_b64), .Standard) catch {
+            _ => { let _ = try b.chunk_pulls.remove(pi); return }
+        }
+    }
+    if b.chunk_pulls[pi].started && b.chunk_pulls[pi].total != total {
+        // Snapshot changed mid-pull; abort without clobbering disk.
+        let _ = try b.chunk_pulls.remove(pi)
+        return
+    }
+    b.chunk_pulls[pi].started = true
+    b.chunk_pulls[pi].total = total
+    if b.chunk_pulls[pi].buf.len() + decoded.len() > workspace.MAX_SNAPSHOT_BYTES {
+        let _ = try b.chunk_pulls.remove(pi)
+        return
+    }
+    for byte in decoded { b.chunk_pulls[pi].buf.push(byte) }
+    if !done && next_off < total && b.chunk_pulls[pi].buf.len() == next_off {
+        if b.context_of_profile(profile) is .Some(ctx) {
+            let method = if is_cookies { "Storage.navitaGetCookiesChunk" } else { "Storage.navitaGetStorageChunk" }
+            let ask: Ask = if is_cookies { .SaveCookiesChunk { profile, seq } } else { .SaveStorageChunk { profile, seq } }
+            b.ask_for(0, "", method, chunk_req_params(ctx, next_off), ask)
+            return
+        }
+        let _ = try b.chunk_pulls.remove(pi)
+        return
+    }
+    let pull = b.chunk_pulls.remove(pi) catch { _ => return }
+    if !done || pull.buf.len() != pull.total { return }
+    let text = std.text.from_utf8(pull.buf) catch { _ => return }
+    let parsed = std.json.Value.parse(text) ?? return
+    if is_cookies {
+        if cookies_from_json_array(parsed) is .Some(list) {
+            b.pending_cookie_saves.push((profile, move list))
+        }
+    } else {
+        if storage_from_json_array(parsed) is .Some(list) {
+            b.pending_storage_saves.push((profile, move list))
+        }
+    }
 }
 
 /// The answer to `Target.createTarget`. The page has been announced already, before it was known to be ours.
@@ -229,6 +354,8 @@ fn Browser.adopt(mut b: Browser, info: std.json.Value) {
     let id = text_of(info, "targetId")
     if id == "" || b.tab_of_target(id) != 0 { return }
     if b.first != 0 {
+        let ctx = text_of(info, "browserContextId")
+        if ctx != "" { b.home_context = ctx }
         let tab = std.mem.replace(mut b.first, 0)
         if !b.at_tab(tab, { mut b => b.page.title = page_title(info); b.attach(id) }) { b.close_target(id) }
         return
@@ -240,13 +367,30 @@ fn Browser.adopt(mut b: Browser, info: std.json.Value) {
     b.popup(info)
 }
 
-/// A page that a page opened. One click or key press of the person's lets one through, as a new tab.
+/// A page that a page opened. One click or key press of the person's lets one through, as a new tab,
+/// strictly within the SAME Profile's `browserContextId` (never lets a warm page in Profile A attach
+/// an openerless popup into Profile B).
 priv fn Browser.popup(mut b: Browser, info: std.json.Value) {
     let id = text_of(info, "targetId")
     if b.tab_of_target(id) != 0 { return }
     // A noopener popup has no openerId.
     let opener = text_of(info, "openerId")
     if !b.gesture || (opener != "" && opener != b.page.target) {
+        b.hint = "Closed a pop-up window that nobody asked for."
+        b.close_target(id)
+        return
+    }
+    let ctx = text_of(info, "browserContextId")
+    let active_pid = b.active_profile_id()
+    let expected = b.expected_context_id(active_pid)
+    let ctx_ok = if active_pid != b.home_profile {
+        ctx != "" && expected != "" && ctx == expected
+    } else if expected != "" {
+        ctx == expected
+    } else {
+        ctx == "" && (opener != "" || b.jars.is_empty())
+    }
+    if !ctx_ok {
         b.hint = "Closed a pop-up window that nobody asked for."
         b.close_target(id)
         return
@@ -432,8 +576,26 @@ pub fn Browser.step_tab(mut b: Browser, forward: bool) {
     b.pick_tab(all[(i + if forward { 1 } else { n - 1 }) % n])
 }
 
+priv fn Browser.remember_space(mut b: Browser, profile_id: u64, space_id: u64) {
+    if profile_id == 0 || space_id == 0 { return }
+    if b.last_space_by_profile.find_index({ p => p.0 == profile_id }) is .Some(i) {
+        b.last_space_by_profile[i] = (profile_id, space_id)
+    } else {
+        b.last_space_by_profile.push((profile_id, space_id))
+    }
+}
+
+priv fn Browser.remembered_space(b: Browser, profile_id: u64) -> Option<u64> {
+    if b.last_space_by_profile.find_index({ p => p.0 == profile_id }) is .Some(i) {
+        .Some(b.last_space_by_profile[i].1)
+    } else {
+        .None
+    }
+}
+
 pub fn Browser.pick_space(mut b: Browser, space: u64) {
     if b.gone != "" { return }
+    if b.workspace.profile_of_space(space) is .Some(pid) { b.remember_space(pid, space) }
     let acts = b.workspace.switch_space(space)
     b.settle(acts)
 }
@@ -441,6 +603,7 @@ pub fn Browser.pick_space(mut b: Browser, space: u64) {
 /// Colours of new Profiles, in turn (distinct from Personal's blue `0x3B82F6`).
 priv const PROFILE_COLORS: [u32; 6] = [0x3B82F6, 0xF97316, 0x10B981, 0xEC4899, 0x8B5CF6, 0x0EA5E9]
 priv const PROFILE_NAMES: [str; 4] = ["Personal", "Work", "Play", "Research"]
+priv const PROFILE_ICONS: [str; 4] = ["person", "briefcase", "sparkles", "book"]
 
 pub fn Browser.active_profile(b: Browser) -> Option<workspace.Profile> {
     let s = b.space()?
@@ -456,18 +619,23 @@ pub fn Browser.profile_index(b: Browser, profile_id: u64) -> Option<u64> {
     b.workspace.profiles.find_index({ p => p.id == profile_id })
 }
 
-/// Switches to `profile_id` in the SAME window, returning `(from_idx, to_idx, from_color, to_color)`
-/// for the horizontal slide + fade transition.
+/// Switches to `profile_id` in the SAME window, remembering the outgoing Profile's active Space
+/// and restoring the target Profile's last active Space. Returns `(from_idx, to_idx, from_color, to_color)`.
 pub fn Browser.pick_profile(mut b: Browser, profile_id: u64) -> Option<(u64, u64, u32, u32)> {
     if b.gone != "" { return .None }
     let from_profile = b.active_profile()
     let from_id = if from_profile is .Some(fp) { fp.id } else { 0 }
     if from_id == profile_id { return .None }
+    if from_id != 0 {
+        if b.workspace.active_space_id is .Some(cur_sp) { b.remember_space(from_id, cur_sp) }
+    }
     let from_idx = b.profile_index(from_id) ?? 0
     let from_color = if from_profile is .Some(fp) { fp.color } else { workspace.DEFAULT_PROFILE_COLOR }
     let to_idx = b.profile_index(profile_id)?
     let to_profile = b.workspace.profiles[to_idx].clone()
-    let target_space: u64 = if !to_profile.spaces.is_empty() {
+    let target_space: u64 = if b.remembered_space(profile_id) is .Some(saved_sp) && to_profile.spaces.contains(saved_sp) {
+        saved_sp
+    } else if !to_profile.spaces.is_empty() {
         to_profile.spaces[0]
     } else {
         b.workspace.create_space(profile_id, to_profile.name.clone(), "circle", to_profile.color)?
@@ -478,18 +646,53 @@ pub fn Browser.pick_profile(mut b: Browser, profile_id: u64) -> Option<(u64, u64
     .Some((from_idx, to_idx, from_color, to_profile.color))
 }
 
-/// Creates a new persistent Profile with a default Space and switches to it in the same window.
-pub fn Browser.new_profile(mut b: Browser) -> Option<(u64, u64, u32, u32)> {
+priv fn slice_has_str(xs: [str], target: str) -> bool {
+    for x in xs { if x == target { return true } }
+    false
+}
+
+priv fn slice_has_u32(xs: [u32], target: u32) -> bool {
+    for x in xs { if x == target { return true } }
+    false
+}
+
+/// Creates a new persistent Profile avoiding any already-used names/colors (including lazily
+/// unloaded Profiles in `SpacesIndex`) and switches to it in the same window.
+pub fn Browser.new_profile_avoiding(mut b: Browser, taken_names: [str], taken_colors: [u32]) -> Option<(u64, u64, u32, u32)> {
     if b.gone != "" { return .None }
-    let n = b.workspace.profiles.len()
-    let name = if n < PROFILE_NAMES.len() { PROFILE_NAMES[n].clone() } else { "Profile ${n + 1}" }
-    let color = PROFILE_COLORS[n % 6]
-    let .Some(pid) = b.workspace.create_profile(name.clone(), "person", color, false) else {
+    let name = ""
+    let icon = "person"
+    for i in 0..PROFILE_NAMES.len() {
+        let cand = PROFILE_NAMES[i]
+        if !slice_has_str(taken_names, cand) && !b.workspace.profiles.any({ p => p.name == cand }) {
+            name = cand.clone()
+            icon = PROFILE_ICONS[i].clone()
+            break
+        }
+    }
+    if name == "" {
+        let n = std.num.max(b.workspace.profiles.len(), taken_names.len()) + 1
+        while slice_has_str(taken_names, "Profile $n") || b.workspace.profiles.any({ p => p.name == "Profile $n" }) { n += 1 }
+        name = "Profile $n"
+    }
+    let color = PROFILE_COLORS[std.num.max(b.workspace.profiles.len(), taken_colors.len()) % 6]
+    for c in PROFILE_COLORS {
+        if !slice_has_u32(taken_colors, c) && !b.workspace.profiles.any({ p => p.color == c }) {
+            color = c
+            break
+        }
+    }
+    let .Some(pid) = b.workspace.create_profile(name.clone(), icon, color, false) else {
         b.hint = "There is no room for another Profile."
         return .None
     }
     let _ = b.workspace.create_space(pid, name, "circle", color)
     b.pick_profile(pid)
+}
+
+/// Creates a new persistent Profile with a default Space and switches to it in the same window.
+pub fn Browser.new_profile(mut b: Browser) -> Option<(u64, u64, u32, u32)> {
+    b.new_profile_avoiding([], [])
 }
 
 /// Steps to the next (`forward == true`) or previous (`forward == false`) Profile in order.
@@ -553,6 +756,9 @@ pub fn Browser.move_tab(mut b: Browser, tab: u64, space: u64) {
 
 pub fn Browser.restore_tab(mut b: Browser, archived: u64) {
     if b.gone != "" { return }
+    let active_pid = b.active_profile_id()
+    let .Some(ai) = b.workspace.archived.find_index({ a => a.id == archived }) else { return }
+    if b.workspace.profile_of_space(b.workspace.archived[ai].space_id) != .Some(active_pid) { return }
     let (_made, acts) = b.workspace.restore_archived(archived, true)
     b.settle(acts)
 }
