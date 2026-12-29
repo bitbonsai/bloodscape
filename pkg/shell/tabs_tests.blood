@@ -431,6 +431,103 @@ test "a page can't claim to be a file the person never opened" {
     if s.browser.tab_item(s.browser.tab) is .Some(t) { assert t.url == "file:///Users/me/notes.html" }
 }
 
+/// Ways to write a file address that the parser reads as one.
+priv const FILES: [str; 5] = ["file:///Users/me/taxes.html", "FILE:///Users/me/taxes.html", "  FiLe:///Users/me/taxes.html", "\n\tfile:///Users/me/taxes.html", "fi\tl\re\n:///Users/me/taxes.html"]
+
+test "a file address is known however it is written" {
+    for url in FILES { assert is_file_url(url) }
+    assert is_file_url("\u{1}file:x")
+    for url in ["", "file", "https://a.test/file:", "about:blank", "profile:x", "f ile:///x", "https://file:80/"] { assert !is_file_url(url) }
+}
+
+/// Whether anything of the file got into the tabs, the bar or what the browser is told.
+priv fn leaks(mut s: Scene, out: str) -> bool {
+    out.contains("taxes") || s.browser.saved().contains("taxes") || s.bar.value.contains("taxes") || s.browser.page.files
+}
+
+test "no spelling lets a page claim a file, not even through a crash or sleep" {
+    for url in FILES {
+        let f = Fake {}
+        let s = with_tabs(mut f, 1)
+        lands(mut s, 0, url, "x")
+        assert !leaks(mut s, "") && s.trouble() != ""
+        hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T0\"}}")
+        act_on(mut s, .Reload { hard: false })
+        assert !leaks(mut s, f.serve(mut s))
+        // Within a document as well.
+        let g = Fake {}
+        let t = with_tabs(mut g, 1)
+        page_event(mut t, 0, "Page.navigatedWithinDocument", "{\"frameId\":\"T0\",\"url\":${quoted(url)}}")
+        assert !leaks(mut t, g.serve(mut t))
+    }
+}
+
+test "a page that says it is on its way to a file and crashes doesn't get it with Reload" {
+    for url in FILES {
+        let f = Fake {}
+        let s = with_tabs(mut f, 1)
+        page_event(mut s, 0, "Page.frameStartedNavigating", "{\"frameId\":\"T0\",\"url\":${quoted(url)}}")
+        assert s.browser.page.bound == ""
+        hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T0\"}}")
+        act_on(mut s, .Reload { hard: false })
+        let out = f.serve(mut s)
+        assert !leaks(mut s, out) && out.contains("\"Page.navigate\",\"params\":{\"url\":\"https://t0.test/\"}")
+    }
+}
+
+test "a file in the history a page tells isn't opened by Back, a crash and Reload" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    s.browser.page.history = [HistoryEntry { id: 0, url: "FILE:///Users/me/taxes.html" }, HistoryEntry { id: 1, url: "https://t0.test/" }]
+    s.browser.page.history_index = .Some(1)
+    act_on(mut s, .Back)
+    let _ = std.mem.take(mut s.browser.out)
+    hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T0\"}}")
+    act_on(mut s, .Reload { hard: false })
+    let out = f.serve(mut s)
+    assert !leaks(mut s, out) && out.contains("\"url\":\"https://t0.test/\"")
+}
+
+test "the address a popup is announced with never gets into the tabs" {
+    for url in FILES {
+        let f = Fake {}
+        let s = with_tabs(mut f, 1)
+        act_on(mut s, .Did(.Press { x: 5.0, y: 5.0, mods: 0, button: .Left, clicks: 1 }))
+        hears(mut s, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T8\",\"type\":\"page\",\"openerId\":\"T0\",\"url\":${quoted(url)}}}}")
+        let popup = s.browser.tab
+        assert s.browser.page.target == "T8" && !leaks(mut s, f.serve(mut s))
+        // It falls asleep before it has shown anything, and wakes.
+        act_on(mut s, .PickNth { n: 1 })
+        s.setup.life = workspace.LifecycleConfig { sleep_after_secs: 1, archive_after_secs: 0 }
+        act_on(mut s, .Tick)
+        let _ = f.serve(mut s)
+        act_on(mut s, .PickTab { id: popup })
+        assert !leaks(mut s, f.serve(mut s))
+    }
+}
+
+test "a file the person opened comes back after a crash" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    s.browser.go("file:///Users/me/notes.html")
+    lands(mut s, 0, "file:///Users/me/notes.html", "Notes")
+    hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T0\"}}")
+    act_on(mut s, .Reload { hard: false })
+    assert f.serve(mut s).contains("\"Page.navigate\",\"params\":{\"url\":\"file:///Users/me/notes.html\"}")
+}
+
+test "a page in the background can't change where the page on show scrolls by itself" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    page_event(mut s, 1, "Page.navitaPorts", "{\"epoch\":${s.browser.epoch},\"rects\":[[1,2,3,4,0]]}")
+    let port = LayerPort { x: 1.0, y: 2.0, w: 3.0, h: 4.0, fixed: false }
+    assert s.browser.layer_ports == [port]
+    for rects in ["[]", "[[0,0,980,800,1]]"] {
+        page_event(mut s, 0, "Page.navitaPorts", "{\"epoch\":${s.browser.epoch},\"rects\":$rects}")
+        assert s.browser.layer_ports == [port]
+    }
+}
+
 test "saved tabs come back asleep, and only the one on show gets a page" {
     let f = Fake {}
     let s = with_tabs(mut f, 3)
