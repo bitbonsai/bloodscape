@@ -311,14 +311,19 @@ pub fn devtools_eval_params(expr: str) -> str {
     "{\"expression\":${quoted(expr)},\"returnByValue\":false,\"generatePreview\":true,\"includeCommandLineAPI\":true,\"objectGroup\":\"devtools-console\"}"
 }
 
-/// CDP `Runtime.getProperties` params for fetching own properties of a REPL object result.
-pub fn devtools_get_properties_params(object_id: str) -> str {
-    "{\"objectId\":${quoted(object_id)},\"ownProperties\":true}"
+/// Bounded JS preview function executed via `Runtime.callFunctionOn` on a REPL object `objectId`.
+/// Reads at most 8 own enumerable properties using `Object.getOwnPropertyDescriptor` (never invokes getters),
+/// truncates strings to 80 chars, and returns a compact formatted string.
+pub const REPL_PREVIEW_FN: str = "function(){try{var o=this;if(o===null||o===undefined)return String(o);function fmt(v){var t=typeof v;if(v===null)return 'null';if(t==='string'){var s=v.length>80?v.slice(0,80)+'\\u2026':v;return JSON.stringify(s);}if(t==='number'||t==='boolean'||t==='undefined'||t==='bigint'||t==='symbol')return String(v);if(t==='function')return v.name?'[Function '+v.name+']':'[Function]';if(Array.isArray(v))return 'Array('+v.length+')';var tag=v.constructor&&v.constructor.name?v.constructor.name:'Object';return tag==='Object'?'{...}':tag;}var isArr=Array.isArray(o);var keys=Object.keys(o);var max=8,parts=[];for(var i=0;i<keys.length&&i<max;i++){var k=keys[i],d=Object.getOwnPropertyDescriptor(o,k);var val=(!d)?'undefined':(('value' in d)?fmt(d.value):'(accessor)');parts.push(isArr?val:(k+': '+val));}if(keys.length>max)parts.push('\\u2026');if(isArr)return '['+parts.join(', ')+']';var name=o.constructor&&o.constructor.name&&o.constructor.name!=='Object'?(o.constructor.name+' '):'';return name+'{'+parts.join(', ')+'}';}catch(e){return '';}}"
+
+/// CDP `Runtime.callFunctionOn` params for bounded in-page preview formatting of a REPL object result.
+pub fn devtools_preview_params(object_id: str) -> str {
+    "{\"objectId\":${quoted(object_id)},\"functionDeclaration\":${quoted(REPL_PREVIEW_FN)},\"returnByValue\":true,\"silent\":true}"
 }
 
 /// If a `Runtime.evaluate` reply returned a non-null object with an `objectId` and no `preview`,
-/// returns `(object_id, is_array)` so the shell can fetch its own properties via `Runtime.getProperties`.
-pub fn eval_result_object_id(body: std.json.Value, failed: bool) -> Option<(str, bool)> {
+/// returns its `objectId` so the shell can request a bounded preview via `Runtime.callFunctionOn`.
+pub fn eval_result_object_id(body: std.json.Value, failed: bool) -> Option<str> {
     if failed { return .None }
     if body.get_view("exceptionDetails") is .Some(d) && d.is_object() { return .None }
     let .Some(res) = body.get_view("result") else { return .None }
@@ -328,49 +333,7 @@ pub fn eval_result_object_id(body: std.json.Value, failed: bool) -> Option<(str,
     if obj.get_view("preview") is .Some(p) && p.is_object() { return .None }
     let oid = text_of(obj, "objectId")
     if oid == "" { return .None }
-    .Some((oid, text_of(obj, "subtype") == "array"))
-}
-
-/// Formats a `Runtime.getProperties` reply into a compact object/array preview string.
-pub fn format_properties_preview(body: std.json.Value, is_array: bool, desc: str) -> Option<str> {
-    let .Some(list) = body.get_view("result") else { return .None }
-    if !list.is_array() { return .None }
-    let parts: Vec<str> = []
-    let overflow = false
-    for i in 0..list.len() {
-        let .Some(pv) = list.at_view(i) else { continue }
-        let p = pv.to_owned()
-        if !p.is_object() { continue }
-        if p.get_view("enumerable") is .Some(en) && en.as_bool() == .Some(false) { continue }
-        if parts.len() >= 8 {
-            overflow = true
-            break
-        }
-        let pname = sanitize_devtools_text(text_of(p, "name"), 64)
-        let shown = if p.get_view("value") is .Some(vv) {
-            let vo = vv.to_owned()
-            let vtext = format_remote_object(vo)
-            if text_of(vo, "type") == "string" { "\"$vtext\"" } else { vtext }
-        } else {
-            "(accessor)"
-        }
-        if is_array {
-            parts.push(shown)
-        } else {
-            parts.push("$pname: $shown")
-        }
-    }
-    if overflow { parts.push("…") }
-    let out = if is_array {
-        "[${std.text.join(parts, ", ")}]"
-    } else if parts.is_empty() {
-        if desc != "" && desc != "Object" { "$desc {}" } else { "{}" }
-    } else if desc != "" && desc != "Object" {
-        "$desc {${std.text.join(parts, ", ")}}"
-    } else {
-        "{${std.text.join(parts, ", ")}}"
-    }
-    .Some(sanitize_devtools_text(out, DEVTOOLS_MAX_TEXT))
+    .Some(oid)
 }
 
 /// Formats a `Runtime.evaluate` reply into `(level, text)` for the console output stream.
@@ -586,12 +549,12 @@ pub fn DevToolsState.reset_tab_data(mut d: DevToolsState) {
     d.dirty = true
 }
 
-/// Updates an existing console entry's text by ID (used when async `Runtime.getProperties` resolves).
-pub fn DevToolsState.apply_properties_preview(mut d: DevToolsState, entry_id: u64, is_array: bool, body: std.json.Value) -> bool {
+/// Updates an existing console entry's text by ID when async `Runtime.callFunctionOn` preview resolves.
+pub fn DevToolsState.apply_call_preview(mut d: DevToolsState, entry_id: u64, body: std.json.Value) -> bool {
     let ix = d.console.find_index({ e => e.id == entry_id }) ?? return false
-    let desc = d.console[ix].text.clone()
-    let preview = format_properties_preview(body, is_array, desc) ?? return false
-    d.console[ix].text = preview
+    let raw = eval_string_value(body) ?? return false
+    if raw == "" { return false }
+    d.console[ix].text = sanitize_devtools_text(raw, DEVTOOLS_MAX_TEXT)
     d.dirty = true
     true
 }

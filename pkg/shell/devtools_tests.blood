@@ -333,33 +333,93 @@ test "DevTools syncs and resets on child-initiated popup open and close" {
     assert s.browser.page.devtools_enabled
 }
 
-test "DevTools REPL enriches object and array results without preview via Runtime.getProperties" {
+test "DevTools REPL enriches object and large array results via bounded Runtime.callFunctionOn" {
     let s = at("https://example.com/")
     does(mut s, .DevToolsToggle)
     let _ = sent(mut s)
 
-    // Object result without preview
+    // Object result without preview uses Runtime.callFunctionOn with getOwnPropertyDescriptor & returnByValue
     s.devtools_repl.set("({a: 1, b: 'hi'})")
     does(mut s, .DevToolsReplSubmit)
     let eval_id = id_of(sent(mut s), "Runtime.evaluate")
     heard(mut s, "{\"id\":$eval_id,\"result\":{\"result\":{\"type\":\"object\",\"className\":\"Object\",\"description\":\"Object\",\"objectId\":\"obj-1\"}}}")
-    let props_out = sent(mut s)
-    assert props_out.contains("Runtime.getProperties")
-    assert props_out.contains("\"objectId\":\"obj-1\"")
-    assert props_out.contains("\"ownProperties\":true")
-    let props_id = id_of(props_out, "Runtime.getProperties")
-    heard(mut s, "{\"id\":$props_id,\"result\":{\"result\":[{\"name\":\"a\",\"value\":{\"type\":\"number\",\"description\":\"1\"},\"enumerable\":true},{\"name\":\"b\",\"value\":{\"type\":\"string\",\"value\":\"hi\"},\"enumerable\":true},{\"name\":\"hidden\",\"value\":{\"type\":\"number\",\"description\":\"9\"},\"enumerable\":false}]}}")
+    let call_out = sent(mut s)
+    assert call_out.contains("Runtime.callFunctionOn")
+    assert !call_out.contains("Runtime.getProperties")
+    assert call_out.contains("\"objectId\":\"obj-1\"")
+    assert call_out.contains("\"returnByValue\":true")
+    assert call_out.contains("getOwnPropertyDescriptor")
+    let call_id = id_of(call_out, "Runtime.callFunctionOn")
+    heard(mut s, "{\"id\":$call_id,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"{a: 1, b: \\\"hi\\\"}\"}}}")
     assert s.browser.devtools.console.len() == 2
     assert s.browser.devtools.console[1].text == "{a: 1, b: \"hi\"}"
 
-    // Array result without preview
-    s.devtools_repl.set("[1, 'two']")
+    // Large array preview (e.g. Array(2000).fill(0)): bounded to 8 elements + ellipsis, never crashes
+    s.devtools_repl.set("Array(2000).fill(0)")
     does(mut s, .DevToolsReplSubmit)
     let eval_id2 = id_of(sent(mut s), "Runtime.evaluate")
-    heard(mut s, "{\"id\":$eval_id2,\"result\":{\"result\":{\"type\":\"object\",\"subtype\":\"array\",\"className\":\"Array\",\"description\":\"Array(2)\",\"objectId\":\"obj-2\"}}}")
-    let props_out2 = sent(mut s)
-    let props_id2 = id_of(props_out2, "Runtime.getProperties")
-    heard(mut s, "{\"id\":$props_id2,\"result\":{\"result\":[{\"name\":\"0\",\"value\":{\"type\":\"number\",\"description\":\"1\"},\"enumerable\":true},{\"name\":\"1\",\"value\":{\"type\":\"string\",\"value\":\"two\"},\"enumerable\":true},{\"name\":\"length\",\"value\":{\"type\":\"number\",\"description\":\"2\"},\"enumerable\":false}]}}")
+    heard(mut s, "{\"id\":$eval_id2,\"result\":{\"result\":{\"type\":\"object\",\"subtype\":\"array\",\"className\":\"Array\",\"description\":\"Array(2000)\",\"objectId\":\"obj-2\"}}}")
+    let call_out2 = sent(mut s)
+    let call_id2 = id_of(call_out2, "Runtime.callFunctionOn")
+    heard(mut s, "{\"id\":$call_id2,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"[0, 0, 0, 0, 0, 0, 0, 0, …]\"}}}")
     assert s.browser.devtools.console.len() == 4
-    assert s.browser.devtools.console[3].text == "[1, \"two\"]"
+    assert s.browser.devtools.console[3].text == "[0, 0, 0, 0, 0, 0, 0, 0, …]"
+    assert s.browser.gone == ""
+}
+
+test "DevTools handles comma-heavy console strings (>16384 commas) without killing the browser" {
+    let s = at("https://example.com/")
+    does(mut s, .DevToolsToggle)
+    let _ = sent(mut s)
+
+    let commas = ""
+    for _ in 0..20_000 { commas.push(",") }
+    let payload = "{\"method\":\"Runtime.consoleAPICalled\",\"sessionId\":\"S\",\"params\":{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"$commas\"}]}}"
+    let note = read_note(std.bytes.of_str(payload))
+    assert note is .Event { .. }
+    s.browser.hear(move note)
+    assert s.browser.gone == ""
+    assert s.browser.devtools.console.len() == 1
+    assert s.browser.devtools.console[0].text.ends_with("…")
+}
+
+test "Splitter discards >16 MiB messages non-fatally and turns oversized replies into failed replies" {
+    // (1) Oversized event (> MAX_MESSAGE) is drained up to NUL; subsequent event arrives cleanly.
+    let sp = Splitter.new()
+    sp.feed(std.bytes.of_str("{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"x\":\""))
+    let chunk: Vec<u8> = std.Vec.filled(1_048_576, 97u8)
+    for _ in 0..17 {
+        sp.feed(chunk)
+        assert sp.next().is_none()
+        assert !sp.overflown()
+    }
+    sp.feed(std.bytes.of_str("\"}}\0{\"id\":7,\"result\":{}}\0"))
+    let next_msg = sp.next()
+    assert next_msg.is_some() && !sp.overflown()
+    assert read_note(next_msg ?? []) is .Reply { id: 7, failed: false, .. }
+
+    // (2) Oversized reply with "id" produces a synthetic failed Reply so REPL waits do not hang.
+    let s = at("https://example.com/")
+    does(mut s, .DevToolsToggle)
+    let _ = sent(mut s)
+    s.devtools_repl.set("huge()")
+    does(mut s, .DevToolsReplSubmit)
+    let eval_id = id_of(sent(mut s), "Runtime.evaluate")
+
+    let sp2 = Splitter.new()
+    sp2.feed(std.bytes.of_str("{\"id\":$eval_id,\"result\":{\"value\":\""))
+    for _ in 0..17 {
+        sp2.feed(chunk)
+        assert sp2.next().is_none()
+        assert !sp2.overflown()
+    }
+    sp2.feed(std.bytes.of_str("\"}}\0"))
+    let err_msg = sp2.next()
+    assert err_msg.is_some()
+    let note = read_note(err_msg ?? [])
+    if note is .Reply { id, failed, .. } { assert id == eval_id && failed } else { assert false }
+    s.browser.hear(move note)
+    assert s.browser.gone == ""
+    assert s.browser.devtools.console.len() == 2
+    assert s.browser.devtools.console[1].level == .Error
 }
