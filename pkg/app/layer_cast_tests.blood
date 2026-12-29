@@ -609,3 +609,59 @@ priv fn resting_input(move io: net.Handle) -> str needs { std.sys.Clock, std.tas
     if !c.casts[0].resting || now != left || wide != width { return "$left of $width became $now of $wide" }
     "same"
 }
+
+/// The pixel at `x`, `y` of the last texture sent, `None` when nothing was.
+priv fn sent_pixel(mut l: LayerCast, mut p: web.Page, x: u64, y: u64) -> Option<[u8; 4]> needs { std.tasks.Tasks } {
+    p.host.ensure_layout()
+    let out = layer_turn(mut l, mut p, "s1", 7, 1, base.Size { w: 400.0, h: 300.0 }, std.perf.now_ns(), false)
+    let got: Option<[u8; 4]> = .None
+    for m in out.messages {
+        let .Ok(msg) = compositor.decode(m) else { continue }
+        if msg.op is .Upload { up, from } {
+            if up.part.y.to_u64() > y || y >= (up.part.y + up.part.h).to_u64() { continue }
+            let at = from + ((y - up.part.y.to_u64()) * up.part.w.to_u64() + x) * 4
+            got = .Some([m[at], m[at + 1], m[at + 2], m[at + 3]])
+        }
+    }
+    got
+}
+
+test "canvases show in the window, and what scripts draw later follows without a look at every pixel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for kind in ["2d", "webgl", "webgl2"] {
+            let p = layer_page(net.Handle.offline()?, """
+                <!doctype html><style>body{margin:0;background:#eee}canvas{display:block}</style><canvas width=100 height=100></canvas><script>
+                var g = document.querySelector('canvas').getContext('$kind')
+                function draw(r, gr, b, a) {
+                    if (g.clearColor) { g.clearColor(r, gr, b, a); g.clear(g.COLOR_BUFFER_BIT) }
+                    else { g.clearRect(0, 0, 100, 100); g.fillStyle = 'rgba(' + [r * 255, gr * 255, b * 255, a] + ')'; g.fillRect(0, 0, 100, 100) }
+                }
+                draw(1, 0, 0, 1)
+                </script>
+                """)
+            defer p.close()
+            let l = LayerCast { enabled: true, epoch: 3 }
+            assert sent_pixel(mut l, mut p, 50, 50) == .Some([255u8, 0, 0, 255])
+            while l.more { let _ = see(mut l, mut p) }
+            assert sent_pixel(mut l, mut p, 50, 50).is_none()
+            // No document changes here.
+            let _ = p.evaluate("draw(0, 0, 1, 1)")?
+            assert sent_pixel(mut l, mut p, 50, 50) == .Some([0u8, 0, 255, 255])
+            assert sent_pixel(mut l, mut p, 50, 50).is_none()
+        }
+    }
+}
+
+test "light above a WebGL canvas's alpha stays in its channel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, """
+            <!doctype html><style>body{margin:0;background:#eee}canvas{display:block}</style><canvas width=100 height=100></canvas><script>
+            var g = document.querySelector('canvas').getContext('webgl2')
+            g.clearColor(.1, .5, 1, .84); g.clear(g.COLOR_BUFFER_BIT)
+            </script>
+            """)
+        defer p.close()
+        let l = LayerCast { enabled: true, epoch: 3 }
+        assert sent_pixel(mut l, mut p, 50, 50) == .Some([64u8, 166, 255, 255])
+    }
+}
