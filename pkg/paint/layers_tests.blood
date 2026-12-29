@@ -218,14 +218,56 @@ test "a tile's mark follows what is drawn in it, not the page around it" {
     assert tile_mark(mut pg, mut cache, p, low, 0) == was.1 && tile_mark(mut pg, mut cache, p, low, kid) != was.2
 }
 
-test "backdrop filters with more than a blur are left to the painter, unless they don't show" {
+test "backdrop filters compose blur and color matrices, and leave unsupported ones to the painter" {
     let pg = page(60.0, 60.0)
     let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 60.0, 60.0), rgb(200, 100, 50))
     let glass = add_box(mut pg, body, "div", rect(10.0, 10.0, 40.0, 40.0), base.Color { r: 255, g: 255, b: 255, a: 40 })
     pg.s.pool[glass].backdrop_filters = [.Blur(3.0), .Blur(4.0)]
     let p = planned(pg)
-    assert p.ok && p.nodes[group_of(pg, p, glass) ?? 0].backdrop == 5.0
-    let odd: Vec<Vec<css.Filter>> = [[.Brightness(0.5)], [.Saturate(1.8), .Blur(4.0)], [.Blur(4.0), .Invert(1.0)]]
+    let g = p.nodes[group_of(pg, p, glass) ?? 0]
+    assert p.ok && g.backdrop == 5.0 && g.backdrop_matrix.is_none()
+
+    // myarc.dev glassmorphism: blur(18px) saturate(1.15)
+    pg.s.pool[glass].backdrop_filters = [.Blur(18.0), .Saturate(1.15)]
+    let p2 = planned(pg)
+    let g2 = p2.nodes[group_of(pg, p2, glass) ?? 0]
+    assert p2.ok && g2.backdrop == 18.0
+    let .Some(m2) = g2.backdrop_matrix else { assert false; return }
+    let want_sat = color_filter(.Saturate(1.15))
+    for i in 0u64..20u64 { assert (m2[i] - want_sat[i]).abs() < 1.0e-5 }
+
+    // Identity color filter collapses to None.
+    pg.s.pool[glass].backdrop_filters = [.Blur(6.0), .Saturate(1.0), .Brightness(1.0)]
+    let p3 = planned(pg)
+    assert p3.ok && p3.nodes[group_of(pg, p3, glass) ?? 0].backdrop_matrix.is_none()
+
+    // Multiple color filters compose in CSS order: brightness(0.5) then invert(1.0) => 1 - 0.5*x.
+    pg.s.pool[glass].backdrop_filters = [.Brightness(0.5), .Invert(1.0)]
+    let p4 = planned(pg)
+    let g4 = p4.nodes[group_of(pg, p4, glass) ?? 0]
+    assert p4.ok && g4.backdrop == 0.0
+    let .Some(m4) = g4.backdrop_matrix else { assert false; return }
+    assert (m4[0] - (-0.5)).abs() < 1.0e-5 && (m4[4] - 1.0).abs() < 1.0e-5
+
+    // Standard color-matrix combinations that are provably clamp-safe stay on the Metal layer path.
+    let supported: Vec<Vec<css.Filter>> = [
+        [.Brightness(0.5)], [.Blur(4.0), .Invert(1.0)], [.Blur(18.0), .Saturate(1.15)],
+        [.Blur(6.0), .Contrast(0.8), .Grayscale(0.5), .Opacity(0.9)],
+        [.Brightness(1.0), .Blur(4.0), .HueRotate(45.0)], [.Blur(4.0), .Sepia(0.5)]
+    ]
+    for fs in supported {
+        pg.s.pool[glass].backdrop_filters = fs.clone()
+        assert planned(pg).ok
+    }
+
+    // Unsupported filters, pre-blur color filters, and clipping chains fall back to the painter.
+    let odd: Vec<Vec<css.Filter>> = [
+        [.DropShadow(css.Shadow { dx: 2.0, dy: 2.0, blur: 4.0, spread: 0.0, color: base.BLACK, inset: false })],
+        [.Blur(4.0), .Reference(0)],
+        [.Brightness(2.0), .Brightness(0.5)],
+        [.Brightness(2.0), .Blur(6.0)],
+        [.Saturate(1.8), .Blur(4.0)]
+    ]
     for fs in odd {
         pg.s.pool[glass].backdrop_filters = fs.clone()
         assert !planned(pg).ok && !planned(pg, true).ok

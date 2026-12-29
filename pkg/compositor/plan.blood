@@ -130,6 +130,7 @@ struct Live {
     /// In device pixels.
     blur: f64 = 0.0
     backdrop: f64 = 0.0
+    has_backdrop: bool = false
     world: Mat4
     plane: Plane
     /// Paints nothing of its own.
@@ -483,6 +484,16 @@ priv fn Planner.taps(mut p: Planner, s: f64) -> (u32, u32) {
     (first, p.frame.vals.len().to_u32() - first)
 }
 
+/// Copies `src` from `slot` into a temporary target so a backdrop color matrix can sample it without blurring.
+priv fn Planner.copy_backdrop(mut p: Planner, slot: u32, src: Area) -> Option<Soft> {
+    let (w, h) = (src.w(), src.h())
+    let to = p.grab(w, h) ?? return .None
+    let first = p.frame.vals.len().to_u32()
+    p.frame.vals.push(Val { v: [0.0, 1.0, 0.0, 0.0] })
+    p.filter(to, w, h, slot, src, 1.0, Draw { kind: K_BLUR | F_MIRROR, place: Box4 {}, first, count: 1 })
+    .Some(Soft { slot: to, f: 1.0, w, h })
+}
+
 /// Draws the layer `i` and its children.
 fn Planner.layer(mut p: Planner, t: Tree, live: [Live], textures: [Texture], i: u64, spot: Spot) {
     let v = live[i]
@@ -504,13 +515,14 @@ fn Planner.layer(mut p: Planner, t: Tree, live: [Live], textures: [Texture], i: 
     if span.is_empty() { return }
     let slot = if group { p.grab(span.w(), span.h()) } else { Option<u32>.None }
     let back: Option<(Soft, Area)> = .None
-    if v.backdrop > 0.0 {
+    if v.has_backdrop {
         let b = l_area(v)
         // Whole pixels as the CPU painter rounds them, and only those that exist.
         let r = Area { x0: (b.x0 + 0.5).floor(), y0: (b.y0 + 0.5).floor(), x1: (b.x1 + 0.5).floor(), y1: (b.y1 + 0.5).floor() }.intersect(spot.span)
         if !r.is_empty() {
             let from = Area { x0: r.x0 - spot.ox, y0: r.y0 - spot.oy, x1: r.x1 - spot.ox, y1: r.y1 - spot.oy }
-            if p.blur(spot.slot, from, v.backdrop, true) is .Some(soft) { back = .Some((soft, r)) }
+            let soft = if v.backdrop > 0.0 { p.blur(spot.slot, from, v.backdrop, true) } else { p.copy_backdrop(spot.slot, from) }
+            if soft is .Some(sf) { back = .Some((sf, r)) }
         }
     }
     if slot is .Some(made) {
@@ -554,13 +566,27 @@ priv fn Planner.body(mut p: Planner, t: Tree, live: [Live], textures: [Texture],
     if l.clip is .Some(c) { s = p.clip(s, v.plane, c) }
     if s.cut.is_empty() { return }
     if back is .Some((soft, from)) {
+        let first: u32 = 0
+        let count: u32 = 0
+        let changes_alpha = false
+        if l.backdrop_matrix is .Some(m) {
+            first = p.frame.vals.len().to_u32()
+            count = 5
+            p.frame.vals.push(Val { v: [m[0], m[1], m[2], m[3]] })
+            p.frame.vals.push(Val { v: [m[5], m[6], m[7], m[8]] })
+            p.frame.vals.push(Val { v: [m[10], m[11], m[12], m[13]] })
+            p.frame.vals.push(Val { v: [m[15], m[16], m[17], m[18]] })
+            p.frame.vals.push(Val { v: [m[4], m[9], m[14], m[19]] })
+            changes_alpha = m[15] != 0.0 || m[16] != 0.0 || m[17] != 0.0 || m[18] != 1.0 || m[19] != 0.0
+        }
         p.draw(s, v.plane, Draw {
             kind: K_SCREEN, place: v.bounds, radii: l.radii, source: soft.slot
             uv: f4(s.ox - from.x0, s.oy - from.y0, 1.0 / soft.f, 0.0)
             lim: f4(0.5, 0.5, soft.w - 0.5, soft.h - 0.5)
+            first, count
             // A group is clear where nothing was drawn. Laid over it, the blur would let the sharp original
-            // through. The frame has no clear pixels.
-            replace: s.slot != FRAME_SLOT
+            // through. The frame has no clear pixels, unless the backdrop matrix changes alpha.
+            replace: s.slot != FRAME_SLOT || changes_alpha
         })
     }
     if !v.bare { p.content(s, v, l, textures, blend) }
