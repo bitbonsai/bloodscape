@@ -13,6 +13,7 @@ the home folder) that it leaves behind. Programs started are `/usr/bin/true`; se
 import base64
 import ctypes
 import errno
+import hashlib
 import http.server
 import json
 import os
@@ -393,8 +394,22 @@ class Home(http.server.BaseHTTPRequestHandler):
     """A device on the home network that lets anybody in: only the browser protects it."""
     hits = []
 
+    def live(self):
+        """A WebSocket that notes what is said to it, in short messages."""
+        key = self.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                         + base64.b64encode(hashlib.sha1(key.encode()).digest()) + b"\r\n\r\n")
+        self.close_connection = True
+        while len(head := self.rfile.read(6)) == 6:
+            said = bytes(b ^ head[2 + i % 4] for i, b in enumerate(self.rfile.read(head[1] & 127)))
+            if head[0] & 15 != 1:
+                break
+            self.hits.append("live " + said.decode())
+
     def do_GET(self):
         self.hits.append(self.path)
+        if self.path == "/live":
+            return self.live()
         body = b"<!doctype html><title>home</title><p>home page"
         self.send_response(200)
         self.send_header("content-type", "text/html")
@@ -519,7 +534,8 @@ setTimeout(() => { location = to('location') }, 400);
 
 @section
 def mixed_trust():
-    """Local and public documents in one page process: a public one gets nothing at home, whatever is around it."""
+    """Local and public documents in one page process: from the first public one on, nothing in it gets home. The
+    network process can't tell who in there is asking. Other page processes, and the user, still get there."""
     home, internet = (http.server.ThreadingHTTPServer(("127.0.0.1", 0), h) for h in (Home, Internet))
     for x in (home, internet):
         threading.Thread(target=x.serve_forever, daemon=True).start()
@@ -542,19 +558,34 @@ def mixed_trust():
             time.sleep(1.5)
             return [h for h in Home.hits if "bad" in h]
 
+        beside = local()
         s = local()
         got = c.value(s, text(other + "other"))
         check("a local page reaches another local origin", "home page" in str(got), got)
+        c.value(s, "new Promise(r=>{window.ends=0;window.live=new WebSocket('ws://'+location.host+'/live');live.onopen=()=>{live.send('before');r(1)};live.onclose=()=>{ends++;r(0)}})")
         frame = "new Promise(r=>{const f=document.createElement('iframe');f.onload=()=>r('there');%sf.src=%s;document.body.append(f)})"
         c.value(s, frame % ("", json.dumps(run_there("frame"))))
         got = arrived()
         check("a public frame in a local page gets nothing at home", not got, got)
-        got = c.value(s, text("/own"))
-        check("and the local page still has its own origin", "home page" in str(got), got)
+        c.value(s, "live.send('after');1")
+        got = [c.until(s, "ends", 1), [h for h in Home.hits if h.startswith("live")]]
+        check("a WebSocket from before ends there, and says nothing more", got == [1, ["live before"]], got)
+        Home.hits.clear()
+        got = [c.value(s, text(url)) for url in ("/own", other + "own")]
         for how in ("", "noopener"):
-            c.value(s, f"window.open('/mine-{how}','_blank','{how}');1")
+            c.value(s, f"window.open('/own-{how}','_blank','{how}');1")
         time.sleep(0.7)
-        check("and opens windows there, with and without noopener", {"/mine-", "/mine-noopener"} <= set(Home.hits), Home.hits)
+        check("nor does anything that says it is the local page", got == ["refused"] * 2 and Home.hits == [], (got, Home.hits))
+        got = [c.value(beside, text(url)) for url in ("/own", other + "own")]
+        check("a local page in a page process of its own isn't touched by that", all("home page" in str(g) for g in got), got)
+        s = local()
+        c.value(s, frame % ("", json.dumps("http://public.example/")))
+        got = c.value(s, text("/own"))
+        check("nor does the local page, with any public frame in it", got == "refused", got)
+        c.send("Page.navigate", s, url=at_home + "again")
+        c.until(s, "location.pathname", "/again")
+        got = [c.value(s, text(url)) for url in ("/own", other + "own")]
+        check("and the user opens the page again, with all it could do", all("home page" in str(g) for g in got), got)
 
         s = local()
         c.value(s, frame % ("f.sandbox='allow-scripts allow-popups allow-forms allow-top-navigation';", json.dumps(run_there("sandboxed"))))
@@ -567,7 +598,9 @@ def mixed_trust():
             got = arrived()
             check(f"local opener, public child{', ' + how if how else ''}: no window, frame or request of the child gets home", not got, got)
             got = c.value(s, text("/own"))
-            check(f"local opener, public child{', ' + how if how else ''}: the opener still has its own origin", "home page" in str(got), got)
+            alone = how == "noopener"
+            check(f"local opener, public child{', ' + how if how else ''}: the opener {'is in another page process, and still gets home' if alone else 'shares its page process, and gets nothing either'}",
+                  "home page" in str(got) if alone else got == "refused", got)
 
         # What the child opens is a page process of its own, and what that one opens too.
         s = local()
@@ -663,8 +696,16 @@ def orders():
             c.send("Fetch.continueRequest", s, requestId=p["requestId"], headers=[{"name": k, "value": change(v) if k.lower() == "cookie" else v} for k, v in p["request"]["headers"].items()])
             got = json.loads(c.value(s, "window.held")).get("cookie")
             check(f"a client sends on the cookies it was shown, {what}", "hidden=1" in shown and got == change(shown), (shown, got))
-        c.send("Fetch.disable", s)
+        # What the client was shown, or changed, ends with the cookies.
+        c.events.clear()
+        c.value(s, "window.held=fetch('/echo-held').then(r=>r.text());1")
+        p = seen("Fetch.requestPaused")
+        shown = next((v for k, v in p["request"]["headers"].items() if k.lower() == "cookie"), "")
         c.send("Network.clearBrowserCookies", s)
+        c.send("Fetch.continueRequest", s, requestId=p["requestId"])
+        got = json.loads(c.value(s, "window.held"))
+        check("a request that waited while cookies were cleared goes without them", "hidden=1" in shown and "cookie" not in got, (shown, got))
+        c.send("Fetch.disable", s)
         got = sent()
         check("order: cookies cleared", "cookie" not in got, got)
         c.send("Fetch.enable", s, patterns=[{"urlPattern": "*made-up*"}])

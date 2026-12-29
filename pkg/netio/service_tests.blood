@@ -23,7 +23,8 @@ priv fn serve_test_site(listener: std.os.Fd, port: u16) needs { std.sys.Net } {
         if path == "/secret-hop" { status = "302 Found"; more = "Location: /a\r\nSet-Cookie: other=server-4712; Path=/other; HttpOnly\r\n" }
         if path == "/cut" { std.sys.Net.close_quiet(move c); continue }
         if path == "/file" { more = "Content-Disposition: attachment\r\n" }
-        if path == "/cookies" { body = cookie }
+        if path == "/locked" { status = "401 Unauthorized" }
+        if path == "/cookies" || path == "/locked" { body = cookie }
         let _ = try std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$more\r\n$body"))
         std.sys.Net.close_quiet(move c)
         if path == "/stop" { return }
@@ -224,45 +225,46 @@ test "a page of the home network uses it, and what it frames from the internet d
                 && fetched(mut h, fetch_from(page, "http://127.0.0.1:$port/other")) == "body of /other"
                 && fetched(mut h, Request { url: "http://public.test/ad", dest: .Frame, referrer: page.clone() }) == "body of /ad"
                 && refused_home(fetched(mut h, fetch_from("http://public.test/ad", "http://localhost:$port/api")))
-                && fetched(mut h, fetch_from(page, "http://localhost:$port/again")) == "body of /again"
+                && refused_home(fetched(mut h, fetch_from(page, "http://localhost:$port/again")))
         })
         assert ok
     }
 }
 
-test "a public frame in a local page ends what the process may do at home, but for the page's own origin" {
+test "a public frame in a local page ends what the process may do at home, whoever it says is asking" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut b, port =>
+            // Two local origins that use each other, and then an advertisement in one of them.
             let page = "http://localhost:$port/"
+            let second = "http://127.0.0.1:$port/"
             let ad = "http://public.test/ad"
-            let other = "http://127.0.0.1:$port/other"
-            let before = fetched(mut h, document(page)) == "body of /" && fetched(mut h, fetch_from(page, other)) == "body of /other"
-                && fetched(mut h, sent_to(page, ad, .Frame)) == "body of /ad"
-            // What it asks for in its own name, or in nobody's, as a sandboxed frame does.
-            let honest = true
-            for from in [ad, "", "about:blank", "about:srcdoc", "data:text/html,x"] {
-                for url in ["${page}api", other.clone(), "http://192.168.1.1/", "http://rebind.test/"] {
-                    if !refused_home(fetched(mut h, fetch_from(from, url))) { honest = false }
-                    if !refused_home(fetched(mut h, sent_to(from, url, .Frame))) { honest = false }
-                    if !refused_home(fetched(mut h, sent_to(from, url))) { honest = false }
+            let before = fetched(mut h, document(page)) == "body of /" && fetched(mut h, sent_to(page, second, .Frame)) == "body of /"
+                && fetched(mut h, fetch_from(page, "${page}api")) == "body of /api" && fetched(mut h, fetch_from(page, "${second}api")) == "body of /api"
+                && fetched(mut h, fetch_from(second, "${page}api")) == "body of /api" && fetched(mut h, sent_to(page, ad, .Frame)) == "body of /ad"
+            // In its own name, in nobody's, as a sandboxed frame asks, and in the name of the pages around it.
+            let shut = true
+            for from in [ad, "", "about:blank", "about:srcdoc", "data:text/html,x", page.clone(), second.clone(), "blob:${page}1"] {
+                for url in ["${page}api", "${second}api", "http://192.168.1.1/", "http://rebind.test/", "${page}to?${page}api", "http://public.test/to?${page}api"] {
+                    if !refused_home(fetched(mut h, fetch_from(from, url))) { shut = false }
+                    if !refused_home(fetched(mut h, sent_to(from, url, .Frame))) { shut = false }
+                    if !refused_home(fetched(mut h, sent_to(from, url))) { shut = false }
+                }
+                for to in ["localhost", "127.0.0.1"] {
+                    let id = h.fresh_id()
+                    h.send(.WsOpen { inspect: false, id, url: "ws://$to:$port/", protocols: [], origin: base.own(from) })
+                    if !(h.next(5_000_000_000) is .Some(.Failed { id: got, kind: .Blocked, .. }) && got == id) { shut = false }
                 }
             }
-            // In the page's name it gets to the page's origin, where it is already, and no farther.
-            let forged = true
-            for url in [other.clone(), "http://192.168.1.1/", "http://rebind.test/", "${page}to?$other"] {
-                if !refused_home(fetched(mut h, fetch_from(page, url))) { forged = false }
-                if !refused_home(fetched(mut h, sent_to(page, url))) { forged = false }
-                if !refused_home(fetched(mut h, sent_to(page, url, .Frame))) { forged = false }
-            }
-            let id = h.fresh_id()
-            h.send(.WsOpen { inspect: false, id, url: "ws://127.0.0.1:$port/", protocols: [], origin: page.clone() })
-            let socket = h.next(5_000_000_000) is .Some(.Failed { kind: .Blocked, .. })
-            let own = fetched(mut h, fetch_from(page, "${page}api")) == "body of /api"
-            // Its own links work as well, and give it nothing back. The user's word does.
-            let moved = fetched(mut h, sent_to(page, "${page}two")) == "body of /two" && refused_home(fetched(mut h, fetch_from(page, other)))
+            // The page's own word for where the user goes doesn't count either.
+            h.send(.AllowNavigation(page.clone()))
+            h.send(.AllowHistory)
+            let unasked = refused_home(fetched(mut h, document(page)))
+            // A page process without anything public in it goes on as before.
+            let beside = opened_page(mut b, 2, 0, [document(page), fetch_from(page, "${page}api"), fetch_from(page, "${second}api")]) == ["body of /", "body of /api", "body of /api"]
+            // The user's word opens the page again, and with it all it could do.
             b.say(.AllowNavigation { link: 1, url: page.clone() })
-            let user = fetched(mut h, document(page)) == "body of /" && fetched(mut h, fetch_from(page, other)) == "body of /other"
-            before && honest && forged && socket && own && moved && user
+            let user = fetched(mut h, document(page)) == "body of /" && fetched(mut h, fetch_from(page, "${page}api")) == "body of /api" && fetched(mut h, fetch_from(page, "${second}api")) == "body of /api"
+            before && shut && unasked && beside && user
         })
         assert ok
     }
@@ -281,12 +283,19 @@ test "a public window that a local page opened can't send any window home" {
             for url in [page.clone(), "http://127.0.0.1:$port/", "http://10.0.0.1/"] { if !refused_home(fetched(mut h, sent_to(child, url))) { shut = false } }
             // A server in between doesn't change who asked.
             let bounced = refused_home(fetched(mut h, sent_to(child, "http://public.test/to?$page")))
-            // The opener is still there, and still a local page.
-            let own = fetched(mut h, fetch_from(page, "${page}api")) == "body of /api"
+            // Nor does it get to the opener's server by saying it is the opener.
+            let forged = true
+            for from in [page.clone(), "http://127.0.0.1:$port/"] {
+                if !refused_home(fetched(mut h, fetch_from(from, "${page}api"))) { forged = false }
+                if !refused_home(fetched(mut h, sent_to(from, "${page}api"))) { forged = false }
+            }
+            // The user opens a local page in one of the windows. The public one is still there.
+            b.say(.AllowNavigation { link: 1, url: page.clone() })
+            let user = fetched(mut h, document(page)) == "body of /" && refused_home(fetched(mut h, fetch_from(page, "${page}api")))
             // Alone again, the public window is a public page like any other, whoever it says it is.
             b.say(.Windows { link: 1, count: 1 })
             let alone = fetched(mut h, sent_to(child, "http://public.test/on")) == "body of /on" && refused_home(fetched(mut h, fetch_from(page, "${page}api")))
-            opened && away && shut && bounced && own && alone
+            opened && away && shut && bounced && forged && user && alone
         })
         assert ok
     }
@@ -323,10 +332,10 @@ test "a page process starts with what the one that opened it may do" {
             let started = fetched(mut h, document(page)) == "body of /"
             let local = opened_page(mut b, 2, 1, [sent_to(page, other), fetch_from(other, own), sent_to(other, ad), fetch_from(ad, own)])
                 == ["body of /other", "body of /api", "body of /ad", "refused"]
-            // From one with a public frame: the local page's own origin if it was that page, and nothing for the frame.
+            // From one with a public frame: nothing, whoever in it says that it opened this.
             let framed = fetched(mut h, sent_to(page, ad, .Frame)) == "body of /ad"
             let by_frame = opened_page(mut b, 3, 1, [sent_to(ad, own), document(own), document(other)]) == ["refused", "refused", "refused"]
-            let by_page = opened_page(mut b, 4, 1, [sent_to(page, own), sent_to(page, other)]) == ["body of /api", "refused"]
+            let by_page = opened_page(mut b, 4, 1, [sent_to(page, own), sent_to(page, other), fetch_from(own, own)]) == ["refused", "refused", "refused"]
             // From one that has gone, who knows. From nobody, it is the user's.
             let by_none = opened_page(mut b, 5, 99, [document(own)]) == ["refused"]
             let by_user = opened_page(mut b, 6, 0, [document(own), fetch_from(own, other)]) == ["body of /api", "body of /other"]
@@ -474,28 +483,100 @@ priv fn with_cookies(mut h: Handle, url: str, cookies: str) -> str {
     fetched(mut h, move r)
 }
 
-test "a mask is good for the server it is from, and nowhere else" {
+test "a mask is only to show: sent back it brings no cookie, and none that is gone" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen = std.sync.Channel.unbounded<str>()
         let ok = with_network({ mut h, mut b, port =>
             let page = "http://127.0.0.1:$port/"
-            b.say(.ReplaceCookies([Cookie { name: "sid", value: "hidden-4711", domain: "127.0.0.1", host_only: true, http_only: true }]))
+            let sid = Cookie { name: "sid", value: "hidden-4711", domain: "127.0.0.1", host_only: true, http_only: true }
+            b.say(.ReplaceCookies([sid.clone()]))
+            // One mask from asking, and others from looking on.
             let id = h.fresh_id()
             h.send(.RequestCookies { id, url: page.clone(), top: page.clone(), ancestor: false })
             let mask = if h.next(5_000_000_000) is .Some(.Cookies { text, .. }) { text.clone() } else { "" }
-            let back = with_cookies(mut h, page, mask) == "sid=hidden-4711"
-            let away = with_cookies(mut h, "http://public.test/", mask) == ""
-            let unknown = with_cookies(mut h, "http://public.test/", "$MASK${"0".repeat(32)}") == ""
-            // What a client named, for a request that the page process says goes to `public.test`.
-            let named = "$MASK${"1".repeat(32)}"
-            b.say(.Secret(Secret { mask: named.clone(), origin: "http://public.test", value: "sid=hidden-4711; mine=1" }))
-            let partly = with_cookies(mut h, "http://public.test/", named) == "mine=1"
-            // And one where the client itself named the address.
-            let sure = "$MASK${"2".repeat(32)}"
-            b.say(.Secret(Secret { mask: sure.clone(), origin: "http://public.test", value: "sid=hidden-4711", sure: true }))
-            let whole = with_cookies(mut h, "http://public.test/", sure) == "sid=hidden-4711"
-            is_mask(mask) && back && away && unknown && partly && whole
+            let look = document("${page}secret")
+            look.inspect = true
+            let looked = heard(mut h, h.start(move look))
+            let masks: Vec<str> = []
+            for x in secrets_said(mut b, 2) { masks.push(x.mask.clone()) }
+            let had = is_mask(mask) && masks.len() == 2 && masks[0] == mask && has_text(looked, mask) && has_text(looked, masks[1])
+            // While the cookie is there, any request takes it along, and a mask or its text changes nothing.
+            let same = with_cookies(mut h, page, mask) == "sid=hidden-4711" && with_cookies(mut h, page, "sid=hidden-4711; forged=1") == "sid=hidden-4711"
+            // Another user: only what is in the jar now goes out.
+            b.say(.ReplaceCookies([Cookie { name: "other", value: "1", domain: "127.0.0.1", host_only: true }]))
+            let changed = true
+            for m in masks { if with_cookies(mut h, page, m) != "other=1" { changed = false } }
+            // `Storage.clearCookies`: the server gets nothing.
+            b.say(.ReplaceCookies([]))
+            let cleared = fetched(mut h, document("${page}cookies")) == ""
+            for m in masks { if with_cookies(mut h, page, m) != "" { cleared = false } }
+            let plain = with_cookies(mut h, page, "sid=hidden-4711") == ""
+            // Another server never did.
+            for m in masks { if with_cookies(mut h, "http://public.test/", m) != "" { cleared = false } }
+            let _ = seen.send("$had $same $changed $cleared $plain, ${masks.len()} masks")
+            had && same && changed && cleared && plain
         })
-        assert ok
+        let what = seen.recv() ?? "the network didn't start"
+        seen.release()
+        std.test.assert_msg(ok, what)
+    }
+}
+
+/// The browser process lets page process `link` send `value` to `url`, with the token that has `n` in it.
+priv fn allow_cookies(b: TestBrowser, link: u32, n: str, url: str, value: str, sure: bool = false) -> str needs { std.sys.Net } {
+    let token = "$MASK${n.repeat(32)}"
+    b.say(.Override { link, change: CookieOverride { token: token.clone(), url: base.own(url), origin: home_origin(url), value: base.own(value), sure } })
+    token
+}
+
+test "a client changes the cookies of one request, and no other takes them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen = std.sync.Channel.unbounded<str>()
+        let ok = with_network({ mut h, mut b, port =>
+            let page = "http://127.0.0.1:$port/"
+            let at = "${page}cookies"
+            let jar = "sid=hidden-4711"
+            let both = "$jar; mine=1"
+            let sid = Cookie { name: "sid", value: "hidden-4711", domain: "127.0.0.1", host_only: true, http_only: true }
+            b.say(.ReplaceCookies([sid.clone()]))
+            let one = allow_cookies(b, 1, "1", at, both)
+            let once = with_cookies(mut h, page, one) == both && with_cookies(mut h, page, one) == jar
+            // Not for another address, and that was its one time.
+            let two = allow_cookies(b, 1, "2", "${page}elsewhere", both)
+            let elsewhere = with_cookies(mut h, page, two) == jar && with_cookies(mut h, page, two) == jar
+            // Not in another page process.
+            let three = allow_cookies(b, 1, "3", at, both)
+            let r = document(at)
+            r.cookies = .Some(three.clone())
+            let stranger = opened_page(mut b, 2, 0, [r]) == [jar.clone()]
+            // A redirect to the same server and a question for a password are the same request, once more.
+            let six = allow_cookies(b, 1, "6", "${page}to?$at", both)
+            let hop = document("${page}to?$at")
+            hop.inspect = true
+            hop.cookies = .Some(six.clone())
+            let id = h.start(move hop)
+            let next: Option<Request> = .None
+            while next is .None && h.next(5_000_000_000) is .Some(e) { if e is .Head { id: got, head } && got == id && head.hop.len() == 1 { next = .Some(head.hop[0].clone()) } }
+            let hopped = next is .Some(n) && n.cookies == .Some(six.clone()) && fetched(mut h, n.clone()) == both && with_cookies(mut h, page, six) == jar
+            let seven = allow_cookies(b, 1, "7", "${page}locked", both)
+            let asked = true
+            for _ in 0..2 { let q = document("${page}locked"); q.cookies = .Some(seven.clone()); if fetched(mut h, move q) != both { asked = false } }
+            // Cleared before the request goes: what was the jar's stays here, by whatever name it goes.
+            let late = [allow_cookies(b, 1, "8", at, both), allow_cookies(b, 1, "9", at, jar, true)]
+            b.say(.ReplaceCookies([]))
+            let cleared = with_cookies(mut h, page, late[0]) == "mine=1" && with_cookies(mut h, page, late[1]) == ""
+            b.say(.ReplaceCookies([sid.clone()]))
+            let none = with_cookies(mut h, page, "") == ""
+            // To another server, that the page process named: only what isn't for this one. The client's own word is enough.
+            let there = "http://public.test/"
+            let partly = with_cookies(mut h, there, allow_cookies(b, 1, "4", "${there}cookies", both)) == "mine=1"
+            let whole = with_cookies(mut h, there, allow_cookies(b, 1, "5", "${there}cookies", both, true)) == both
+            let _ = seen.send("$once $elsewhere $stranger $partly $whole $hopped $asked $cleared $none")
+            once && elsewhere && stranger && partly && whole && hopped && asked && cleared && none
+        })
+        let what = seen.recv() ?? "the network didn't start"
+        seen.release()
+        std.test.assert_msg(ok, what)
     }
 }
 

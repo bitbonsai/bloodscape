@@ -14,13 +14,12 @@ priv struct DeskPage {
     /// The privileged commands for its loop. Only the browser process's words go in here.
     say: std.sync.Sink<Cmd>
     waker: Option<std.sys.Waker>
-    /// `Io.exposed` and `Io.trusted`, for the page processes it opens.
+    /// `Io.exposed`, for the page processes it opens.
     exposed: bool
-    trusted: Vec<str>
 }
 
 /// A page process that is to be served, without its socket yet.
-priv struct Arrival { id: u32, keep: bool, exposed: bool, trusted: Vec<str>, config: Config, cmds: std.sync.Channel<Cmd> }
+priv struct Arrival { id: u32, keep: bool, exposed: bool, config: Config, cmds: std.sync.Channel<Cmd> }
 
 pub linear struct Desk {
     /// The browser process's socket. One, or none once that is gone.
@@ -31,7 +30,8 @@ pub linear struct Desk {
     /// The main thread's.
     waker: std.sys.Waker
     gone: bool = false
-    /// What is under the masks that page processes have (`masks.blood`).
+    /// The masks that page processes have, so that the same cookies keep the same one. Nothing here ever
+    /// takes one off (`masks.blood`).
     secrets: Secrets
     untold: Vec<Secret> = []
     count: u64 = 0
@@ -102,12 +102,12 @@ pub fn Desk.hear(mut d: Desk, jar: std.sync.Shared<std.sync.Mutex<Jar>>, now: i6
     }
 }
 
-/// What a page process may do at home that page process `opener` opened; 0 when the user did. One that
+/// `Io.exposed` of a page process that page process `opener` opened; 0 when the user did. One that
 /// isn't here any more could have shown anything.
-priv fn Desk.standing(d: Desk, opener: u32) -> (bool, Vec<str>) {
-    if opener == 0 { return (false, []) }
-    for p in d.pages.view_linear() { if p.id == opener { return (p.exposed, p.trusted.clone()) } }
-    (true, [])
+priv fn Desk.standing(d: Desk, opener: u32) -> bool {
+    if opener == 0 { return false }
+    for p in d.pages.view_linear() { if p.id == opener { return p.exposed } }
+    true
 }
 
 priv fn put_lines(mut jar: Jar, lines: Vec<(str, str)>, now: i64) {
@@ -118,12 +118,12 @@ pub fn Desk.act(mut d: Desk, move c: HostCmd, jar: std.sync.Shared<std.sync.Mute
     match move c {
         .Attach { link, keep, opener, config } => {
             let cmds = std.sync.Channel.unbounded<Cmd>()
-            let (exposed, trusted) = d.standing(opener)
+            let exposed = d.standing(opener)
             // Files are read in page processes, under their lock, or not at all.
             config.allow_file = false
             config.link = -1
-            d.pages.push_linear(DeskPage { id: link, say: cmds.sink(), waker: .None, exposed, trusted: trusted.clone() })
-            d.arrivals.push_linear(Arrival { id: link, keep, exposed, trusted, config: move config, cmds: move cmds })
+            d.pages.push_linear(DeskPage { id: link, say: cmds.sink(), waker: .None, exposed })
+            d.arrivals.push_linear(Arrival { id: link, keep, exposed, config: move config, cmds: move cmds })
             d.waker.wake()
         }
         .Begin { link, previous, config, cookies, lines, http } => {
@@ -138,7 +138,7 @@ pub fn Desk.act(mut d: Desk, move c: HostCmd, jar: std.sync.Shared<std.sync.Mute
             if !d.pages.view_linear().any({ p => p.id == link }) { d.say(.Snapshot { link, ok: false, cookies: [], http: "" }) }
             else { d.tell(link, .Finish { ticket, snapshot }) }
         }
-        .ReplaceCookies(list) => jar.with_mutex({ mut j => j.replace(list, now) })
+        .ReplaceCookies(list) => { jar.with_mutex({ mut j => j.replace(list, now) }); d.secrets = Secrets.new() }
         .PutCookies(lines) => { jar.with_mutex({ mut j => put_lines(mut j, lines, now) }); for p in d.pages.view_linear() { if p.waker is .Some(w) { w.wake() } } }
         .ClearHttp(link) => d.tell(link, .ClearHttp)
         .SetHeaders { link, headers } => d.tell(link, .SetHeaders(move headers))
@@ -147,7 +147,11 @@ pub fn Desk.act(mut d: Desk, move c: HostCmd, jar: std.sync.Shared<std.sync.Mute
         .AllowNavigation { link, url } => d.tell(link, .AllowNavigation(move url))
         .AllowHistory(link) => d.tell(link, .AllowHistory)
         .Windows { link, count } => d.tell(link, .Windows(count))
-        .Secret(x) => d.secrets.put(x)
+        .Override { link, change } => {
+            // Now, in the order of the browser's words: what it takes out of the jar later is not to go out.
+            change.held = jar.with_mutex({ mut j => j.held(change, now) })
+            d.tell(link, .CookieOverride(move change))
+        }
     }
 }
 
@@ -189,7 +193,7 @@ priv fn start_page(starts: std.sync.Channel<Start>, move desk: std.sync.Shared<s
 /// The loop for one page process, until it or the browser process has gone.
 priv fn serve_page(move a: Arrival, move fd: std.os.Fd, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move jar: std.sync.Shared<std.sync.Mutex<Jar>>, boot: std.sync.Channel<Boot>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
-    let Arrival { id, keep, exposed, trusted, config, cmds } = move a
+    let Arrival { id, keep, exposed, config, cmds } = move a
     let events = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     match move (try io_open(config, to, boot)) {
@@ -199,7 +203,6 @@ priv fn serve_page(move a: Arrival, move fd: std.os.Fd, move desk: std.sync.Shar
             io.desk.push_linear(desk.share())
             io.link_id = id
             io.exposed = exposed
-            io.trusted = trusted.clone()
             let link = Link.new(move fd, true)
             link.keep = keep
             link.over = keep
