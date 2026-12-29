@@ -347,8 +347,9 @@ priv fn obs_native_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bo
                 let mapper = rt.hidden(callee, 3)
                 let sub_val = rt.arg(a, 0)
                 let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
-                // st = [idx, active_inners, outer_done]
-                let st = rt.new_array([js.Value.int(0), js.Value.int(0), js.FALSE])
+                // st = [idx, active_inner, outer_done, queue, head, draining]
+                let q = rt.new_array([])
+                let st = rt.new_array([js.Value.int(0), js.FALSE, js.FALSE, q, js.Value.int(0), js.FALSE])
                 let n = rt.new_native_with(m, 22, "", 1, [sub_val, mapper, st])
                 let c = rt.new_native_with(m, 24, "", 0, [sub_val, st])
                 let obs = obs_make_observer(mut rt, n, obs_forward_err(mut rt, m, sub_val), c)
@@ -358,34 +359,28 @@ priv fn obs_native_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bo
                 let sub_val = rt.hidden(callee, 2)
                 let mapper = rt.hidden(callee, 3)
                 let st = rt.hidden(callee, 4)
-                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
-                let idx = (obs_get(mut rt, st, 0) ?? js.Value.int(0)).as_num()
-                obs_set(mut rt, st, 0, js.Value.num(idx + 1.0))
-                let raw = rt.call(mapper, js.UNDEFINED, [rt.arg(a, 0), js.Value.num(idx)]) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
-                let ih = Observable_from(mut rt, raw) catch { js.Throw { v } => { Subscriber_error(mut rt, sh, v); return true } }
-                let inner_obs = wrap_observable(mut rt, ih)
-                let cnt = (obs_get(mut rt, st, 1) ?? js.Value.int(0)).as_num()
-                obs_set(mut rt, st, 1, js.Value.num(cnt + 1.0))
-                let ic = rt.new_native_with(m, 23, "", 0, [sub_val, st])
-                let iobs = obs_make_observer(mut rt, obs_forward_next(mut rt, m, sub_val), obs_forward_err(mut rt, m, sub_val), ic)
-                obs_sub_with_signal(mut rt, inner_obs, iobs, Subscriber_signal(rt, sh))?
+                let q = obs_get(mut rt, st, 3) ?? js.UNDEFINED
+                rt.array_push(q, rt.arg(a, 0))
+                let active = rt.truthy(obs_get(mut rt, st, 1) ?? js.FALSE)
+                let draining = rt.truthy(obs_get(mut rt, st, 5) ?? js.FALSE)
+                if !active && !draining { obs_flatmap_drain(mut rt, m, sub_val, mapper, st)? }
             }
             23 => {
                 let sub_val = rt.hidden(callee, 2)
-                let st = rt.hidden(callee, 3)
-                let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
-                let cnt = (obs_get(mut rt, st, 1) ?? js.Value.int(0)).as_num() - 1.0
-                obs_set(mut rt, st, 1, js.Value.num(cnt))
-                let outer_done = rt.truthy(obs_get(mut rt, st, 2) ?? js.FALSE)
-                if outer_done && cnt <= 0.0 { Subscriber_complete(mut rt, sh) }
+                let mapper = rt.hidden(callee, 3)
+                let st = rt.hidden(callee, 4)
+                obs_set(mut rt, st, 1, js.FALSE)
+                let draining = rt.truthy(obs_get(mut rt, st, 5) ?? js.FALSE)
+                if !draining { obs_flatmap_drain(mut rt, m, sub_val, mapper, st)? }
             }
             24 => {
                 let sub_val = rt.hidden(callee, 2)
                 let st = rt.hidden(callee, 3)
                 let .Some(sh) = obs_sub_handle(rt, sub_val) else { return true }
                 obs_set(mut rt, st, 2, js.TRUE)
-                let cnt = (obs_get(mut rt, st, 1) ?? js.Value.int(0)).as_num()
-                if cnt <= 0.0 { Subscriber_complete(mut rt, sh) }
+                let active = rt.truthy(obs_get(mut rt, st, 1) ?? js.FALSE)
+                let draining = rt.truthy(obs_get(mut rt, st, 5) ?? js.FALSE)
+                if !active && !draining { Subscriber_complete(mut rt, sh) }
             }
             25 => {
                 let src = rt.hidden(callee, 2)
@@ -679,6 +674,34 @@ priv fn obs_get(mut rt: js.Runtime, arr: js.Value, i: u32) -> Option<js.Value> {
 priv fn obs_set(mut rt: js.Runtime, arr: js.Value, i: u32, v: js.Value) {
     let _ = try rt.set(arr, js.Key.index(i), v)
 }
+priv fn obs_flatmap_drain(mut rt: js.Runtime, m: u32, sub_val: js.Value, mapper: js.Value, st: js.Value) fails { js.Throw } {
+    let .Some(sh) = obs_sub_handle(rt, sub_val) else { return }
+    obs_set(mut rt, st, 5, js.TRUE)
+    while Subscriber_active(rt, sh) && !rt.truthy(obs_get(mut rt, st, 1) ?? js.FALSE) {
+        let q = obs_get(mut rt, st, 3) ?? js.UNDEFINED
+        let head = (obs_get(mut rt, st, 4) ?? js.Value.int(0)).as_num().to_u32()
+        let len = (rt.get_str(q, "length") ?? js.Value.int(0)).as_num().to_u32()
+        if head >= len {
+            obs_set(mut rt, st, 5, js.FALSE)
+            if rt.truthy(obs_get(mut rt, st, 2) ?? js.FALSE) { Subscriber_complete(mut rt, sh) }
+            return
+        }
+        let val = obs_get(mut rt, q, head) ?? js.UNDEFINED
+        obs_set(mut rt, q, head, js.UNDEFINED)
+        obs_set(mut rt, st, 4, js.Value.num((head + 1).to_f64()))
+        let idx = (obs_get(mut rt, st, 0) ?? js.Value.int(0)).as_num()
+        obs_set(mut rt, st, 0, js.Value.num(idx + 1.0))
+        let raw = rt.call(mapper, js.UNDEFINED, [val, js.Value.num(idx)]) catch { js.Throw { v } => { obs_set(mut rt, st, 5, js.FALSE); Subscriber_error(mut rt, sh, v); return } }
+        let ih = Observable_from(mut rt, raw) catch { js.Throw { v } => { obs_set(mut rt, st, 5, js.FALSE); Subscriber_error(mut rt, sh, v); return } }
+        let inner_obs = wrap_observable(mut rt, ih)
+        obs_set(mut rt, st, 1, js.TRUE)
+        let ic = rt.new_native_with(m, 23, "", 0, [sub_val, mapper, st])
+        let iobs = obs_make_observer(mut rt, obs_forward_next(mut rt, m, sub_val), obs_forward_err(mut rt, m, sub_val), ic)
+        obs_sub_with_signal(mut rt, inner_obs, iobs, Subscriber_signal(rt, sh))?
+    }
+    obs_set(mut rt, st, 5, js.FALSE)
+}
+
 priv fn obs_run_cleanup(mut rt: js.Runtime, cleanup: js.Value) {
     if rt.is_callable(cleanup) { let _ = try rt.call(cleanup, js.UNDEFINED, []) }
 }
