@@ -1,6 +1,5 @@
-/// The browser as the window knows it: one connection, and the page that shows. Pure: it takes notes
-/// from the child and gives back commands. Tabs would add pages here; every page has its own session,
-/// input state and picture already.
+/// The browser as the window knows it: one connection, the page that shows, and those of other tabs. Pure: it takes
+/// notes from the child and gives back commands. Every page has its own session and input state; see `tabs.blood`.
 namespace shell
 
 @derive(Copy, Eq)
@@ -43,6 +42,19 @@ pub struct Page {
     told: Option<View> = .None
     resizing: bool = false
     emulated_scheme: Option<Appearance> = .None
+    /// It has shown a document, so `url` is where the tab is.
+    landed: bool = false
+    /// Another page opened it.
+    adopted: bool = false
+    /// The person opened a file here. A page may not claim to be one by itself: its address is opened again
+    /// when the tab wakes, and that would hand the file over.
+    files: bool = false
+    /// Where to scroll to once it has loaded: the tab slept or crashed there.
+    back_to: Option<f64> = .None
+    /// How far down it is, by the newest frame.
+    pub scroll_y: f64 = 0.0
+    /// Where a crashed page was, or was going to.
+    lost: str = ""
 }
 
 priv fn Page.min_history_index(p: Page) -> u64 {
@@ -58,6 +70,10 @@ priv enum Ask {
     Resized
     Casting
     Create
+    /// A browser context for a Profile.
+    Context { profile: u64 }
+    /// The frames of a page that was on its way before we listened.
+    Frames
     History { gen: u64 }
     HistoryMove { gen: u64 }
     /// The person's address number `trip`.
@@ -71,10 +87,28 @@ pub struct Failure {
 }
 
 @derive(Copy)
-priv struct Wait { id: u64, ask: Ask }
+priv struct Wait { id: u64, ask: Ask, tab: u64 }
 
 pub struct Browser {
+    pub workspace: workspace.Workspace = workspace.Workspace.new()
+    /// The tab on show, 0 only between two.
+    pub tab: u64 = 0
     pub page: Page = Page {}
+    /// Tabs in the background that have a page.
+    pub held: Vec<Held> = []
+    /// A page in the background has its turn: nothing may reach the screen.
+    aside: bool = false
+    /// The tab that gets the page the browser starts with, 0 once it has.
+    first: u64 = 0
+    /// Pages asked for and not there yet, and what came meanwhile without being known as one of them.
+    creating: u64 = 0
+    strangers: Vec<std.json.Value> = []
+    /// The popup that the next tab takes over.
+    adopting: str = ""
+    /// The person pressed something in the page, which lets it open one popup.
+    gesture: bool = false
+    home_profile: u64 = 0
+    jars: Vec<Jar> = []
     /// Why there is no browser any more, "" while there is one.
     pub gone: str = ""
     /// One line for the top of the window.
@@ -122,17 +156,28 @@ pub fn view_of(w: f32, h: f32, strip: f32, scale: f32) -> View {
 
 pub fn Browser.new(view: View) -> Browser {
     let b = Browser { view }
+    b.home_profile = b.workspace.profile_of_space(b.workspace.active_space_id ?? 0) ?? 0
+    b.first = b.workspace.next_id
+    let _ = b.open_tab(BLANK)
+    b.stale = false
+    b.layer_begin = false
+    b.epoch = 1
     b.ask("", "Target.setDiscoverTargets", "{\"discover\":true}", .Nothing)
     b.ask("", "Target.getTargets", "{}", .Targets)
     move b
 }
 
-priv fn Browser.ask(mut b: Browser, session: str, method: str, params: str, ask: Ask) {
+fn Browser.ask(mut b: Browser, session: str, method: str, params: str, ask: Ask) {
+    let tab = b.tab
+    b.ask_for(tab, session, method, params, ask)
+}
+
+fn Browser.ask_for(mut b: Browser, tab: u64, session: str, method: str, params: str, ask: Ask) {
     if b.gone != "" { return }
     let id = b.next_id
     b.next_id += 1
     b.out.push(command(id, session, method, params))
-    if !(ask is .Nothing) { b.waits.push(Wait { id, ask }) }
+    if !(ask is .Nothing) { b.waits.push(Wait { id, ask, tab }) }
 }
 
 fn Browser.tell(mut b: Browser, method: str, params: str, ask: Ask) {
@@ -147,7 +192,7 @@ pub fn Browser.resize(mut b: Browser, view: View) {
 }
 
 /// Tells the page its size, one change at a time: a drag of the window's edge makes many.
-priv fn Browser.settle_view(mut b: Browser) {
+fn Browser.settle_view(mut b: Browser) {
     if !(b.page.state is .Live) || b.page.resizing || b.page.told == .Some(b.view) { return }
     let v = b.view
     b.page.prior = b.page.told
@@ -162,7 +207,7 @@ pub fn Browser.set_color_scheme(mut b: Browser, scheme: Appearance) {
     b.settle_color_scheme()
 }
 
-priv fn Browser.settle_color_scheme(mut b: Browser) {
+fn Browser.settle_color_scheme(mut b: Browser) {
     if b.gone != "" || !(b.page.state is .Live) || b.page.emulated_scheme == .Some(b.color_scheme) { return }
     b.page.emulated_scheme = .Some(b.color_scheme)
     b.tell("Emulation.setEmulatedMedia", emulated_media_params(b.color_scheme), .Nothing)
@@ -182,6 +227,9 @@ pub fn Browser.go(mut b: Browser, url: str) {
     if url == "about:blank" && b.page.history.len() <= 1 {
         b.page.startup_blank = false
     }
+    b.page.back_to = .None
+    // Until a document is there, this is the tab's address.
+    if !b.page.landed { let _ = b.workspace.update_tab_page(b.tab, url, "", 0.0) }
     match b.page.state {
         .Live => b.set_off()
         .Opening => {}
@@ -189,14 +237,17 @@ pub fn Browser.go(mut b: Browser, url: str) {
         .Crashed => {
             let old = b.page.target.clone()
             b.page = Page {}
+            b.flag_crash(false)
             if url == "about:blank" { b.page.startup_blank = false }
             b.picture = .None
             b.stale = true
             b.drop_layers()
-            if old != "" { b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(old)}}", .Nothing) }
-            b.ask("", "Target.createTarget", "{\"url\":\"about:blank\"}", .Create)
+            b.close_target(old)
+            let tab = b.tab
+            b.new_target(tab)
         }
     }
+    if url.starts_with("file:") { b.page.files = true }
 }
 
 priv fn Browser.set_off(mut b: Browser) {
@@ -233,6 +284,7 @@ priv fn parse_history(body: std.json.Value) -> Option<(Vec<HistoryEntry>, u64)> 
 
 /// Clears displayed pixels when crossing sites.
 priv fn Browser.clear_surface(mut b: Browser) {
+    if b.aside { return }
     b.stale = true
     if std.mem.replace(mut b.picture, .None) is .Some(old) { b.shown(old.ack) }
     b.drop_layers()
@@ -252,7 +304,7 @@ pub fn Browser.can_forward(b: Browser) -> bool {
 }
 
 pub fn Browser.can_reload(b: Browser) -> bool {
-    b.gone == "" && (b.page.state is .Live)
+    b.gone == "" && !(b.page.state is .Opening)
 }
 
 pub fn Browser.is_loading(b: Browser) -> bool {
@@ -292,6 +344,13 @@ pub fn Browser.forward(mut b: Browser) {
 
 pub fn Browser.reload(mut b: Browser, hard: bool) {
     if !b.can_reload() { return }
+    if b.page.state is .Crashed {
+        // Its process is gone. A new one goes to the same place.
+        let back: Option<f64> = if b.page.scroll_y > 0.0 { .Some(b.page.scroll_y) } else { b.page.back_to }
+        b.go(if b.page.lost == "" { BLANK } else { b.page.lost.clone() })
+        b.page.back_to = back
+        return
+    }
     b.hint = ""
     b.failure = .None
     b.going = false
@@ -303,7 +362,7 @@ pub fn Browser.reload(mut b: Browser, hard: bool) {
 }
 
 pub fn Browser.stop(mut b: Browser) {
-    if !b.can_reload() { return }
+    if b.gone != "" || !(b.page.state is .Live) { return }
     b.going = false
     b.trip += 1
     b.history_gen += 1
@@ -315,7 +374,7 @@ pub fn Browser.stop(mut b: Browser) {
 }
 
 /// The person's address didn't open.
-priv fn Browser.fail_trip(mut b: Browser, error: str) {
+fn Browser.fail_trip(mut b: Browser, error: str) {
     b.going = false
     b.page.bound = ""
     b.failure = .Some(Failure { url: b.asked.clone(), why: why_not(b.asked, error) })
@@ -327,7 +386,8 @@ pub fn Browser.bound_for(b: Browser) -> str {
 }
 
 /// The page shows a document at `url` now.
-priv fn Browser.arrived(mut b: Browser, url: str) {
+priv fn Browser.arrived(mut b: Browser, claimed: str) {
+    let url = if claimed.starts_with("file:") && !b.page.files { "" } else { claimed.clone() }
     // What still shows is the old site. Under the new address it could pose as the new one.
     if url == "" || !same_site(b.page.url, url) {
         b.clear_surface()
@@ -338,14 +398,24 @@ priv fn Browser.arrived(mut b: Browser, url: str) {
     b.history_move_gen += 1
     b.going = false
     b.failure = .None
+    b.page.landed = true
+    b.note_tab()
     b.request_history()
+}
+
+/// The page has loaded: back to where the tab was when it fell asleep or crashed.
+priv fn Browser.scroll_back(mut b: Browser) {
+    let .Some(y) = std.mem.replace(mut b.page.back_to, .None) else { return }
+    b.tell("Runtime.evaluate", "{\"expression\":\"window.scrollTo(0, ${number(y)})\"}", .Nothing)
 }
 
 /// The person did something in the page area.
 pub fn Browser.act(mut b: Browser, a: Act) {
     if b.gone != "" || !(b.page.state is .Live) { return }
     if !(a is .Blur) && (b.failure.is_some() || b.page.url == "") { return }
-    if a is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = "" }
+    if a is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = ""; b.gesture = true }
+    // The person has gone elsewhere on the page by now.
+    if a is .Press { .. } | .Key { .. } | .Wheel { .. } { b.page.back_to = .None }
     if a is .Wheel { x, y, mods, dx, dy } {
         if b.screen.is_some() {
             let to = b.scroll_layers(x, y, dx, dy)
@@ -402,14 +472,20 @@ pub fn Browser.hear(mut b: Browser, move note: Note) {
                 if b.gone == "" { b.gone = "invalid frame update" }
                 return
             }
+            b.page.scroll_y = picture.scroll_y
             if b.picture is .Some(old) { b.shown(old.ack) }
             b.picture = .Some(move picture)
         }
         .Reply { id, failed, body } => {
             let at = b.waits.find_index({ w => w.id == id }) ?? return
-            let ask = b.waits[at].ask
+            let w = b.waits[at]
             let _ = try b.waits.remove(at)
-            b.answered(ask, failed, body)
+            match w.ask {
+                .Create => b.target_came(w.tab, failed, body)
+                .Context { profile } => b.context_came(w.tab, profile, failed, body)
+                // What a closed tab asked for is nobody's any more.
+                _ => { let _ = b.at_tab(w.tab, { mut b => b.answered(w.ask, failed, body) }) }
+            }
         }
         .Event { method, session, params } => b.happened(method, session, params)
     }
@@ -419,20 +495,31 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
     match ask {
         .Targets => {
             let all = part_of(body, "targetInfos")
-            for i in 0..all.len() { if all.at_view(i) is .Some(t) { b.adopt(t) } }
+            // Only the page it started with: the others were announced when they came.
+            for i in 0..all.len() { if b.first != 0 && all.at_view(i) is .Some(t) { b.adopt(t) } }
         }
         .Attach => {
-            if failed { b.page.state = .Crashed; return }
+            if failed { b.crash_page(); return }
             b.page.session = text_of(body, "sessionId")
             b.page.state = .Live
+            b.flag_crash(false)
             b.settle_view()
             b.settle_color_scheme()
             b.tell("Emulation.setScrollbarsHidden", "{\"hidden\":true}", .Nothing)
             b.tell("Page.enable", "{}", .Nothing)
             // Start any initial navigation before screencast so the child does not paint a transient about:blank.
             if b.going { b.set_off() }
+            // It got to the background while its page was made.
+            if b.aside { b.tell("Page.navitaTrimMemory", "{}", .Nothing) }
             b.start_cast()
+            if b.page.adopted { b.tell("Page.getFrameTree", "{}", .Frames) }
             b.request_history()
+        }
+        .Frames => {
+            let .Some(tree) = body.get_view("frameTree") else { return }
+            let .Some(frame) = tree.get_view("frame") else { return }
+            let url = frame_address(frame)
+            if !b.page.landed && url != "" && url != BLANK { b.arrived(url) }
         }
         .Resized => { b.page.resizing = false; b.settle_view() }
         .Paced => {
@@ -441,7 +528,6 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.send_all(out)
         }
         .Casting => if failed { b.hint = "The page can't be shown" }
-        .Create => if failed { b.page.state = .Crashed; b.fail_trip("") }
         .History { gen } => {
             if gen != b.history_gen || !(b.page.state is .Live) || failed { return }
             match parse_history(body) {
@@ -474,12 +560,12 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.page.bound = ""
             b.hint = "${short_place(place_of(b.asked))} sent a file or nothing to show. Downloads aren't there yet."
         }
-        .Nothing => {}
+        .Nothing | .Create | .Context { .. } => {}
     }
 }
 
 /// Keep untrusted titles on one line and bound the work of shaping text in the window.
-priv fn page_title(info: std.json.Value) -> str {
+fn page_title(info: std.json.Value) -> str {
     let .Some(value) = info.get_view("title") else { return "" }
     let .Some(title) = value.as_str_view() else { return "" }
     let out = ""
@@ -494,34 +580,16 @@ priv fn page_title(info: std.json.Value) -> str {
     move out
 }
 
-priv fn Browser.adopt(mut b: Browser, info: std.json.Value) {
-    if text_of(info, "type") != "page" { return }
-    let id = text_of(info, "targetId")
-    if id == "" || id == b.page.target { return }
-    if b.page.target != "" {
-        // A noopener popup has no openerId, just like the first page.
-        b.hint = "Closed a new page. Tabs aren't available yet."
-        b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(id)}}", .Nothing)
-        return
-    }
-    b.page.title = page_title(info)
-    b.ask("", "Target.attachToTarget", "{\"targetId\":${quoted(id)},\"flatten\":true}", .Attach)
-    b.page.target = id
-}
-
 priv fn Browser.happened(mut b: Browser, method: str, session: str, params: std.json.Value) {
     match method {
         "Target.targetCreated" => if params.get_view("targetInfo") is .Some(info) { b.adopt(info) }
         "Target.targetInfoChanged" => if params.get_view("targetInfo") is .Some(info) {
-            if text_of(info, "targetId") == b.page.target { b.page.title = page_title(info) }
+            let _ = b.at_tab(b.tab_of_target(text_of(info, "targetId")), { mut b => b.page.title = page_title(info); b.note_tab() })
         }
-        "Target.targetCrashed" | "Target.targetDestroyed" => if text_of(params, "targetId") == b.page.target {
-            b.crash_page()
-        }
-        "Inspector.targetCrashed" => if session == b.page.session {
-            b.crash_page()
-        }
-        _ => if session != "" && session == b.page.session { b.page_said(method, params) }
+        "Target.targetCrashed" => { let _ = b.at_tab(b.tab_of_target(text_of(params, "targetId")), { mut b => b.crash_page() }) }
+        "Target.targetDestroyed" => b.target_gone(text_of(params, "targetId"))
+        "Inspector.targetCrashed" => { let _ = b.at_tab(b.tab_of_session(session), { mut b => b.crash_page() }) }
+        _ => { let _ = b.at_tab(b.tab_of_session(session), { mut b => b.page_said(method, params) }) }
     }
 }
 
@@ -551,6 +619,7 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
             // It ended without a document. The person's own addresses get their answer in `answered`.
             if b.page.bound != "" && !b.going { b.hint = "${short_place(place_of(b.page.bound))} didn't open" }
             b.page.bound = ""
+            if !b.going { b.scroll_back() }
         }
         _ => {}
     }

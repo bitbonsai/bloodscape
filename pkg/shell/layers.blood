@@ -45,13 +45,23 @@ fn read_layers(bytes: [u8]) -> LayerNote {
             session: m.head.session.clone(), epoch: m.head.epoch, ack: m.head.ack, commits: m.op is .Commit(_), uploads: m.op is .Upload { .. }, clears: m.op is .Clear
             drops: if m.op is .Drop(ids) { ids.clone() } else { [] }, bytes: std.slice.to_vec(bytes)
         }
-        .Err(_) => LayerNote { bad: true }
+        .Err(_) => LayerNote { bad: true, session: claimed_session(bytes[5..]) }
     }
+}
+
+/// Who a message that breaks the protocol says it is from, "" when even that can't be read. Only the browser and the page
+/// itself know the name of its session.
+priv fn claimed_session(d: [u8]) -> str {
+    if d.len() < 4 { return "" }
+    let n = std.bytes.load_u16_le(d, 2).to_u64()
+    if n > 256 || d.len() - 4 < n { return "" }
+    std.text.from_utf8(std.slice.to_vec(d[4..4 + n])) ?? ""
 }
 
 /// Ask for the page, as layers when there is a compositor to take them. One or the other: pictures of the old kind
 /// carry no epoch, so while layers are asked for they are never shown.
 fn Browser.start_cast(mut b: Browser) {
+    if b.aside { return }
     b.layer_cast = b.screen.is_some()
     let kind = if b.layer_cast { "\"navitaLayers\":true,\"navitaEpoch\":${b.epoch}" } else { "\"navitaRows\":true" }
     b.tell("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":95,\"maxWidth\":5120,\"maxHeight\":3200,\"everyNthFrame\":1,$kind,\"maxFramesInFlight\":3}", .Casting)
@@ -59,6 +69,7 @@ fn Browser.start_cast(mut b: Browser) {
 
 /// Nothing the page sent so far may show from here on.
 fn Browser.drop_layers(mut b: Browser) {
+    if b.aside { return }
     b.layer_notes.clear()
     b.layer_ports.clear()
     b.epoch = b.epoch.saturating_add(1)
@@ -66,18 +77,35 @@ fn Browser.drop_layers(mut b: Browser) {
 }
 
 fn Browser.crash_page(mut b: Browser) {
+    if b.page.state is .Crashed { return }
+    let going = b.bound_for()
+    b.page.lost = if going != "" { going } else { b.page.url.clone() }
     b.page.state = .Crashed
+    b.page.session = ""
     b.page.history_moving = false
+    b.page.loading = false
+    b.page.bound = ""
+    b.going = false
+    b.failure = .None
+    b.flag_crash(true)
     b.trip += 1
     b.history_gen += 1
     b.history_move_gen += 1
+    if b.aside { return }
     b.stale = true
     b.drop_layers()
 }
 
 fn Browser.hear_layers(mut b: Browser, move n: LayerNote) {
-    if b.screen.is_none() || !(b.page.state is .Live) { return }
-    if n.bad { b.crash_page(); return }
+    if b.screen.is_none() { return }
+    if n.bad {
+        // Nobody else is there to blame when it doesn't say who it is.
+        let tab = if n.session == "" && b.held.is_empty() { b.tab } else { b.tab_of_session(n.session) }
+        let _ = b.at_tab(tab, { mut b => if b.page.state is .Live { b.crash_page() } })
+        return
+    }
+    // Pages in the background may still send. Only the page on show, under the number it was given last, is heard.
+    if !(b.page.state is .Live) { return }
     if n.session != b.page.session || n.epoch != b.epoch { return }
     // The document that follows the startup page begins with a clear of its own.
     if b.hiding_blank_startup() { if n.ack != 0 { b.shown(n.ack) }; return }
@@ -263,6 +291,7 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
             w.scene.layers_live = true
             w.scene.shown = .Some((v.w.to_f32(), v.h.to_f32()))
             w.scene.scroll_y = k.sent_y
+            w.scene.browser.page.scroll_y = k.sent_y
             took = .Some(k.sent_y)
             changed = true
         }
