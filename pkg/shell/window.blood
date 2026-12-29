@@ -1,4 +1,4 @@
-/// The native window around the page: a top strip with the page's title, the location bar, and the page.
+/// The native window around the page: the sidebar, a top strip with the page's title, the location bar, and the page.
 namespace shell
 
 /// Room for the window's own buttons, which macOS draws over our content. It keeps clicks here for
@@ -9,7 +9,7 @@ pub const BAR: f32 = 36.0
 pub const TOP: f32 = STRIP + BAR
 pub const START_W: f32 = 1200.0
 pub const START_H: f32 = 864.0
-/// The page's picture among the window's textures. Tabs would each have their own.
+/// The page's picture among the window's textures. Only the tab on show has one.
 const PAGE_SLOT: u32 = 1
 
 @derive(Copy, Eq)
@@ -41,6 +41,31 @@ pub enum Msg {
     CheckTheme
     /// The compositor's next frame is due.
     Frame
+    // Tabs and Spaces.
+    NewTab
+    CloseTab { id: u64 }
+    /// Cmd+W.
+    CloseThis
+    PickTab { id: u64 }
+    /// Cmd+1 to Cmd+9.
+    PickNth { n: u64 }
+    Step { forward: bool }
+    TogglePin { id: u64 }
+    /// Cmd+D.
+    PinThis
+    ToggleFavorite { id: u64 }
+    FileTab { id: u64, folder: u64 }
+    MoveTab { id: u64, space: u64 }
+    Folder { id: u64 }
+    NewSpace
+    PickSpace { id: u64 }
+    Archive
+    Unarchive { id: u64 }
+    Menu(TabMenu)
+    MenuGone
+    Sidebar
+    /// Time to look which tabs may sleep.
+    Tick
 }
 
 /// What the window draws and changes by itself. The child process stays outside, so this can be tested.
@@ -70,12 +95,29 @@ pub struct Scene {
     /// When it has something to do again, 0 for when something comes.
     pub layer_at: u64 = 0
     pub layer_clock: LayerClock = LayerClock {}
+    pub sidebar: bool = true
+    pub menu: Option<TabMenu> = .None
+    pub archive_open: bool = false
+    pub setup: Setup = Setup {}
+    /// The window's size in points and its scale, 0 before it is known.
+    wide: f32 = 0.0
+    high: f32 = 0.0
+    scale: f32 = 1.0
+    save_due: bool = false
+    /// The tab the bar was last about.
+    at_tab: u64 = 0
 }
 
 pub fn Scene.new(view: View) -> Scene {
     let s = Scene { browser: Browser.new(view) }
+    s.at_tab = s.browser.tab
     s.follow()
     move s
+}
+
+/// The page area of a window of this size: the sidebar takes its share.
+fn Scene.page_view(s: Scene) -> View {
+    view_of(if s.sidebar { s.wide - SIDEBAR } else { s.wide }, s.high, TOP, s.scale)
 }
 
 /// Applies `theme` to the window chrome and page emulation. Returns true when it changed.
@@ -89,16 +131,22 @@ pub fn Scene.set_theme(mut s: Scene, theme: Appearance) -> bool {
 /// What the person should read instead of a page, "" while the page shows.
 pub fn Scene.trouble(s: Scene) -> str {
     if s.browser.gone != "" { return "The browser stopped: ${s.browser.gone}. Close this window and start Navita again." }
-    if s.browser.page.state is .Crashed { return "This page crashed. Type an address to go on." }
+    if s.browser.page.state is .Crashed { return "This tab crashed" }
     if s.browser.page.url == "" { return "This page has a missing or oversized address. Type another address to continue." }
     if s.browser.failure is .Some(f) { return "${f.why} Press Cmd+L to change the address, or Escape to go back to the page before." }
     ""
 }
 
+/// Whether the page area is empty because a page is on its way. A tab that comes back to the front has its page already,
+/// and its first frame is only moments away.
+fn Scene.waits_for_page(s: Scene) -> bool { !s.browser.page.landed || s.browser.is_loading() }
+
 /// The address that belongs in the bar: the shown page's, or the one the person asked for until
 /// something came of it.
 pub fn Scene.address(s: Scene) -> str {
     if s.browser.failure is .Some(f) { return shown_address(f.url) }
+    // An empty tab has nothing to say, and the bar is ready to type in.
+    if s.browser.is_empty() { return "" }
     shown_address(if s.browser.going { s.browser.asked } else { s.browser.page.url })
 }
 
@@ -161,24 +209,38 @@ pub fn act_of(e: ui.InputEvent) -> Option<Act> {
 
 const CMD: ui.Mods = ui.Mods { cmd: true }
 const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+const TAB_ON: ui.Mods = ui.Mods { ctrl: true }
+const TAB_BACK: ui.Mods = ui.Mods { ctrl: true, shift: true }
 
 /// What a key means to the window itself, wherever the keyboard is, none for one the page gets.
 pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
     if mods == CMD {
         return match key {
-            .Char { ch: 'w' } | .Char { ch: 'q' } => .Some(.Close)
+            .Char { ch: 'q' } => .Some(.Close)
+            .Char { ch: 'w' } => .Some(.CloseThis)
+            .Char { ch: 't' } => .Some(.NewTab)
+            .Char { ch: 'd' } => .Some(.PinThis)
+            .Char { ch: 's' } | .Char { ch: '\\' } => .Some(.Sidebar)
             .Char { ch: 'l' } => .Some(.Locate)
             .Char { ch: '[' } => .Some(.Back)
             .Char { ch: ']' } => .Some(.Forward)
             .Char { ch: 'r' } => .Some(.Reload { hard: false })
+            .Char { ch } => if ch >= '1' && ch <= '9' { .Some(.PickNth { n: (ch - '0').to_u64() }) } else { .None }
             _ => .None
         }
     }
     if mods == CMD_SHIFT {
         return match key {
             .Char { ch: 'r' } | .Char { ch: 'R' } => .Some(.Reload { hard: true })
+            .Char { ch: 'w' } | .Char { ch: 'W' } => .Some(.Close)
+            .Char { ch: ']' } | .Char { ch: '}' } => .Some(.Step { forward: true })
+            .Char { ch: '[' } | .Char { ch: '{' } => .Some(.Step { forward: false })
             _ => .None
         }
+    }
+    if key is .Tab {
+        if mods == TAB_ON { return .Some(.Step { forward: true }) }
+        if mods == TAB_BACK { return .Some(.Step { forward: false }) }
     }
     .None
 }
@@ -197,8 +259,9 @@ pub fn shortcut_key(key: ui.KeyIn, mods: ui.Mods, editing: bool) -> Option<Msg> 
     .None
 }
 
-priv fn page_id() -> ui.Id { ui.key("root").child("page") }
-priv fn field_id() -> ui.Id { ui.key("root").child("bar").child("address") }
+priv fn main_id() -> ui.Id { ui.key("root").child("all").child("main") }
+priv fn page_id() -> ui.Id { main_id().child("page") }
+priv fn field_id() -> ui.Id { main_id().child("bar").child("address") }
 
 priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
     let t = palette_of(s.theme)
@@ -245,6 +308,7 @@ priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
     let loading = s.browser.is_loading()
     v.row("bar", ui.Box { h: .Fixed(BAR), align: .Center, gap: 10.0, style: bar }) { mut v =>
         v.row("nav", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            v.button_box("sidebar", "☰", .Fixed(28.0), .Fixed(28.0), nav_on, .Sidebar)
             v.button_box("back", "←", .Fixed(28.0), .Fixed(28.0), if can_back { nav_on } else { nav_off }, .Back)
             v.button_box("forward", "→", .Fixed(28.0), .Fixed(28.0), if can_fwd { nav_on } else { nav_off }, .Forward)
             if loading {
@@ -263,13 +327,19 @@ priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
+/// The strip above the location bar, and the page below it.
+priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
     let t = palette_of(s.theme)
     let page_bg = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
-    let strip = v.style(ui.Style { clip_children: true, bg: .Some(t.bg), pad: ui.Insets { left: 84.0, right: 12.0 } })
+    // The window's own buttons are over the sidebar, or here without one.
+    let strip = v.style(ui.Style { clip_children: true, bg: .Some(t.bg), pad: ui.Insets { left: if s.sidebar { 12.0 } else { 84.0 }, right: 12.0 } })
     let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    v.col("root", ui.Box { h: .Fill }) { mut v =>
+    let push = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.text), radius: 7.0, border_w: 1.0, border: .Some(t.border)
+        bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border)
+    })
+    v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("strip", ui.Box { h: .Fixed(STRIP), align: .Center, gap: 12.0, style: strip }) { mut v =>
             let message = s.message()
             if message == "" { v.text("title", s.title(), name) } else { v.text("message", message, quiet) }
@@ -280,12 +350,15 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             // At its own size, not stretched: while the window changes size, text keeps its shape until
             // the page's next picture.
             if trouble != "" {
-                v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("words", trouble, quiet) }
+                v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+                    v.text("words", trouble, quiet)
+                    if s.browser.gone == "" && s.browser.page.state is .Crashed { v.button_box("again", "Reload", .Fixed(96.0), .Fixed(30.0), push, .Reload { hard: false }) }
+                }
             } else if s.layers_live && s.shown is .Some(size) {
                 if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
             } else if s.page_slot_live && s.shown is .Some(size) {
                 if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
-            } else { v.text("wait", "Loading…", quiet) }
+            } else if s.waits_for_page() { v.text("wait", "Loading…", quiet) }
         }
         v.on_input { move e =>
             if e.kind is .Key { key, .. } {
@@ -295,25 +368,45 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             if e.kind is .Focus { return .Send(.PageFocus) }
             if act_of(e) is .Some(a) { .Send(.Did(a)) } else { .Pass }
         }
+    }
+}
+
+/// Letters that mean something to the window with Cmd, and with Cmd and Shift.
+priv const CMD_KEYS: [u32; 20] = ['l', 'w', 'q', '[', ']', 'r', 't', 'd', 's', '\\', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' ']
+priv const CMD_SHIFT_KEYS: [u32; 8] = ['r', 'R', 'w', 'W', '[', ']', '{', '}']
+
+pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.sidebar { draw_sidebar(s, mut v) }
+            draw_main(s, mut v)
+        }
         // Window shortcuts when the keyboard isn't with the page.
-        for ch in [108u32, 119, 113, 91, 93, 114] { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
-        v.key(.Char { ch: 'r' }, CMD_SHIFT, .Reload { hard: true })
-        v.key(.Char { ch: 'R' }, CMD_SHIFT, .Reload { hard: true })
+        for ch in CMD_KEYS { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
+        for ch in CMD_SHIFT_KEYS { if window_key(.Char { ch }, CMD_SHIFT) is .Some(m) { v.key(.Char { ch }, CMD_SHIFT, move m) } }
+        v.key(.Tab, TAB_ON, .Step { forward: true })
+        v.key(.Tab, TAB_BACK, .Step { forward: false })
         if !s.editing {
             v.key(.Left, CMD, .Back)
             v.key(.Right, CMD, .Forward)
         }
+        if s.menu is .Some(m) { draw_menu(s, m, mut v) }
     }
 }
 
+/// Room for the parts of the window: a few hundred rows in the sidebar.
+priv const NODES: u64 = 4_096
+
 pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
-    let kind = ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(START_W, START_H), min: .Some(ui.app.Size.new(480.0, 280.0)) }
-    sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: ui_theme(s.theme) })
+    // In a window with tabs macOS leaves Cmd+W to us, and closes the window with Cmd+Shift+W.
+    let kind = ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(START_W, START_H), min: .Some(ui.app.Size.new(480.0, 280.0)), tabbed: true }
+    sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: ui_theme(s.theme), capacity: NODES })
     sh.on_change({ info => .Changed(info) })
     if s.wake >= 0 { sh.fd(s.wake, .Wake) }
     if s.reaping { sh.every("reap", std.time.millis(50), .Wake) }
     if s.behind { sh.every("retry", std.time.millis(4), .Retry) }
     if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
+    if !s.closing && s.browser.gone == "" { sh.every("tick", std.time.seconds(s.setup.tick_secs.to_i64()), .Tick) }
     if s.follow_system && !s.closing { sh.every("theme", std.time.millis(1000), .CheckTheme) }
 }
 
@@ -321,7 +414,11 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
     match move m {
         .Did(a) => s.browser.act(a)
         .Changed(info) => {
-            s.browser.resize(view_of(info.w, info.h, TOP, info.scale))
+            s.wide = info.w
+            s.high = info.h
+            s.scale = info.scale
+            s.menu = .None
+            s.browser.resize(s.page_view())
             let previous = std.mem.replace(mut s.focused, .Some(info.focused))
             if previous == .Some(true) && !info.focused { s.browser.act(.Blur) }
             if s.follow_system && info.focused && previous != .Some(true) { s.check_theme = true }
@@ -380,7 +477,46 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .PageFocus => s.leave_bar()
+        .NewTab => { let _ = s.browser.open_tab(BLANK); s.settled(mut cmds) }
+        .CloseTab { id } => { let _ = s.browser.close_tab(id); s.settled(mut cmds) }
+        .CloseThis => { let _ = s.browser.close_tab(s.browser.tab); s.settled(mut cmds) }
+        .PickTab { id } => { s.browser.pick_tab(id); s.settled(mut cmds) }
+        .PickNth { n } => { s.browser.pick_nth(n); s.settled(mut cmds) }
+        .Step { forward } => { s.browser.step_tab(forward); s.settled(mut cmds) }
+        .TogglePin { id } => { s.browser.toggle_pin(id); s.settled(mut cmds) }
+        .PinThis => { s.browser.toggle_pin(s.browser.tab); s.settled(mut cmds) }
+        .ToggleFavorite { id } => { s.browser.toggle_favorite(id); s.settled(mut cmds) }
+        .FileTab { id, folder } => { s.browser.file_tab(id, folder); s.settled(mut cmds) }
+        .MoveTab { id, space } => { s.browser.move_tab(id, space); s.settled(mut cmds) }
+        .Folder { id } => s.browser.toggle_folder(id)
+        .NewSpace => { s.browser.new_space(); s.settled(mut cmds) }
+        .PickSpace { id } => { s.browser.pick_space(id); s.settled(mut cmds) }
+        .Archive => s.archive_open = !s.archive_open
+        .Unarchive { id } => { s.browser.restore_tab(id); s.settled(mut cmds) }
+        .Menu(m) => s.menu = .Some(m)
+        .MenuGone => s.menu = .None
+        .Sidebar => {
+            s.sidebar = !s.sidebar
+            s.menu = .None
+            if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+        }
+        .Tick => {
+            s.browser.tick(s.setup.tick_secs, s.setup.life)
+            s.save_due = true
+        }
     }
+}
+
+/// After the tabs changed: the bar follows the one on show, and the keyboard goes where the person goes on.
+priv fn Scene.settled(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    s.menu = .None
+    s.save_due = true
+    if s.browser.gone != "" { return }
+    let tab = std.mem.replace(mut s.at_tab, s.browser.tab)
+    // Nothing else shows: what is typed in the bar stays.
+    if tab == s.browser.tab { return }
+    s.leave_bar()
+    if s.browser.is_empty() { locate(mut s, mut cmds) } else { cmds.focus(page_id()) }
 }
 
 priv fn locate(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
@@ -394,17 +530,32 @@ pub linear struct Shown {
     pub runner: ui.app.Runner<WindowId, Msg>
     pub scene: Scene
     child: Child
+    /// The tabs as they were last written.
+    saved: str = ""
 }
 
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
-pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str) -> Shown needs { CoreFoundation, compositor.Metal, std.os.Libc, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
-    let view = view_of(START_W, START_H, TOP, 2.0)
+pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup) -> Shown needs { CoreFoundation, compositor.Metal, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
+    let view = view_of(if setup.bare { START_W } else { START_W - SIDEBAR }, START_H, TOP, 2.0)
     let child = Child.start(child_args(program, view.w, view.h))?
     let scene = Scene.new(view)
     let screen = compositor.Screen.open()
     if screen.gpu.is_open() { scene.browser.screen = .Some(move screen) } else { screen.close() }
     let _ = scene.set_theme(system_appearance())
-    if url != "" { scene.browser.go(url); scene.follow() }
+    scene.sidebar = !setup.bare
+    scene.setup = move setup
+    match if scene.setup.file == "" { Saved.Nothing } else { read_tabs(scene.setup.file) } {
+        .Tabs(w) => scene.browser.restore(w.clone(), url)
+        .Nothing => if url != "" { scene.browser.go(url) }
+        .Broken => {
+            // It may be from a newer version, so it isn't written over.
+            scene.setup.file = ""
+            if url != "" { scene.browser.go(url) }
+            scene.browser.hint = "The saved tabs can't be read. They stay as they are, and this window doesn't save its own."
+        }
+    }
+    scene.at_tab = scene.browser.tab
+    scene.follow()
     scene.wake = child.wake
     // Discovery must be in flight before the first potentially idle window poll.
     child.say(std.mem.take(mut scene.browser.out))
@@ -422,14 +573,24 @@ priv fn clear_page_slot(mut runner: ui.app.Runner<WindowId, Msg>) needs { ui.Win
 /// `.Reply` carries no pixels; `.Layers` invalidates when a frame is bound.
 pub fn note_needs_redraw(n: Note) -> bool { !(n is .Reply { .. } | .Layers(_)) }
 
+/// Writes the tabs down when they have changed.
+priv fn Shown.save(mut w: Shown) needs { std.sys.Fs } {
+    w.scene.save_due = false
+    if w.scene.setup.file == "" { return }
+    let text = w.scene.browser.saved()
+    if text == "" || text == w.saved { return }
+    if write_tabs(w.scene.setup.file, text) { w.saved = text }
+}
+
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
-pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, compositor.Metal, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.ProcSys } {
+pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, compositor.Metal, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
     took = .None
     if std.mem.replace(mut w.scene.check_theme, false) && w.scene.follow_system {
         if w.scene.set_theme(system_appearance()) { w.runner.invalidate(.Main) }
     }
+    if w.scene.save_due { w.save() }
     if w.scene.browser.gone != "" {
         if w.turn_layers(mut took) { w.runner.invalidate(.Main) }
         if w.scene.reaping { w.scene.reaping = !w.child.process.finished() }
@@ -499,8 +660,9 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
 }
 
 /// The window goes first, so closing feels immediate, then the child and its pages. False if it had to be killed.
-pub fn Shown.close(move w: Shown) -> bool needs { compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
-    let Shown { runner, child, scene } = move w
+pub fn Shown.close(move w: Shown) -> bool needs { compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+    w.save()
+    let Shown { runner, child, scene, .. } = move w
     // The window lets go of the last frame before the GPU does.
     runner.close()
     if std.mem.replace(mut scene.browser.screen, .None) is .Some(s) { s.close() }

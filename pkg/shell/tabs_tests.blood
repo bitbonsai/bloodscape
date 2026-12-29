@@ -1,0 +1,590 @@
+namespace shell
+
+/// A browser process for tests: it makes targets and sessions the way the real one does, announcing a target before it
+/// answers, and keeps every command it got.
+priv struct Fake { made: u64 = 0, log: str = "" }
+
+priv fn hears(mut s: Scene, text: str) { s.browser.hear(read_note(std.bytes.of_str(text))); s.follow() }
+
+/// Answers everything the window has asked for. Gives the commands of this round.
+priv fn Fake.serve(mut f: Fake, mut s: Scene) -> str {
+    let all = ""
+    while s.browser.out != "" {
+        let out = std.mem.take(mut s.browser.out).replace("\0", "\n")
+        all.push(out)
+        for line in out.split("\n") {
+            if line == "" { continue }
+            let v = std.json.decode_value_bytes(std.bytes.of_str(line), 16) catch { std.json.Bad { .. } => { assert false; continue } }
+            let id = number_of(v, "id").to_u64()
+            let params = part_of(v, "params")
+            match text_of(v, "method") {
+                "Target.setDiscoverTargets" => hears(mut s, new_page("T0", ""))
+                "Target.createTarget" => {
+                    f.made += 1
+                    hears(mut s, new_page("T${f.made}", ""))
+                    hears(mut s, "{\"id\":$id,\"result\":{\"targetId\":\"T${f.made}\"}}")
+                }
+                "Target.createBrowserContext" => hears(mut s, "{\"id\":$id,\"result\":{\"browserContextId\":\"C$id\"}}")
+                "Target.attachToTarget" => hears(mut s, "{\"id\":$id,\"result\":{\"sessionId\":\"S${text_of(params, "targetId")[1..]}\"}}")
+                "Target.closeTarget" => {
+                    hears(mut s, "{\"id\":$id,\"result\":{\"success\":true}}")
+                    hears(mut s, "{\"method\":\"Target.targetDestroyed\",\"params\":{\"targetId\":${quoted(text_of(params, "targetId"))}}}")
+                }
+                _ => hears(mut s, "{\"id\":$id,\"sessionId\":${quoted(text_of(v, "sessionId"))},\"result\":{}}")
+            }
+        }
+    }
+    f.log.push(all)
+    all
+}
+
+priv fn new_page(id: str, more: str) -> str {
+    "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"$id\",\"type\":\"page\",\"url\":\"about:blank\"$more}}}"
+}
+
+priv fn page_event(mut s: Scene, n: u64, method: str, params: str) { hears(mut s, "{\"method\":\"$method\",\"sessionId\":\"S$n\",\"params\":$params}") }
+
+/// Page `n` shows `url` and has loaded.
+priv fn lands(mut s: Scene, n: u64, url: str, title: str) {
+    page_event(mut s, n, "Page.frameNavigated", "{\"frame\":{\"id\":\"T$n\",\"url\":${quoted(url)}}}")
+    hears(mut s, "{\"method\":\"Target.targetInfoChanged\",\"params\":{\"targetInfo\":{\"targetId\":\"T$n\",\"title\":${quoted(title)}}}}")
+    page_event(mut s, n, "Page.frameStoppedLoading", "{\"frameId\":\"T$n\"}")
+}
+
+priv fn act_on(mut s: Scene, move m: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update_scene(mut s, move m, mut cmds)
+}
+
+/// A window with a compositor and `n` tabs that show https://t0.test/ and so on, the last in front.
+priv fn with_tabs(mut f: Fake, n: u64) -> Scene {
+    let s = Scene.new(View { w: 980, h: 800, scale: 1.0 })
+    s.browser.screen = .Some(compositor.Screen { state: compositor.Compositor.new(), gpu: compositor.Gpu.none() })
+    s.wide = 1200.0
+    s.high = 864.0
+    for i in 0..n {
+        if i > 0 { act_on(mut s, .NewTab) }
+        s.browser.go("https://t$i.test/")
+        act_on(mut s, .PageFocus)
+        let _ = f.serve(mut s)
+        lands(mut s, i, "https://t$i.test/", "Tab $i")
+        let _ = f.serve(mut s)
+    }
+    s.browser.layer_begin = false
+    s.browser.stale = false
+    move s
+}
+
+priv fn place_in(text: str, what: str) -> u64 { text.find(what) ?? std.u64.MAX }
+
+priv fn tier(s: Scene, tab: u64) -> workspace.TabLifecycle {
+    if s.browser.tab_item(tab) is .Some(t) { t.lifecycle } else { .Sleeping }
+}
+
+priv fn layer_note(session: str, epoch: u32) -> Note {
+    .Layers(LayerNote { session: session.clone(), epoch, commits: true, ack: 1 })
+}
+
+test "a new tab gets a page process of its own, and the old one lets go of its memory" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    let first = s.browser.tab
+    let epoch = s.browser.epoch
+    act_on(mut s, .NewTab)
+    assert s.browser.epoch > epoch && s.browser.layer_begin && s.browser.stale
+    assert s.editing && s.bar.value == ""
+    let out = f.serve(mut s)
+    assert out.contains("\"Target.createTarget\"") && out.contains("\"targetId\":\"T1\",\"flatten\":true")
+    assert place_in(out, "Page.navitaTrimMemory") < place_in(out, "Target.createTarget")
+    for line in out.split("\n") { if line.contains("navitaTrimMemory") { assert line.contains("\"S0\"") } }
+    assert s.browser.order().len() == 2 && s.browser.tab != first
+    assert tier(s, first) is .Warm && tier(s, s.browser.tab) is .Active
+    assert s.browser.page.target == "T1" && s.browser.held.len() == 1
+}
+
+test "a warm tab comes back under a new epoch without another page process" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let ids = s.browser.order()
+    let epoch = s.browser.epoch
+    act_on(mut s, .PickNth { n: 1 })
+    assert s.browser.tab == ids[0] && s.bar.value == "https://t0.test/" && s.title() == "Tab 0"
+    let out = f.serve(mut s)
+    assert !out.contains("createTarget") && !out.contains("Page.navigate")
+    let trim = place_in(out, "Page.navitaTrimMemory")
+    let front = place_in(out, "Page.bringToFront")
+    let cast = place_in(out, "\"navitaLayers\":true,\"navitaEpoch\":${s.browser.epoch}")
+    assert trim < front && front < cast && cast != std.u64.MAX
+    assert s.browser.epoch > epoch
+    assert !s.waits_for_page()
+    // The trim is for the one that left, the cast for the one that came.
+    for line in out.split("\n") {
+        if line.contains("navitaTrimMemory") { assert line.contains("\"S1\"") }
+        if line.contains("startScreencast") { assert line.contains("\"S0\"") }
+    }
+}
+
+test "only the tab on show, under its own epoch, can put anything on the screen" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let old = s.browser.epoch
+    act_on(mut s, .PickNth { n: 1 })
+    let _ = f.serve(mut s)
+    let now = s.browser.epoch
+    assert s.browser.layer_notes.is_empty()
+    // The tab that left, with every number it could know.
+    for epoch in [old, now, now + 1, std.u32.MAX] { s.browser.hear(layer_note("S1", epoch)) }
+    // The tab on show with what it sent before it went to the background.
+    s.browser.hear(layer_note("S0", old))
+    s.browser.hear(layer_note("S0", 1))
+    s.browser.hear(layer_note("", now))
+    assert s.browser.layer_notes.is_empty()
+    s.browser.hear(layer_note("S0", now))
+    assert s.browser.layer_notes.len() == 1 && s.browser.layer_notes[0].session == "S0"
+    // It doesn't outlive the next switch.
+    act_on(mut s, .PickNth { n: 2 })
+    assert s.browser.layer_notes.is_empty() && s.browser.epoch > now && s.browser.layer_begin
+}
+
+test "a page in the background goes on, but touches nothing on show" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let ids = s.browser.order()
+    let epoch = s.browser.epoch
+    lands(mut s, 0, "https://other.test/", "Moved on")
+    assert s.browser.epoch == epoch && !s.browser.stale && !s.browser.layer_begin
+    assert s.bar.value == "https://t1.test/" && s.title() == "Tab 1" && s.place() == "t1.test"
+    let out = f.serve(mut s)
+    assert !out.contains("startScreencast")
+    if s.browser.tab_item(ids[0]) is .Some(t) { assert t.url == "https://other.test/" && t.title == "Moved on" }
+    // Its questions are answered in its own session.
+    page_event(mut s, 0, "Page.javascriptDialogOpening", "{\"type\":\"alert\"}")
+    let answer = f.serve(mut s)
+    assert answer.contains("handleJavaScriptDialog") && answer.contains("\"S0\"") && !answer.contains("\"S1\"")
+}
+
+test "a page in the background that breaks the protocol crashes alone" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let ids = s.browser.order()
+    s.browser.hear(.Layers(LayerNote { bad: true, session: "S0" }))
+    assert s.trouble() == "" && s.browser.page.state is .Live
+    if s.browser.tab_item(ids[0]) is .Some(t) { assert t.flags.crashed }
+    // Nobody can say who sent this one, so nobody goes for it.
+    s.browser.hear(.Layers(LayerNote { bad: true }))
+    assert s.trouble() == ""
+    s.browser.hear(.Layers(LayerNote { bad: true, session: "S1" }))
+    assert s.trouble().contains("crashed")
+}
+
+test "the sender of a broken message is read from its head, however broken the rest is" {
+    let wire = b"\x02\x0B\0\0\0\x01\x04\x02\0S1nonsen"
+    let n = read_layers(wire)
+    assert n.bad && n.session == "S1"
+    let short = read_layers(b"\x02\x04\0\0\0\x01\x04\xFF\xFF")
+    assert short.bad && short.session == ""
+}
+
+test "closing a tab ends its page process and shows the neighbour" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 3)
+    let ids = s.browser.order()
+    act_on(mut s, .CloseThis)
+    let out = f.serve(mut s)
+    assert out.contains("\"Target.closeTarget\",\"params\":{\"targetId\":\"T2\"}")
+    assert s.browser.order() == [ids[0], ids[1]] && s.browser.tab == ids[1] && s.browser.page.target == "T1"
+    assert out.contains("\"navitaEpoch\":${s.browser.epoch}") && s.trouble() == ""
+    // One in the background goes without a change on show.
+    let epoch = s.browser.epoch
+    act_on(mut s, .CloseTab { id: ids[0] })
+    assert f.serve(mut s).contains("\"targetId\":\"T0\"") && s.browser.epoch == epoch && s.browser.tab == ids[1]
+    assert s.browser.held.is_empty()
+}
+
+test "the last tab leaves an empty one with the bar ready, and that one stays" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    let old = s.browser.tab
+    act_on(mut s, .CloseThis)
+    let _ = f.serve(mut s)
+    assert s.browser.order().len() == 1 && s.browser.tab != old && s.editing && !s.closing
+    let now = s.browser.tab
+    act_on(mut s, .CloseThis)
+    assert f.serve(mut s) == "" && s.browser.tab == now && !s.closing
+}
+
+test "a tab closed while its page is being made leaves no page behind" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    act_on(mut s, .NewTab)
+    let id = s.browser.tab
+    s.browser.go("https://late.test/")
+    let asked = std.mem.take(mut s.browser.out)
+    act_on(mut s, .CloseTab { id })
+    assert !std.mem.take(mut s.browser.out).contains("closeTarget")
+    let make: u64 = 0
+    for line in asked.split("\0") { if line.contains("createTarget") { make = number_of(std.json.decode_value_bytes(std.bytes.of_str(line), 8) catch { std.json.Bad { .. } => .Null }, "id").to_u64() } }
+    hears(mut s, new_page("T9", ""))
+    hears(mut s, "{\"id\":$make,\"result\":{\"targetId\":\"T9\"}}")
+    assert s.browser.out.contains("\"Target.closeTarget\",\"params\":{\"targetId\":\"T9\"}")
+    assert s.browser.order().len() == 1 && s.browser.page.target == "T0"
+}
+
+test "Spaces keep their own tabs and remember which one showed" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let home = s.browser.workspace.active_space_id ?? 0
+    let tab = s.browser.tab
+    act_on(mut s, .NewSpace)
+    let _ = f.serve(mut s)
+    let other = s.browser.workspace.active_space_id ?? 0
+    // A Space is never without a tab.
+    assert other != home && s.browser.order().len() == 1 && s.editing
+    assert tier(s, tab) is .Warm
+    act_on(mut s, .PickSpace { id: home })
+    let out = f.serve(mut s)
+    assert s.browser.tab == tab && s.browser.order().len() == 2 && out.contains("Page.bringToFront") && !out.contains("createTarget")
+}
+
+test "the sidebar takes its width from the page" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    act_on(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 2.0, focused: true }))
+    assert f.serve(mut s).contains("{\"width\":980,\"height\":800,")
+    act_on(mut s, .Sidebar)
+    assert !s.sidebar && f.serve(mut s).contains("{\"width\":1200,\"height\":800,")
+    act_on(mut s, .Sidebar)
+    assert s.sidebar && f.serve(mut s).contains("{\"width\":980,\"height\":800,")
+}
+
+test "a tab that was in the background during a resize hears the size when it comes back" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    act_on(mut s, .Sidebar)
+    let out = f.serve(mut s)
+    assert out.contains("\"width\":1200") && !out.contains("\"S0\"")
+    act_on(mut s, .PickNth { n: 1 })
+    let back = f.serve(mut s)
+    assert place_in(back, "\"width\":1200") < place_in(back, "startScreencast")
+}
+
+test "a crashed tab says so, and Reload opens its address in a new page process" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    let tab = s.browser.tab
+    s.browser.page.scroll_y = 640.0
+    hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T0\"}}")
+    assert s.trouble() == "This tab crashed" && s.browser.can_reload() && !s.browser.can_back()
+    if s.browser.tab_item(tab) is .Some(t) { assert t.flags.crashed && t.url == "https://t0.test/" }
+    act_on(mut s, .Reload { hard: false })
+    let out = f.serve(mut s)
+    assert out.contains("\"Target.closeTarget\",\"params\":{\"targetId\":\"T0\"}") && out.contains("\"Target.createTarget\"")
+    assert out.contains("\"Page.navigate\",\"params\":{\"url\":\"https://t0.test/\"}") && s.trouble() == ""
+    assert s.browser.tab == tab && s.browser.page.target == "T1"
+    lands(mut s, 1, "https://t0.test/", "Tab 0")
+    assert f.serve(mut s).contains("window.scrollTo(0, ${number(640.0)})")
+    if s.browser.tab_item(tab) is .Some(t) { assert !t.flags.crashed }
+}
+
+test "a tab that crashed in the background shows that when it is picked, and reloads" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    page_event(mut s, 0, "Inspector.targetCrashed", "{}")
+    assert s.trouble() == ""
+    act_on(mut s, .PickNth { n: 1 })
+    let out = f.serve(mut s)
+    assert s.trouble() == "This tab crashed" && !out.contains("startScreencast")
+    act_on(mut s, .Reload { hard: false })
+    assert f.serve(mut s).contains("\"url\":\"https://t0.test/\"")
+}
+
+test "an idle tab falls asleep without its page process and wakes where it was" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    let tab = s.browser.tab
+    s.browser.page.scroll_y = 1200.0
+    act_on(mut s, .NewTab)
+    let _ = f.serve(mut s)
+    s.setup.life = workspace.LifecycleConfig { sleep_after_secs: 60, archive_after_secs: 0 }
+    s.setup.tick_secs = 30
+    act_on(mut s, .Tick)
+    assert f.serve(mut s) == "" && tier(s, tab) is .Warm
+    act_on(mut s, .Tick)
+    assert f.serve(mut s).contains("\"Target.closeTarget\",\"params\":{\"targetId\":\"T0\"}")
+    assert tier(s, tab) is .Sleeping && s.browser.held.is_empty() && s.trouble() == ""
+    act_on(mut s, .PickTab { id: tab })
+    let out = f.serve(mut s)
+    assert out.contains("\"Target.createTarget\"") && out.contains("\"Page.navigate\",\"params\":{\"url\":\"https://t0.test/\"}")
+    assert out.contains("\"navitaEpoch\":${s.browser.epoch}")
+    lands(mut s, 2, "https://t0.test/", "Tab 0")
+    assert f.serve(mut s).contains("window.scrollTo(0, ${number(1200.0)})")
+    assert tier(s, tab) is .Active && s.browser.page.target == "T2"
+}
+
+test "a person who scrolls before a woken tab has loaded isn't pulled back" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    s.browser.page.back_to = .Some(500.0)
+    act_on(mut s, .Did(.Wheel { x: 1.0, y: 1.0, mods: 0, dx: 0.0, dy: 10.0 }))
+    page_event(mut s, 0, "Page.frameStoppedLoading", "{\"frameId\":\"T0\"}")
+    assert !f.serve(mut s).contains("scrollTo")
+}
+
+test "an old tab goes to the archive and comes back from there" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    s.setup.life = workspace.LifecycleConfig { sleep_after_secs: 0, archive_after_secs: 30 }
+    act_on(mut s, .Tick)
+    assert f.serve(mut s).contains("\"targetId\":\"T0\"")
+    assert s.browser.workspace.archived.len() == 1 && s.browser.order().len() == 1
+    act_on(mut s, .Unarchive { id: s.browser.workspace.archived[0].id })
+    assert f.serve(mut s).contains("\"url\":\"https://t0.test/\"") && s.browser.workspace.archived.is_empty() && s.browser.order().len() == 2
+}
+
+test "one press in a page lets one popup through, as a tab" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    hears(mut s, new_page("T7", ",\"openerId\":\"T0\""))
+    assert f.serve(mut s).contains("\"Target.closeTarget\",\"params\":{\"targetId\":\"T7\"}") && s.message().contains("Closed")
+    act_on(mut s, .Did(.Press { x: 5.0, y: 5.0, mods: 0, button: .Left, clicks: 1 }))
+    hears(mut s, new_page("T8", ",\"openerId\":\"T0\""))
+    let out = f.serve(mut s)
+    assert !out.contains("createTarget") && !out.contains("closeTarget") && out.contains("\"targetId\":\"T8\",\"flatten\":true")
+    assert s.browser.page.target == "T8" && s.browser.order().len() == 2
+    // It was on its way before we listened.
+    assert out.contains("Page.getFrameTree")
+    hears(mut s, new_page("T9", ""))
+    assert f.serve(mut s).contains("\"Target.closeTarget\",\"params\":{\"targetId\":\"T9\"}")
+    // A popup may close itself. That is no crash.
+    hears(mut s, "{\"method\":\"Target.targetDestroyed\",\"params\":{\"targetId\":\"T8\"}}")
+    assert s.browser.order().len() == 1 && s.browser.page.target == "T0" && s.trouble() == ""
+}
+
+test "pins, Favorites and Folders keep the tab on show" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let ids = s.browser.order()
+    act_on(mut s, .PinThis)
+    assert s.browser.order() == [ids[1], ids[0]] && s.browser.tab == ids[1]
+    act_on(mut s, .ToggleFavorite { id: ids[0] })
+    assert s.browser.favorites() == [ids[0]]
+    act_on(mut s, .FileTab { id: ids[1], folder: 0 })
+    let space = s.browser.space() ?? { assert false; return }
+    assert space.folders.len() == 1 && space.folders[0].pins == [ids[1]] && space.pins.is_empty()
+    act_on(mut s, .TogglePin { id: ids[1] })
+    let after = s.browser.space() ?? { assert false; return }
+    assert after.today == [ids[1]]
+    assert f.serve(mut s) == "" && s.browser.tab == ids[1]
+}
+
+test "a tab that moves to another Profile leaves its page and cookies behind" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let tab = s.browser.tab
+    let work = s.browser.workspace.create_profile("Work", "", 0, false) ?? 0
+    let space = s.browser.workspace.create_space(work, "Work", "", 0) ?? 0
+    act_on(mut s, .MoveTab { id: tab, space })
+    assert f.serve(mut s).contains("\"Target.closeTarget\",\"params\":{\"targetId\":\"T1\"}")
+    assert tier(s, tab) is .Sleeping && s.browser.page.target == "T0"
+    act_on(mut s, .PickSpace { id: space })
+    if s.browser.tab != tab { act_on(mut s, .PickTab { id: tab }) }
+    let out = f.serve(mut s)
+    assert out.contains("Target.createBrowserContext") && out.contains("\"browserContextId\":\"C")
+    assert s.browser.tab == tab && s.browser.page.state is .Live
+}
+
+test "a login in an address doesn't follow the tab to another Profile" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let tab = s.browser.tab
+    lands(mut s, 1, "https://me:secret@t1.test/", "Tab 1")
+    let work = s.browser.workspace.create_profile("Work", "", 0, false) ?? 0
+    let space = s.browser.workspace.create_space(work, "Work", "", 0) ?? 0
+    act_on(mut s, .MoveTab { id: tab, space })
+    if s.browser.tab_item(tab) is .Some(t) { assert t.url == "https://t1.test/" }
+}
+
+test "what the last page of a tab still answers doesn't count for its next one" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    s.browser.go("https://slow.test/")
+    let id: u64 = 0
+    for line in std.mem.take(mut s.browser.out).split("\0") {
+        if line.contains("Page.navigate") { id = number_of(std.json.decode_value_bytes(std.bytes.of_str(line), 8) catch { std.json.Bad { .. } => .Null }, "id").to_u64() }
+    }
+    hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T1\"}}")
+    act_on(mut s, .Reload { hard: false })
+    let out = f.serve(mut s)
+    assert id != 0 && out.contains("\"url\":\"https://slow.test/\"")
+    hears(mut s, "{\"id\":$id,\"error\":{\"message\":\"Session not found\"}}")
+    assert s.trouble() == "" && s.browser.going
+}
+
+test "a page can't claim to be a file the person never opened" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    lands(mut s, 0, "file:///Users/me/taxes.html", "x")
+    if s.browser.tab_item(s.browser.tab) is .Some(t) { assert t.url == "https://t0.test/" }
+    assert s.trouble() != ""
+    s.browser.go("file:///Users/me/notes.html")
+    lands(mut s, 0, "file:///Users/me/notes.html", "Notes")
+    if s.browser.tab_item(s.browser.tab) is .Some(t) { assert t.url == "file:///Users/me/notes.html" }
+}
+
+/// Ways to write a file address that the parser reads as one.
+priv const FILES: [str; 5] = ["file:///Users/me/taxes.html", "FILE:///Users/me/taxes.html", "  FiLe:///Users/me/taxes.html", "\n\tfile:///Users/me/taxes.html", "fi\tl\re\n:///Users/me/taxes.html"]
+
+test "a file address is known however it is written" {
+    for url in FILES { assert is_file_url(url) }
+    assert is_file_url("\u{1}file:x")
+    for url in ["", "file", "https://a.test/file:", "about:blank", "profile:x", "f ile:///x", "https://file:80/"] { assert !is_file_url(url) }
+}
+
+/// Whether anything of the file got into the tabs, the bar or what the browser is told.
+priv fn leaks(mut s: Scene, out: str) -> bool {
+    out.contains("taxes") || s.browser.saved().contains("taxes") || s.bar.value.contains("taxes") || s.browser.page.files
+}
+
+test "no spelling lets a page claim a file, not even through a crash or sleep" {
+    for url in FILES {
+        let f = Fake {}
+        let s = with_tabs(mut f, 1)
+        lands(mut s, 0, url, "x")
+        assert !leaks(mut s, "") && s.trouble() != ""
+        hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T0\"}}")
+        act_on(mut s, .Reload { hard: false })
+        assert !leaks(mut s, f.serve(mut s))
+        // Within a document as well.
+        let g = Fake {}
+        let t = with_tabs(mut g, 1)
+        page_event(mut t, 0, "Page.navigatedWithinDocument", "{\"frameId\":\"T0\",\"url\":${quoted(url)}}")
+        assert !leaks(mut t, g.serve(mut t))
+    }
+}
+
+test "a page that says it is on its way to a file and crashes doesn't get it with Reload" {
+    for url in FILES {
+        let f = Fake {}
+        let s = with_tabs(mut f, 1)
+        page_event(mut s, 0, "Page.frameStartedNavigating", "{\"frameId\":\"T0\",\"url\":${quoted(url)}}")
+        assert s.browser.page.bound == ""
+        hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T0\"}}")
+        act_on(mut s, .Reload { hard: false })
+        let out = f.serve(mut s)
+        assert !leaks(mut s, out) && out.contains("\"Page.navigate\",\"params\":{\"url\":\"https://t0.test/\"}")
+    }
+}
+
+test "a file in the history a page tells isn't opened by Back, a crash and Reload" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    s.browser.page.history = [HistoryEntry { id: 0, url: "FILE:///Users/me/taxes.html" }, HistoryEntry { id: 1, url: "https://t0.test/" }]
+    s.browser.page.history_index = .Some(1)
+    act_on(mut s, .Back)
+    let _ = std.mem.take(mut s.browser.out)
+    hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T0\"}}")
+    act_on(mut s, .Reload { hard: false })
+    let out = f.serve(mut s)
+    assert !leaks(mut s, out) && out.contains("\"url\":\"https://t0.test/\"")
+}
+
+test "the address a popup is announced with never gets into the tabs" {
+    for url in FILES {
+        let f = Fake {}
+        let s = with_tabs(mut f, 1)
+        act_on(mut s, .Did(.Press { x: 5.0, y: 5.0, mods: 0, button: .Left, clicks: 1 }))
+        hears(mut s, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T8\",\"type\":\"page\",\"openerId\":\"T0\",\"url\":${quoted(url)}}}}")
+        let popup = s.browser.tab
+        assert s.browser.page.target == "T8" && !leaks(mut s, f.serve(mut s))
+        // It falls asleep before it has shown anything, and wakes.
+        act_on(mut s, .PickNth { n: 1 })
+        s.setup.life = workspace.LifecycleConfig { sleep_after_secs: 1, archive_after_secs: 0 }
+        act_on(mut s, .Tick)
+        let _ = f.serve(mut s)
+        act_on(mut s, .PickTab { id: popup })
+        assert !leaks(mut s, f.serve(mut s))
+    }
+}
+
+test "a file the person opened comes back after a crash" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    s.browser.go("file:///Users/me/notes.html")
+    lands(mut s, 0, "file:///Users/me/notes.html", "Notes")
+    hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T0\"}}")
+    act_on(mut s, .Reload { hard: false })
+    assert f.serve(mut s).contains("\"Page.navigate\",\"params\":{\"url\":\"file:///Users/me/notes.html\"}")
+}
+
+test "a page in the background can't change where the page on show scrolls by itself" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    page_event(mut s, 1, "Page.navitaPorts", "{\"epoch\":${s.browser.epoch},\"rects\":[[1,2,3,4,0]]}")
+    let port = LayerPort { x: 1.0, y: 2.0, w: 3.0, h: 4.0, fixed: false }
+    assert s.browser.layer_ports == [port]
+    for rects in ["[]", "[[0,0,980,800,1]]"] {
+        page_event(mut s, 0, "Page.navitaPorts", "{\"epoch\":${s.browser.epoch},\"rects\":$rects}")
+        assert s.browser.layer_ports == [port]
+    }
+}
+
+test "saved tabs come back asleep, and only the one on show gets a page" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 3)
+    let text = s.browser.saved()
+    let w = match workspace.decode_workspace(text) { .Ok(w) => w.clone(), .Err(_) => { assert false; return } }
+    let g = Fake {}
+    let t = Scene.new(View { w: 980, h: 800, scale: 1.0 })
+    t.browser.restore(w.clone(), "")
+    let out = g.serve(mut t)
+    assert !out.contains("createTarget") && out.contains("\"url\":\"https://t2.test/\"") && !out.contains("t1.test")
+    assert t.browser.order().len() == 3 && t.browser.held.is_empty() && t.browser.page.target == "T0"
+    // With an address on the command line even that one sleeps.
+    let u = Scene.new(View { w: 980, h: 800, scale: 1.0 })
+    let h = Fake {}
+    u.browser.restore(move w, "https://asked.test/")
+    let one = h.serve(mut u)
+    assert one.contains("asked.test") && !one.contains("t2.test") && u.browser.order().len() == 4 && u.browser.held.is_empty()
+}
+
+test "tab shortcuts" {
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    assert window_key(.Char { ch: 't' }, cmd) is .Some(.NewTab)
+    assert window_key(.Char { ch: 'w' }, cmd) is .Some(.CloseThis)
+    assert window_key(.Char { ch: 's' }, cmd) is .Some(.Sidebar)
+    assert window_key(.Char { ch: '\\' }, cmd) is .Some(.Sidebar)
+    assert window_key(.Char { ch: '1' }, cmd) is .Some(.PickNth { n: 1 })
+    assert window_key(.Char { ch: '9' }, cmd) is .Some(.PickNth { n: 9 })
+    assert window_key(.Char { ch: '0' }, cmd).is_none()
+    assert window_key(.Char { ch: ']' }, both) is .Some(.Step { forward: true })
+    assert window_key(.Char { ch: '[' }, both) is .Some(.Step { forward: false })
+    assert window_key(.Tab, ui.Mods { ctrl: true }) is .Some(.Step { forward: true })
+    assert window_key(.Tab, ui.Mods { ctrl: true, shift: true }) is .Some(.Step { forward: false })
+    assert window_key(.Tab, ui.Mods {}).is_none()
+}
+
+test "stepping goes round, and Cmd+9 is the last tab" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 3)
+    let ids = s.browser.order()
+    act_on(mut s, .Step { forward: true })
+    assert s.browser.tab == ids[0]
+    act_on(mut s, .Step { forward: false })
+    assert s.browser.tab == ids[2]
+    act_on(mut s, .PickNth { n: 2 })
+    assert s.browser.tab == ids[1]
+    act_on(mut s, .PickNth { n: 9 })
+    assert s.browser.tab == ids[2]
+    act_on(mut s, .PickNth { n: 5 })
+    assert s.browser.tab == ids[2]
+}
+
+test "macOS children run without malloc's cache of large blocks" {
+    provide { std.sys.ProcSys } {
+        let env = child_env()
+        let n: u64 = 0
+        for x in env { if x == "MallocLargeCache=0" { n += 1 } }
+        assert n == if std.os.target() is .MacOs { 1 } else { 0 }
+    }
+}

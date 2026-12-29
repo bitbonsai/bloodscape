@@ -2,7 +2,7 @@
 /// as macOS would, and saves what the window shows.
 namespace shell.probe
 
-const USAGE: str = "usage: probe --browser PATH ADDRESS PNG [record BGRA_PATH FPS | move X Y | click X Y | wheel DY | stream HZ MS DY | type TEXT | key NAME | theme dark|light | wait MS | say 0 | close 0]...\nADDRESS may be \"\" for an empty window. X and Y are points in the window. NAME is enter, escape, or a letter pressed with Cmd.\nsay prints what the window shows.\n"
+const USAGE: str = "usage: probe --browser PATH ADDRESS PNG [record BGRA_PATH FPS | move X Y | click X Y | wheel DY | stream HZ MS DY | type TEXT | key NAME | theme dark|light | wait MS | newtab ADDRESS | tab N | closetab 0 | sidebar 0 | sleep SECS | trim 0 | rclick X Y | shot PNG | tabs 0 | say 0 | close 0]...\nADDRESS may be \"\" for an empty window. X and Y are points in the window. NAME is enter, escape, or a letter pressed with Cmd.\nsay prints what the window shows, tabs what is open. newtab, tab, closetab and sidebar press Cmd+T, Cmd+N, Cmd+W and Cmd+S;\nsleep lets SECS of idle time pass at once, trim asks the tabs in the background for their memory again.\nThe tabs aren't saved unless NAVITA_TABS names a file.\n"
 
 // The window host's own event numbers.
 const MOVE: u32 = 3
@@ -13,6 +13,8 @@ const KEY: u32 = 7
 const TEXT: u32 = 8
 /// What the red button sends.
 const CLOSE: u32 = 10
+/// The right button, in the bits above the modifiers.
+const RIGHT: u32 = 65_536
 
 priv struct Recorder {
     fd: i32 = -1
@@ -80,7 +82,7 @@ priv fn Recorder.stop(mut r: Recorder) needs { std.os.Libc, std.sys.Stdio } {
     std.sys.Stdio.eprintln("record: ${r.w}x${r.h} frames=${r.frames} fps=${1_000_000_000 / r.step_ns}")
 }
 
-priv fn play(mut w: shell.Shown, mut rec: Recorder, ms: u64) needs { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
+priv fn play(mut w: shell.Shown, mut rec: Recorder, ms: u64) needs { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
     let from = std.perf.now_ns()
     let took: Option<f64> = .None
     while std.perf.now_ns() - from < ms * 1_000_000 && w.turn(mut took) {
@@ -88,7 +90,7 @@ priv fn play(mut w: shell.Shown, mut rec: Recorder, ms: u64) needs { shell.CoreF
     }
 }
 
-priv fn post(mut w: shell.Shown, mut rec: Recorder, kind: u32, a: i32, b: i32, mods: u32 = 0) needs { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, std.sys.Stdio, ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
+priv fn post(mut w: shell.Shown, mut rec: Recorder, kind: u32, a: i32, b: i32, mods: u32 = 0) needs { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, std.sys.Stdio, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
     let ok = false
     let _ = w.runner.with_window(.Main, { mut sh => ok = sh.post_event(kind, mods, a, b) })
     if !ok { std.sys.Stdio.eprintln("probe: the window refused event $kind") }
@@ -96,13 +98,30 @@ priv fn post(mut w: shell.Shown, mut rec: Recorder, kind: u32, a: i32, b: i32, m
 }
 
 /// Enter and Escape by the host's numbers, anything else as a letter with Cmd, which is bit 0.
-priv fn press(mut w: shell.Shown, mut rec: Recorder, name: str) needs { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, std.sys.Stdio, ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
+priv fn press(mut w: shell.Shown, mut rec: Recorder, name: str) needs { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, std.sys.Stdio, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
     match name {
         "enter" => post(mut w, mut rec, KEY, 13, 0)
         "escape" => post(mut w, mut rec, KEY, 27, 0)
         "" => {}
         _ => post(mut w, mut rec, KEY, name.byte(0).to_i32(), 0, 1)
     }
+}
+
+/// Picks tab `name` with Cmd and its number, and tells how long it took until the window showed the first frame of it.
+priv fn switch_to(mut w: shell.Shown, mut rec: Recorder, name: str) needs { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, std.sys.Stdio, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    if name == "" { return }
+    let was = w.scene.browser.tab
+    let from = std.perf.now_ns()
+    let _ = w.runner.with_window(.Main, { mut sh => let _ = sh.post_event(KEY, 1, name.byte(0).to_i32(), 0) })
+    let took: Option<f64> = .None
+    while std.perf.now_ns() - from < 5_000_000_000 && w.turn(mut took) {
+        rec.snap(mut w)
+        if w.scene.browser.tab != was && took is .Some(_) {
+            std.sys.Stdio.eprintln("switch: tab $name showed after ${fmt1((std.perf.now_ns() - from).to_f64() / 1_000_000.0)} ms")
+            return
+        }
+    }
+    std.sys.Stdio.eprintln("switch: tab $name didn't show")
 }
 
 priv fn sort_u64(mut a: Vec<u64>) {
@@ -133,7 +152,7 @@ priv fn fmt1(x: f64) -> str {
     "$whole.$frac"
 }
 
-priv fn stream_scroll(mut w: shell.Shown, mut rec: Recorder, hz: u64, duration_ms: u64, dy: i64) -> u64 needs { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, std.sys.Stdio, ui.WindowHost, std.os.Libc, std.sys.ProcSys } {
+priv fn stream_scroll(mut w: shell.Shown, mut rec: Recorder, hz: u64, duration_ms: u64, dy: i64) -> u64 needs { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, std.sys.Stdio, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
     let rate = if hz == 0 { 60 } else { hz }
     let period_ns = 1_000_000_000 / rate
     let dur_ns = duration_ms * 1_000_000
@@ -234,6 +253,17 @@ priv fn say(w: shell.Shown) needs { compositor.Metal, std.sys.Stdio } {
     std.sys.Stdio.eprintln("place: ${s.place()}\n  bar: ${s.bar.value} [$from..$to]${if s.editing { " editing" } else { "" }}\n  message: ${s.message()}\n  title: ${s.title()}\n  theme: ${shell.color_scheme_name(s.theme)}\n  nav: back=${s.browser.can_back()} forward=${s.browser.can_forward()} reload=${s.browser.can_reload()} loading=${s.browser.is_loading()}\n  picture: ${s.shown.is_some()}, layers: ${s.layers_live} frames=${s.layer_clock.frames} gpu_ms=${fmt1(gpu_ms(s))}${layer_counts(s)}, scroll: ${s.scroll_y}, trouble: ${s.trouble()}")
 }
 
+priv fn say_tabs(w: shell.Shown) needs { std.sys.Stdio } {
+    let b: view shell.Browser = w.scene.browser
+    for id in b.order() {
+        let .Some(t) = b.tab_item(id) else { continue }
+        let kind = match t.kind { .Today => "today", .Pinned => "pinned", .Favorite => "favorite" }
+        let tier = match t.lifecycle { .Active => "active", .Warm => "warm", .Sleeping => "sleeping" }
+        std.sys.Stdio.eprintln("tab $id: $tier $kind${if t.flags.crashed { " crashed" } else { "" }} scroll=${t.scroll_y} ${t.url} (${shell.tab_label(t)})")
+    }
+    std.sys.Stdio.eprintln("tabs: showing ${b.tab}, ${b.held.len()} in the background with a page, ${b.workspace.spaces.len()} Spaces, ${b.workspace.archived.len()} archived, epoch ${b.epoch}")
+}
+
 pub fn main() -> u8 {
     provide { shell.CoreFoundation, compositor.Metal, ui.MacUnsafeHost, ui.WindowHost, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, std.sys.Host } {
         let args = std.os.args()
@@ -246,7 +276,7 @@ pub fn main() -> u8 {
         let runner = ui.app.Runner.open_headless<shell.WindowId, shell.Msg>()
         runner.set_idle_wait_ms(20)
         let rec = Recorder {}
-        let w = shell.Shown.open(move runner, args[1], first) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("probe: can't start (error $code)"); return 1 } }
+        let w = shell.Shown.open(move runner, args[1], first, shell.Setup.read("")) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("probe: can't start (error $code)"); return 1 } }
         let total_reversals: u64 = 0
         let i: u64 = 4
         // Start recording before initial wait if `record` is the first command.
@@ -275,6 +305,29 @@ pub fn main() -> u8 {
                 i += 3
                 continue
             }
+            if args[i] == "rclick" && i + 2 < args.len() {
+                let x = (std.num.parse_i64(args[i + 1]) ?? 0).to_i32() * 16
+                let y = (std.num.parse_i64(args[i + 2]) ?? 0).to_i32() * 16
+                for kind in [MOVE, DOWN, UP] { post(mut w, mut rec, kind, x, y, if kind == MOVE { 0 } else { RIGHT }) }
+                i += 3
+                continue
+            }
+            if args[i] == "newtab" {
+                press(mut w, mut rec, "t")
+                for c in args[i + 1].chars() { post(mut w, mut rec, TEXT, 0, c.to_i32()) }
+                if args[i + 1] != "" { press(mut w, mut rec, "enter") }
+            }
+            if args[i] == "tab" { switch_to(mut w, mut rec, args[i + 1]) }
+            if args[i] == "closetab" { press(mut w, mut rec, "w") }
+            if args[i] == "sidebar" { press(mut w, mut rec, "s") }
+            if args[i] == "sleep" {
+                w.scene.browser.tick(std.num.parse_u64(args[i + 1]) ?? 0, w.scene.setup.life)
+                w.runner.invalidate(.Main)
+                play(mut w, mut rec, 500)
+            }
+            if args[i] == "trim" { w.scene.browser.trim_held(); play(mut w, mut rec, 500) }
+            if args[i] == "tabs" { say_tabs(w) }
+            if args[i] == "shot" { let _ = w.runner.with_window(.Main, { mut sh => let _ = sh.screenshot(args[i + 1]) }) }
             if args[i] == "wheel" { post(mut w, mut rec, SCROLL, 0, (std.num.parse_i64(args[i + 1]) ?? 0).to_i32() * 16) }
             if args[i] == "type" { for c in args[i + 1].chars() { post(mut w, mut rec, TEXT, 0, c.to_i32()) } }
             if args[i] == "key" { press(mut w, mut rec, args[i + 1]) }

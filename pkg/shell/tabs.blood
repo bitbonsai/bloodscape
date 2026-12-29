@@ -1,0 +1,460 @@
+/// Tabs: `workspace` decides which one shows and which ones keep a page process, and this carries it out.
+///
+/// `Browser.page` is the page on show. A tab that has a page process but doesn't show is a `Held`, and a sleeping one is
+/// only an entry in the workspace. What the child says about a held page runs through the same code as the page on
+/// show: it trades places for that moment, with `aside` set so nothing it does reaches the screen.
+namespace shell
+
+/// Popups and pages that came while an own one was being made.
+priv const MAX_STRANGERS: u64 = 64
+const BLANK: str = "about:blank"
+
+/// A tab in the background, with everything `Browser` keeps for the one on show.
+pub struct Held {
+    pub tab: u64
+    pub page: Page
+    hint: str
+    asked: str
+    going: bool
+    failure: Option<Failure>
+    trip: u64
+    history_gen: u64
+    history_move_gen: u64
+}
+
+/// The browser context, with cookies and storage of its own, of a Profile other than the first.
+priv struct Jar { profile: u64, context: str }
+
+fn Browser.held_ix(b: Browser, tab: u64) -> Option<u64> { b.held.find_index({ h => h.tab == tab }) }
+
+/// The tab whose page is `target`, 0 for none.
+fn Browser.tab_of_target(b: Browser, target: str) -> u64 {
+    if target == "" { return 0 }
+    if b.page.target == target { return b.tab }
+    if b.held.find_index({ h => h.page.target == target }) is .Some(i) { b.held[i].tab } else { 0 }
+}
+
+fn Browser.tab_of_session(b: Browser, session: str) -> u64 {
+    if session == "" { return 0 }
+    if b.page.session == session { return b.tab }
+    if b.held.find_index({ h => h.page.session == session }) is .Some(i) { b.held[i].tab } else { 0 }
+}
+
+/// Swaps the page on show with `h`.
+priv fn Browser.trade(mut b: Browser, mut h: Held) {
+    std.mem.swap(mut b.tab, mut h.tab)
+    std.mem.swap(mut b.page, mut h.page)
+    std.mem.swap(mut b.hint, mut h.hint)
+    std.mem.swap(mut b.asked, mut h.asked)
+    std.mem.swap(mut b.going, mut h.going)
+    std.mem.swap(mut b.failure, mut h.failure)
+    std.mem.swap(mut b.trip, mut h.trip)
+    std.mem.swap(mut b.history_gen, mut h.history_gen)
+    std.mem.swap(mut b.history_move_gen, mut h.history_move_gen)
+}
+
+priv fn empty_held() -> Held {
+    Held { tab: 0, page: Page {}, hint: "", asked: "", going: false, failure: .None, trip: 0, history_gen: 0, history_move_gen: 0 }
+}
+
+/// Does `run` as if `tab` was the one on show. False when it has no page any more.
+fn Browser.at_tab(mut b: Browser, tab: u64, run: (mut Browser) -> ()) -> bool {
+    if tab == 0 { return false }
+    if tab == b.tab { run(mut b); return true }
+    let .Some(i) = b.held_ix(tab) else { return false }
+    let h = b.held.remove(i) catch { std.NotFound { .. } => return false }
+    b.trade(mut h)
+    b.aside = true
+    run(mut b)
+    b.aside = false
+    b.trade(mut h)
+    b.held.push(move h)
+    true
+}
+
+/// Nothing that shows now may show from here on. The number goes up before the page hears anything, so whatever is
+/// still on its way carries an old one.
+priv fn Browser.blank_show(mut b: Browser) {
+    b.picture = .None
+    b.stale = true
+    b.drop_layers()
+}
+
+/// Tells the workspace what the tab shows, for the sidebar and for when it wakes.
+fn Browser.note_tab(mut b: Browser) {
+    if b.tab == 0 || !b.page.landed || b.page.url == "" { return }
+    let _ = b.workspace.update_tab_page(b.tab, b.page.url, b.page.title, b.page.scroll_y)
+}
+
+fn Browser.flag_crash(mut b: Browser, crashed: bool) {
+    if b.tab != 0 { let _ = b.workspace.set_tab_flags(b.tab, workspace.TabFlags { crashed }) }
+}
+
+pub fn Browser.tab_item(b: Browser, tab: u64) -> Option<workspace.TabItem> {
+    if b.workspace.tabs.find_index({ t => t.id == tab }) is .Some(i) { .Some(b.workspace.tabs[i].clone()) } else { .None }
+}
+
+/// Asks for a page process for `tab`. It begins empty, and the page goes on from there once it is attached.
+fn Browser.new_target(mut b: Browser, tab: u64) {
+    let profile = b.profile_of(tab)
+    let params = "{\"url\":\"about:blank\"}"
+    if profile != 0 && profile != b.home_profile {
+        let .Some(j) = b.jars.find_index({ j => j.profile == profile }) else {
+            // Its cookies and logins are its own.
+            b.ask_for(tab, "", "Target.createBrowserContext", "{}", .Context { profile })
+            return
+        }
+        params = "{\"url\":\"about:blank\",\"browserContextId\":${quoted(b.jars[j].context)}}"
+    }
+    b.creating += 1
+    b.ask_for(tab, "", "Target.createTarget", params, .Create)
+}
+
+priv fn Browser.profile_of(b: Browser, tab: u64) -> u64 {
+    if b.tab_item(tab) is .Some(t) { b.workspace.profile_of_space(t.space_id) ?? 0 } else { 0 }
+}
+
+/// The answer to `Target.createBrowserContext`.
+fn Browser.context_came(mut b: Browser, tab: u64, profile: u64, failed: bool, body: std.json.Value) {
+    let context = text_of(body, "browserContextId")
+    if failed || context == "" {
+        // Never in another Profile's cookies instead.
+        let _ = b.at_tab(tab, { mut b => b.crash_page() })
+        return
+    }
+    if !b.jars.any({ j => j.profile == profile }) { b.jars.push(Jar { profile, context }) }
+    if tab == b.tab || b.held_ix(tab).is_some() { b.new_target(tab) }
+}
+
+/// The answer to `Target.createTarget`. The page has been announced already, before it was known to be ours.
+fn Browser.target_came(mut b: Browser, tab: u64, failed: bool, body: std.json.Value) {
+    b.creating = b.creating.saturating_sub(1)
+    let target = if failed { "" } else { text_of(body, "targetId") }
+    b.strangers.retain { t => text_of(t, "targetId") != target }
+    if target == "" {
+        let _ = b.at_tab(tab, { mut b => b.crash_page() })
+    } else if !b.at_tab(tab, { mut b => b.attach(target) }) {
+        // The tab was closed while its page was made.
+        b.close_target(target)
+    }
+    if b.creating > 0 { return }
+    for t in std.mem.take(mut b.strangers) { b.popup(t) }
+}
+
+fn Browser.attach(mut b: Browser, target: str) {
+    // It has one: this is the page of a tab that was closed or crashed in between.
+    if b.page.target != "" { b.close_target(target); return }
+    b.page.target = target.clone()
+    b.ask("", "Target.attachToTarget", "{\"targetId\":${quoted(target)},\"flatten\":true}", .Attach)
+}
+
+fn Browser.close_target(mut b: Browser, target: str) {
+    if target != "" { b.ask("", "Target.closeTarget", "{\"targetId\":${quoted(target)}}", .Nothing) }
+}
+
+/// A page the browser has made known: the one it started with, one this window asked for, or a popup.
+fn Browser.adopt(mut b: Browser, info: std.json.Value) {
+    if text_of(info, "type") != "page" { return }
+    let id = text_of(info, "targetId")
+    if id == "" || b.tab_of_target(id) != 0 { return }
+    if b.first != 0 {
+        let tab = std.mem.replace(mut b.first, 0)
+        if !b.at_tab(tab, { mut b => b.page.title = page_title(info); b.attach(id) }) { b.close_target(id) }
+        return
+    }
+    if b.creating > 0 {
+        if b.strangers.len() < MAX_STRANGERS { b.strangers.push(info.clone()) } else { b.close_target(id) }
+        return
+    }
+    b.popup(info)
+}
+
+/// A page that a page opened. One click or key press of the person's lets one through, as a new tab.
+priv fn Browser.popup(mut b: Browser, info: std.json.Value) {
+    let id = text_of(info, "targetId")
+    if b.tab_of_target(id) != 0 { return }
+    // A noopener popup has no openerId.
+    let opener = text_of(info, "openerId")
+    if !b.gesture || (opener != "" && opener != b.page.target) {
+        b.hint = "Closed a pop-up window that nobody asked for."
+        b.close_target(id)
+        return
+    }
+    b.gesture = false
+    b.adopting = id.clone()
+    // The address it is announced with is a page's word. The tab gets its own from `arrived`, which checks it.
+    if !b.open_tab(BLANK) { b.close_target(id) }
+    b.adopting = ""
+}
+
+/// The page closed itself, as a popup may, or the browser did it.
+fn Browser.target_gone(mut b: Browser, target: str) {
+    let tab = b.tab_of_target(target)
+    let closes = false
+    if !b.at_tab(tab, { mut b => if b.page.adopted { closes = true } else { b.crash_page() } }) { return }
+    if closes { let _ = b.close_tab(tab) }
+}
+
+// ---- What the workspace decided
+
+/// Carries out `acts` in their order.
+fn Browser.execute(mut b: Browser, acts: Vec<workspace.TabAction>) {
+    for a in acts {
+        match a {
+            .DemoteToWarm { tab_id } => b.demote(tab_id)
+            .WakeTab { tab_id, url, scroll_y } => b.wake(tab_id, url, scroll_y)
+            .ActivateTab { tab_id } => b.activate(tab_id)
+            .TerminateWorker { tab_id } => b.terminate(tab_id)
+            // It sleeps in its new Space. Its next page is made in the cookies of that Profile, and none of the old goes along.
+            .CrossProfileMove { tab_id, .. } => b.terminate(tab_id)
+        }
+    }
+}
+
+/// From the front to the background: its textures go at once, and then the page lets go of what it can make again.
+priv fn Browser.demote(mut b: Browser, tab: u64) {
+    if tab != b.tab || tab == 0 { return }
+    b.act(.Blur)
+    b.note_tab()
+    b.blank_show()
+    if b.page.state is .Live { b.tell("Page.navitaTrimMemory", "{}", .Nothing) }
+    let h = empty_held()
+    b.trade(mut h)
+    b.held.push(move h)
+}
+
+/// A page for a tab that has none.
+priv fn Browser.wake(mut b: Browser, tab: u64, url: str, scroll_y: f64) {
+    b.demote(b.tab)
+    b.terminate(tab)
+    b.trade(mut empty_held())
+    b.tab = tab
+    b.blank_show()
+    if b.adopting != "" {
+        b.page.adopted = true
+        let target = std.mem.take(mut b.adopting)
+        b.attach(target)
+        return
+    }
+    if b.first != tab { b.new_target(tab) }
+    if url != BLANK && url != "" { b.go(url) }
+    b.page.back_to = if scroll_y > 0.0 { .Some(scroll_y) } else { .None }
+}
+
+/// Back to the front, with a new number for its layers.
+priv fn Browser.activate(mut b: Browser, tab: u64) {
+    if tab == b.tab { return }
+    let .Some(i) = b.held_ix(tab) else {
+        if b.tab_item(tab) is .Some(t) { b.wake(tab, t.url, t.scroll_y) }
+        return
+    }
+    b.demote(b.tab)
+    let h = b.held.remove(i) catch { std.NotFound { .. } => return }
+    b.trade(mut h)
+    b.blank_show()
+    if !(b.page.state is .Live) { return }
+    b.tell("Page.bringToFront", "{}", .Nothing)
+    b.settle_view()
+    b.settle_color_scheme()
+    b.start_cast()
+}
+
+/// The page process goes, and all that was kept of it.
+priv fn Browser.terminate(mut b: Browser, tab: u64) {
+    if tab == 0 { return }
+    let gone = empty_held()
+    if tab == b.tab {
+        // The workspace has what it wants to keep: one that moves to another Profile has lost the login in its address.
+        b.blank_show()
+        b.trade(mut gone)
+    } else if b.held_ix(tab) is .Some(i) {
+        gone = b.held.remove(i) catch { std.NotFound { .. } => return }
+    } else { return }
+    b.forget_asked(tab)
+    b.close_target(gone.page.target)
+}
+
+/// What the old page of `tab` still answers must not count for its next one. Pages that are being made are different:
+/// they have to be known when they come.
+fn Browser.forget_asked(mut b: Browser, tab: u64) { b.waits.retain { w => w.tab != tab || w.ask is .Create | .Context { .. } } }
+
+// ---- What the person does
+
+/// Carries out `acts` and leaves a tab on show: a Space without any gets an empty one.
+fn Browser.settle(mut b: Browser, acts: Vec<workspace.TabAction>) {
+    if b.gone != "" { return }
+    b.gesture = false
+    b.execute(acts)
+    if b.workspace.active_tab_id().is_none() { let _ = b.open_tab(BLANK) }
+}
+
+/// A new tab in the Space on show. False when there is no room for one.
+pub fn Browser.open_tab(mut b: Browser, url: str) -> bool {
+    if b.gone != "" { return false }
+    let .Some(space) = b.workspace.active_space_id else { return false }
+    let (made, acts) = b.workspace.create_tab(space, url, "", true)
+    b.execute(acts)
+    if made.is_none() { b.hint = "This Space is full. Close a tab first." }
+    made.is_some()
+}
+
+pub fn Browser.pick_tab(mut b: Browser, tab: u64) {
+    if b.gone != "" || tab == b.tab { return }
+    let acts = b.workspace.select_tab(tab, b.workspace.open_secs)
+    b.settle(acts)
+}
+
+/// Whether the tab on show is the only one of its Space and still empty, so closing it would only bring another.
+pub fn Browser.only_blank(b: Browser) -> bool {
+    b.order().len() <= 1 && b.is_empty()
+}
+
+/// Whether the tab on show has nothing in it, so that the address bar is the place to go on.
+pub fn Browser.is_empty(b: Browser) -> bool {
+    b.page.url == BLANK && !b.going && b.failure.is_none() && !b.page.adopted && !(b.page.state is .Crashed)
+}
+
+/// Closes `tab`. The workspace picks the neighbour that shows next. True when an empty tab had to take its place.
+pub fn Browser.close_tab(mut b: Browser, tab: u64) -> bool {
+    if b.gone != "" || (tab == b.tab && b.only_blank()) { return false }
+    let acts = b.workspace.close_tab(tab)
+    b.execute(acts)
+    if b.workspace.active_tab_id().is_some() { return false }
+    b.open_tab(BLANK)
+}
+
+/// The tabs of the Space on show, as the sidebar has them: Favorites, Pinned, Folders, Today.
+pub fn Browser.order(b: Browser) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(s) = b.space() else { return out }
+    for id in b.favorites() { out.push(id) }
+    for id in s.pins { out.push(id) }
+    for f in s.folders { for id in f.pins { out.push(id) } }
+    for id in s.today { out.push(id) }
+    out
+}
+
+pub fn Browser.space(b: Browser) -> Option<workspace.Space> {
+    let now = b.workspace.active_space_id?
+    let i = b.workspace.spaces.find_index({ s => s.id == now })?
+    .Some(b.workspace.spaces[i].clone())
+}
+
+pub fn Browser.favorites(b: Browser) -> Vec<u64> {
+    let .Some(s) = b.space() else { return [] }
+    let .Some(p) = b.workspace.profiles.find_index({ p => p.id == s.profile_id }) else { return [] }
+    b.workspace.profiles[p].favorites.clone()
+}
+
+/// Tab `n` from the top, counted from 1. 9 is the last, as in other browsers.
+pub fn Browser.pick_nth(mut b: Browser, n: u64) {
+    let all = b.order()
+    if all.is_empty() || n == 0 { return }
+    if n == 9 { b.pick_tab(all[all.len() - 1]) } else if n <= all.len() { b.pick_tab(all[n - 1]) }
+}
+
+/// The tab after or before the one on show, round the ends.
+pub fn Browser.step_tab(mut b: Browser, forward: bool) {
+    let all = b.order()
+    let .Some(i) = all.find_index({ t => t == b.tab }) else { return }
+    let n = all.len()
+    b.pick_tab(all[(i + if forward { 1 } else { n - 1 }) % n])
+}
+
+pub fn Browser.pick_space(mut b: Browser, space: u64) {
+    if b.gone != "" { return }
+    let acts = b.workspace.switch_space(space)
+    b.settle(acts)
+}
+
+/// Colours of new Spaces, in turn.
+priv const SPACE_COLORS: [u32; 6] = [0x6366F1, 0xF97316, 0x10B981, 0xEC4899, 0x0EA5E9, 0xEAB308]
+
+/// Makes a Space in the Profile on show and goes there.
+pub fn Browser.new_space(mut b: Browser) {
+    let .Some(s) = b.space() else { return }
+    let n = b.workspace.spaces.len()
+    let made = b.workspace.create_space(s.profile_id, "Space ${n + 1}", "circle", SPACE_COLORS[n % 6])
+    if made is .Some(id) { b.pick_space(id) } else { b.hint = "There is no room for another Space." }
+}
+
+pub fn Browser.toggle_pin(mut b: Browser, tab: u64) {
+    let .Some(t) = b.tab_item(tab) else { return }
+    if t.kind is .Pinned { let _ = b.workspace.unpin_tab(tab); return }
+    let (_done, acts) = b.workspace.pin_tab(tab)
+    b.settle(acts)
+}
+
+pub fn Browser.toggle_favorite(mut b: Browser, tab: u64) {
+    let .Some(t) = b.tab_item(tab) else { return }
+    if !(t.kind is .Favorite) { let _ = b.workspace.favorite_tab(tab); return }
+    let (_done, acts) = b.workspace.unfavorite_tab(tab)
+    b.settle(acts)
+}
+
+/// Files `tab` in `folder`, or in a new one for 0.
+pub fn Browser.file_tab(mut b: Browser, tab: u64, folder: u64) {
+    let .Some(t) = b.tab_item(tab) else { return }
+    let to = folder
+    if to == 0 {
+        let .Some(made) = b.workspace.create_folder(t.space_id, "Folder") else { return }
+        to = made
+    }
+    let (_done, acts) = b.workspace.add_pin_to_folder(t.space_id, to, tab)
+    b.settle(acts)
+}
+
+pub fn Browser.toggle_folder(mut b: Browser, folder: u64) {
+    if b.workspace.active_space_id is .Some(space) { let _ = b.workspace.toggle_folder(space, folder) }
+}
+
+pub fn Browser.move_tab(mut b: Browser, tab: u64, space: u64) {
+    let acts = b.workspace.move_tab_to_space(tab, space)
+    b.settle(acts)
+}
+
+pub fn Browser.restore_tab(mut b: Browser, archived: u64) {
+    if b.gone != "" { return }
+    let (_made, acts) = b.workspace.restore_archived(archived, true)
+    b.settle(acts)
+}
+
+/// `secs` more have passed with the browser open: tabs nobody looks at fall asleep, and old ones are archived.
+pub fn Browser.tick(mut b: Browser, secs: u64, life: workspace.LifecycleConfig) {
+    if b.gone != "" { return }
+    let acts = b.workspace.tick_lifecycle(secs, life)
+    b.execute(acts)
+}
+
+/// Asks every page in the background once more to let go of what it can make again. For the probe: each did when it went there.
+pub fn Browser.trim_held(mut b: Browser) {
+    for i in 0..b.held.len() {
+        let tab = b.held[i].tab
+        let _ = b.at_tab(tab, { mut b => if b.page.state is .Live { b.tell("Page.navitaTrimMemory", "{}", .Nothing) } })
+    }
+}
+
+/// What a tab is called in the sidebar.
+pub fn tab_label(t: workspace.TabItem) -> str {
+    if t.title != "" { return t.title.clone() }
+    if t.url == BLANK || t.url == "" { "New Tab" } else { short_place(place_of(t.url)) }
+}
+
+/// Takes over tabs that were saved. All of them sleep but the one that shows, which gets the page the browser starts with:
+/// the one that showed last, or a new one for `url`.
+pub fn Browser.restore(mut b: Browser, move w: workspace.Workspace, url: str) {
+    let .Some(_) = w.active_space_id else { return }
+    b.workspace = move w
+    b.workspace.normalize_dormant()
+    b.home_profile = b.workspace.profile_of_space(b.workspace.active_space_id ?? 0) ?? 0
+    b.tab = 0
+    // The page the browser starts with is on its way already.
+    if url == "" && b.workspace.active_tab_id() is .Some(last) {
+        b.first = last
+        let acts = b.workspace.wake_active_tab()
+        b.execute(acts)
+    } else {
+        b.first = b.workspace.next_id
+        let _ = b.open_tab(if url == "" { BLANK } else { url })
+    }
+}
