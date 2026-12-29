@@ -57,11 +57,13 @@ pub layer TestDeterministicKeys: workspace.ProfileKeyHost needs { crypto.Crypto 
 // ---------------------------------------------------------------------------
 
 /// Horizontal travel distance in points for the Profile switch slide.
-pub const PROFILE_SLIDE_PT: f32 = 120.0
-/// Initial opacity at the start of the incoming crossfade.
-pub const PROFILE_FADE_START: f32 = 0.08
+pub const PROFILE_SLIDE_PT: f32 = 240.0
+/// Critically damped: about half the way after 90 ms, within a point of rest when it is cut off.
+priv const PROFILE_SPRING: motion.Spring = motion.Spring { duration: 0.34, bounce: 0.0 }
 /// Maximum settle time in seconds before snapping cleanly to rest.
-priv const PROFILE_SETTLE_SECS: f32 = 0.36
+priv const PROFILE_SETTLE_SECS: f32 = 0.42
+/// How long the outgoing page stays put for the incoming one's first frame, before the slide starts without it.
+pub const PROFILE_WAIT_NS: u64 = 250_000_000
 
 @derive(Copy, Eq)
 pub enum SlideDir {
@@ -77,8 +79,11 @@ pub enum SlideDir {
 pub struct ProfileTransition {
     pub active: bool = false
     pub dir: SlideDir = .None
-    /// 0 until the first `step()` call after the blocking event wait, so idle wait time never
-    /// eats into the transition duration.
+    /// The outgoing page still stands where it was, until the incoming one has something to show.
+    pub waiting: bool = false
+    /// The first `step()` after the switch, 0 before it.
+    pub asked_ns: u64 = 0
+    /// When the slide itself began, 0 while `waiting`.
     pub start_ns: u64 = 0
     pub start_x: f32 = 0.0
     pub slide_seg: motion.Segment = motion.Segment { target: 0.0, x0: 0.0, v0: 0.0, form: .Rest }
@@ -102,30 +107,27 @@ pub fn slide_direction(from_index: u64, to_index: u64) -> SlideDir {
     }
 }
 
-/// Start a smooth horizontal slide + crossfade spring transition between two Profiles.
-/// Pass `now_ns = 0` from event handlers so timing starts on the first post-wait frame.
+/// A horizontal slide + crossfade between two Profiles. It waits in its first pose until `step` lets it go.
 pub fn ProfileTransition.begin(
     from_index: u64,
     to_index: u64,
     from_color: u32,
     to_color: u32,
-    now_ns: u64,
 ) -> ProfileTransition {
     let dir = slide_direction(from_index, to_index)
     if dir is .None {
         return ProfileTransition { to_color, from_color }
     }
     let start_x: f32 = if dir is .Left { PROFILE_SLIDE_PT } else { 0.0 - PROFILE_SLIDE_PT }
-    let spring = motion.GLIDE.enter
     ProfileTransition {
         active: true,
+        waiting: true,
         dir,
-        start_ns: now_ns,
         start_x,
-        slide_seg: motion.segment(spring, start_x, 0.0, 0.0),
-        fade_seg: motion.segment(spring, PROFILE_FADE_START, 0.0, 1.0),
+        slide_seg: motion.segment(PROFILE_SPRING, start_x, 0.0, 0.0),
+        fade_seg: motion.segment(PROFILE_SPRING, 0.0, 0.0, 1.0),
         offset_x: start_x,
-        opacity: PROFILE_FADE_START,
+        opacity: 0.0,
         from_color,
         to_color,
     }
@@ -136,16 +138,23 @@ pub fn ProfileTransition.outgoing_offset_x(tr: ProfileTransition) -> f32 {
     if !tr.active { 0.0 } else { tr.offset_x - tr.start_x }
 }
 
-/// Outgoing page's opacity in `[0, 1]` (fades from `1.0` down to `0.0`).
+/// Outgoing page's opacity in `[0, 1]` (fades from `1.0` down to `0.0`). It goes later than the incoming page comes,
+/// or the window's background would show through both halfway.
 pub fn ProfileTransition.outgoing_opacity(tr: ProfileTransition) -> f32 {
     if !tr.active { return 0.0 }
-    std.f32.max(0.0, std.f32.min(1.0, 1.0 - tr.opacity))
+    let p = tr.opacity
+    std.f32.max(0.0, std.f32.min(1.0, 1.0 - p * p * p))
 }
 
-/// Advance the transition to `now_ns`. Returns `true` while still animating, `false` once settled.
-pub fn ProfileTransition.step(mut tr: ProfileTransition, now_ns: u64) -> bool {
+/// Advance the transition to `now_ns`. `ready` says the incoming page has something to show, which starts the
+/// slide; without it the slide starts `PROFILE_WAIT_NS` after the first step. Returns `true` while still
+/// animating, `false` once settled.
+pub fn ProfileTransition.step(mut tr: ProfileTransition, now_ns: u64, ready: bool) -> bool {
     if !tr.active { return false }
-    if tr.start_ns == 0 {
+    if tr.waiting {
+        if tr.asked_ns == 0 { tr.asked_ns = now_ns }
+        if !ready && now_ns < tr.asked_ns + PROFILE_WAIT_NS { return true }
+        tr.waiting = false
         tr.start_ns = now_ns
         return true
     }

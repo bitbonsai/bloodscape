@@ -127,6 +127,12 @@ def main():
     ap.add_argument("--record-mp4", default="")
     args = ap.parse_args()
 
+    # Reading the window back works in a headless window only, and costs a full copy per frame. The recorder
+    # in `probe.blood` may do it, the window itself never.
+    for src in pathlib.Path(__file__).parent.glob("*.blood"):
+        if src.name != "probe.blood":
+            assert "read_pixels(" not in src.read_text(), f"{src.name} reads the window back"
+
     srv = ReusableTCPServer(("127.0.0.1", 0), SiteHandler)
     port = srv.server_address[1]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)

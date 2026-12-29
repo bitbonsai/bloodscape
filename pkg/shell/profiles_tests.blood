@@ -22,25 +22,26 @@ test "same-window profile switch animates two-page slide+crossfade both directio
     let p2_color = p2.color
     assert p2_color != p1_color
     assert s.transition.active
-    assert s.transition.start_ns == 0 // Timing starts on first post-wait frame!
+    assert s.transition.waiting && s.transition.start_ns == 0
     assert s.transition.dir is .Left
     assert s.transition.offset_x > 0.0
     assert s.transition.outgoing_offset_x() == 0.0
-    assert s.transition.outgoing_opacity() > 0.8
+    assert s.transition.outgoing_opacity() == 1.0
 
-    // First post-wait step stamps start_ns without advancing past t=0.
-    assert s.transition.step(1_000_000_000)
-    assert s.transition.start_ns == 1_000_000_000
+    // An empty tab has nothing to wait for. The step that lets go stamps start_ns without advancing past t=0.
+    assert s.has_arrived()
+    assert s.transition.step(1_000_000_000, true)
+    assert s.transition.start_ns == 1_000_000_000 && s.transition.offset_x == PROFILE_SLIDE_PT
 
     // Mid-flight: incoming slides toward 0 & fades in, outgoing slides negative & fades out.
-    assert s.transition.step(1_080_000_000)
+    assert s.transition.step(1_080_000_000, true)
     assert s.transition.offset_x > 0.0 && s.transition.offset_x < PROFILE_SLIDE_PT
     assert s.transition.outgoing_offset_x() < 0.0
-    assert s.transition.opacity > PROFILE_FADE_START && s.transition.opacity < 1.0
+    assert s.transition.opacity > 0.0 && s.transition.opacity < 1.0
     assert s.transition.outgoing_opacity() > 0.0 && s.transition.outgoing_opacity() < 1.0
 
     // Past settle window: snaps cleanly to rest.
-    assert !s.transition.step(1_500_000_000)
+    assert !s.transition.step(1_500_000_000, true)
     assert !s.transition.active
     assert s.transition.offset_x == 0.0
     assert s.transition.opacity == 1.0
@@ -51,8 +52,8 @@ test "same-window profile switch animates two-page slide+crossfade both directio
     assert s.transition.active
     assert s.transition.dir is .Right
     assert s.transition.offset_x < 0.0
-    assert s.transition.step(2_000_000_000)
-    assert s.transition.step(2_080_000_000)
+    assert s.transition.step(2_000_000_000, true)
+    assert s.transition.step(2_080_000_000, true)
     assert s.transition.outgoing_offset_x() > 0.0
 
     // StepProfile forward moves back to Profile 2 (Left), backward returns to Profile 1 (Right).
@@ -243,22 +244,92 @@ test "storage_to_cdp_params rejects injected or non-string items_json" {
     let _ = std.json.Value.parse(out)?
 }
 
-test "rapid A->B->C profile switch omits stale A crossfade frame when B has not painted" {
+/// A window that shows a page of the compositor's.
+priv fn painted() -> Scene {
     let s = Scene.new(View { w: 980, h: 800, scale: 2.0 })
-    // Simulate Profile A (tab A) having painted frame_seq=1 and captured into PREV_PAGE_SLOT.
+    s.browser.go("https://a.example/")
     s.layers_live = true
-    s.frame_seq = 1
-    s.prev_page_size = .Some((980.0, 800.0))
-    s.prev_page_tab = s.browser.tab
-    s.prev_page_frame_seq = 1
+    s.shown = .Some((980.0, 800.0))
+    s
+}
 
-    // Switch A -> B: cached frame matches outgoing tab A & frame_seq=1 -> prev_page_live is true.
-    run_msg(mut s, .NewProfile)
-    assert s.prev_page_live
+test "the slide waits for the incoming page's first frame, and no longer than its timeout" {
+    let tr = ProfileTransition.begin(0, 1, 1, 2)
+    let t0: u64 = 5_000_000_000
+    assert tr.step(t0, false) && tr.step(t0 + 200_000_000, false)
+    assert tr.waiting && tr.offset_x == PROFILE_SLIDE_PT && tr.opacity == 0.0
+    assert tr.outgoing_offset_x() == 0.0 && tr.outgoing_opacity() == 1.0
+    // The frame comes. The whole slide is still ahead, however long the wait was.
+    assert tr.step(t0 + 210_000_000, true)
+    assert !tr.waiting && tr.start_ns == t0 + 210_000_000 && tr.offset_x == PROFILE_SLIDE_PT
+    assert tr.step(t0 + 260_000_000, true)
+    assert tr.offset_x > PROFILE_SLIDE_PT * 0.5 && tr.offset_x < PROFILE_SLIDE_PT
 
-    // Immediately switch B -> C BEFORE B paints or captures: prev_page_tab is still A != B -> MUST omit!
+    // No frame at all: it goes without one.
+    let late = ProfileTransition.begin(1, 0, 1, 2)
+    assert late.step(t0, false) && late.step(t0 + PROFILE_WAIT_NS - 1, false) && late.waiting
+    assert late.step(t0 + PROFILE_WAIT_NS, false) && !late.waiting
+    assert late.step(t0 + PROFILE_WAIT_NS + 100_000_000, false)
+    assert late.offset_x < 0.0 && late.outgoing_offset_x() > 0.0
+}
+
+test "the slide keeps moving for a good third of a second and lands without a jump" {
+    let tr = ProfileTransition.begin(0, 1, 1, 2)
+    let t0: u64 = 1_000_000_000
+    assert tr.step(t0, true)
+    let last = tr.offset_x
+    let ms: u64 = 8
+    while tr.step(t0 + ms * 1_000_000, true) {
+        assert tr.offset_x <= last && last - tr.offset_x < PROFILE_SLIDE_PT * 0.08
+        last = tr.offset_x
+        ms += 8
+    }
+    assert ms >= 320 && ms <= 430
+    assert last < 2.0
+}
+
+test "a switch leaves the outgoing page in its slot and gives the incoming one the other" {
+    let s = painted()
     run_msg(mut s, .NewProfile)
-    assert !s.prev_page_live
+    // Nothing was copied: the frame is where the compositor put it.
+    assert s.held == .Some(HeldPage { slot: LAYER_SLOTS[0], w: 980.0, h: 800.0 })
+    assert s.face == 1 && !s.layers_live && s.shown.is_none()
+
+    // The incoming page paints as a picture while the other slides out: both have a slot of their own.
+    assert s.transition.step(1_000_000_000, true) && s.transition.step(1_050_000_000, true)
+    s.page_slot_live = true
+    s.shown = .Some((980.0, 800.0))
+    assert s.has_arrived()
+    assert s.transition.active && s.held == .Some(HeldPage { slot: LAYER_SLOTS[0], w: 980.0, h: 800.0 })
+
+    // Back again, in the middle of it: now the picture goes out, and the compositor's slot is free to take.
+    let p1 = s.profile_chips()[0].id
+    run_msg(mut s, .PickProfile { id: p1 })
+    assert s.held == .Some(HeldPage { slot: PAGE_SLOTS[1], w: 980.0, h: 800.0 })
+    assert s.face == 0 && s.transition.waiting && s.transition.dir is .Right
+}
+
+test "rapid A->B->C keeps A only while it still stands on screen" {
+    let s = painted()
+    run_msg(mut s, .NewProfile)
+    let a = s.held
+    assert a.is_some() && s.face == 1
+
+    // B hasn't come and nothing has moved: A is what the person sees, so A is what slides out for C.
+    run_msg(mut s, .NewProfile)
+    assert s.held == a && s.face == 1
+
+    // The slide to C has begun without a frame of C. A is on its way out and doesn't come back for D.
+    assert s.transition.step(1_000_000_000, true) && s.transition.step(1_100_000_000, true)
+    run_msg(mut s, .NewProfile)
+    assert s.held.is_none() && s.transition.waiting
+}
+
+test "a page in trouble isn't held as if it still showed" {
+    let s = painted()
+    s.browser.page.state = .Crashed
+    run_msg(mut s, .NewProfile)
+    assert s.held.is_none() && s.transition.active
 }
 
 test "profile switch remembers each profile last active space and filters archived tabs per profile" {
