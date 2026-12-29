@@ -1,0 +1,685 @@
+/// A linked program as Metal Shading Language, for a backend that draws on the GPU. The source is made from the
+/// stages the CPU runs, so both agree on types, layouts and what a program may do. No name of the GLSL source gets
+/// into it: registers, textures and varyings are numbered.
+///
+/// What the backend has to know:
+/// - Clip space: z goes from WebGL's -w..w to Metal's 0..w here.
+/// - `bottom_up` (the default) turns the picture over, so row 0 of the texture drawn on is WebGL's bottom row. Then
+///   `gl_FragCoord`, `dFdy`, viewports, scissors, `readPixels` and textures drawn on need no conversion, and only
+///   presenting turns it back. Triangles turn over too: WebGL's counter-clockwise is `MTLWindingClockwise`.
+///   Without it the picture is upright, and `Context.msl_uniforms` needs the height of the target.
+/// - Metal takes `flat` values from a triangle's first vertex, WebGL from its last: if `flat`, start each
+///   triangle at its last vertex.
+/// - Attributes come through a vertex descriptor, `[[attribute(n)]]` being location n.
+/// - Loops end after 65536 turns, like the CPU's, but a draw that runs into that isn't reported.
+namespace webgl
+
+@derive(Copy)
+pub struct MslOptions {
+    pub bottom_up: bool = true
+    /// Index of the uniforms' buffer, in both stages. Below it is room for the 16 attributes' buffers.
+    pub uniform_buffer: u32 = 16
+}
+/// Why a program has to stay on the CPU.
+pub struct MslUnsupported { pub why: str }
+
+/// `[[texture(index)]]` and `[[sampler(index)]]` of one stage.
+@derive(Copy)
+pub struct MslTexture {
+    pub vertex: bool
+    pub index: u32
+    /// 0 2D, 1 cube, 2 3D, 3 2D array.
+    pub slot: u32
+    /// Compares: needs a depth texture and a sampler with a compare function.
+    pub shadow: bool
+    /// GL enum of what its texels are: FLOAT, INT or UNSIGNED_INT.
+    pub kind: u32
+    /// Register that holds the texture unit.
+    unit: u32
+}
+/// One location: its GL enum is FLOAT, INT or UNSIGNED_INT.
+@derive(Copy)
+pub struct MslAttribute { pub location: u32, pub kind: u32 }
+@derive(Copy)
+pub struct MslOutput { pub index: u32, pub kind: u32 }
+/// Registers that uniforms fill, and the word of the buffer where they start.
+@derive(Copy)
+priv struct MslRange { vertex: bool, from: u32, count: u32, word: u32 }
+
+pub struct MslProgram {
+    pub source: str
+    pub vert_fn: str
+    pub frag_fn: str
+    /// In bytes. `Context.msl_uniforms` gives the content.
+    pub uniforms_size: u32
+    pub textures: Vec<MslTexture>
+    pub attributes: Vec<MslAttribute>
+    /// Colours, by attachment.
+    pub outputs: Vec<MslOutput>
+    pub flat: bool
+    pub sets_depth: bool
+    ranges: Vec<MslRange>
+}
+
+/// The first words of the uniforms: `gl_DepthRange` and the height of the target.
+priv const MSL_FIXED: u32 = 4
+/// What a `constant` buffer may hold.
+priv const MSL_WORDS: u32 = 16384
+priv const MSL_CELLS: u32 = 4096
+priv const MSL_CODE: u64 = 100000
+
+/// Functions for what C++ leaves open, each with its name first. Results are those of the CPU.
+priv const MSL_HELPERS: [str;6] = [
+    "nv_idiv(uint p, uint q) { int i = as_type<int>(p), j = as_type<int>(q); return j == 0 ? 0xffffffffu : j == -1 ? 0u - p : as_type<uint>(i / j); }"
+    "nv_imod(uint p, uint q) { int i = as_type<int>(p), j = as_type<int>(q); return j == 0 || j == -1 ? 0u : as_type<uint>(i % j); }"
+    "nv_udiv(uint p, uint q) { return q == 0u ? 0xffffffffu : p / q; }"
+    "nv_umod(uint p, uint q) { return q == 0u ? 0u : p % q; }"
+    "nv_ftoi(float x) { return x >= -2147483648.0f && x < 2147483648.0f ? as_type<uint>(int(x)) : 0x80000000u; }"
+    "nv_ftou(float x) { return x >= 0.0f && x < 4294967296.0f ? uint(x) : x < 0.0f && x >= -2147483648.0f ? as_type<uint>(int(x)) : 0x80000000u; }"
+]
+
+/// One stage on its way. A register is a variable, a cell of the array `m` if subscripts reach it, or, when no
+/// instruction writes it, what it holds from the start.
+priv struct Msl {
+    bottom_up: bool
+    body: str = ""
+    written: Vec<bool>
+    /// May hold an integer. Fast math may change such bits in a float, so the variable is a `uint`.
+    bits: Vec<bool>
+    /// Place in `m`, plus one.
+    cell: Vec<u32>
+    cells: u32 = 0
+    /// Word of the uniforms, plus one.
+    word: Vec<u32>
+    /// Where an input comes from, and whether that is a `uint`.
+    from: Vec<str>
+    from_bits: Vec<bool>
+    textures: Vec<MslTexture> = []
+}
+/// An expression, and whether it is a `uint` rather than a `float`.
+priv struct Term { text: str, bits: bool }
+
+priv fn msl_float(bits: u32) -> str {
+    let x = std.f32.from_bits(bits)
+    if bits != 0x80000000 && x.is_finite() && x.abs() < 1000000.0 && x == x.trunc() {
+        return if x < 0.0 { "(${x.to_i32()}.0f)" } else { "${x.to_i32()}.0f" }
+    }
+    // Short in decimal too.
+    if x > 0.0 && x < 1.0 && x*16.0 == (x*16.0).trunc() { return "${x}f" }
+    "as_type<float>(${bits}u)"
+}
+/// Constants that a float variable might not keep: denormals, infinities, not-a-numbers and minus zero.
+priv fn msl_fragile(bits: u32) -> bool {
+    let e = (bits >> 23) & 255
+    bits != 0 && (e == 0 || e == 255)
+}
+priv fn component(i: u32) -> str { match i & 3 { 0 => "x", 1 => "y", 2 => "z", _ => "w" } }
+priv fn msl_vector(kind: u32) -> str { if kind == INT { "int4" } else if kind == UINT { "uint4" } else { "float4" } }
+
+priv fn Msl.start(m: Msl, s: Stage, r: u32) -> Term {
+    if m.word[r] != 0 { return Term { text:"u.w[${m.word[r]-1}]",bits:true } }
+    if !m.from[r].is_empty() { return Term { text:m.from[r].clone(),bits:m.from_bits[r] } }
+    let raw = s.seed[r].to_bits()
+    if m.bits[r] { Term { text:"${raw}u",bits:true } } else { Term { text:msl_float(raw),bits:false } }
+}
+priv fn Msl.constant(m: Msl, r: u32) -> bool { !m.written[r] && m.cell[r] == 0 && m.word[r] == 0 && m.from[r].is_empty() }
+priv fn Msl.term(m: Msl, s: Stage, r: u32) -> Term {
+    if m.cell[r] != 0 { return Term { text:"m[${m.cell[r]-1}]",bits:true } }
+    if m.written[r] { return Term { text:"r$r",bits:m.bits[r] } }
+    m.start(s,r)
+}
+priv fn Msl.f(m: Msl, s: Stage, r: u32) -> str {
+    if m.constant(r) { return msl_float(s.seed[r].to_bits()) }
+    let t = m.term(s,r)
+    if t.bits { "as_type<float>(${t.text})" } else { t.text.clone() }
+}
+priv fn Msl.u(m: Msl, s: Stage, r: u32) -> str {
+    if m.constant(r) { return "${s.seed[r].to_bits()}u" }
+    let t = m.term(s,r)
+    if t.bits { t.text.clone() } else { "as_type<uint>(${t.text})" }
+}
+priv fn Msl.i(m: Msl, s: Stage, r: u32) -> str { "as_type<int>(${m.u(s,r)})" }
+priv fn Msl.either(m: Msl, s: Stage, r: u32, bits: bool) -> str { if bits { m.u(s,r) } else { m.f(s,r) } }
+/// Whether what is assigned to a register has to be a `uint`.
+priv fn Msl.takes(m: Msl, r: u32) -> bool { m.cell[r] != 0 || m.bits[r] }
+priv fn Msl.put(mut m: Msl, r: u32, text: str, bits: bool) {
+    let to = if m.cell[r] != 0 { "m[${m.cell[r]-1}]" } else { "r$r" }
+    let wants = m.takes(r)
+    if wants == bits { m.body.push("$to = $text;\n") }
+    else if wants { m.body.push("$to = as_type<uint>($text);\n") }
+    else { m.body.push("$to = as_type<float>($text);\n") }
+}
+
+// -- what registers are -----------------------------------------------------------------------------------
+
+priv fn gives_bits(op: Op) -> bool {
+    op is .IAdd | .ISub | .IMul | .IDiv | .UDiv | .IMod | .UMod | .IMin | .IMax | .UMin | .UMax | .IAbs | .ISign
+        | .And | .Or | .Xor | .Shl | .Shr | .UShr | .FtoI | .FtoU | .Half | .Size
+}
+/// How many registers an instruction writes one after the other.
+priv fn written_by(s: Stage, c: Ins) -> u32 {
+    match c.op {
+        .Repeat | .Skip | .Stop | .Store => 0
+        .Fill => c.b
+        .Sample => 4
+        .Size => if s.lookups[c.c].slot >= 2 { 3 } else { 2 }
+        _ => 1
+    }
+}
+/// Registers from the first to the last that a subscript can reach.
+priv fn reach(t: Steps) -> u32 { (std.num.max(t.count,1)-1)*t.stride+1 }
+priv fn Msl.all_uniform(m: Msl, at: u32, t: Steps) -> bool {
+    for i in 0..reach(t) { if m.word[at+i] == 0 { return false } }
+    true
+}
+/// After the inputs are known.
+priv fn Msl.survey(mut m: Msl, s: Stage) fails { Bad } {
+    let indexed: Vec<bool> = Vec.filled(s.seed.len(),false)
+    for c in s.code {
+        for i in 0..written_by(s,c) { m.written[c.dst+i] = true }
+        if c.op is .Store { for i in 0..reach(s.steps[c.c]) { indexed[c.dst+i] = true } }
+        if c.op is .Load && !m.all_uniform(c.a,s.steps[c.c]) { for i in 0..reach(s.steps[c.c]) { indexed[c.a+i] = true } }
+    }
+    // In order, so that what is in a row stays in a row.
+    for r in 0..indexed.len() { if indexed[r] { m.cells += 1; m.cell[r] = m.cells } }
+    if m.cells > MSL_CELLS { fail Bad { why:"arrays too large" } }
+    for r in 0..s.seed.len() { if m.word[r] == 0 && m.from[r].is_empty() && msl_fragile(s.seed[r].to_bits()) { m.bits[r] = true } }
+    for _ in 0..16 {
+        let changed = false
+        for c in s.code {
+            let on = match c.op {
+                .Repeat | .Skip | .Stop => continue
+                .Store => {
+                    if m.bits[c.b] {
+                        let t = s.steps[c.c]
+                        for i in 0..t.count { let r = c.dst+i*t.stride; if !m.bits[r] { m.bits[r] = true; changed = true } }
+                    }
+                    continue
+                }
+                .Mov | .Fill => m.bits[c.a]
+                .Sel => m.bits[c.b] || m.bits[c.c]
+                .Load => {
+                    let any = false
+                    let t = s.steps[c.c]
+                    for i in 0..t.count { if m.bits[c.a+i*t.stride] { any = true; break } }
+                    any
+                }
+                .Sample => s.lookups[c.c].kind != FLOAT
+                _ => gives_bits(c.op)
+            }
+            if !on { continue }
+            for i in 0..written_by(s,c) { if !m.bits[c.dst+i] { m.bits[c.dst+i] = true; changed = true } }
+        }
+        if !changed { return }
+    }
+    // A `uint` keeps a float too.
+    for r in 0..m.bits.len() { m.bits[r] = true }
+}
+
+// -- instructions -----------------------------------------------------------------------------------------
+
+/// Instructions with one result, of up to three registers.
+priv fn Msl.value(m: Msl, s: Stage, c: Ins) -> str fails { Bad } {
+    let a = m.f(s,c.a)
+    let b = m.f(s,c.b)
+    let p = m.u(s,c.a)
+    let q = m.u(s,c.b)
+    let i = m.i(s,c.a)
+    let j = m.i(s,c.b)
+    match c.op {
+        .Add => "$a + $b"
+        .Sub => "$a - $b"
+        .Mul => "$a * $b"
+        .Div => "$a / $b"
+        .Mad => "$a * $b + ${m.f(s,c.c)}"
+        .Min => "min($a, $b)"
+        .Max => "max($a, $b)"
+        .Abs => "abs($a)"
+        .Sqrt => "sqrt($a)"
+        .Lt => "$a < $b ? 1.0f : 0.0f"
+        .Le => "$a <= $b ? 1.0f : 0.0f"
+        .Eq | .Ne => {
+            // `isnan` and `isinf` come as these. Fast math takes a float to be neither, so look at the bits.
+            let is = c.op is .Eq
+            if c.a == c.b { return "($p & 2147483647u) > 2139095040u ? ${if is { "0.0f : 1.0f" } else { "1.0f : 0.0f" }}" }
+            let inf = (m.constant(c.a) && msl_fragile(s.seed[c.a].to_bits())) || (m.constant(c.b) && msl_fragile(s.seed[c.b].to_bits()))
+            if inf { return "$p ${if is { "==" } else { "!=" }} $q ? 1.0f : 0.0f" }
+            "$a ${if is { "==" } else { "!=" }} $b ? 1.0f : 0.0f"
+        }
+        .Floor => "floor($a)"
+        .Ceil => "ceil($a)"
+        .Round => "round($a)"
+        .RoundEven => "rint($a)"
+        .Trunc => "trunc($a)"
+        .Sin => "sin($a)"
+        .Cos => "cos($a)"
+        .Tan => "tan($a)"
+        .Asin => "asin($a)"
+        .Acos => "acos($a)"
+        .Atan => "atan($a)"
+        .Atan2 => "atan2($a, $b)"
+        .Sinh => "sinh($a)"
+        .Cosh => "cosh($a)"
+        .Tanh => "tanh($a)"
+        .Asinh => "asinh($a)"
+        .Acosh => "acosh($a)"
+        .Atanh => "atanh($a)"
+        .Pow => {
+            // GLSL leaves powers of negative numbers open, but pages square with this.
+            let y = s.seed[c.b]
+            if !m.constant(c.b) || !(y.abs() < 1000000.0) || y != y.trunc() { return "pow($a, $b)" }
+            if y == 2.0 { return "$a * $a" }
+            if y.to_i32()%2 == 0 { return "pow(abs($a), $b)" }
+            "copysign(pow(abs($a), $b), $a)"
+        }
+        .Exp => "exp($a)"
+        .Exp2 => "exp2($a)"
+        .Log => "log($a)"
+        .Log2 => "log2($a)"
+        .IAdd => "$p + $q"
+        .ISub => "$p - $q"
+        .IMul => "$p * $q"
+        .IDiv => "nv_idiv($p, $q)"
+        .UDiv => "nv_udiv($p, $q)"
+        .IMod => "nv_imod($p, $q)"
+        .UMod => "nv_umod($p, $q)"
+        .IMin => "as_type<uint>(min($i, $j))"
+        .IMax => "as_type<uint>(max($i, $j))"
+        .UMin => "min($p, $q)"
+        .UMax => "max($p, $q)"
+        .IAbs => "$i < 0 ? 0u - $p : $p"
+        .ISign => "$i < 0 ? 4294967295u : $i > 0 ? 1u : 0u"
+        .ILt => "$i < $j ? 1.0f : 0.0f"
+        .ILe => "$i <= $j ? 1.0f : 0.0f"
+        .ULt => "$p < $q ? 1.0f : 0.0f"
+        .ULe => "$p <= $q ? 1.0f : 0.0f"
+        .IEq => "$p == $q ? 1.0f : 0.0f"
+        .INe => "$p != $q ? 1.0f : 0.0f"
+        .And => "$p & $q"
+        .Or => "$p | $q"
+        .Xor => "$p ^ $q"
+        .Shl => "$p << ($q & 31u)"
+        .Shr => "as_type<uint>($i >> ($q & 31u))"
+        .UShr => "$p >> ($q & 31u)"
+        .FtoI => "nv_ftoi($a)"
+        .FtoU => "nv_ftou($a)"
+        .ItoF => "float($i)"
+        .UtoF => "float($p)"
+        .Half => "as_type<uint>(half2(half($a), half($b)))"
+        .Unhalf => "float(as_type<half2>($p).x)"
+        // A vertex has no neighbours.
+        .Dx => if s.vertex { "0.0f" } else { "dfdx($a)" }
+        .Dy => if s.vertex { "0.0f" } else if m.bottom_up { "dfdy($a)" } else { "-dfdy($a)" }
+        _ => fail Bad { why:"instruction without a translation" }
+    }
+}
+/// Index of the texture a lookup reads.
+priv fn Msl.texture(mut m: Msl, s: Stage, l: Lookup) -> u32 fails { Bad } {
+    if m.word[l.unit] == 0 || l.slot > 3 { fail Bad { why:"sampler chosen while running" } }
+    for t in m.textures { if t.unit == l.unit { return t.index } }
+    let index = m.textures.len().to_u32()
+    if index >= 16 { fail Bad { why:"too many samplers" } }
+    m.textures.push(MslTexture { vertex:s.vertex,index,slot:l.slot,shadow:l.shadow,kind:l.kind,unit:l.unit })
+    index
+}
+priv fn Msl.sample(mut m: Msl, s: Stage, l: Lookup, dst: u32) fails { Bad } {
+    let t = m.texture(s,l)?
+    let kind = msl_vector(l.kind)
+    m.body.push("{\n")
+    if l.how == 3 {
+        m.body.push("uint3 p = uint3(${m.u(s,l.at)} + ${l.offset[0].to_u32()}u, ${m.u(s,l.at+1)} + ${l.offset[1].to_u32()}u, ${m.u(s,l.at+2)} + ${l.offset[2].to_u32()}u);\n")
+        m.body.push("uint l = ${m.u(s,l.lod)};\n$kind c = $kind(0);\n")
+        m.body.push("if (l < t$t.get_num_mip_levels() && p.x < t$t.get_width(l) && p.y < t$t.get_height(l)")
+        if l.slot == 2 { m.body.push(" && p.z < t$t.get_depth(l)) c = t$t.read(p, l);\n") }
+        else if l.slot == 3 { m.body.push(" && p.z < t$t.get_array_size()) c = t$t.read(p.xy, p.z, l);\n") }
+        else { m.body.push(") c = t$t.read(p.xy, l);\n") }
+    } else {
+        let flat = l.slot == 0 || l.slot == 3
+        let at = if flat { "float2(${m.f(s,l.at)}, ${m.f(s,l.at+1)})" } else { m.triple(s,l.at) }
+        if l.slot == 3 { at.push(", uint(clamp(floor(${m.f(s,l.at+2)} + 0.5f), 0.0f, float(t$t.get_array_size() - 1u)))") }
+        if l.shadow { at.push(", ${m.f(s,l.compare)}") }
+        if l.how == 2 {
+            if flat { at.push(", gradient2d(${m.triple(s,l.dx)}.xy, ${m.triple(s,l.dy)}.xy)") }
+            else { at.push(", ${if l.slot == 1 { "gradientcube" } else { "gradient3d" }}(${m.triple(s,l.dx)}, ${m.triple(s,l.dy)})") }
+        }
+        else if l.how == 1 { at.push(", level(${m.f(s,l.lod)})") }
+        else if s.vertex { at.push(", level(0.0f)") }
+        else if l.lod != 0 { at.push(", bias(${m.f(s,l.lod)})") }
+        if l.offset[0] != 0 || l.offset[1] != 0 || l.offset[2] != 0 {
+            at.push(if l.slot == 2 { ", int3(${l.offset[0]}, ${l.offset[1]}, ${l.offset[2]})" } else { ", int2(${l.offset[0]}, ${l.offset[1]})" })
+        }
+        if l.shadow { m.body.push("float4 c = float4(float3(t$t.sample_compare(s$t, $at)), 1.0f);\n") }
+        else { m.body.push("$kind c = t$t.sample(s$t, $at);\n") }
+    }
+    for k in 0u32..4 {
+        if l.kind == INT { m.put(dst+k,"as_type<uint>(c.${component(k)})",true) }
+        else { m.put(dst+k,"c.${component(k)}",l.kind == UINT) }
+    }
+    m.body.push("}\n")
+}
+priv fn Msl.triple(m: Msl, s: Stage, r: u32) -> str { "float3(${m.f(s,r)}, ${m.f(s,r+1)}, ${m.f(s,r+2)})" }
+priv fn Msl.size(mut m: Msl, s: Stage, l: Lookup, dst: u32) fails { Bad } {
+    let t = m.texture(s,l)?
+    m.body.push("{\nuint l = ${m.u(s,l.lod)};\nbool k = l < t$t.get_num_mip_levels();\n")
+    m.put(dst,"(k ? t$t.get_width(l) : 0u)",true)
+    m.put(dst+1,"(k ? t$t.get_height(l) : 0u)",true)
+    if l.slot == 2 { m.put(dst+2,"(k ? t$t.get_depth(l) : 0u)",true) }
+    if l.slot == 3 { m.put(dst+2,"(k ? t$t.get_array_size() : 0u)",true) }
+    m.body.push("}\n")
+}
+
+/// A block that is open: `end` is the instruction after an `if`, or the `Repeat` of a loop.
+@derive(Copy)
+priv struct Open { end: u32, again: bool }
+/// Jumps become blocks again. The compiler only makes jumps that nest; anything else is refused.
+priv fn Msl.instructions(mut m: Msl, s: Stage) fails { Bad } {
+    let open: Vec<Open> = []
+    let len = s.code.len().to_u32()
+    // Loops by their first instruction. Of several, the one that ends last is the outermost.
+    let tops: Map<u32,Vec<u32>> = Map.new()
+    for k in 0..len {
+        if !(s.code[k].op is .Repeat) { continue }
+        let top = s.code[k].dst
+        if top > k { fail Bad { why:"jump that doesn't nest" } }
+        let list = tops.remove(top) ?? []
+        list.push(k)
+        tops.insert(top,move list)
+    }
+    if tops.len() != 0 { m.body.push("uint turns = 0u;\n") }
+    for k in 0..len+1 {
+        while !open.is_empty() && !open[open.len()-1].again && open[open.len()-1].end == k {
+            open.truncate(open.len()-1)
+            m.body.push("}\n")
+        }
+        if k == len { break }
+        if tops.get_view(k) is .Some(ends) {
+            for n in 0..ends.len() {
+                let end = ends[ends.len()-1-n]
+                if !open.is_empty() && end >= open[open.len()-1].end { fail Bad { why:"jump that doesn't nest" } }
+                open.push(Open { end,again:true })
+                m.body.push("do {\n")
+            }
+        }
+        if open.len() > 200 { fail Bad { why:"blocks too deep" } }
+        let c = s.code[k]
+        match c.op {
+            .Repeat => {
+                if open.is_empty() || !open[open.len()-1].again || open[open.len()-1].end != k { fail Bad { why:"jump that doesn't nest" } }
+                open.truncate(open.len()-1)
+                m.body.push("} while (${m.f(s,c.a)} != 0.0f && ++turns < 65536u);\n")
+            }
+            .Skip => {
+                if c.dst <= k { fail Bad { why:"jump that doesn't nest" } }
+                if c.dst == k+1 { continue }
+                let n = open.len()
+                while n > 0 && !open[n-1].again { n -= 1 }
+                if n > 0 && open[n-1].end+1 == c.dst { m.body.push("if (${m.f(s,c.a)} == 0.0f) break;\n"); continue }
+                if c.dst > (if open.is_empty() { len } else { open[open.len()-1].end }) { fail Bad { why:"jump that doesn't nest" } }
+                open.push(Open { end:c.dst,again:false })
+                m.body.push("if (${m.f(s,c.a)} != 0.0f) {\n")
+            }
+            .Stop => m.body.push("if (${m.f(s,c.a)} != 0.0f) discard_fragment();\n")
+            .Mov => { if c.a != c.dst { let bits = m.takes(c.dst); let text = m.either(s,c.a,bits); m.put(c.dst,text,bits) } }
+            .Sel => {
+                let bits = m.takes(c.dst)
+                let text = "(${m.f(s,c.a)} != 0.0f ? ${m.either(s,c.b,bits)} : ${m.either(s,c.c,bits)})"
+                m.put(c.dst,text,bits)
+            }
+            .Fill => { for i in 0..c.b { let bits = m.takes(c.dst+i); let text = m.either(s,c.a,bits); m.put(c.dst+i,text,bits) } }
+            .Load => {
+                let t = s.steps[c.c]
+                let whole = m.all_uniform(c.a,t) && m.cell[c.a] == 0
+                let first = if whole { m.word[c.a]-1 } else { m.cell[c.a]-1 }
+                let text = "${if whole { "u.w" } else { "m" }}[${first}u + min(${m.u(s,c.b)}, ${std.num.max(t.count,1)-1}u) * ${t.stride}u]"
+                m.put(c.dst,text,true)
+            }
+            .Store => {
+                let t = s.steps[c.c]
+                let index = m.u(s,c.a)
+                let masked = if t.mask == 1 { "" } else { "${m.f(s,t.mask)} != 0.0f && " }
+                m.body.push("if ($masked$index < ${t.count}u) m[${m.cell[c.dst]-1}u + $index * ${t.stride}u] = ${m.u(s,c.b)};\n")
+            }
+            .Sample => m.sample(s,s.lookups[c.c],c.dst)?
+            .Size => m.size(s,s.lookups[c.c],c.dst)?
+            _ => { let text = m.value(s,c)?; m.put(c.dst,"($text)",gives_bits(c.op)) }
+        }
+    }
+    if !open.is_empty() { fail Bad { why:"jump that doesn't nest" } }
+}
+priv fn msl_body(mut m: Msl, s: Stage) fails { Bad } {
+    m.survey(s)?
+    m.instructions(s)?
+}
+/// Variables and the array, with what they hold at the start.
+priv fn Msl.variables(m: Msl, s: Stage) -> str {
+    let out = ""
+    for r in 0u32..s.seed.len().to_u32() {
+        if !m.written[r] || m.cell[r] != 0 { continue }
+        let t = m.start(s,r)
+        let text = if t.bits == m.bits[r] { t.text.clone() } else if t.bits { "as_type<float>(${t.text})" } else { "as_type<uint>(${t.text})" }
+        out.push("${if m.bits[r] { "uint" } else { "float" }} r$r = $text;\n")
+    }
+    if m.cells != 0 {
+        out.push("uint m[${m.cells}] = {")
+        for r in 0u32..s.seed.len().to_u32() {
+            if m.cell[r] == 0 { continue }
+            if m.word[r] == 0 && m.from[r].is_empty() { out.push("${s.seed[r].to_bits()}u,"); continue }
+            let t = m.start(s,r)
+            out.push(if t.bits { "${t.text}," } else { "as_type<uint>(${t.text})," })
+        }
+        out.push("};\n")
+    }
+    move out
+}
+
+// -- the program ------------------------------------------------------------------------------------------
+
+/// Gives the uniforms of a stage their words, in the order of its registers.
+priv fn msl_stage(s: Stage, bottom_up: bool, mut words: u32, mut ranges: Vec<MslRange>) -> Msl fails { Bad } {
+    let n = s.seed.len()
+    if n < 21 || s.code.len() > MSL_CODE { fail Bad { why:"shader too long" } }
+    let m = Msl { bottom_up,written:Vec.filled(n,false),bits:Vec.filled(n,false),cell:Vec.filled(n,0),word:Vec.filled(n,0),from:Vec.filled(n,""),from_bits:Vec.filled(n,false) }
+    let filled: Vec<bool> = Vec.filled(n,false)
+    for v in s.vars {
+        if !v.used || v.kind/100000 != 1 { continue }
+        for i in 0u32..v.v.total() {
+            filled[v.v.at+i] = true
+            m.bits[v.v.at+i] = v.v.kind != FLOAT && v.v.kind != BOOL
+        }
+    }
+    for b in s.blocks {
+        for f in b.fields {
+            for i in 0u32..f.v.total() {
+                filled[f.v.at+i] = true
+                m.bits[f.v.at+i] = whole(f.v.kind)
+            }
+        }
+    }
+    for i in 0u32..3 { m.word[18+i] = i+1 }
+    for r in 21u32..n.to_u32() {
+        if !filled[r] { continue }
+        if filled[r-1] { ranges[ranges.len()-1].count += 1 } else { ranges.push(MslRange { vertex:s.vertex,from:r,count:1,word:words }) }
+        words += 1
+        m.word[r] = words
+    }
+    if words > MSL_WORDS { fail Bad { why:"too many uniforms" } }
+    move m
+}
+priv fn Msl.input(mut m: Msl, r: u32, move text: str, is_uint: bool, bits: bool) {
+    m.from[r] = move text
+    m.from_bits[r] = is_uint
+    m.bits[r] = bits
+}
+priv fn msl_emit(p: Program, o: MslOptions) -> MslProgram fails { Bad } {
+    if !p.linked { fail Bad { why:"program isn't linked" } }
+    if o.uniform_buffer > 30 { fail Bad { why:"no such buffer" } }
+    let vs: view Stage = p.vertex
+    let fs: view Stage = p.fragment
+    let out = MslProgram { source:"",vert_fn:"nv_vertex",frag_fn:"nv_fragment",uniforms_size:0,textures:[],attributes:[],outputs:[],flat:false,sets_depth:fs.sets_depth,ranges:[] }
+    let words = MSL_FIXED
+    let v = msl_stage(vs,o.bottom_up,mut words,mut out.ranges)?
+    let f = msl_stage(fs,o.bottom_up,mut words,mut out.ranges)?
+    out.uniforms_size = words*4
+    let vu = uses_of(vs)
+    let fu = uses_of(fs)
+
+    // Inputs of the vertex stage.
+    let text = "struct Uniforms { uint w[$words]; };\n"
+    let args: Vec<str> = []
+    if !p.attrs.is_empty() {
+        text.push("struct Attributes {\n")
+        for a in p.attrs {
+            let kind = family(a.kind)
+            let rows = a.n/cols(a.kind)
+            for c in 0u32..cols(a.kind) {
+                let loc = a.loc+c
+                text.push("${msl_vector(kind)} a$loc [[attribute($loc)]];\n")
+                out.attributes.push(MslAttribute { location:loc,kind })
+                for k in 0u32..rows {
+                    let from = "in.a$loc.${component(k)}"
+                    v.input(a.vs+c*rows+k,if kind == INT { "as_type<uint>($from)" } else { move from },whole(kind),whole(kind))
+                }
+            }
+        }
+        text.push("};\n")
+        args.push("Attributes in [[stage_in]]")
+    }
+    args.push("constant Uniforms &u [[buffer(${o.uniform_buffer})]]")
+    if vu.reads[12] != 0 { args.push("uint vid [[vertex_id]]") }
+    if vu.reads[13] != 0 { args.push("uint iid [[instance_id]]") }
+    v.input(12,"vid",true,true)
+    v.input(13,"iid",true,true)
+
+    // Varyings, four to a vector: smooth ones, and flat ones as bits.
+    let across = ""
+    let smooth: Vec<u32> = []
+    let fixed: Vec<u32> = []
+    for item in p.vary {
+        for j in 0u32..item.n*item.count {
+            if item.flat {
+                f.input(item.fs+j,"in.f${fixed.len()/4}.${component(fixed.len().to_u32())}",true,whole(family(item.kind)))
+                fixed.push(item.vs+j)
+                out.flat = true
+            } else {
+                f.input(item.fs+j,"in.v${smooth.len()/4}.${component(smooth.len().to_u32())}",false,false)
+                smooth.push(item.vs+j)
+            }
+        }
+    }
+    text.push("struct Varyings {\nfloat4 position [[position]];\nfloat size [[point_size]];\n")
+    for i in 0..(smooth.len()+3)/4 { text.push("float4 v$i;\n") }
+    for i in 0..(fixed.len()+3)/4 { text.push("uint4 f$i [[flat]];\n") }
+    text.push("};\n")
+
+    msl_body(mut v,vs)?
+    let y = v.f(vs,3)
+    across.push("Varyings out;\nout.position = float4(${v.f(vs,2)}, ${if o.bottom_up { "-$y" } else { move y }}, (${v.f(vs,4)} + ${v.f(vs,5)}) * 0.5f, ${v.f(vs,5)});\n")
+    across.push("out.size = ${v.f(vs,11)};\n")
+    for i in 0..(smooth.len()+3)/4 {
+        across.push("out.v$i = float4(")
+        for k in 0..4 {
+            if k != 0 { across.push(", ") }
+            across.push(if i*4+k < smooth.len() { v.f(vs,smooth[i*4+k]) } else { "0.0f" })
+        }
+        across.push(");\n")
+    }
+    for i in 0..(fixed.len()+3)/4 {
+        across.push("out.f$i = uint4(")
+        for k in 0..4 {
+            if k != 0 { across.push(", ") }
+            across.push(if i*4+k < fixed.len() { v.u(vs,fixed[i*4+k]) } else { "0u" })
+        }
+        across.push(");\n")
+    }
+
+    // The fragment stage.
+    let inputs: Vec<str> = ["Varyings in [[stage_in]]","constant Uniforms &u [[buffer(${o.uniform_buffer})]]"]
+    if fu.reads[14] != 0 { inputs.push("bool front [[front_facing]]") }
+    if fu.reads[15] != 0 || fu.reads[16] != 0 { inputs.push("float2 point [[point_coord]]") }
+    f.input(6,"in.position.x",false,false)
+    f.input(7,if o.bottom_up { "in.position.y" } else { "(as_type<float>(u.w[3]) - in.position.y)" },false,false)
+    f.input(8,"in.position.z",false,false)
+    f.input(9,"in.position.w",false,false)
+    f.input(14,"(front ? 1.0f : 0.0f)",false,false)
+    f.input(15,"point.x",false,false)
+    f.input(16,if o.bottom_up { "(1.0f - point.y)" } else { "point.y" },false,false)
+    f.input(17,"in.position.z",false,false)
+    msl_body(mut f,fs)?
+    let result = "Colors out;\n"
+    text.push("struct Colors {\n")
+    let taken: u32 = 0
+    for color in msl_outputs(fs) {
+        let (index,kind,at,parts) = color
+        if index > 7 || (taken & (1 << index)) != 0 { continue }
+        taken |= 1 << index
+        out.outputs.push(MslOutput { index,kind })
+        text.push("${msl_vector(kind)} c$index [[color($index)]];\n")
+        result.push("out.c$index = ${msl_vector(kind)}(")
+        for k in 0u32..4 {
+            if k != 0 { result.push(", ") }
+            result.push(if k >= parts { "0" } else if kind == INT { f.i(fs,at+k) } else if kind == UINT { f.u(fs,at+k) } else { f.f(fs,at+k) })
+        }
+        result.push(");\n")
+    }
+    if fs.sets_depth {
+        text.push("float depth [[depth(any)]];\n")
+        result.push("out.depth = clamp(${f.f(fs,17)}, 0.0f, 1.0f);\n")
+    }
+    text.push("};\n")
+
+    out.source.push("#include <metal_stdlib>\nusing namespace metal;\n")
+    for h in MSL_HELPERS { if v.body.contains(h[..8]) || f.body.contains(h[..8]) { out.source.push("static inline uint $h\n") } }
+    out.source.push(text)
+    for t in v.textures { args.push(msl_argument(t)); args.push("sampler s${t.index} [[sampler(${t.index})]]") }
+    for t in f.textures { inputs.push(msl_argument(t)); inputs.push("sampler s${t.index} [[sampler(${t.index})]]") }
+    out.source.push("vertex Varyings ${out.vert_fn}(${std.text.join(args,", ")}) {\n${v.variables(vs)}${v.body}${across}return out;\n}\n")
+    out.source.push("fragment Colors ${out.frag_fn}(${std.text.join(inputs,", ")}) {\n${f.variables(fs)}${f.body}${result}return out;\n}\n")
+    for t in v.textures { out.textures.push(t) }
+    for t in f.textures { out.textures.push(t) }
+    move out
+}
+/// Attachment, type, first register and components of each colour. The first is the one the CPU draws.
+priv fn msl_outputs(s: Stage) -> Vec<(u32,u32,u32,u32)> {
+    let out: Vec<(u32,u32,u32,u32)> = [(0,s.output_kind,s.output,4)]
+    for v in s.vars {
+        if v.kind/100000 != 4 { continue }
+        if v.v.at == s.output && v.v.array { out[0] = (0,v.v.kind,v.v.at,v.v.n) }
+        // One without a location is the first, or an error in the page.
+        if v.v.at != s.output && v.loc <= 0 { continue }
+        for i in 0u32..v.v.count {
+            out.push((std.num.max(v.loc,0).to_u32()+i,v.v.kind,v.v.at+i*v.v.n,if v.v.array { v.v.n } else { 4 }))
+        }
+    }
+    move out
+}
+priv fn msl_argument(t: MslTexture) -> str {
+    let kind = if t.kind == INT { "int" } else if t.kind == UINT { "uint" } else { "float" }
+    let shape = if t.shadow { match t.slot { 0 => "depth2d", 1 => "depthcube", _ => "depth2d_array" } }
+        else { match t.slot { 0 => "texture2d", 1 => "texturecube", 2 => "texture3d", _ => "texture2d_array" } }
+    "$shape<$kind> t${t.index} [[texture(${t.index})]]"
+}
+
+/// Fails for programs that the CPU has to draw.
+pub fn Context.msl(g: Context, program: u32, options: MslOptions) -> MslProgram fails { MslUnsupported } {
+    if program.to_u64() >= g.programs.len() { fail MslUnsupported { why:"no such program" } }
+    match try msl_emit(g.programs[program],options) {
+        .Ok(m) => move m
+        .Err(e) => fail MslUnsupported { why:e.why.clone() }
+    }
+}
+/// What the buffer of the uniforms holds for the next draw, `uniforms_size` bytes as words. `height` is that of the
+/// target. False if a uniform block has no buffer, or one that is too small: then nothing may be drawn.
+pub fn Context.msl_uniforms(mut g: Context, program: u32, m: MslProgram, height: u32, mut out: Vec<u32>) -> bool {
+    out.clear()
+    if program.to_u64() >= g.programs.len() || !load_blocks(mut g.programs[program],g.bindings,g.buffers) { return false }
+    let p: view Program = g.programs[program]
+    for x in [g.state.near,g.state.far,g.state.far-g.state.near,height.to_f32()] { out.push(x.to_bits()) }
+    for r in m.ranges {
+        for i in 0..r.count { out.push((if r.vertex { p.vertex.seed[r.from+i] } else { p.fragment.seed[r.from+i] }).to_bits()) }
+    }
+    true
+}
+/// The texture unit that a texture of the program is read from.
+pub fn Context.msl_unit(g: Context, program: u32, t: MslTexture) -> u32 {
+    (if t.vertex { g.programs[program].vertex.seed[t.unit] } else { g.programs[program].fragment.seed[t.unit] }).to_bits()
+}
