@@ -4,6 +4,7 @@ namespace net
 
 /// One answer to each connection. It is a server and, for hosts "on the internet", their proxy.
 priv fn serve_test_site(listener: std.os.Fd, port: u16) needs { std.sys.Net } {
+    let locked = false
     while true {
         let c = match move (try std.sys.Net.accept(listener)) { .Ok(c) => move c, .Err(_) => return }
         let rx = std.bytes.Bytes.new()
@@ -24,7 +25,9 @@ priv fn serve_test_site(listener: std.os.Fd, port: u16) needs { std.sys.Net } {
         if path == "/cut" { std.sys.Net.close_quiet(move c); continue }
         if path == "/file" { more = "Content-Disposition: attachment\r\n" }
         if path == "/locked" { status = "401 Unauthorized" }
-        if path == "/cookies" || path == "/locked" { body = cookie }
+        if path == "/cookies" || path == "/locked" || path == "/proxy-locked" { body = cookie }
+        // The proxy asks once.
+        if path == "/proxy-locked" && !locked { locked = true; status = "407 Proxy Authentication Required"; more = "Proxy-Authenticate: Basic realm=x\r\n" }
         let _ = try std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$more\r\n$body"))
         std.sys.Net.close_quiet(move c)
         if path == "/stop" { return }
@@ -529,6 +532,25 @@ priv fn allow_cookies(b: TestBrowser, link: u32, n: str, url: str, value: str, s
     token
 }
 
+/// What of `cookies` a server gets that wants a password.
+priv fn locked_with(mut h: Handle, page: str, cookies: str) -> str {
+    let r = document("${page}locked")
+    r.cookies = .Some(base.own(cookies))
+    fetched(mut h, move r)
+}
+
+/// Whether the cookies of `token` go to `url`, where a proxy asks for a password first, only when that is allowed again.
+priv fn proxy_asked(mut h: Handle, b: TestBrowser, url: str, token: str) -> bool needs { std.sys.Net } {
+    let ask = document(url)
+    ask.cookies = .Some(base.own(token))
+    ask.inspect = true
+    let first = fetched(mut h, ask.clone())
+    ask.inspect = false
+    let other = fetched(mut h, ask.clone())
+    b.say(.RetryOverride { link: 1, token: base.own(token) })
+    first.starts_with("ErrorKind.ProxyAuth") && other == "" && fetched(mut h, ask.clone()) == "mine=1" && fetched(mut h, ask.clone()) == ""
+}
+
 test "a client changes the cookies of one request, and no other takes them" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen = std.sync.Channel.unbounded<str>()
@@ -549,7 +571,7 @@ test "a client changes the cookies of one request, and no other takes them" {
             let r = document(at)
             r.cookies = .Some(three.clone())
             let stranger = opened_page(mut b, 2, 0, [r]) == [jar.clone()]
-            // A redirect to the same server and a question for a password are the same request, once more.
+            // A redirect to the same server is the same request, once more.
             let six = allow_cookies(b, 1, "6", "${page}to?$at", both)
             let hop = document("${page}to?$at")
             hop.inspect = true
@@ -559,8 +581,27 @@ test "a client changes the cookies of one request, and no other takes them" {
             while next is .None && h.next(5_000_000_000) is .Some(e) { if e is .Head { id: got, head } && got == id && head.hop.len() == 1 { next = .Some(head.hop[0].clone()) } }
             let hopped = next is .Some(n) && n.cookies == .Some(six.clone()) && fetched(mut h, n.clone()) == both && with_cookies(mut h, page, six) == jar
             let seven = allow_cookies(b, 1, "7", "${page}locked", both)
-            let asked = true
-            for _ in 0..2 { let q = document("${page}locked"); q.cookies = .Some(seven.clone()); if fetched(mut h, move q) != both { asked = false } }
+            // After a question for a password any request gets only what is in the jar, until the browser process
+            // lets one go again. That one may be asked again too.
+            let asked = locked_with(mut h, page, seven) == both && locked_with(mut h, page, seven) == jar
+            for _ in 0..2 {
+                b.say(.RetryOverride { link: 1, token: seven.clone() })
+                if locked_with(mut h, page, seven) != both || locked_with(mut h, page, seven) != jar { asked = false }
+            }
+            // Not for another address, another page process, or a token that was never asked.
+            b.say(.RetryOverride { link: 1, token: seven.clone() })
+            if with_cookies(mut h, page, seven) != jar || locked_with(mut h, page, seven) != jar { asked = false }
+            b.say(.RetryOverride { link: 1, token: one.clone() })
+            if with_cookies(mut h, page, one) != jar { asked = false }
+            let ten = allow_cookies(b, 1, "a", "${page}locked", both)
+            if locked_with(mut h, page, ten) != both { asked = false }
+            b.say(.RetryOverride { link: 2, token: ten.clone() })
+            if locked_with(mut h, page, ten) != jar { asked = false }
+            // Cleared while the client was asked: what was the jar's stays here.
+            b.say(.ReplaceCookies([]))
+            b.say(.RetryOverride { link: 1, token: ten.clone() })
+            if locked_with(mut h, page, ten) != "mine=1" || locked_with(mut h, page, ten) != "" { asked = false }
+            b.say(.ReplaceCookies([sid.clone()]))
             // Cleared before the request goes: what was the jar's stays here, by whatever name it goes.
             let late = [allow_cookies(b, 1, "8", at, both), allow_cookies(b, 1, "9", at, jar, true)]
             b.say(.ReplaceCookies([]))
@@ -571,8 +612,11 @@ test "a client changes the cookies of one request, and no other takes them" {
             let there = "http://public.test/"
             let partly = with_cookies(mut h, there, allow_cookies(b, 1, "4", "${there}cookies", both)) == "mine=1"
             let whole = with_cookies(mut h, there, allow_cookies(b, 1, "5", "${there}cookies", both, true)) == both
-            let _ = seen.send("$once $elsewhere $stranger $partly $whole $hopped $asked $cleared $none")
-            once && elsewhere && stranger && partly && whole && hopped && asked && cleared && none
+            // A proxy that asks for a password is like a server that does.
+            let far = "http://public.test/proxy-locked"
+            let proxied = proxy_asked(mut h, b, far, allow_cookies(b, 1, "b", far, "mine=1", true))
+            let _ = seen.send("$once $elsewhere $stranger $partly $whole $hopped $asked $proxied $cleared $none")
+            once && elsewhere && stranger && partly && whole && hopped && asked && proxied && cleared && none
         })
         let what = seen.recv() ?? "the network didn't start"
         seen.release()

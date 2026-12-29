@@ -629,10 +629,13 @@ class Echo(http.server.BaseHTTPRequestHandler):
         refused = self.password and self.headers.get("proxy-authorization") != want
         if refused:
             Echo.challenged += 1
+        locked = self.path == "/locked" and "authorization" not in self.headers
         body = json.dumps({k.lower(): v for k, v in self.headers.items()}).encode()
-        self.send_response(407 if refused else 200)
+        self.send_response(407 if refused else 401 if locked else 200)
         if refused:
             self.send_header("proxy-authenticate", 'Basic realm="x"')
+        if locked:
+            self.send_header("www-authenticate", 'Basic realm="x"')
         self.send_header("content-type", "text/html")
         self.send_header("cache-control", "no-store")
         if self.path == "/set-hidden":
@@ -696,6 +699,21 @@ def orders():
             c.send("Fetch.continueRequest", s, requestId=p["requestId"], headers=[{"name": k, "value": change(v) if k.lower() == "cookie" else v} for k, v in p["request"]["headers"].items()])
             got = json.loads(c.value(s, "window.held")).get("cookie")
             check(f"a client sends on the cookies it was shown, {what}", "hidden=1" in shown and got == change(shown), (shown, got))
+        # The server asks for a password: the client's cookies go again with its answer, and with nothing else.
+        c.send("Fetch.enable", s, patterns=[{"urlPattern": "*locked*"}], handleAuthRequests=True)
+        c.events.clear()
+        c.value(s, "window.held=fetch('/locked').then(r=>r.text());1")
+        p = seen("Fetch.requestPaused")
+        jar = next((v for k, v in p["request"]["headers"].items() if k.lower() == "cookie"), "")
+        c.send("Fetch.continueRequest", s, requestId=p["requestId"], headers=[{"name": "Cookie", "value": "own=3"}])
+        p = seen("Fetch.authRequired")
+        c.send("Fetch.continueWithAuth", s, requestId=p["requestId"], authChallengeResponse=dict(response="ProvideCredentials", username="me", password="secret"))
+        got = json.loads(c.value(s, "window.held"))
+        check("cookies a client changed go again with the password it gives", got.get("cookie") == "own=3" and "authorization" in got, got)
+        c.send("Fetch.disable", s)
+        got = json.loads(c.value(s, "fetch('/locked').then(r=>r.text())"))
+        check("and the next request to that address has the browser's", "hidden=1" in jar and got.get("cookie") == jar, (jar, got))
+        c.send("Fetch.enable", s, patterns=[{"urlPattern": "*echo-held*"}])
         # What the client was shown, or changed, ends with the cookies.
         c.events.clear()
         c.value(s, "window.held=fetch('/echo-held').then(r=>r.text());1")
