@@ -55,6 +55,7 @@ pub struct LayerNode {
     pub opacity: f32 = 1.0
     pub blur: f32 = 0.0
     pub backdrop: f32 = 0.0
+    pub backdrop_matrix: Option<[f32; 20]> = .None
     /// `mix-blend-mode` as the `css` package numbers it.
     pub blend: u8 = 0
     pub isolate: bool = false
@@ -185,11 +186,50 @@ priv fn only_blur(fs: [css.Filter]) -> Option<f32> {
     .None
 }
 
-/// `backdrop-filter` as one blur. `None` for lists with more in them, which only the painter can do.
-priv fn backdrop_blur(fs: [css.Filter]) -> Option<f32> {
+priv const COLOR_IDENTITY: [f32; 20] = [
+    1.0, 0.0, 0.0, 0.0, 0.0
+    0.0, 1.0, 0.0, 0.0, 0.0
+    0.0, 0.0, 1.0, 0.0, 0.0
+    0.0, 0.0, 0.0, 1.0, 0.0
+]
+
+priv fn mul_color_matrix(a: [f32; 20], b: [f32; 20]) -> [f32; 20] {
+    let out: [f32; 20] = [0.0; 20]
+    for r in 0u64..4u64 {
+        for c in 0u64..4u64 {
+            let sum: f32 = 0.0
+            for k in 0u64..4u64 { sum += b[5 * r + k] * a[5 * k + c] }
+            out[5 * r + c] = sum
+        }
+        let bias = b[5 * r + 4]
+        for k in 0u64..4u64 { bias += b[5 * r + k] * a[5 * k + 4] }
+        out[5 * r + 4] = bias
+    }
+    out
+}
+
+priv fn is_color_identity(m: [f32; 20]) -> bool {
+    for i in 0u64..20u64 { if (m[i] - COLOR_IDENTITY[i]).abs() > 1.0e-6 { return false } }
+    true
+}
+
+/// `backdrop-filter` as one blur plus optional composed 5x4 color matrix. `None` for filters only the painter can do.
+priv fn backdrop_effect(fs: [css.Filter]) -> Option<(f32, Option<[f32; 20]>)> {
     let s: f32 = 0.0
-    for f in fs { if f is .Blur(x) { s = std.f32.hypot(s, x) } else { return .None } }
-    .Some(clamp3(s, 0.0, 512.0))
+    let mat = COLOR_IDENTITY
+    let has_mat = false
+    for f in fs {
+        match f {
+            .Blur(x) => s = std.f32.hypot(s, x)
+            .Brightness(_) | .Contrast(_) | .Grayscale(_) | .HueRotate(_) | .Invert(_) | .Opacity(_) | .Saturate(_) | .Sepia(_) => {
+                mat = mul_color_matrix(mat, color_filter(f))
+                has_mat = true
+            }
+            .DropShadow(_) | .Reference(_) => return .None
+        }
+    }
+    let out_mat: Option<[f32; 20]> = if has_mat && !is_color_identity(mat) { .Some(mat) } else { .None }
+    .Some((clamp3(s, 0.0, 512.0), out_mat))
 }
 
 priv fn has_own_transform(v: View, ix: u32) -> bool {
@@ -429,7 +469,7 @@ priv fn choose(v: View, mut c: Cutter, few: bool) -> Option<str> {
         if i != 0 {
             let s = style(v, b)
             let blur = only_blur(s.filters)
-            if !baked[i] && text_style(v, b).visibility is .Visible && backdrop_blur(s.backdrop_filters).is_none() {
+            if !baked[i] && text_style(v, b).visibility is .Visible && backdrop_effect(s.backdrop_filters).is_none() {
                 return .Some("a backdrop filter only the painter knows")
             }
             c.whole[i] = has_mask(s) || !s.clip_path.is_empty() || blur.is_none()
@@ -700,10 +740,10 @@ priv fn emit_group(v: View, mut c: Cutter, ix: u32, base_box: u32, around: Frame
     let inner = c.pinned_inside[ix] && !fixed && !f.moved
     let changes = v.scene.items[ix].changes_canvas
     let blur = if c.whole[ix] { 0.0f32 } else { only_blur(s.filters) ?? 0.0 }
-    let backdrop = backdrop_blur(s.backdrop_filters) ?? 0.0
-    if text_style(v, b).visibility is .Visible {} else { backdrop = 0.0 }
+    let (backdrop, backdrop_matrix) = backdrop_effect(s.backdrop_filters) ?? (0.0f32, Option<[f32; 20]>.None)
+    if text_style(v, b).visibility is .Visible {} else { backdrop = 0.0; backdrop_matrix = .None }
     let matrix = item_matrix(v, ix)
-    if inner && (matrix.is_some() || backdrop > 0.0) { c.plan.why = "a pinned box is inside an effect"; return false }
+    if inner && (matrix.is_some() || backdrop > 0.0 || backdrop_matrix.is_some()) { c.plan.why = "a pinned box is inside an effect"; return false }
     if c.pinned_inside[ix] && !fixed && f.moved { c.plan.why = "a pinned box is inside what scrolls"; return false }
     if c.pins[ix].is_some() && f.carry.is_some() { c.plan.why = "a sticky box is in another pinned one"; return false }
     let pin = if c.pins[ix].is_some() { c.pins[ix] } else if f.moved { Option<LayerPin>.None } else { f.carry }
@@ -714,7 +754,7 @@ priv fn emit_group(v: View, mut c: Cutter, ix: u32, base_box: u32, around: Frame
         scrolls: !f.moved && !fixed && !inner, pin: if inner { .None } else { pin }
         rect: r, radii: [shape.rx[0], shape.rx[1], shape.rx[2], shape.rx[3]]
         matrix, origin: base.Point { x: r.x + v.css.resolve(s.transform_origin.0, r.w), y: r.y + v.css.resolve(s.transform_origin.1, r.h) }
-        opacity: if changes { clamp3(s.opacity, 0.0, 1.0) } else { 1.0 }, blur, backdrop, blend: s.blend
+        opacity: if changes { clamp3(s.opacity, 0.0, 1.0) } else { 1.0 }, blur, backdrop, backdrop_matrix, blend: s.blend
         isolate: s.isolate || v.scene.items[ix].blend_backdrop
         backface_hidden: hides_back(v.css, bx.style), nested_space: deep.is_some()
     })
