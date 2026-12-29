@@ -1,22 +1,6 @@
 namespace web
 
-test "Highlight and HighlightRegistry store ranges, priorities, types and map entries" {
-    let rt = nav_lab()?
-    defer rt.close()
-    assert nav_gives(mut rt, """
-        const r = document.createRange();
-        const h = new Highlight(r);
-        h.priority = 5;
-        h.type = 'zz';
-        h.type = 'spelling-error';
-        CSS.highlights.set('a', h);
-        put([h.size, h.has(r), h.priority, h.type, [...h][0] === r, String(h), String(CSS.highlights), CSS.highlights.size, CSS.highlights.get('a') === h, CSS.highlights.delete('a'), CSS.highlights.size]);
-        try { new Highlight(5) } catch (e) { bad(e) }
-        try { CSS.highlights.set('a', 5) } catch (e) { bad(e) }
-    """, "1,true,5,spelling-error,true,[object Highlight],[object HighlightRegistry],1,true,true,0|TypeError: Failed to construct 'Highlight': parameter 1 is not of type 'AbstractRange'.|TypeError: Failed to execute 'set' on 'HighlightRegistry': parameter 2 is not of type 'Highlight'.")?
-}
-
-test "Observable, Subscriber and EventTarget.when deliver events and respect AbortSignal teardown" {
+test "Observable, Subscriber and EventTarget.when: lifecycle, signal abort, error reporting and >5000 subscriptions" {
     let rt = nav_lab()?
     defer rt.close()
     assert nav_gives(mut rt, """
@@ -27,27 +11,116 @@ test "Observable, Subscriber and EventTarget.when deliver events and respect Abo
         el.dispatchEvent(new Event('zed'));
         ac.abort();
         el.dispatchEvent(new Event('zed'));
-        const custom = new Observable(sub => {
+
+        // subscriber.signal aborts on complete, error, and outer signal abort; teardowns run LIFO.
+        const states = [];
+        new Observable(sub => {
+            sub.addTeardown(() => states.push('td1'));
+            sub.addTeardown(() => states.push('td2'));
+            sub.signal.addEventListener('abort', () => states.push('sig-abort'));
+            sub.next(1);
+            sub.complete();
+            states.push('after:' + sub.active + ':' + sub.signal.aborted);
+        }).subscribe({ next: v => states.push('v' + v), complete: () => states.push('done') });
+
+        // Outer abort listener is detached on complete (no leak / no late firing).
+        const outerAc = new AbortController();
+        let tdCount = 0;
+        new Observable(sub => {
+            sub.addTeardown(() => tdCount++);
+            sub.complete();
+        }).subscribe({}, { signal: outerAc.signal });
+        outerAc.abort();
+
+        // next() throw is reported, NOT routed into error(); unhandled error() is reported.
+        const reported = [];
+        const errHandler = e => { e.preventDefault(); reported.push(String(e.error)); };
+        window.addEventListener('error', errHandler);
+        let errCalled = false;
+        new Observable(sub => {
             sub.next(1);
             sub.next(2);
             sub.complete();
-            sub.next(3);
+        }).subscribe({
+            next: v => { if (v === 1) throw 'next-boom'; seen.push('n' + v); },
+            error: () => { errCalled = true; }
         });
-        const vals = [];
-        custom.subscribe({ next: v => vals.push(v), complete: () => vals.push('done') });
-        put([seen.join(','), vals.join(',')]);
-    """, "zed,1,2,done")?
+        new Observable(sub => { sub.error('unhandled-err'); }).subscribe({});
+        new Observable(sub => { sub.addTeardown(() => { throw 'td-boom'; }); sub.complete(); }).subscribe({});
+        window.removeEventListener('error', errHandler);
+
+        // >5000 subscriptions must not overflow the 12-bit native module index.
+        let count = 0;
+        const obs = new Observable(sub => { sub.next(1); sub.complete(); });
+        for (let i = 0; i < 5100; i++) {
+            obs.subscribe(v => { count += v; });
+        }
+
+        put([seen.join(','), states.join(','), tdCount, errCalled, reported.join(','), count]);
+    """, "zed,n2,v1,sig-abort,td2,td1,done,after:false:true,1,false,next-boom,unhandled-err,td-boom,5100")?
 }
 
-test "Document and Element APIs: FeaturePolicy, FragmentDirective, CSSPseudoElement, EditContext, RemotePlayback" {
+test "Observable core operators: from, map, filter, take, drop, takeUntil, flatMap, switchMap, inspect, catch, finally, first, last, forEach, toArray, reduce" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, """
+        const p1 = Observable.from([1, 2, 3, 4, 5, 6])
+            .drop(1)
+            .filter(x => x % 2 === 0)
+            .map((x, i) => x * 10 + i)
+            .take(2)
+            .toArray()
+            .then(a => put('pipe:' + a.join(',')));
+
+        const el = document.createElement('div');
+        const stop = document.createElement('div');
+        const untilVals = [];
+        el.when('a').takeUntil(stop.when('stop')).subscribe(e => untilVals.push(e.type));
+        el.dispatchEvent(new Event('a'));
+        stop.dispatchEvent(new Event('stop'));
+        el.dispatchEvent(new Event('a'));
+        put('until:' + untilVals.length);
+
+        const p2 = Observable.from([1, 2])
+            .flatMap(x => [x, x * 10])
+            .toArray()
+            .then(a => put('flat:' + a.join(',')));
+
+        const p3 = Observable.from([1, 2, 3])
+            .switchMap(x => [x * 100])
+            .toArray()
+            .then(a => put('switch:' + a.join(',')));
+
+        const inspLog = [];
+        const p4 = Observable.from([7, 8])
+            .inspect({ subscribe: () => inspLog.push('s'), next: v => inspLog.push('n' + v), complete: () => inspLog.push('c') })
+            .finally(() => inspLog.push('f'))
+            .toArray()
+            .then(() => put('insp:' + inspLog.join(',')));
+
+        const p5 = new Observable(sub => { sub.next(1); sub.error('oops'); })
+            .catch(e => Observable.from([e, 2]))
+            .toArray()
+            .then(a => put('catch:' + a.join(',')));
+
+        const p6 = Observable.from([10, 20, 30]).first().then(v => put('first:' + v));
+        const p7 = Observable.from([10, 20, 30]).last().then(v => put('last:' + v));
+        const fe = [];
+        const p8 = Observable.from(['a', 'b']).forEach((v, i) => fe.push(v + i)).then(() => put('fe:' + fe.join(',')));
+        const p9 = Observable.from([1, 2, 3, 4]).reduce((a, b) => a + b, 10).then(v => put('red:' + v));
+        const p10 = Observable.from([1, 2, 3, 4]).reduce((a, b) => a + b).then(v => put('red2:' + v));
+        const p11 = Observable.from(Promise.resolve(42)).first().then(v => put('prom:' + v));
+        async function* gen() { yield 'x'; yield 'y'; }
+        const p12 = Observable.from(gen()).toArray().then(a => put('agen:' + a.join(',')));
+    """, "until:1|pipe:20,41|flat:1,10,2,20|switch:100,200,300|insp:s,n7,n8,c,f|catch:1,oops,2|first:10|last:30|fe:a0,b1|red:20|red2:10|prom:42|agen:x,y")?
+}
+
+test "Document and Element APIs: FeaturePolicy, FragmentDirective, CSSPseudoElement, RemotePlayback, and honest feature detection" {
     let rt = nav_lab()?
     defer rt.close()
     assert nav_gives(mut rt, """
         const el = document.createElement('div');
         const p = el.pseudo('::before');
-        const ec = new EditContext({ text: 'hello', selectionStart: 1, selectionEnd: 3 });
-        ec.updateText(1, 3, 'a');
-        ec.updateSelection(0, 2);
         const v = document.createElement('video');
         put([
             String(document.featurePolicy),
@@ -57,36 +130,31 @@ test "Document and Element APIs: FeaturePolicy, FragmentDirective, CSSPseudoElem
             p.type,
             p.element === el,
             el.ariaNotify('ok'),
-            String(el.editContext),
-            ec.text,
-            ec.selectionStart,
-            ec.selectionEnd,
             String(v.remote),
             v.remote.state,
-            document.queryCommandSupported('bold'),
             document.pictureInPictureEnabled,
-            typeof document.hasPrivateToken
+            typeof document.hasPrivateToken,
+            'EditContext' in window,
+            'editContext' in el,
+            'highlights' in CSS,
+            'Highlight' in window,
+            'PublicKeyCredential' in window,
+            'MediaSource' in window,
+            'AudioContext' in window,
+            'XSLTProcessor' in window,
+            navigator.pdfViewerEnabled,
+            document.queryCommandSupported('bold')
         ]);
-    """, "[object FeaturePolicy],true,[object FragmentDirective],[object CSSPseudoElement],::before,true,,null,halo,0,2,[object RemotePlayback],disconnected,true,true,function")?
+    """, "[object FeaturePolicy],true,[object FragmentDirective],[object CSSPseudoElement],::before,true,,[object RemotePlayback],disconnected,true,function,false,false,false,false,false,false,false,false,false,false")?
 }
 
-test "Navigator plugins, credentials, login, keyboard and clearkey EME" {
+test "Credentials PasswordCredential and AbortSignal handling" {
     let rt = nav_lab()?
     defer rt.close()
     assert nav_gives(mut rt, """
-        put([
-            navigator.plugins.length,
-            navigator.plugins[0].name,
-            navigator.plugins['PDF Viewer'] === navigator.plugins[0],
-            navigator.mimeTypes.length,
-            navigator.mimeTypes[0].type,
-            navigator.pdfViewerEnabled,
-            String(navigator.login),
-            String(navigator.keyboard)
-        ]);
         navigator.credentials.create({ password: { id: 'u', password: 'p' } }).then(c => put([String(c), c.id, c.type]));
-        navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{}]).then(a => put([String(a), a.keySystem]));
-    """, "5,PDF Viewer,true,2,application/pdf,true,[object NavigatorLogin],[object Keyboard]|[object PasswordCredential],u,password|[object MediaKeySystemAccess],org.w3.clearkey")?
+        navigator.credentials.get({ publicKey: {}, signal: AbortSignal.abort('cancelled') }).catch(e => put('aborted:' + e));
+    """, "[object PasswordCredential],u,password|aborted:cancelled")?
 }
 
 test "SVG legacy geometry objects keep SVGMatrix, SVGPoint and SVGRect tags" {

@@ -13,6 +13,9 @@ Written by `tools/idl/gen.py`: members of `tools/idl/*.idl` with no Blood functi
 - **FontFacePalettes**: length, indexed properties
 - **FontFaceVariationAxis**: name, axisTag, minimumValue, maximumValue, defaultValue
 - **FontFaceVariations**: iteration (FontFaceVariations_pair_at)
+- **Highlight**: constructor(), priority, type, iteration (Highlight_pair_at)
+- **HighlightRegistry**: highlightsFromPoint(), iteration (HighlightRegistry_pair_at)
+- **CSS**: highlights
 
 ## dom
 
@@ -33,7 +36,9 @@ Written by `tools/idl/gen.py`: members of `tools/idl/*.idl` with no Blood functi
 - **HTMLElement**: scrollParent
 - **Notification**: navigate
 - **Window**: fetchLater(), setTimeout(), clearTimeout(), setInterval(), clearInterval()
+- **MimeType**: type, description, suffixes, enabledPlugin
 - **VisibilityStateEntry**: name, entryType, startTime, duration
+- **Plugin**: name, description, filename, length, item(), namedItem(), indexed properties, named properties
 - **ViewTransition**: transitionRoot, waitUntil()
 
 ## performance
