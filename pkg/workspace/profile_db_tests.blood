@@ -201,10 +201,58 @@ test "StoreOpen distinguishes missing vs corrupt registry and lazy merge rejects
     }
 }
 
-test "sanitize_export_url redacts OAuth fragments, secret query params, and userinfo" {
+test "sanitize_export_url redacts OAuth fragments, percent-encoded secret query params, and userinfo" {
     assert sanitize_export_url("https://user:pass@app.example/cb?code=abc&tab=home&access_token=secret#id_token=jwt123") == "https://app.example/cb?tab=home"
+    assert sanitize_export_url("https://app.example/cb?access%5Ftoken=secret&id%5ftoken=abc&%61pi%5fkey=999&view=2") == "https://app.example/cb?view=2"
     assert sanitize_export_url("https://docs.example/guide?page=2#getting-started") == "https://docs.example/guide?page=2#getting-started"
     assert sanitize_export_url("https://app.example/auth#access_token=xyz&token_type=bearer") == "https://app.example/auth"
+}
+
+test "orphaned profiles dir without profiles.json returns Corrupt, invalid localStorage blocks writeback, and last_space_id persists" {
+    provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
+        // Orphaned profiles/1/profile.sqlite without profiles.json MUST return .Corrupt, never .Missing!
+        let orphan_root = "/navita-orphan"
+        let _ = save_profile_storage_db(orphan_root, 1, [
+            StoredOriginStorage { origin: "https://app.example", items_json: "{\"k\":\"v\"}" },
+        ])
+        assert ProfileDiskStore.open(orphan_root) is .Corrupt
+
+        // Corrupt / injected localStorage JSON row fails load_storage and blocks writeback!
+        let inj_root = "/navita-inj"
+        let store_inj = ProfileDiskStore.new(inj_root)
+        {
+            let db = open_profile_db(inj_root, 1)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec_params(
+                "INSERT INTO local_storage(origin, items_json) VALUES(?, ?)",
+                [.Text(b"https://evil.example"), .Text(b"{\"a\":\"b\"}],\"browserContextId\":\"hijack\"}")],
+            )?
+        }
+        assert store_inj.load_storage(1) is .Err(.Corrupt)
+        assert store_inj.is_writeback_blocked(1)
+        assert validate_storage_items_json("{\"ok\":\"yes\"}") == .Some("{\"ok\":\"yes\"}")
+        assert validate_storage_items_json("{\"bad\":123}").is_none()
+
+        // Persisting and restoring each profile's last_space_id across restarts.
+        let sp_root = "/navita-last-space"
+        let w = Workspace.new()
+        let p1 = w.profiles[0].id
+        let .Some(s1_second) = w.create_space(p1, "Reading", "book", 0x10B981) else { assert false; return }
+        w.profiles[0].last_space_id = .Some(s1_second)
+        let .Some(p2) = w.create_profile("Work", "briefcase", 0xF97316, false) else { assert false; return }
+        let .Some(s2) = w.create_space(p2, "Work Space", "briefcase", 0xF97316) else { assert false; return }
+        let _ = w.switch_space(s2)
+
+        let st = ProfileDiskStore.new(sp_root)
+        assert st.save_all_loaded(w)
+
+        // Reopen on p2 (active), then lazily load p1: p1.last_space_id MUST be s1_second!
+        let .Opened(re) = ProfileDiskStore.open(sp_root) else { assert false; return }
+        let .Some(w2) = re.load_startup_workspace() else { assert false; return }
+        assert re.load_profile_into(mut w2, p1) is .Loaded
+        let .Some(pi1) = w2.profile_idx(p1) else { assert false; return }
+        assert w2.profiles[pi1].last_space_id == .Some(s1_second)
+    }
 }
 
 test "lazy SpacesIndex loads only active Profile on startup and keeps two Profiles isolated after restart" {

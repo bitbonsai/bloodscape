@@ -108,9 +108,14 @@ pub struct Scene {
     pub setup: Setup = Setup {}
     /// Same-window Profile switch horizontal slide + fade spring animation.
     pub transition: ProfileTransition = ProfileTransition {}
+    /// Monotonic counter incremented on every newly presented page frame or surface clear.
+    pub frame_seq: u64 = 0
     /// True while `PREV_PAGE_SLOT` holds the outgoing Profile's captured page for crossfade.
     pub prev_page_live: bool = false
     pub prev_page_size: Option<(f32, f32)> = .None
+    /// Tab ID and `frame_seq` bound to the snapshot currently stored in `PREV_PAGE_SLOT`.
+    pub prev_page_tab: u64 = 0
+    pub prev_page_frame_seq: u64 = 0
     /// Persistent on-disk Profile store (when `setup.data_dir != ""`).
     pub profile_store: Option<workspace.ProfileDiskStore> = .None
     /// Profile ID waiting for lazy cookie/storage load from `profile.sqlite`.
@@ -562,6 +567,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .NewProfile => {
             let chips = s.profile_chips()
             let cur_id = s.browser.active_profile_id()
+            let outgoing_tab = s.browser.tab
             let from_ix = chips.find_index({ c => c.id == cur_id }) ?? 0
             let taken_names: Vec<str> = []
             let taken_colors: Vec<u32> = []
@@ -571,7 +577,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             let to_ix = chips.len()
             if s.browser.new_profile_avoiding(taken_names, taken_colors) is .Some((_, _, from_c, to_c)) {
-                s.complete_profile_switch(s.browser.active_profile_id(), from_ix, to_ix, from_c, to_c, mut cmds)
+                s.complete_profile_switch(s.browser.active_profile_id(), outgoing_tab, from_ix, to_ix, from_c, to_c, mut cmds)
             }
         }
         .PickProfile { id } => {
@@ -615,22 +621,29 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// Shared completion path for BOTH warm and lazily-loaded Profile switches:
-/// immediately detaches the outgoing live viewport slot so it never paints under the new Profile's
-/// header, starts the two-page slide+crossfade transition, queues lazy cookie/storage seeding,
-/// and settles the location bar + focus via `Scene.settled`.
+/// enables the cached outgoing crossfade snapshot ONLY when it matches `outgoing_tab` and the
+/// currently displayed `frame_seq` (never reuses a stale frame on rapid A->B->C or same-tab nav),
+/// detaches the outgoing live viewport slot, starts the two-page slide+crossfade, queues lazy
+/// cookie/storage seeding, and settles the location bar + focus via `Scene.settled`.
 priv fn Scene.complete_profile_switch(
     mut s: Scene,
     target_pid: u64,
+    outgoing_tab: u64,
     from_ix: u64,
     to_ix: u64,
     from_c: u32,
     to_c: u32,
     mut cmds: ui.Cmds<Msg>,
 ) {
+    let valid_prev = s.prev_page_size.is_some()
+        && outgoing_tab != 0
+        && s.prev_page_tab == outgoing_tab
+        && s.prev_page_frame_seq == s.frame_seq
+        && (s.layers_live || s.page_slot_live)
     s.layers_live = false
     s.page_slot_live = false
     s.shown = .None
-    s.prev_page_live = s.prev_page_size.is_some()
+    s.prev_page_live = valid_prev
     // Start timing at 0 so the first post-event-wait `step(now_ns)` stamps `start_ns` cleanly.
     s.transition = ProfileTransition.begin(from_ix, to_ix, from_c, to_c, 0)
     s.pending_profile_seed = .Some(target_pid)
@@ -647,11 +660,12 @@ pub fn Scene.pick_profile_in_window(mut s: Scene, id: u64, mut cmds: ui.Cmds<Msg
         s.pending_profile_switch = .Some(id)
         return
     }
+    let outgoing_tab = s.browser.tab
     let chips = s.profile_chips()
     let from_chip_ix = chips.find_index({ c => c.id == cur_id }) ?? (s.browser.profile_index(cur_id) ?? 0)
     let to_chip_ix = chips.find_index({ c => c.id == id }) ?? (s.browser.profile_index(id) ?? 0)
     if s.browser.pick_profile(id) is .Some((_, _, from_c, to_c)) {
-        s.complete_profile_switch(id, from_chip_ix, to_chip_ix, from_c, to_c, mut cmds)
+        s.complete_profile_switch(id, outgoing_tab, from_chip_ix, to_chip_ix, from_c, to_c, mut cmds)
     }
 }
 
@@ -722,6 +736,8 @@ priv fn Shown.capture_prev_page(mut w: Shown) needs { ui.WindowHost } {
     })
     if ok {
         w.scene.prev_page_size = .Some((out_w_pt, out_h_pt))
+        w.scene.prev_page_tab = w.scene.browser.tab
+        w.scene.prev_page_frame_seq = w.scene.frame_seq
         w.prev_snapshot_tab = w.scene.browser.tab
     }
 }
@@ -815,7 +831,9 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
                     match read_tabs(scene.setup.file) {
                         .Tabs(legacy_w) => {
                             scene.browser.restore(move legacy_w, url)
-                            let _ = store.save_all_loaded(scene.browser.workspace)
+                            if !store.save_all_loaded(scene.browser.workspace) {
+                                scene.browser.hint = "Couldn't write migrated Profile spaces to disk."
+                            }
                         }
                         .Nothing => if url != "" { scene.browser.go(url) }
                         .Broken => {
@@ -875,8 +893,11 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
     flush_profile_db_saves(mut w.scene)
     if std.mem.replace(mut w.scene.profile_store, .None) is .Some(store) {
         w.scene.browser.note_tab()
-        let _ = store.save_all_loaded(w.scene.browser.workspace)
+        let saved_ok = store.save_all_loaded(w.scene.browser.workspace)
         w.scene.profile_store = .Some(move store)
+        if !saved_ok {
+            w.scene.browser.hint = "Couldn't save Profile spaces to disk."
+        }
     }
     if w.scene.setup.file == "" { return }
     let text = w.scene.browser.saved()
@@ -900,13 +921,14 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
             let load_res = store.load_profile_into(mut w.scene.browser.workspace, target_pid)
             w.scene.profile_store = .Some(move store)
             if load_res is .Loaded {
+                let outgoing_tab = w.scene.browser.tab
                 let chips = w.scene.profile_chips()
                 let cur_id = w.scene.browser.active_profile_id()
                 let from_ix = chips.find_index({ c => c.id == cur_id }) ?? 0
                 let to_ix = chips.find_index({ c => c.id == target_pid }) ?? 0
                 if w.scene.browser.pick_profile(target_pid) is .Some((_, _, from_c, to_c)) {
                     let cmds = ui.Cmds.new<Msg>()
-                    w.scene.complete_profile_switch(target_pid, from_ix, to_ix, from_c, to_c, mut cmds)
+                    w.scene.complete_profile_switch(target_pid, outgoing_tab, from_ix, to_ix, from_c, to_c, mut cmds)
                     changed = true
                 }
             } else {
@@ -969,6 +991,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if std.mem.replace(mut w.scene.browser.stale, false) {
         w.scene.shown = .None
         w.scene.page_slot_live = false
+        w.scene.frame_seq += 1
         clear_page_slot(mut w.runner)
         changed = true
     }
@@ -980,18 +1003,22 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         if ok {
             w.scene.shown = .Some((p.wide, p.high))
             w.scene.page_slot_live = true
+            w.scene.frame_seq += 1
             w.scene.scroll_y = p.scroll_y
             took = .Some(p.scroll_y)
             changed = true
         }
         w.scene.browser.shown(p.ack)
     }
-    if w.turn_layers(mut took) { changed = true }
-    // Snapshot the settled page viewport once per tab into `PREV_PAGE_SLOT` so the next Profile
-    // switch crossfades smoothly from the outgoing page without a blank frame.
+    if w.turn_layers(mut took) {
+        if took.is_some() { w.scene.frame_seq += 1 }
+        changed = true
+    }
+    // Snapshot the settled page viewport into `PREV_PAGE_SLOT` whenever the active tab or displayed
+    // frame changes, so rapid A->B->C or same-tab navigation never shows a stale crossfade frame.
     if !w.scene.transition.active && (w.scene.layers_live || w.scene.page_slot_live)
         && w.scene.browser.tab != 0 && !w.scene.browser.is_loading()
-        && w.prev_snapshot_tab != w.scene.browser.tab {
+        && (w.scene.prev_page_tab != w.scene.browser.tab || w.scene.prev_page_frame_seq != w.scene.frame_seq) {
         w.capture_prev_page()
     }
     if changed { w.runner.invalidate(.Main) }
@@ -1008,6 +1035,7 @@ pub fn Shown.close(move w: Shown) -> bool needs { compositor.Metal, ui.WindowHos
     // Request a final cookie & storage sync for EVERY created context (including home_profile even
     // when another Profile is active), retrying queued pipe writes and warning on timeout.
     if w.scene.profile_store.is_some() && w.scene.browser.gone == "" {
+        w.scene.browser.sync_failed_count = 0
         let sync_ids: Vec<u64> = []
         let home_pid = w.scene.browser.home_profile
         if home_pid != 0 { sync_ids.push(home_pid) }
@@ -1037,8 +1065,8 @@ pub fn Shown.close(move w: Shown) -> bool needs { compositor.Metal, ui.WindowHos
             }
             std.sys.Clock.sleep(std.time.millis(5))
         }
-        if !synced {
-            std.sys.Stdio.eprintln("navita: warning: profile sync did not complete before shutdown timeout")
+        if !synced || w.scene.browser.sync_failed_count > 0 {
+            std.sys.Stdio.eprintln("navita: warning: profile sync incomplete or failed (${w.scene.browser.sync_failed_count} failed pulls)")
         }
     }
     w.save()

@@ -374,7 +374,30 @@ pub fn save_profile_storage_db(
     }
 }
 
-/// Load per-origin `localStorage` JSON maps from `profile.sqlite`, propagating DB errors.
+/// Parse and strictly validate a per-origin `localStorage` JSON string-to-string map,
+/// re-encoding it cleanly so malformed or injected DB text can never alter CDP JSON framing.
+pub fn validate_storage_items_json(items_json: str) -> Option<str> {
+    let bytes = std.bytes.of_str(items_json)
+    if bytes.len() == 0 || bytes.len() > MAX_SNAPSHOT_BYTES { return .None }
+    let root = std.json.decode_value_bytes(bytes, 4) catch { _ => return .None }
+    let .Object { keys, .. } = root else { return .None }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+    out.push_str("{")
+    for i in 0..keys.len() {
+        let k = keys.get(i).clone()
+        let .Some(val_view) = root.get_view(k) else { return .None }
+        let .Some(val_str) = val_view.as_str_view() else { return .None }
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, k)
+        out.push_str(":")
+        std.json.push_str(mut out, val_str.to_owned())
+    }
+    out.push_str("}")
+    .Some(out.to_str() ?? "{}")
+}
+
+/// Load per-origin `localStorage` JSON maps from `profile.sqlite`, validating every string-to-string
+/// map and propagating DB / corruption errors.
 pub fn load_profile_storage_db(root: str, profile_id: u64) -> Result<Vec<StoredOriginStorage>, ProfileDbError> needs { std.sys.Fs } {
     let out: Vec<StoredOriginStorage> = []
     match (try std.sys.Fs.stat(profile_db_path(root, profile_id))) {
@@ -390,8 +413,9 @@ pub fn load_profile_storage_db(root: str, profile_id: u64) -> Result<Vec<StoredO
     for row in rs.rows {
         if row.vals.len() < 2 { return .Err(.Corrupt) }
         let origin = row.vals[0].as_str() ?? return .Err(.Corrupt)
-        let items_json = row.vals[1].as_str() ?? return .Err(.Corrupt)
-        out.push(StoredOriginStorage { origin, items_json })
+        let raw_json = row.vals[1].as_str() ?? return .Err(.Corrupt)
+        let .Some(clean_json) = validate_storage_items_json(raw_json) else { return .Err(.Corrupt) }
+        out.push(StoredOriginStorage { origin, items_json: move clean_json })
     }
     .Ok(move out)
 }
@@ -492,11 +516,19 @@ priv fn mark_once(mut xs: Vec<u64>, id: u64) {
 }
 
 /// Open an existing data directory by reading ONLY `profiles.json`.
-/// Distinguishes genuine `.Missing` from `.Corrupt` (unreadable / invalid / newer schema version).
+/// Distinguishes genuine `.Missing` from `.Corrupt` (unreadable / invalid / newer schema version,
+/// OR missing `profiles.json` over an orphaned `profiles/` directory so old logins are never exposed
+/// or overwritten by a fresh default profile).
 pub fn ProfileDiskStore.open(root: str) -> StoreOpen needs { std.sys.Fs } {
     if root == "" { return .Missing }
     let text = match read_text_checked(profiles_json_path(root), MAX_INDEX_BYTES) {
-        .Missing => return .Missing
+        .Missing => {
+            let orphaned = match (try std.sys.Fs.stat(std.path.join(root, "profiles"))) {
+                .Ok(_) => true
+                .Err(e) => !(e.kind is .NotFound)
+            }
+            return if orphaned { .Corrupt } else { .Missing }
+        }
         .Error => return .Corrupt
         .Text(t) => t
     }
@@ -541,13 +573,23 @@ pub fn Workspace.profile_snapshot(w: Workspace, profile_id: u64) -> Option<Works
         next_id: w.next_id,
     }
     snap.profiles.push(p.clone())
+    let first_space: Option<u64> = .None
+    let active_in_profile: Option<u64> = .None
+    let remembered_in_profile: Option<u64> = .None
     for si in 0..w.spaces.len() {
         let sp = w.spaces[si]
         if sp.profile_id != profile_id { continue }
         snap.spaces.push(sp.clone())
-        if w.active_space_id == .Some(sp.id) || snap.active_space_id.is_none() {
-            snap.active_space_id = .Some(sp.id)
-        }
+        if first_space.is_none() { first_space = .Some(sp.id) }
+        if w.active_space_id == .Some(sp.id) { active_in_profile = .Some(sp.id) }
+        if p.last_space_id == .Some(sp.id) { remembered_in_profile = .Some(sp.id) }
+    }
+    snap.active_space_id = if active_in_profile.is_some() {
+        active_in_profile
+    } else if remembered_in_profile.is_some() {
+        remembered_in_profile
+    } else {
+        first_space
     }
     for ti in 0..w.tabs.len() {
         let t = w.tabs[ti]
@@ -623,17 +665,16 @@ pub fn ProfileDiskStore.save_registry(mut s: ProfileDiskStore, w: Workspace) -> 
     true
 }
 
-/// Save `profiles.json` AND `spaces.json` for every currently loaded non-private Profile in `w`.
+/// Save `spaces.json` for every currently loaded non-private Profile in `w`, and ONLY publish
+/// `profiles.json` when all snapshot writes succeed (keeps prior registry intact on failure).
 pub fn ProfileDiskStore.save_all_loaded(mut s: ProfileDiskStore, w: Workspace) -> bool needs { std.sys.Fs } {
     if s.root == "" { return false }
-    let ok = true
     for pi in 0..w.profiles.len() {
         let p = w.profiles[pi]
         if p.is_private || s.is_writeback_blocked(p.id) { continue }
-        if !s.save_profile_spaces(w, p.id) { ok = false }
+        if !s.save_profile_spaces(w, p.id) { return false }
     }
-    if !s.save_registry(w) { ok = false }
-    ok
+    s.save_registry(w)
 }
 
 priv fn workspace_has_folder_id(w: Workspace, fid: u64) -> bool {
@@ -680,8 +721,15 @@ pub fn ProfileDiskStore.load_profile_into(mut s: ProfileDiskStore, mut w: Worksp
         if w.archived.any({ x => x.id == a.id }) { return .Corrupt }
     }
 
-    // Validation passed: merge atomically into `w`, all tabs starting Sleeping.
-    w.profiles.push(part.profiles[0].clone())
+    // Validation passed: merge atomically into `w`, preserving validated last_space_id and setting
+    // all tabs to Sleeping.
+    let merged_profile = part.profiles[0].clone()
+    if part.active_space_id is .Some(sid) && part_spaces.contains(sid) {
+        merged_profile.last_space_id = .Some(sid)
+    } else if !part_spaces.is_empty() {
+        merged_profile.last_space_id = .Some(part_spaces[0])
+    }
+    w.profiles.push(move merged_profile)
     for sp in part.spaces { w.spaces.push(sp.clone()) }
     for t in part.tabs {
         let sleeping = t.clone()

@@ -171,7 +171,7 @@ test "CDP seed replies must succeed before marking profile seeded, and failure b
     assert b.seed_failed_profiles.is_empty()
 }
 
-test "chunked base64 storage pull handles >16384 commas without triggering wire too_complex" {
+test "chunked base64 storage pull handles >49152-byte payload, retries equal-length rev mismatch, and counts failed pulls" {
     let b = Browser.new(View { w: 980, h: 800, scale: 2.0 })
     let p1 = b.active_profile_id()
     b.request_profile_sync(p1)
@@ -179,34 +179,86 @@ test "chunked base64 storage pull handles >16384 commas without triggering wire 
     for w in b.waits { if w.ask is .SaveStorageChunk { .. } { st_wait_id = w.id } }
     assert st_wait_id != 0
 
-    // Construct a localStorage JSON string with 20,000 commas (> 16,384 wire limit!).
-    let big = std.bytes.Bytes.with_capacity(20_100)
+    // Construct a >60,000-byte (> 49,152 chunk size) localStorage JSON string with 60,000 commas.
+    let big = std.bytes.Bytes.with_capacity(60_100)
     big.push_str("[[\"https://csv.example\",{\"data\":\"")
-    for _ in 0..20_000 { big.push_str(",") }
+    for _ in 0..60_000 { big.push_str(",") }
     big.push_str("\"}]]")
     let raw = big.view_range(0, big.len())
     let total = raw.len()
-    let mid = total / 2
-    let c1 = std.enc.base64_str(raw[0..mid], .Standard)
-    let c2 = std.enc.base64_str(raw[mid..total], .Standard)
+    assert total > SNAPSHOT_CHUNK_BYTES
+    let c1 = std.enc.base64_str(raw[0..SNAPSHOT_CHUNK_BYTES], .Standard)
+    let c2 = std.enc.base64_str(raw[SNAPSHOT_CHUNK_BYTES..total], .Standard)
 
-    // Verify wire.read_note accepts both chunked replies without .Gone!
-    let msg1 = "{\"id\":$st_wait_id,\"result\":{\"chunk\":\"$c1\",\"nextOffset\":$mid,\"totalBytes\":$total,\"done\":false}}"
+    // Chunk 1 arrives with rev="111".
+    let msg1 = "{\"id\":$st_wait_id,\"result\":{\"chunk\":\"$c1\",\"nextOffset\":$SNAPSHOT_CHUNK_BYTES,\"totalBytes\":$total,\"rev\":\"111\",\"done\":false}}"
     let note1 = read_note(std.bytes.of_str(msg1))
     assert !(note1 is .Gone { .. })
     b.hear(move note1)
     assert b.pending_storage_saves.is_empty()
 
+    // Simulate an equal-length concurrent mutation: chunk 2 arrives with rev="222" (same totalBytes!).
     let st_wait_id2: u64 = 0
     for w in b.waits { if w.ask is .SaveStorageChunk { .. } { st_wait_id2 = w.id } }
     assert st_wait_id2 != 0
-    let msg2 = "{\"id\":$st_wait_id2,\"result\":{\"chunk\":\"$c2\",\"nextOffset\":$total,\"totalBytes\":$total,\"done\":true}}"
-    let note2 = read_note(std.bytes.of_str(msg2))
-    assert !(note2 is .Gone { .. })
-    b.hear(move note2)
+    b.out = ""
+    let msg2_torn = "{\"id\":$st_wait_id2,\"result\":{\"chunk\":\"$c2\",\"nextOffset\":$total,\"totalBytes\":$total,\"rev\":\"222\",\"done\":true}}"
+    b.hear(read_note(std.bytes.of_str(msg2_torn)))
+    // MUST NOT save torn snapshot; MUST retry from offset 0!
+    assert b.pending_storage_saves.is_empty()
+    assert b.out.contains("\"offset\":0")
+
+    // Now supply clean matching rev="222" for both chunks -> succeeds!
+    let retry_id1: u64 = 0
+    for w in b.waits { if w.ask is .SaveStorageChunk { .. } { retry_id1 = w.id } }
+    assert retry_id1 != 0
+    b.hear(read_note(std.bytes.of_str("{\"id\":$retry_id1,\"result\":{\"chunk\":\"$c1\",\"nextOffset\":$SNAPSHOT_CHUNK_BYTES,\"totalBytes\":$total,\"rev\":\"222\",\"done\":false}}")))
+    let retry_id2: u64 = 0
+    for w in b.waits { if w.ask is .SaveStorageChunk { .. } { retry_id2 = w.id } }
+    assert retry_id2 != 0
+    b.hear(read_note(std.bytes.of_str("{\"id\":$retry_id2,\"result\":{\"chunk\":\"$c2\",\"nextOffset\":$total,\"totalBytes\":$total,\"rev\":\"222\",\"done\":true}}")))
     assert b.pending_storage_saves.len() == 1
-    assert b.pending_storage_saves[0].1.len() == 1
     assert b.pending_storage_saves[0].1[0].origin == "https://csv.example"
+    assert b.sync_failed_count == 0
+
+    // Failed chunk reply increments sync_failed_count instead of silently dropping.
+    b.request_profile_sync(p1)
+    let fail_id: u64 = 0
+    for w in b.waits { if w.ask is .SaveStorageChunk { .. } { fail_id = w.id } }
+    assert fail_id != 0
+    b.hear(.Reply { id: fail_id, failed: true, body: .Null })
+    assert b.sync_failed_count == 1
+}
+
+test "storage_to_cdp_params rejects injected or non-string items_json" {
+    let items: Vec<workspace.StoredOriginStorage> = [
+        workspace.StoredOriginStorage { origin: "https://evil.example", items_json: "{\"a\":\"b\"}],\"browserContextId\":\"hijack\"}" },
+        workspace.StoredOriginStorage { origin: "https://num.example", items_json: "{\"n\":123}" },
+        workspace.StoredOriginStorage { origin: "https://good.example", items_json: "{\"user\":\"alice\"}" },
+    ]
+    let out = storage_to_cdp_params("ctx-1", items)
+    assert !out.contains("hijack")
+    assert !out.contains("num.example")
+    assert out.contains("good.example")
+    let _ = std.json.Value.parse(out)?
+}
+
+test "rapid A->B->C profile switch omits stale A crossfade frame when B has not painted" {
+    let s = Scene.new(View { w: 980, h: 800, scale: 2.0 })
+    // Simulate Profile A (tab A) having painted frame_seq=1 and captured into PREV_PAGE_SLOT.
+    s.layers_live = true
+    s.frame_seq = 1
+    s.prev_page_size = .Some((980.0, 800.0))
+    s.prev_page_tab = s.browser.tab
+    s.prev_page_frame_seq = 1
+
+    // Switch A -> B: cached frame matches outgoing tab A & frame_seq=1 -> prev_page_live is true.
+    run_msg(mut s, .NewProfile)
+    assert s.prev_page_live
+
+    // Immediately switch B -> C BEFORE B paints or captures: prev_page_tab is still A != B -> MUST omit!
+    run_msg(mut s, .NewProfile)
+    assert !s.prev_page_live
 }
 
 test "profile switch remembers each profile last active space and filters archived tabs per profile" {
