@@ -9,10 +9,13 @@ pub const BAR: f32 = 36.0
 pub const TOP: f32 = STRIP + BAR
 pub const START_W: f32 = 1200.0
 pub const START_H: f32 = 864.0
-/// The page's picture among the window's textures. Only the tab on show has one.
-const PAGE_SLOT: u32 = 1
-/// Snapshot of the outgoing Profile's viewport during a same-window slide/fade transition.
-const PREV_PAGE_SLOT: u32 = 3
+/// The page's picture among the window's textures. Only the tab on show has one, and a Profile switch leaves the
+/// outgoing page in the slot it was in while the incoming one takes the other, so no pixels are copied.
+const PAGE_SLOTS: [u32; 2] = [1, 3]
+
+/// The outgoing page of a Profile switch: the texture slot it still has, and its size in points.
+@derive(Copy, Eq)
+pub struct HeldPage { pub slot: u32, pub w: f32, pub h: f32 }
 
 @derive(Copy, Eq)
 pub enum WindowId { Main }
@@ -80,7 +83,7 @@ pub struct Scene {
     pub browser: Browser
     /// The size the shown picture has in points, none before the first.
     pub shown: Option<(f32, f32)> = .None
-    /// True only while `PAGE_SLOT` holds pixels for the active fallback viewport (never stale across GPU tile mode).
+    /// True only while its `PAGE_SLOTS` slot holds pixels for the active fallback viewport (never stale across GPU tile mode).
     pub page_slot_live: bool = false
     pub scroll_y: f64 = 0.0
     pub closing: bool = false
@@ -108,22 +111,16 @@ pub struct Scene {
     pub setup: Setup = Setup {}
     /// Same-window Profile switch horizontal slide + fade spring animation.
     pub transition: ProfileTransition = ProfileTransition {}
-    /// Monotonic counter incremented on every newly presented page frame or surface clear.
-    pub frame_seq: u64 = 0
-    /// True while `PREV_PAGE_SLOT` holds the outgoing Profile's captured page for crossfade.
-    pub prev_page_live: bool = false
-    pub prev_page_size: Option<(f32, f32)> = .None
-    /// Tab ID and `frame_seq` bound to the snapshot currently stored in `PREV_PAGE_SLOT`.
-    pub prev_page_tab: u64 = 0
-    pub prev_page_frame_seq: u64 = 0
+    /// Which slot of `PAGE_SLOTS` and of `LAYER_SLOTS` the page on show has.
+    pub face: u64 = 0
+    /// What slides out during `transition`, none when the outgoing Profile showed no page.
+    pub held: Option<HeldPage> = .None
     /// Persistent on-disk Profile store (when `setup.data_dir != ""`).
     pub profile_store: Option<workspace.ProfileDiskStore> = .None
     /// Profile ID waiting for lazy cookie/storage load from `profile.sqlite`.
     pub pending_profile_seed: Option<u64> = .None
     /// Lazily-unloaded Profile ID requested by the UI, to be loaded from `spaces.json` in `Shown.turn`.
     pub pending_profile_switch: Option<u64> = .None
-    /// Monotonic timestamp (ns) updated by `Shown.turn` and tests for spring evaluation.
-    pub now_ns: u64 = 0
     /// The window's size in points and its scale, 0 before it is known.
     wide: f32 = 0.0
     high: f32 = 0.0
@@ -380,7 +377,7 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
     let out_ox = if s.transition.active { s.transition.outgoing_offset_x() } else { 0.0 }
     let out_opacity = if s.transition.active { s.transition.outgoing_opacity() } else { 0.0 }
     let clip_row = v.style(ui.Style { clip_children: true })
-    let page_anim = v.style(ui.Style { bg: .Some(t.bg), opacity: page_opacity, clip_children: true })
+    let page_anim = v.style(ui.Style { opacity: page_opacity, clip_children: true })
     let prev_anim = v.style(ui.Style { opacity: out_opacity, clip_children: true })
     v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.rect("profile_accent", ui.Box { h: .Fixed(2.0), style: accent_bar })
@@ -391,18 +388,16 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
         draw_bar(s, mut v)
         let trouble = s.trouble()
         v.stack("page", ui.Box { h: .Fill, style: page_bg }) { mut v =>
-            // Outgoing Profile's captured page sliding out + fading out (prevents blank flash or
-            // stale pixels appearing as the incoming page under the new Profile's header).
-            if s.transition.active && s.prev_page_live && out_opacity > 0.01 {
-                if s.prev_page_size is .Some(psize) {
-                    if ui.ExternalSlot.new(PREV_PAGE_SLOT) is .Some(slot) {
-                        v.row("prev_clip", ui.Box { w: .Fill, h: .Fill, justify: if out_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
-                            if out_ox > 0.5 { v.spacer("out_l", .Fixed(out_ox), .Fixed(1.0)) }
-                            v.stack("prev_frame", ui.Box { w: .Fixed(page_w), h: .Fill, style: prev_anim }) { mut v =>
-                                v.image_styled("prev_pic", ui.Size { w: psize.0, h: psize.1 }, ui.ImageId.external(slot), ui.StyleId.none())
-                            }
-                            if out_ox < -0.5 { v.spacer("out_r", .Fixed(0.0 - out_ox), .Fixed(1.0)) }
+            // The outgoing Profile's page. It stands still until the incoming one has something to show, then slides
+            // out and fades.
+            if s.transition.active && s.held is .Some(old) && out_opacity > 0.01 {
+                if ui.ExternalSlot.new(old.slot) is .Some(slot) {
+                    v.row("prev_clip", ui.Box { w: .Fill, h: .Fill, justify: if out_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
+                        if out_ox > 0.5 { v.spacer("out_l", .Fixed(out_ox), .Fixed(1.0)) }
+                        v.stack("prev_frame", ui.Box { w: .Fixed(page_w), h: .Fill, style: prev_anim }) { mut v =>
+                            v.image_styled("prev_pic", ui.Size { w: old.w, h: old.h }, ui.ImageId.external(slot), ui.StyleId.none())
                         }
+                        if out_ox < -0.5 { v.spacer("out_r", .Fixed(0.0 - out_ox), .Fixed(1.0)) }
                     }
                 }
             }
@@ -418,10 +413,10 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
                             if s.browser.gone == "" && s.browser.page.state is .Crashed { v.button_box("again", "Reload", .Fixed(96.0), .Fixed(30.0), push, .Reload { hard: false }) }
                         }
                     } else if s.layers_live && s.shown is .Some(size) {
-                        if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
+                        if ui.ExternalSlot.new(LAYER_SLOTS[s.face]) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
                     } else if s.page_slot_live && s.shown is .Some(size) {
-                        if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
-                    } else if s.waits_for_page() && !(s.transition.active && s.prev_page_live) {
+                        if ui.ExternalSlot.new(PAGE_SLOTS[s.face]) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
+                    } else if s.waits_for_page() && !(s.transition.active && s.held.is_some()) {
                         v.text("wait", "Loading…", quiet)
                     }
                 }
@@ -478,14 +473,16 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.reaping { sh.every("reap", std.time.millis(50), .Wake) }
     if s.behind { sh.every("retry", std.time.millis(4), .Retry) }
     if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
-    if s.transition.active { sh.every("profile_anim", std.time.millis(16), .ProfileAnim) }
+    if s.transition.active { sh.every("profile_anim", std.time.millis(8), .ProfileAnim) }
     if !s.closing && s.browser.gone == "" { sh.every("tick", std.time.seconds(s.setup.tick_secs.to_i64()), .Tick) }
     if s.follow_system && !s.closing { sh.every("theme", std.time.millis(1000), .CheckTheme) }
 }
 
 pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
     match move m {
-        .Did(a) => s.browser.act(a)
+        // During a Profile switch the person still sees the page before, or this one out of its place. What they do
+        // is meant for neither, and a click must not land on something they didn't see there.
+        .Did(a) => if !s.transition.active || a is .Blur { s.browser.act(a) }
         .Changed(info) => {
             s.wide = info.w
             s.high = info.h
@@ -500,7 +497,8 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.browser.going { cmds.focus(page_id()) } else { locate(mut s, mut cmds) }
         }
         .Close => { s.closing = true; cmds.quit() }
-        .Wake | .Retry | .Frame => {}
+        // `Shown.turn` does what is due.
+        .Wake | .Retry | .Frame | .ProfileAnim => {}
         .CheckTheme => if s.follow_system { s.check_theme = true }
         .Locate => locate(mut s, mut cmds)
         .Edit(change) => {
@@ -567,7 +565,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .NewProfile => {
             let chips = s.profile_chips()
             let cur_id = s.browser.active_profile_id()
-            let outgoing_tab = s.browser.tab
+            let out = s.page_on_show()
             let from_ix = chips.find_index({ c => c.id == cur_id }) ?? 0
             let taken_names: Vec<str> = []
             let taken_colors: Vec<u32> = []
@@ -577,7 +575,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             let to_ix = chips.len()
             if s.browser.new_profile_avoiding(taken_names, taken_colors) is .Some((_, _, from_c, to_c)) {
-                s.complete_profile_switch(s.browser.active_profile_id(), outgoing_tab, from_ix, to_ix, from_c, to_c, mut cmds)
+                s.complete_profile_switch(s.browser.active_profile_id(), out, from_ix, to_ix, from_c, to_c, mut cmds)
             }
         }
         .PickProfile { id } => {
@@ -599,11 +597,6 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
                 }
             }
         }
-        .ProfileAnim => {
-            if !s.transition.step(s.now_ns) {
-                s.prev_page_live = false
-            }
-        }
         .Archive => s.archive_open = !s.archive_open
         .Unarchive { id } => { s.browser.restore_tab(id); s.settled(mut cmds) }
         .Menu(m) => s.menu = .Some(m)
@@ -620,32 +613,40 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-/// Shared completion path for BOTH warm and lazily-loaded Profile switches:
-/// enables the cached outgoing crossfade snapshot ONLY when it matches `outgoing_tab` and the
-/// currently displayed `frame_seq` (never reuses a stale frame on rapid A->B->C or same-tab nav),
-/// detaches the outgoing live viewport slot, starts the two-page slide+crossfade, queues lazy
-/// cookie/storage seeding, and settles the location bar + focus via `Scene.settled`.
+/// What the person sees in the page area, none for an empty tab or one in trouble.
+priv fn Scene.page_on_show(s: Scene) -> Option<HeldPage> {
+    // The page before still stands there.
+    if s.transition.waiting { return s.held }
+    let (w, h) = s.shown?
+    if s.trouble() != "" { return .None }
+    if s.layers_live { return .Some(HeldPage { slot: LAYER_SLOTS[s.face], w, h }) }
+    if s.page_slot_live { .Some(HeldPage { slot: PAGE_SLOTS[s.face], w, h }) } else { .None }
+}
+
+/// Whether the incoming Profile has something for the slide to bring in.
+fn Scene.has_arrived(s: Scene) -> bool {
+    s.layers_live || s.page_slot_live || s.browser.is_empty() || s.trouble() != ""
+}
+
+/// Shared completion path for BOTH warm and lazily-loaded Profile switches: leaves the outgoing page `out` in its
+/// slot and gives the incoming one the other, begins the slide, queues lazy cookie/storage seeding, and settles
+/// the location bar + focus via `Scene.settled`.
 priv fn Scene.complete_profile_switch(
     mut s: Scene,
     target_pid: u64,
-    outgoing_tab: u64,
+    out: Option<HeldPage>,
     from_ix: u64,
     to_ix: u64,
     from_c: u32,
     to_c: u32,
     mut cmds: ui.Cmds<Msg>,
 ) {
-    let valid_prev = s.prev_page_size.is_some()
-        && outgoing_tab != 0
-        && s.prev_page_tab == outgoing_tab
-        && s.prev_page_frame_seq == s.frame_seq
-        && (s.layers_live || s.page_slot_live)
+    if out is .Some(o) && (o.slot == LAYER_SLOTS[s.face] || o.slot == PAGE_SLOTS[s.face]) { s.face = 1 - s.face }
+    s.held = out
     s.layers_live = false
     s.page_slot_live = false
     s.shown = .None
-    s.prev_page_live = valid_prev
-    // Start timing at 0 so the first post-event-wait `step(now_ns)` stamps `start_ns` cleanly.
-    s.transition = ProfileTransition.begin(from_ix, to_ix, from_c, to_c, 0)
+    s.transition = ProfileTransition.begin(from_ix, to_ix, from_c, to_c)
     s.pending_profile_seed = .Some(target_pid)
     s.settled(mut cmds)
 }
@@ -660,12 +661,12 @@ pub fn Scene.pick_profile_in_window(mut s: Scene, id: u64, mut cmds: ui.Cmds<Msg
         s.pending_profile_switch = .Some(id)
         return
     }
-    let outgoing_tab = s.browser.tab
+    let out = s.page_on_show()
     let chips = s.profile_chips()
     let from_chip_ix = chips.find_index({ c => c.id == cur_id }) ?? (s.browser.profile_index(cur_id) ?? 0)
     let to_chip_ix = chips.find_index({ c => c.id == id }) ?? (s.browser.profile_index(id) ?? 0)
     if s.browser.pick_profile(id) is .Some((_, _, from_c, to_c)) {
-        s.complete_profile_switch(id, outgoing_tab, from_chip_ix, to_chip_ix, from_c, to_c, mut cmds)
+        s.complete_profile_switch(id, out, from_chip_ix, to_chip_ix, from_c, to_c, mut cmds)
     }
 }
 
@@ -694,52 +695,18 @@ pub linear struct Shown {
     child: Child
     /// The tabs as they were last written.
     saved: str = ""
-    /// Tab ID whose settled page viewport is currently cached in `PREV_PAGE_SLOT`.
-    prev_snapshot_tab: u64 = 0
 }
 
-/// Captures the current page viewport pixels from the window into `PREV_PAGE_SLOT` so the next
-/// same-window Profile switch can smoothly slide & crossfade the outgoing page without a blank flash.
-priv fn Shown.capture_prev_page(mut w: Shown) needs { ui.WindowHost } {
-    if w.scene.transition.active || (!w.scene.layers_live && !w.scene.page_slot_live) { return }
-    let page_x_pt: f32 = if w.scene.sidebar { SIDEBAR } else { 0.0 }
-    let page_y_pt: f32 = TOP
-    let ok = false
-    let out_w_pt: f32 = 0.0
-    let out_h_pt: f32 = 0.0
+/// The outgoing page is out of sight. Its slots are free again, and the compositor has its surface back.
+priv fn Shown.let_go(mut w: Shown) needs { ui.WindowHost } {
+    w.scene.held = .None
+    let s: view Scene = w.scene
     let _ = w.runner.with_window(.Main, { mut sh =>
-        let sz = sh.pixel_size()
-        let scale = if w.scene.scale > 0.0 { w.scene.scale } else { 2.0 }
-        let pw = sz.w.to_u64()
-        let ph = sz.h.to_u64()
-        let need = pw * ph * 4
-        if need == 0 { return }
-        let full = std.Vec.filled(need, 0u8)
-        let got = sh.read_pixels(mut full)
-        if got != need { return }
-        let x0 = std.num.min((page_x_pt * scale).to_u64(), pw)
-        let y0 = std.num.min((page_y_pt * scale).to_u64(), ph)
-        if x0 >= pw || y0 >= ph { return }
-        let cw = pw - x0
-        let ch = ph - y0
-        let crop: Vec<u8> = Vec.with_capacity(cw * ch * 4)
-        for row in 0..ch {
-            let src_off = ((y0 + row) * pw + x0) * 4
-            let row_bytes = cw * 4
-            for k in 0..row_bytes { crop.push(full[src_off + k]) }
-        }
-        if ui.ExternalSlot.new(PREV_PAGE_SLOT) is .Some(slot) {
-            ok = sh.upload_external(slot, crop, cw, ch, .Bgra8)
-            out_w_pt = cw.to_f32() / scale
-            out_h_pt = ch.to_f32() / scale
+        for i in 0u64..2u64 {
+            if !(i == s.face && s.layers_live) { if ui.ExternalSlot.new(LAYER_SLOTS[i]) is .Some(slot) { sh.clear_external(slot) } }
+            if !(i == s.face && s.page_slot_live) { if ui.ExternalSlot.new(PAGE_SLOTS[i]) is .Some(slot) { sh.clear_external(slot) } }
         }
     })
-    if ok {
-        w.scene.prev_page_size = .Some((out_w_pt, out_h_pt))
-        w.scene.prev_page_tab = w.scene.browser.tab
-        w.scene.prev_page_frame_seq = w.scene.frame_seq
-        w.prev_snapshot_tab = w.scene.browser.tab
-    }
 }
 
 /// Loads cookies & localStorage for `profile_id` from `profile.sqlite` using Keychain (or
@@ -807,7 +774,6 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     let _ = scene.set_theme(system_appearance())
     scene.sidebar = !setup.bare
     scene.setup = move setup
-    scene.now_ns = std.perf.now_ns()
     if scene.setup.data_dir != "" {
         match workspace.ProfileDiskStore.open(scene.setup.data_dir) {
             .Opened(store) => {
@@ -877,9 +843,9 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     Shown { runner: move runner, scene: move scene, child: move child }
 }
 
-priv fn clear_page_slot(mut runner: ui.app.Runner<WindowId, Msg>) needs { ui.WindowHost } {
+priv fn clear_page_slot(mut runner: ui.app.Runner<WindowId, Msg>, face: u64) needs { ui.WindowHost } {
     let _ = runner.with_window(.Main, { mut sh =>
-        if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { sh.clear_external(slot) }
+        if ui.ExternalSlot.new(PAGE_SLOTS[face]) is .Some(slot) { sh.clear_external(slot) }
     })
 }
 
@@ -908,43 +874,31 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
 pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, compositor.Metal, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } {
-    w.scene.now_ns = std.perf.now_ns()
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
-    // Stamp post-wait monotonic clock so blocking event waits never steal animation frames.
-    w.scene.now_ns = std.perf.now_ns()
     took = .None
     let changed = false
     // Lazily load an unloaded Profile from `profiles/<id>/spaces.json` when switched to,
-    // completing through the exact same `complete_profile_switch` -> `Scene.settled` path.
+    // then picked like one that was there all along, so its commands reach the window too.
     if std.mem.replace(mut w.scene.pending_profile_switch, .None) is .Some(target_pid) {
         if std.mem.replace(mut w.scene.profile_store, .None) is .Some(store) {
             let load_res = store.load_profile_into(mut w.scene.browser.workspace, target_pid)
             w.scene.profile_store = .Some(move store)
-            if load_res is .Loaded {
-                let outgoing_tab = w.scene.browser.tab
-                let chips = w.scene.profile_chips()
-                let cur_id = w.scene.browser.active_profile_id()
-                let from_ix = chips.find_index({ c => c.id == cur_id }) ?? 0
-                let to_ix = chips.find_index({ c => c.id == target_pid }) ?? 0
-                if w.scene.browser.pick_profile(target_pid) is .Some((_, _, from_c, to_c)) {
-                    let cmds = ui.Cmds.new<Msg>()
-                    w.scene.complete_profile_switch(target_pid, outgoing_tab, from_ix, to_ix, from_c, to_c, mut cmds)
-                    changed = true
-                }
+            if load_res is .Loaded && w.scene.browser.profile_index(target_pid).is_some() {
+                let _ = w.runner.send(mut w.scene, .Main, .PickProfile { id: target_pid }, update_scene)
             } else {
                 w.scene.browser.hint = "That Profile's saved spaces couldn't be read."
-                changed = true
             }
+            changed = true
         }
     }
     if std.mem.replace(mut w.scene.pending_profile_seed, .None) is .Some(seed_pid) {
         seed_profile_from_disk(mut w.scene, seed_pid)
     }
     if w.scene.transition.active {
-        if !w.scene.transition.step(w.scene.now_ns) {
-            w.scene.prev_page_live = false
-        }
-        changed = true
+        // The clock is read here, after the wait for events and the seeding above, which are no part of the slide.
+        let going = w.scene.transition.step(std.perf.now_ns(), w.scene.has_arrived())
+        if !going { w.let_go() }
+        if !w.scene.transition.waiting { w.runner.invalidate(.Main) }
     }
     if std.mem.replace(mut w.scene.check_theme, false) && w.scene.follow_system {
         if w.scene.set_theme(system_appearance()) { w.runner.invalidate(.Main) }
@@ -974,7 +928,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if w.scene.browser.gone != "" {
         w.scene.shown = .None
         w.scene.page_slot_live = false
-        clear_page_slot(mut w.runner)
+        clear_page_slot(mut w.runner, w.scene.face)
         if w.child.process.status() is .Some(status) { w.scene.browser.gone = ending(status) }
         w.child.disconnect()
         let _ = w.turn_layers(mut took)
@@ -991,36 +945,24 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if std.mem.replace(mut w.scene.browser.stale, false) {
         w.scene.shown = .None
         w.scene.page_slot_live = false
-        w.scene.frame_seq += 1
-        clear_page_slot(mut w.runner)
+        clear_page_slot(mut w.runner, w.scene.face)
         changed = true
     }
     if std.mem.replace(mut w.scene.browser.picture, .None) is .Some(p) {
         let ok = false
         let _ = w.runner.with_window(.Main, { mut sh =>
-            if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { ok = sh.upload_external(slot, p.rgba, p.w, p.h, .Rgba8) }
+            if ui.ExternalSlot.new(PAGE_SLOTS[w.scene.face]) is .Some(slot) { ok = sh.upload_external(slot, p.rgba, p.w, p.h, .Rgba8) }
         })
         if ok {
             w.scene.shown = .Some((p.wide, p.high))
             w.scene.page_slot_live = true
-            w.scene.frame_seq += 1
             w.scene.scroll_y = p.scroll_y
             took = .Some(p.scroll_y)
             changed = true
         }
         w.scene.browser.shown(p.ack)
     }
-    if w.turn_layers(mut took) {
-        if took.is_some() { w.scene.frame_seq += 1 }
-        changed = true
-    }
-    // Snapshot the settled page viewport into `PREV_PAGE_SLOT` whenever the active tab or displayed
-    // frame changes, so rapid A->B->C or same-tab navigation never shows a stale crossfade frame.
-    if !w.scene.transition.active && (w.scene.layers_live || w.scene.page_slot_live)
-        && w.scene.browser.tab != 0 && !w.scene.browser.is_loading()
-        && (w.scene.prev_page_tab != w.scene.browser.tab || w.scene.prev_page_frame_seq != w.scene.frame_seq) {
-        w.capture_prev_page()
-    }
+    if w.turn_layers(mut took) { changed = true }
     if changed { w.runner.invalidate(.Main) }
     if w.scene.browser.out != "" || w.child.behind() {
         let text = std.mem.take(mut w.scene.browser.out)
