@@ -3,7 +3,7 @@
 *Living index — updated whenever we check `anomalyco/blood` releases/packages, macOS frameworks, or memory-saving patterns. Check this before building new subsystems so we reuse Blood's std/pkg libraries and avoid Chromium-scale bloat.*
 
 **Last updated:** 2026-12-29  
-**Navita Blood toolchain:** `v0.0.25` (latest upstream release: **`v0.0.26`**, published 2026-12-28 — releases drop roughly daily!).
+**Navita Blood toolchain:** **`v0.0.26`** (published 2026-12-28, the latest upstream release on the date above — releases drop roughly daily!).
 
 ---
 
@@ -24,11 +24,35 @@ Blood bundles first-party libraries directly in `anomalyco/blood/pkg/` (no exter
 | **`pkg/gpu`** | Pure-Blood zero-FFI GPU-host contract & deterministic primitives | Cross-platform GPU resource/lease helpers |
 | **`pkg/kv`** | Pure-Blood immutable SSTables, Bloom filters, Clock block cache, MVCC | Fast read-heavy indexes (e.g. content-blocker filter lists, URL/history autocomplete) |
 | **`pkg/audio`, `pkg/flac`, `pkg/ffv1`** | Pure-Blood zero-alloc audio DSP, FLAC, lossless FFV1 video | Audio utilities & test media (for H.264/HEVC/AV1/AAC playback, borrow macOS `AVFoundation` + `VideoToolbox`) |
-| **`pkg/brotli`, `pkg/lz4`, `pkg/xz`, `pkg/zip`** | Pure-Blood compression codecs | Fast HTTP decompression & compact tab-state / snapshot compression |
+| **`pkg/brotli`, `pkg/lz4`, `pkg/xz`, `pkg/zip`** | Pure-Blood compression codecs (`brotli` also compresses since `v0.0.26`) | Fast HTTP decompression & compact tab-state / snapshot compression |
 | **`pkg/svg`, `pkg/image`, `pkg/bitmap`, `pkg/color`, `pkg/text`** | Pure-Blood graphics & text primitives | Shared image/color/text utilities |
+| **`pkg/crypto`** (new in `v0.0.26`) | Swappable `crypto.Crypto` service with no capabilities: AES-GCM, Ed25519, HMAC, PBKDF2, Argon2 | Candidate for encrypting Profile data with a Keychain-held key *(unaudited, upstream says not for production)* |
 | **`pkg/mcp`, `pkg/jsonrpc`, `pkg/http`, `pkg/tls`, `pkg/watch`** | Networking, RPC, MCP, file watching | Agent space MCP control, local IPC, live config reload *(note: `pkg/tls` is unaudited — borrow macOS `SecTrust`/Network for real accounts)* |
 
-**Watchlist for upcoming Blood releases (`v0.0.26+`):**
+### New in `v0.0.26`
+
+Checked against the [release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.26), its `api-diff.txt` and the source at the tag. Navita uses none of it yet.
+
+| Addition | What it is | For Navita |
+|---|---|---|
+| **`ui.HostCap.QuadFrost`** | Tells whether the host can blur behind single overlay quads (`Style.frost`). **macOS only**, at most 8 per frame, blurs the window's own base layer | Frosted menus, peeks and popovers in the window chrome. Not for a page's `backdrop-filter`: that stays in `pkg/compositor` |
+| **`View.on_right_click`** (with `ui.engine.Action.Secondary`) | A right-click handler on any view, with a route of its own apart from the primary action | Right-click on sidebar tabs and toolbar buttons |
+| **`ui.terminal.DragState.Overlay`** | Pointer capture on the find and paste boxes of Blood's *terminal* widget | None. It isn't drag and drop for tabs |
+| **`tls.Tls`, `http.ClientTls`** | TLS as a service with swappable layers, also under the HTTP client | A seam for another TLS backend in the network process |
+| **`tls.openssl`, `crypto.openssl`** | OpenSSL 3.0+ backends for those services. **Linux only**, need `allow_ffi` | Only for a Linux build. On macOS keep to `SecTrust` |
+| **`image` TIFF, TGA, `Image16`** | Two more formats, and 16 bits per channel for PNG and TIFF | Pages must not get the new decoders: `paint.probe` refuses both, as Chrome doesn't show them |
+| **`brotli.compress`** | Brotli encoder, quality and window as options | Small tab-state and cache files |
+| **`std.NonEmptyVec`, `Option.cloned`, `Bytes.with_vec`** | Std helpers | Use where they fit |
+| **`blood pkg search`** | Searches the first-party package list offline | Quicker than the `gh api` call below |
+
+What the upgrade asked of our code, and will ask of new code:
+- **A package must declare every package it names** in `deps` or `test_deps`. `net.cookie_site` moved from `pkg/netio` to `pkg/net` for this, so that `engine` still can't reach the I/O package.
+- **Numbers and booleans out of `get_view` are plain values.** `.to_owned()` on them is an error now.
+- **A generic value passed by `move` to a callback needs `T: std.Storable`.**
+- **`{ CONST }` in a pattern always binds a new name, silently.** Write `{ name: CONST }` to compare.
+- **`wyhash` digests changed and `kv` files of older versions are refused.** Navita stores neither.
+
+**Watchlist for upcoming Blood releases (`v0.0.27+`):**
 - `pkg/ui`: extra accessibility roles (links, headings, tables), file drop, custom macOS menus, Linux IME/Wayland improvements.
 - Compiler / runtime: incremental build speed & build-RAM reductions (currently ~16–20 GB for `app.main`), arena/allocator tuning.
 - New `pkg/` additions: check `gh api repos/anomalyco/blood/contents/pkg` and `gh api 'repos/anomalyco/blood/releases?per_page=5'` before each major wave.
