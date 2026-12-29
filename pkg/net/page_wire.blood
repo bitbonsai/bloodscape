@@ -1,0 +1,142 @@
+/// What goes over the socket between a page process and the network process.
+///
+/// `PageCmd` is all a page may ask for. It has no word for a cookie jar, a header for every request, a
+/// certificate exception, a proxy password, a cache or a file: a page process that has been taken over
+/// can send any bytes, but none that mean such a thing. Those belong to the browser process, which has
+/// a socket of its own (`host_wire.blood`).
+namespace net
+
+@derive(bind.Pack)
+pub enum PageCmd {
+    Start { id: ReqId, req: Request }
+    Upload { id: ReqId, bytes: Vec<u8>, last: bool }
+    Cancel(ReqId)
+    PreflightAnswer { parent: ReqId, status: u16, headers: Vec<Header> }
+    Cookie { id: ReqId, url: str, set: str, top: str, above: Vec<str> }
+    RequestCookies { id: ReqId, url: str, top: str, ancestor: bool }
+    WsOpen { inspect: bool, id: ReqId, url: str, protocols: Vec<str>, origin: str }
+    WsSend { id: ReqId, text: bool, bytes: Vec<u8> }
+    WsClose { id: ReqId, code: u16, reason: str }
+    /// Nothing more comes for this page. Answered with an empty `KIND_OVER` frame, the last one.
+    Over
+}
+
+/// A frame: its length, not counting these four bytes, a kind, and the rest.
+priv const KIND_PACKED: u8 = 1
+/// Bytes of a body, which are most of the traffic, go without the codec: an id and the bytes.
+priv const KIND_DATA: u8 = 2
+priv const KIND_DONE: u8 = 3
+priv const KIND_OVER: u8 = 4
+/// The longest frame. A body is no longer than `Config.max_body` in one direction; in the other a
+/// page's upload may be larger.
+pub const LONGEST_FRAME: u64 = 0x4000_0000
+
+/// What a page's command is on the wire. `None` for one that stays in the page process or that a
+/// page may not give.
+pub fn PageCmd.of(move c: Cmd) -> Option<PageCmd> {
+    match move c {
+        .Start { id, req } => .Some(.Start { id, req: move req })
+        .Upload { id, bytes, last } => .Some(.Upload { id, bytes: move bytes, last })
+        .Cancel(id) => .Some(.Cancel(id))
+        .PreflightAnswer { parent, status, headers } => .Some(.PreflightAnswer { parent, status, headers: move headers })
+        .Cookie { id, url, set, top, above } => .Some(.Cookie { id, url: move url, set: move set, top: move top, above: move above })
+        .RequestCookies { id, url, top, ancestor } => .Some(.RequestCookies { id, url: move url, top: move top, ancestor })
+        .WsOpen { inspect, id, url, protocols, origin } => .Some(.WsOpen { inspect, id, url: move url, protocols: move protocols, origin: move origin })
+        .WsSend { id, text, bytes } => .Some(.WsSend { id, text, bytes: move bytes })
+        .WsClose { id, code, reason } => .Some(.WsClose { id, code, reason: move reason })
+        _ => .None
+    }
+}
+
+/// The command for the I/O loop of the network process. `None` for `Over`.
+pub fn PageCmd.command(move c: PageCmd) -> Option<Cmd> {
+    match move c {
+        .Start { id, req } => .Some(.Start { id, req: move req })
+        .Upload { id, bytes, last } => .Some(.Upload { id, bytes: move bytes, last })
+        .Cancel(id) => .Some(.Cancel(id))
+        .PreflightAnswer { parent, status, headers } => .Some(.PreflightAnswer { parent, status, headers: move headers })
+        .Cookie { id, url, set, top, above } => .Some(.Cookie { id, url: move url, set: move set, top: move top, above: move above })
+        .RequestCookies { id, url, top, ancestor } => .Some(.RequestCookies { id, url: move url, top: move top, ancestor })
+        .WsOpen { inspect, id, url, protocols, origin } => .Some(.WsOpen { inspect, id, url: move url, protocols: move protocols, origin: move origin })
+        .WsSend { id, text, bytes } => .Some(.WsSend { id, text, bytes: move bytes })
+        .WsClose { id, code, reason } => .Some(.WsClose { id, code, reason: move reason })
+        .Over => .None
+    }
+}
+
+priv fn put_frame(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_u32_le((body.len() + 1).to_u32())
+    out.push_byte(kind)
+    out.push_bytes(body)
+}
+
+pub fn put_command(mut out: std.bytes.Bytes, c: PageCmd) {
+    let body = std.buf.new<u8>()
+    c.pack(mut body)
+    put_frame(mut out, KIND_PACKED, body.view_of())
+}
+
+pub fn put_event(mut out: std.bytes.Bytes, e: Event) {
+    match e {
+        .Data { id, bytes } => put_bytes(mut out, KIND_DATA, id, bytes)
+        .Done { id, bytes } => put_bytes(mut out, KIND_DONE, id, bytes)
+        _ => {
+            let body = std.buf.new<u8>()
+            e.pack(mut body)
+            put_frame(mut out, KIND_PACKED, body.view_of())
+        }
+    }
+}
+
+priv fn put_bytes(mut out: std.bytes.Bytes, kind: u8, id: ReqId, bytes: [u8]) {
+    out.push_u32_le((bytes.len() + 9).to_u32())
+    out.push_byte(kind)
+    out.push_u64_le(id.raw)
+    out.push_bytes(bytes)
+}
+
+pub fn put_over(mut out: std.bytes.Bytes) { put_frame(mut out, KIND_OVER, []) }
+
+/// Where the first frame of `data` ends. 0 when more has to come; `None` when no frame starts so.
+pub fn frame_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 { return .Some(0) }
+    let n = std.bytes.load_u32_le(data, 0).to_u64()
+    if n == 0 || n > LONGEST_FRAME { return .None }
+    .Some(if data.len() - 4 < n { 0 } else { n + 4 })
+}
+
+/// A whole frame from a page. `None` when it is no command a page has: whoever sent it isn't ours.
+pub fn read_command(frame: [u8]) -> Option<PageCmd> {
+    if frame.len() < 6 || frame[4] != KIND_PACKED { return .None }
+    try {
+        let body = frame[5..]
+        let r = bind.reader_with_limit(body, LONGEST_FRAME)?
+        let c = bind.Pack.unpack<PageCmd>(body, mut r)?
+        bind.finished(body, r)?
+        .Some(move c)
+    } catch { std.Malformed { .. } | bind.TooLarge { .. } => .None }
+}
+
+pub enum FromNetwork { Event(Event), Over, Broken }
+
+/// A whole frame from the network process.
+pub fn read_event(frame: [u8]) -> FromNetwork {
+    if frame.len() < 5 { return .Broken }
+    let body = frame[5..]
+    match frame[4] {
+        KIND_OVER => .Over
+        KIND_DATA | KIND_DONE => {
+            if body.len() < 8 { return .Broken }
+            let id = ReqId { raw: std.bytes.load_u64_le(body, 0) }
+            let bytes = std.slice.to_vec(body[8..])
+            .Event(if frame[4] == KIND_DATA { Event.Data { id, bytes: move bytes } } else { Event.Done { id, bytes: move bytes } })
+        }
+        KIND_PACKED => try {
+            let r = bind.reader_with_limit(body, LONGEST_FRAME)?
+            let e = bind.Pack.unpack<Event>(body, mut r)?
+            bind.finished(body, r)?
+            .Event(move e)
+        } catch { std.Malformed { .. } | bind.TooLarge { .. } => .Broken }
+        _ => .Broken
+    }
+}

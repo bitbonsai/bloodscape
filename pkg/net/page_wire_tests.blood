@@ -1,0 +1,92 @@
+namespace net
+
+priv fn sent(c: PageCmd) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_command(mut out, c)
+    out
+}
+
+test "a page's request crosses the wire whole" {
+    let req = Request {
+        url: "https://a.test/x?y", method: "POST", headers: [Header { name: "x", value: "\u{e9}" }], body: [0, 255, 10], dest: .Fetch, mode: .Cors
+        credentials: .SameOrigin, referrer: "https://b.test/", cookies: .Some("a=1"), disk_parts: [(1, 2)], above: ["https://c.test/"], stream: true
+        chain: Chain { hops: 3, tainted: true, end_ns: 9 }
+        worker_policy: .Some(CspRedirectPolicy { own: CspOrigin { host: "b.test" }, sources: [["'self'"]] })
+    }
+    let out = sent(.Start { id: ReqId { raw: 7 }, req: move req })
+    assert frame_end(out) == .Some(out.len())
+    let ok = read_command(out) is .Some(.Start { id, req: got }) && id.raw == 7 && got.url == "https://a.test/x?y" && got.method == "POST"
+        && got.headers[0].value == "\u{e9}" && got.body == [0, 255, 10] && got.dest == .Fetch && got.mode == .Cors && got.credentials == .SameOrigin
+        && got.cookies == .Some("a=1") && got.disk_parts == [(1, 2)] && got.above == ["https://c.test/"] && got.stream && got.chain.hops == 3
+        && got.chain.tainted && got.worker_policy is .Some(p) && p.sources[0][0] == "'self'"
+    assert ok
+}
+
+test "events cross the wire whole, bodies without the codec" {
+    let out = std.bytes.Bytes.new()
+    put_event(mut out, .Data { id: ReqId { raw: 5 }, bytes: [1, 2, 3] })
+    assert out.len() == 4 + 1 + 8 + 3
+    assert read_event(out) is .Event(.Data { id, bytes }) && id.raw == 5 && bytes == [1, 2, 3]
+    let done = std.bytes.Bytes.new()
+    put_event(mut done, .Done { id: ReqId { raw: 6 }, bytes: [] })
+    assert read_event(done) is .Event(.Done { id, bytes }) && id.raw == 6 && bytes.is_empty()
+    let head = std.bytes.Bytes.new()
+    put_event(mut head, .Head { id: ReqId { raw: 8 }, head: Head {
+        status: 302, status_text: "Found", url: "http://a.test/", redirected: true, headers: [], protocol: "h2", hop: [Request { url: "http://b.test/" }]
+        wire: .Some(WireHeaders { sent: [Header { name: "a", value: "b" }], received: [] })
+    } })
+    assert read_event(head) is .Event(.Head { head: h, .. }) && h.status == 302 && h.hop[0].url == "http://b.test/" && h.wire is .Some(w) && w.sent[0].value == "b"
+    let over = std.bytes.Bytes.new()
+    put_over(mut over)
+    assert read_event(over) is .Over
+}
+
+test "a page has no word for what belongs to the browser" {
+    let id = ReqId { raw: 1 }
+    let privileged: Vec<Cmd> = [
+        .ReadFile { id, path: "/etc/passwd" }, .ReadUpload { id, path: "/etc/passwd" }, .ReadParts { id, path: "/etc/passwd", size: 1, parts: [] }
+        .AllCookies(id), .LoadCookies([]), .PutCookies([]), .ClearCookies, .BeginPage { id, previous: 0, config: Config {} }, .ParkPage(1)
+        .IgnoreCertificateErrors(true), .ProxyLogin { user: "u", password: "p" }, .SetHeaders([]), .LoadCache { id, name: "x" }
+        .SaveCache { name: "x", bytes: [] }, .RestoreHttp("[]"), .SnapshotHttp(id), .ClearHttp, .AllowNavigation("http://localhost/"), .AllowHistory
+        .Windows(2), .Finish { ticket: 1, snapshot: true }, .Quit
+    ]
+    for c in move privileged { assert PageCmd.of(move c).is_none() }
+}
+
+test "forged frames mean nothing" {
+    // What the browser process says, sent by a page: the same frames, but no command of a page.
+    let forged: Vec<HostCmd> = [
+        .ReplaceCookies([Cookie { name: "a", value: "b", domain: "bank.test" }]), .PutCookies([("https://bank.test/", "a=b")])
+        .SetHeaders { link: 1, headers: [Header { name: "cookie", value: "a=b" }] }, .ProxyLogin { link: 1, user: "u", password: "p" }
+        .Attach { link: 2, keep: false, opener: 0, config: Config {} }, .AllowNavigation { link: 1, url: "http://localhost/" }
+    ]
+    let understood: u64 = 0
+    for c in forged {
+        let out = std.bytes.Bytes.new()
+        put_host_command(mut out, c)
+        if read_command(out).is_some() { understood += 1 }
+    }
+    assert understood == 0
+    // Every first byte that no command has.
+    for tag in 10..256u64 { assert read_command([2, 0, 0, 0, KIND_PACKED, tag.to_u8()]).is_none() }
+    // Another kind, nothing at all, a tail, and a command cut short.
+    assert read_command([1, 0, 0, 0, KIND_OVER]).is_none()
+    assert read_command([]).is_none()
+    let out = sent(.Cancel(ReqId { raw: 3 }))
+    assert read_command(out).is_some()
+    assert read_command(out.view_range(0, out.len() - 1)).is_none()
+    out.push_byte(0)
+    assert read_command(out).is_none()
+    assert frame_end([0, 0, 0, 0]).is_none()
+    assert frame_end([255, 255, 255, 255]).is_none()
+    assert frame_end([9, 0, 0, 0, 1]) == .Some(0)
+}
+
+test "the browser's words cross their own wire" {
+    let out = std.bytes.Bytes.new()
+    put_host_command(mut out, .Begin { link: 4, previous: 9, config: Config { user_agent: "x", clock_ms: 1.5, proxy: .Some(Proxy { scheme: "http", host: "p", port: 3 }) }, cookies: [], lines: [("a", "b")], http: "[]" })
+    assert read_host_command(out) is .Some(.Begin { link, config, lines, .. }) && link == 4 && config.user_agent == "x" && config.clock_ms == 1.5 && config.proxy is .Some(p) && p.port == 3 && lines[0].1 == "b"
+    let say = std.bytes.Bytes.new()
+    put_say(mut say, .Cookies([Cookie { name: "a", value: "b", domain: "c.test", expires: .Some(-1) }]))
+    assert read_say(say) is .Some(.Cookies(list)) && list[0].expires == .Some(-1)
+}

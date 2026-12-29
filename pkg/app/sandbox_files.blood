@@ -11,9 +11,10 @@
 ///   one above it: then it is for the page alone.
 namespace app
 
-/// A pass for the page process: for a page, or for a file somebody uploads. The body is a token of the
-/// kernel's, not JSON.
+/// A pass for the page process, for a page. The body is a token of the kernel's, not JSON.
 priv const FRAME_FILES: u8 = 5
+/// A file or folder that somebody uploads, with all that is in it: `picked_text`. The browser process
+/// reads it, so that a page process never opens it.
 priv const FRAME_UPLOAD: u8 = 6
 
 /// Whether showing `url` puts a page from somewhere else into the process.
@@ -118,16 +119,71 @@ priv fn client_command(mut f: Front, t: u64, op: str, p: std.json.Value) needs {
         }
         "DOM.setFileInputFiles" | "input.setFiles" => {
             let l = j_at(p, "files")
-            for i in 0..l.len() { if l.at_view(i) is .Some(x) { upload_pass(mut f, t, x.as_str() ?? "") } }
+            for i in 0..l.len() { if l.at_view(i) is .Some(x) { send_upload(mut f, t, x.as_str() ?? "") } }
         }
         _ => {}
     }
 }
 
 /// The user gives this very file, or folder, to the page, whatever page that is.
-priv fn upload_pass(mut f: Front, t: u64, path: str) needs { std.sys.Poll, Sys } {
-    let real = real_path(path)
-    if real != "" { let token = read_pass(real); send_pass(mut f, t, FRAME_UPLOAD, token) }
+priv fn send_upload(mut f: Front, t: u64, path: str) needs { std.sys.Fs, std.sys.Poll, Sys } {
+    // Without it the page finds that there is no such file, and says so.
+    let .Some(files) = move net.read_upload(path) else { return }
+    f.targets[host_of(f, t)].filed = true
+    let text = picked_text(path, files)
+    to_page(mut f, t, FRAME_UPLOAD, 0, text)
+}
+
+/// Files somebody picked, by the name they were picked with.
+priv struct Picked { path: str, files: Vec<net.UploadFile> }
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str) { out.push_u32_le(s.len().to_u32()); out.push_str(s) }
+
+priv fn picked_text(path: str, files: Vec<net.UploadFile>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, path)
+    out.push_u32_le(files.len().to_u32())
+    for u in files {
+        put_text(mut out, u.path)
+        out.push_byte(if u.single { 1 } else { 0 })
+        out.push_u64_le(u.modified_ms.to_u64())
+        out.push_u64_le(u.data.len())
+        out.push_bytes(u.data)
+    }
+    move out
+}
+
+/// Read what `picked_text` wrote, from `at` on.
+priv fn read_picked(b: [u8], from: u64) -> Option<Picked> {
+    let at = from
+    let path = read_text(b, mut at)?
+    if b.len() - at < 4 { return .None }
+    let count = std.bytes.load_u32_le(b, at)
+    at += 4
+    let files: Vec<net.UploadFile> = []
+    for _i in 0..count {
+        let name = read_text(b, mut at)?
+        if b.len() - at < 17 { return .None }
+        let single = b[at] == 1
+        let modified_ms = std.bytes.load_u64_le(b, at + 1).to_i64()
+        let size = std.bytes.load_u64_le(b, at + 9)
+        at += 17
+        if b.len() - at < size { return .None }
+        files.push(net.UploadFile { path: name, single, modified_ms, data: std.slice.to_vec(b[at..at + size]) })
+        at += size
+    }
+    if at != b.len() { return .None }
+    .Some(Picked { path, files: move files })
+}
+
+priv fn read_text(b: [u8], mut at: u64) -> Option<str> {
+    if b.len() - at < 4 { return .None }
+    let n = std.bytes.load_u32_le(b, at).to_u64()
+    at += 4
+    if b.len() - at < n { return .None }
+    let s = (try std.text.from_utf8(std.slice.to_vec(b[at..at + n]))).ok()?
+    at += n
+    .Some(s)
 }
 
 /// Whether the process of `t` may serve another page later. One that has shown a web page,
@@ -138,39 +194,43 @@ priv fn may_reuse(f: Front, t: u64) -> bool {
 
 // ---- DevTools and WebDriver, in the page process
 
-/// The passes a page process holds, by the kernel's numbers for them.
-priv struct Passes { pages: Vec<i64> = [], uploads: Vec<i64> = [] }
+/// The passes a page process holds, by the kernel's numbers for them, and files for its next upload.
+priv struct Passes { pages: Vec<i64> = [], picked: Vec<Picked> = [] }
 
 /// Take the pass in `frame`, if that's what it is, and wipe it: the token would work again.
 priv fn take_files(mut held: Passes, mut frame: Vec<u8>) -> bool needs { Replies } {
     if frame.len() < 5 || !(frame[0] is FRAME_FILES | FRAME_UPLOAD) { return false }
-    let kind = frame[0]
+    if frame[0] == FRAME_UPLOAD {
+        if read_picked(frame, 5) is .Some(p) { held.picked.retain { x => x.path != p.path }; held.picked.push(p) }
+        wipe_vec(mut frame)
+        return true
+    }
     let token = std.slice.to_vec(frame[5..])
     token.push(0)
     let n = Replies.take_pass(mut token)
     for i in 5..frame.len() { frame[i] = 0 }
-    if n >= 0 { if kind == FRAME_FILES { held.pages.push(n) } else { held.uploads.push(n) } }
+    if n >= 0 { held.pages.push(n) }
     true
 }
 
 /// Give passes back synchronously before starting a navigation to a page from elsewhere.
 priv fn give_back_for(mut held: Passes, url: str, uploads: bool) needs { Replies } {
-    if held.pages.is_empty() && held.uploads.is_empty() { return }
+    if held.pages.is_empty() && held.picked.is_empty() { return }
     if !from_elsewhere(url) { return }
-    if uploads { for n in std.mem.take(mut held.uploads) { Replies.drop_pass(n) } }
+    if uploads { held.picked = [] }
     for n in std.mem.take(mut held.pages) { Replies.drop_pass(n) }
 }
 
 /// Release all held passes synchronously (e.g. leaving a `file:` page or ending an assignment).
 priv fn drop_all_passes(mut held: Passes) needs { Replies } {
-    for n in std.mem.take(mut held.uploads) { Replies.drop_pass(n) }
+    held.picked = []
     for n in std.mem.take(mut held.pages) { Replies.drop_pass(n) }
 }
 
 /// Give passes back when window `c` is on its way to a page from elsewhere, before any of it arrives.
 priv fn give_back(mut held: Passes, c: Cdp) needs { Replies } {
-    if held.pages.is_empty() && held.uploads.is_empty() { return }
+    if held.pages.is_empty() && held.picked.is_empty() { return }
     let going = c.nav is .Some(n) && n.frame == 0 && from_elsewhere(n.url)
-    if going { for n in std.mem.take(mut held.uploads) { Replies.drop_pass(n) } }
+    if going { held.picked = [] }
     if going || from_elsewhere(c.frames[0].url) { for n in std.mem.take(mut held.pages) { Replies.drop_pass(n) } }
 }

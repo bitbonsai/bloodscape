@@ -1,0 +1,195 @@
+/// The network process of a browser context, from the browser process's side and from its own. macOS
+/// only so far: elsewhere a page process still has its network on a thread of its own.
+///
+/// A page process can open no connection. It is started with a socket whose other end the browser process
+/// passes to the network process of the page's context, and all it can say there is `net.PageCmd`. What
+/// belongs to the browser (cookies, headers for every request, passwords for the proxy, certificate
+/// exceptions, the way home to `localhost`) goes over a second socket, which no page process ever has.
+namespace app
+
+/// The first argument of a network process. Not in `--help`.
+priv const NETWORK_ARG: str = "__network"
+/// Whether pages have their network in another process.
+priv const SPLIT: bool = std.os.target() is .MacOs
+
+priv const SOL_SOCKET: i32 = 0xFFFF
+priv const SCM_RIGHTS: u32 = 1
+priv const SO_SNDBUF: i32 = 0x1001
+priv const SO_RCVBUF: i32 = 0x1002
+/// macOS gives a Unix socket 8 KB, which makes a large answer wake both sides for each of them.
+priv const WIRE_ROOM: i32 = 262_144
+/// How long a network process may take to read something before it counts as broken.
+priv const STUCK_NS: u64 = 5_000_000_000
+
+priv fn hold<T>(_v: T) {}
+
+/// Pass descriptor `fd` over the Unix socket `over`.
+priv fn send_socket(over: i32, fd: i32) -> bool needs { Sys } {
+    if !(std.os.target() is .MacOs) { return false }
+    let body: Vec<u8> = [1]
+    let ctl: Vec<u8> = []
+    ctl.push_u32_le(16)
+    ctl.push_u32_le(SOL_SOCKET.to_u32())
+    ctl.push_u32_le(SCM_RIGHTS)
+    ctl.push_u32_le(fd.to_u32())
+    let parts: Vec<SocketPart> = [SocketPart { base: Sys.place_of(mut body, 0, 0), len: 1 }]
+    let m = SocketMessage { name: 0, name_len: 0, pad: 0, parts: Sys.place_of_part(mut parts, 0, 0), part_count: 1, pad2: 0, control: Sys.place_of(mut ctl, 0, 0), control_len: 16, flags: 0 }
+    // The kernel reads them through the addresses above.
+    defer { hold(body); hold(ctl); hold(parts) }
+    (Sys.sendmsg(over, m, 0) ?? -1) == 1
+}
+
+/// The next descriptor that comes over `over`. -1 for a message without one; `None` when nobody is there.
+priv fn take_socket(over: i32) -> Option<i32> needs { Sys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let body: Vec<u8> = [0]
+    let ctl: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let parts: Vec<SocketPart> = [SocketPart { base: Sys.place_of(mut body, 0, 0), len: 1 }]
+    let m = SocketMessage { name: 0, name_len: 0, pad: 0, parts: Sys.place_of_part(mut parts, 0, 0), part_count: 1, pad2: 0, control: Sys.place_of(mut ctl, 0, 0), control_len: 16, flags: 0 }
+    defer { hold(body); hold(parts) }
+    loop {
+        let n = Sys.recvmsg(over, mut m, 0) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return .None } }
+        if n <= 0 { return .None }
+        break
+    }
+    if m.control_len < 16 || std.bytes.load_u32_le(ctl, 4) != SOL_SOCKET.to_u32() || std.bytes.load_u32_le(ctl, 8) != SCM_RIGHTS { return .Some(-1) }
+    .Some(std.bytes.load_u32_le(ctl, 12).to_i32())
+}
+
+/// Two ends of a socket with room for more than a few packets.
+priv fn wide_pair() -> (i32, i32) needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    let (a, b) = std.os.unix_pair()?
+    let pair = (std.os.into_raw(move a), std.os.into_raw(move b))
+    if std.os.target() is .MacOs { for fd in [pair.0, pair.1] { for option in [SO_SNDBUF, SO_RCVBUF] { let _ = Sys.set_option(fd, SOL_SOCKET, option, SocketNumber { value: WIRE_ROOM }, 4) } } }
+    pair
+}
+
+// ---- In the browser process
+
+pub struct NetProcess {
+    pid: i32 = 0
+    /// Where we give orders, and hear of cookies. -1 when there is no process.
+    fd: i32 = -1
+    /// Where we pass sockets.
+    hand: i32 = -1
+    tag: u64 = 0
+    rx: std.bytes.Bytes
+    /// What it said that nobody has looked at yet.
+    said: Vec<net.HostSay> = []
+    /// It ended, or said something odd.
+    gone: bool = false
+    links: u32 = 0
+}
+
+pub fn no_network() -> NetProcess { NetProcess { rx: std.bytes.Bytes.new() } }
+
+/// `control_port`: where this browser is driven, which no page may reach.
+priv fn start_network(program: str, control_port: u16, env: Vec<str>) -> NetProcess needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
+    let (hand, theirs) = wide_pair()?
+    let started = try spawn_child(program, ["blood-browser", NETWORK_ARG, "$CONTROL_PORT$control_port"], env, .Some(theirs), true)
+    let _ = Sys.close(theirs)
+    match started {
+        .Ok(p) => NetProcess { pid: p.0, fd: p.1, hand, rx: std.bytes.Bytes.new() }
+        .Err(e) => { let _ = Sys.close(hand); fail e }
+    }
+}
+
+/// Take in what it has said, without waiting.
+pub fn NetProcess.hear(mut n: NetProcess) needs { Sys } {
+    if n.fd < 0 || n.gone { return }
+    let part = [0u8; 16384]
+    loop {
+        let got = Sys.recv(n.fd, mut part, MSG_DONTWAIT) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else if code == std.os.EAGAIN { break } else { 0 }
+        }
+        if got <= 0 { n.gone = true; break }
+        n.rx.push_bytes(part[..got.to_u64()])
+        if got < 16384 { break }
+    }
+    let at: u64 = 0
+    loop {
+        let size = net.frame_end(n.rx.view_range(at, n.rx.len())) ?? { n.gone = true; return }
+        if size == 0 { break }
+        let .Some(s) = net.read_say(n.rx.view_range(at, at + size)) else { n.gone = true; return }
+        n.said.push(move s)
+        at += size
+    }
+    n.rx.consume(at)
+}
+
+/// Give an order. It is in the socket when this returns, so whatever a page hears from us afterwards comes later.
+pub fn NetProcess.say(mut n: NetProcess, c: net.HostCmd) needs { Sys } {
+    if n.fd < 0 || n.gone { return }
+    let out = std.bytes.Bytes.new()
+    net.put_host_command(mut out, c)
+    let at: u64 = 0
+    let until = std.perf.now_ns() + STUCK_NS
+    while at < out.len() {
+        let sent = put(n.fd, out.view_range(at, out.len()), false)
+        if sent == -2 { n.gone = true; return }
+        if sent > 0 { at += sent.to_u64(); continue }
+        // It may be waiting for us to read.
+        n.hear()
+        if n.gone { return }
+        if std.perf.now_ns() > until { n.gone = true; return }
+        if std.os.target() is .MacOs { let _ = Sys.rest(50) }
+    }
+}
+
+/// Serve the page process at the other end of `link`. Returns the number it has from now on.
+pub fn NetProcess.attach(mut n: NetProcess, link: i32, keep: bool, opener: u32, config: net.Config) -> u32 needs { Sys } {
+    n.links += 1
+    if !send_socket(n.hand, link) { n.gone = true; return n.links }
+    n.say(.Attach { link: n.links, keep, opener, config: config.clone() })
+    n.links
+}
+
+/// End it. The process number that is left to be waited for, 0 for none. `gently`: it gets a moment to
+/// let its pages finish, so that their processes can serve again.
+pub fn NetProcess.end(mut n: NetProcess, gently: bool) -> i32 needs { Sys, std.sys.ProcSys } {
+    for fd in [n.fd, n.hand] { if fd >= 0 { let _ = Sys.close(fd) } }
+    let pid = n.pid
+    if pid > 0 && !gently { let _ = std.sys.ProcSys.kill(pid, 9) }
+    n = no_network()
+    pid
+}
+
+// ---- The process itself
+
+/// Give the sockets of new pages to the service. When the browser process has gone, end this one even
+/// if a page's thread hangs.
+priv fn hand_thread(to: std.sync.Sink<i32>) needs { Sys, std.sys.Clock, std.sys.ProcSys } {
+    while take_socket(sandbox.HAND) is .Some(fd) { let _ = to.send(fd) }
+    std.sys.Clock.sleep(std.time.seconds(1))
+    std.sys.ProcSys._exit(0)
+}
+
+priv fn network_main(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Sys, sandbox.Os } {
+    if !close_inherited(sandbox.NETWORK_DESCRIPTORS) { return NO_SANDBOX }
+    let places = sandbox.Places { network: true }
+    for a in args { if a.starts_with(CONTROL_PORT) { places.control_port = control_port(a) ?? return NO_SANDBOX } }
+    if !sandbox.lock(places) {
+        std.sys.Stdio.eprintln("blood-browser: macOS refused the sandbox, so this network process connects to nothing")
+        return NO_SANDBOX
+    }
+    worker_limits(0)
+    provide { sandbox.HandedRoots } {
+        let sockets = std.sync.Channel.unbounded<i32>()
+        let to = sockets.sink()
+        scope {
+            let t = fork { hand_thread(to) }
+            let ok = net.serve_network(std.os.from_raw(0), sockets)
+            std.sys.ProcSys._exit(if ok { 0 } else { 1 })
+            std.tasks.Task.join_ok(move t)
+        }
+        to.release()
+        sockets.release()
+    }
+    0
+}
+
+/// The port in a `--control-port=` argument.
+priv fn control_port(a: str) -> Option<u64> {
+    let n = std.num.parse_u64(a[CONTROL_PORT.len()..]) ?? return .None
+    if n > 65535 { .None } else { .Some(n) }
+}

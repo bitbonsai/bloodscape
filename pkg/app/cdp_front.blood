@@ -40,6 +40,8 @@ priv struct Context {
     owner: Option<u64> = .None
     /// The JSON array of cookies every page of the context shares.
     cookies: str = "[]"
+    /// The network process of its pages, once there is one: front_network.blood.
+    net: NetProcess = no_network()
     proxy: str = ""
     no_proxy: str = ""
     downloads: str = "{}"
@@ -95,6 +97,15 @@ priv struct Target {
     web: bool = false
     filed: bool = false
     scripted: bool = false
+    /// The far end of its process's network, and the number that has at the network process. 0 for none yet.
+    link: i32 = -1
+    link_id: u32 = 0
+    /// The number of the page that opened it.
+    opened_by: u32 = 0
+    setup: Option<net.Config> = .None
+    wire: NetState = NetState {}
+    /// What to tell the network process once it is connected.
+    orders: Vec<net.HostCmd> = []
     /// Nobody has let it run yet, so new sessions may still hold it.
     fresh: bool = true
 }
@@ -507,6 +518,7 @@ priv fn http_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
 
 priv fn peer_event(mut f: Front, i: u64, ev: std.sys.PollEvent) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     if ev.writable { flush_peer(mut f, i) }
+    hear_networks(mut f)
     if ev.readable || ev.hangup || ev.error {
         for _k in 0..16 {
             let fd = f.peers[i].fd
@@ -584,6 +596,8 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
     if take_spare(mut f, tag) is .Some(pair) {
         f.targets[t].pid = pair.0
         f.targets[t].fd = pair.1
+        f.targets[t].link = pair.2
+        link_page(mut f, t)
         return
     }
     if may_wait && f.queue.len() < f.spares.len() {
@@ -593,9 +607,12 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
     }
     let prepared: Option<(i32, i32)> = if std.os.target() is .Linux { prepared_page(mut f, tag) } else { .None }
     let mode = if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.starting { CDP_PAGE_ARG } else { POOL_PAGE_ARG }
-    let (pid, fd) = prepared ?? spawn_page("", ["blood-browser", mode, "$CONTROL_PORT${f.port}"], f.env)?
+    let none: i32 = -1
+    let (pid, fd, link) = if prepared is .Some(p) { (p.0, p.1, none) } else { spawn_linked("", ["blood-browser", mode], f.env)? }
     f.targets[t].pid = pid
     f.targets[t].fd = fd
+    f.targets[t].link = link
+    link_page(mut f, t)
     std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) ?? ()
 }
 
@@ -605,6 +622,7 @@ priv fn host_of(f: Front, t: u64) -> u64 { f.targets[t].host ?? t }
 priv fn to_page(mut f: Front, at: u64, kind: u8, session: u32, body: [u8]) needs { std.sys.Poll, Sys } {
     let t = host_of(f, at)
     if f.targets[t].fd < 0 && !f.targets[t].waiting { return }
+    if kind == FRAME_DRIVER { order_driven(mut f, at) }
     push_frame(mut f.targets[t].tx, kind, session, body)
     if !f.targets[t].waiting { owe_page(mut f, t) }
     else if f.targets[t].dormant && (kind != FRAME_CTL || f.targets[t].tx.len() > 65536) {
@@ -681,6 +699,7 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
         f.targets[t].rx.push_bytes(f.scratch.view_range(0, n.to_u64()))
         if n < 262_144 { break }
     }
+    hear_networks(mut f)
     // A search result can reveal many parents together. Borrow each
     // body in place and compact the unread suffix just once per burst.
     // Control and driver handlers can replace targets, so consume through
@@ -764,6 +783,7 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
         f.dead.push(f.targets[t].pid)
         f.targets[t].pid = 0
     }
+    drop_link(mut f, t)
     f.targets[t].rx = std.bytes.Bytes.new()
     f.targets[t].tx = std.bytes.Bytes.new()
     f.targets[t].sent = 0
@@ -855,6 +875,7 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
             let tag = e.token.raw
             if tag == TAG_LISTEN { accept_peers(mut f, listeners[0]); continue }
             if tag & TAG_SPARE != 0 { spare_event(mut f, e); continue }
+            if tag & (TAG_NET | TAG_TARGET) == TAG_NET { network_event(mut f, tag); continue }
             if tag == TAG_LAUNCHER {
                 if e.readable || e.error || e.hangup { stop_launcher(mut f) }
                 else if e.writable { flush_launcher(mut f) }
@@ -919,6 +940,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
         for t in 0..f.targets.len() { stop_page(mut f, t) }
         while !f.spares.is_empty() { discard_spare(mut f,0) }
         stop_launcher(mut f)
+        for c in 0..f.contexts.len() { close_network(mut f, c, false) }
         for k in 0..f.dead.len() {
             let pid = f.dead[k]
             let st = std.sys.SpawnStatus { value: 0 }

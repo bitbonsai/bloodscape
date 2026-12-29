@@ -1,0 +1,118 @@
+/// The network process beside each worker of the pool. The pool tells it what a job may use: cookies,
+/// headers, the proxy with its password, the cache of the session. The job that the page process gets no
+/// longer has any of that, and what is left of it afterwards comes from the network process too.
+namespace app
+
+/// In the slot of a poll token: the worker's network process speaks.
+priv const NET_SLOT: u64 = 0x80_0000
+/// Each worker has one link, for as long as it lives.
+priv const POOL_LINK: u32 = 1
+/// The most a session's cookies may take, as JSON.
+priv const JAR_BYTES: u64 = 262_144
+
+/// What the caller of a job wants back from its network.
+priv struct JobNeeds { ticket: u64 = 0, jar: bool = false, cache: bool = false }
+
+/// Whether a job uses its session's cache, and leaves its own there.
+priv fn shares_cache(job: Job) -> bool { !job.prefer_markdown && job.session_jar.is_some() && !job.insecure && job.proxy.is_empty() && job.headers.is_empty() }
+
+/// `Set-Cookie` lines of a job, each with its address.
+priv fn job_cookies(job: Job) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    for c in job.cookies { pairs.push((if c.name.is_empty() { job.url.clone() } else { c.name.clone() }, c.value.clone())) }
+    pairs
+}
+
+/// Take what the page process has no business knowing out of its job. It still sees that there was some.
+priv fn strip_job(mut job: Job) {
+    if job.session_jar.is_some() { job.session_jar = .Some([]) }
+    job.session_cache = ""
+    for c in mut job.cookies { c.value = "" }
+    for h in mut job.headers { h.value = "" }
+    if !job.proxy.is_empty() { job.proxy = "http://127.0.0.1:9" }
+}
+
+/// Start the network process of the worker in `slot`. `far` is the other end of that worker's link.
+pub fn Pool.join_network(mut p: Pool, mut poller: std.sys.Poller, slot: u64, far: i32) -> bool needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    p.workers[slot].far = far
+    let n = start_network(p.config.exe, p.control_port, p.env) catch { std.os.Errno { .. } => return false }
+    let _ = n.attach(far, true, 0, net.Config {})
+    let fd = n.fd
+    p.workers[slot].net = move n
+    (try std.sys.Poll.register(mut poller, fd, token_of(slot | NET_SLOT, p.workers[slot].gen), std.sys.Interest.of(.Readable))).is_ok()
+}
+
+pub fn Pool.leave_network(mut p: Pool, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    if p.workers[slot].net.fd >= 0 { std.sys.Poll.deregister(mut poller, p.workers[slot].net.fd) ?? () }
+    let pid = p.workers[slot].net.end(false)
+    p.drop_far(slot)
+    if pid > 0 { p.dead.push(pid) }
+}
+
+pub fn Pool.drop_far(mut p: Pool, slot: u64) needs { Sys } {
+    if p.workers[slot].far >= 0 { let _ = Sys.close(p.workers[slot].far) }
+    p.workers[slot].far = -1
+}
+
+/// Tell the network process of the job that the worker in `slot` gets now. Gives what the page process
+/// is told instead; `None` when that is all of it.
+pub fn Pool.brief_network(mut p: Pool, slot: u64, bytes: [u8]) -> Option<str> needs { Sys } {
+    p.workers[slot].needs_net = JobNeeds {}
+    if p.workers[slot].net.fd < 0 { return .None }
+    // What is wrong with a job the page process finds out by itself, and says.
+    let text = std.text.from_utf8_slice(bytes) ?? return .None
+    let job = Job.decode(text) catch { BadFrame {} => return .None }
+    let config = net_config(job) catch { web.LoadError { .. } => return .None }
+    let share = shares_cache(job)
+    p.workers[slot].needs_net = JobNeeds { ticket: job.session_ticket, jar: job.session_jar.is_some(), cache: share }
+    p.workers[slot].net.say(.Begin {
+        link: POOL_LINK, previous: job.previous_ticket, config, cookies: job.session_jar.clone() ?? [], lines: job_cookies(job)
+        http: if share { job.session_cache.clone() } else { "" }
+    })
+    strip_job(mut job)
+    .Some(job.encode())
+}
+
+/// The page process has answered with `o`. The rest comes when its network process has finished the job.
+pub fn Pool.ask_network(mut p: Pool, mut poller: std.sys.Poller, slot: u64, move o: Output) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let ticket = if o.ok() && p.workers[slot].needs_net.jar { p.workers[slot].needs_net.ticket } else { 0 }
+    let snapshot = o.ok() && p.workers[slot].needs_net.jar
+    p.workers[slot].rx = std.bytes.Bytes.new()
+    p.workers[slot].answer = .Some(move o)
+    p.workers[slot].net.say(.Finish { link: POOL_LINK, ticket, snapshot })
+    p.network_said(mut poller, slot)
+}
+
+pub fn Pool.network_event(mut p: Pool, mut poller: std.sys.Poller, slot: u64, token: std.sys.Token) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if slot >= p.workers.len() || token_of(slot | NET_SLOT, p.workers[slot].gen) != token || p.workers[slot].net.fd < 0 { return }
+    p.workers[slot].net.hear()
+    p.network_said(mut poller, slot)
+}
+
+pub fn Pool.network_said(mut p: Pool, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    for s in std.mem.take(mut p.workers[slot].net.said) {
+        if s is .Attached(_) { p.drop_far(slot) }
+        if s is .Snapshot { ok, cookies, http, .. } && p.workers[slot].answer.is_some() {
+            p.network_done(mut poller, slot, ok, cookies, http)
+            return
+        }
+    }
+    if !p.workers[slot].net.gone { return }
+    if p.workers[slot].answer.is_some() { p.network_done(mut poller, slot, false, [], ""); return }
+    // A page under way hears that its requests fail. Nobody else gets this pair.
+    if !(p.workers[slot].state is .Busy) { p.end_worker(mut poller, slot) }
+    else { std.sys.Poll.deregister(mut poller, p.workers[slot].net.fd) ?? () }
+}
+
+pub fn Pool.network_done(mut p: Pool, mut poller: std.sys.Poller, slot: u64, ok: bool, cookies: Vec<net.Cookie>, http: str) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let .Some(o) = std.mem.replace(mut p.workers[slot].answer, .None) else { return }
+    let out = move o
+    let wanted: view JobNeeds = p.workers[slot].needs_net
+    let fits = ok && out.ok() && std.json.encode<Vec<net.Cookie>>(cookies).len() <= JAR_BYTES
+    out.session_jar = if wanted.jar && fits { .Some(cookies.clone()) } else { .None }
+    out.session_cache = if wanted.cache && ok && out.ok() { base.own(http) } else { "" }
+    let gen = p.workers[slot].gen
+    p.answered(mut poller, slot, .Answer(move out))
+    // It didn't let go of its page, or its network has gone.
+    if !ok && p.workers[slot].gen == gen && p.workers[slot].state is .Idle { p.end_worker(mut poller, slot) }
+}

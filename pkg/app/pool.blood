@@ -42,6 +42,13 @@ pub struct Worker {
     pub rss: u64 = 0
     pub raw:bool = false
     relay:Relay = Relay {}
+    /// The network process beside it, where there is one: pool_network.blood.
+    net: NetProcess = no_network()
+    /// The far end of its link, until the network process has it.
+    far: i32 = -1
+    needs_net: JobNeeds = JobNeeds {}
+    /// The page's answer, while the network process is asked for its part.
+    answer: Option<Output> = .None
     tx: std.bytes.Bytes
     tx_at: u64 = 0
     rx: std.bytes.Bytes
@@ -112,15 +119,32 @@ pub fn count(p: Pool, s: WorkerState) -> u64 {
     n
 }
 
-/// Starts one process on a fresh socket pair and returns its pid and our end.
-priv fn start_process(p: Pool) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
+/// Starts one process on a fresh socket pair and returns its pid, our end and that of its network.
+priv fn start_process(p: Pool) -> (i32, i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
     let args: Vec<str> = ["blood-browser", WORKER_ARG, "${p.config.max_output}", "${p.config.memory * 4 + 2_147_483_648}", if p.config.warm { "warm" } else { "fresh" }]
-    if std.os.target() is .MacOs && p.control_port != 0 { args.push("$CONTROL_PORT${p.control_port}") }
-    spawn_page(p.config.exe, args, p.env)?
+    spawn_linked(p.config.exe, args, p.env)?
 }
 
 /// Starts `program` ("" is this executable) with its end of a socket pair as descriptor 0.
 priv fn spawn_page(program: str, argv: Vec<str>, env: Vec<str>) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
+    spawn_child(program, argv, env, .None, false)?
+}
+
+/// The same for a page process whose network is elsewhere. The third number is the far end of its network,
+/// for the network process; -1 where there is none.
+priv fn spawn_linked(program: str, argv: Vec<str>, env: Vec<str>) -> (i32, i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
+    if !SPLIT { let p = spawn_page(program, argv, env)?; return (p.0, p.1, -1) }
+    let (far, near) = wide_pair()?
+    let started = try spawn_child(program, argv, env, .Some(near), false)
+    let _ = Sys.close(near)
+    match started {
+        .Ok(p) => (p.0, p.1, far)
+        .Err(e) => { let _ = Sys.close(far); fail e }
+    }
+}
+
+/// `extra`: a second socket for the child. `network`: the child is a network process, not a page.
+priv fn spawn_child(program: str, argv: Vec<str>, env: Vec<str>, extra: Option<i32>, network: bool) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
     let own = program == ""
     // Through /proc the kernel starts the very file we run, even if an upgrade has replaced it on disk.
     let exe: str = if !own { program.clone() } else if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path() ?? "" }
@@ -139,7 +163,9 @@ priv fn spawn_page(program: str, argv: Vec<str>, env: Vec<str>) -> (i32, i32) ne
     if rc == 0 {
         rc = std.sys.ProcSys.actions_dup(mut actions, their_raw, 0)
         if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0) }
-        if rc == 0 && std.os.target() is .MacOs { rc = sandbox.hand_down(mut actions) }
+        // Before the certificates, whose places this end may have.
+        if rc == 0 && extra is .Some(fd) { rc = std.sys.ProcSys.actions_dup(mut actions, fd, if network { sandbox.HAND } else { sandbox.LINK }) }
+        if rc == 0 && network { rc = sandbox.hand_down(mut actions) }
         // A renderer trap or console diagnostic must not put page data in server logs.
         if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0) }
         if rc == 0 {
@@ -162,11 +188,12 @@ pub fn Pool.fill(mut p: Pool, mut poller: std.sys.Poller) needs { std.sys.Host, 
     for i in 0..p.config.size {
         if !(p.workers[i].state is .Empty) { continue }
         try {
-            let (pid, fd) = start_process(p)?
+            let (pid, fd, far) = start_process(p)?
             let gen = p.workers[i].gen + 1
             p.workers[i] = Worker { state: .Starting, pid, fd, gen, started: now, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
             p.stats.started += 1
             std.sys.Poll.register(mut poller, fd, token_of(i, gen), std.sys.Interest.of(.Readable))?
+            if far >= 0 && !p.join_network(mut poller, i, far) { p.end_worker(mut poller, i); spawn_flop(mut p, now, "its network process didn't start"); return }
         } catch {
             std.os.Errno { code } => { spawn_flop(mut p, now, "error $code"); return }
             std.sys.IoError { .. } => { p.end_worker(mut poller, i); spawn_flop(mut p, now, "the poller refused it"); return }
@@ -185,6 +212,7 @@ priv fn spawn_flop(mut p: Pool, now: u64, why: str) needs { std.sys.Stdio } {
 /// Kills the process in `slot` and frees the slot. Says nothing about its job.
 pub fn Pool.end_worker(mut p: Pool, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
     release_relay(mut p.workers[slot].relay)
+    p.leave_network(mut poller, slot)
     let pid = p.workers[slot].pid
     let fd = p.workers[slot].fd
     if fd >= 0 {
@@ -209,14 +237,19 @@ pub fn Pool.idle(p: Pool) -> Option<u64> {
     best
 }
 
+priv fn put_job(mut tx: std.bytes.Bytes, job: [u8]) {
+    tx.push_u32_le(job.len().to_u32())
+    tx.push_bytes(job)
+}
+
 /// Gives `job` (as `Job.encode` wrote it) to the idle worker in `slot`. It's killed at `deadline`.
 pub fn Pool.give(mut p: Pool, mut poller: std.sys.Poller, slot: u64, ticket: u64, job: [u8], deadline: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     p.workers[slot].state = .Busy
     p.workers[slot].ticket = ticket
     p.workers[slot].deadline = deadline
     p.workers[slot].tx.clear()
-    p.workers[slot].tx.push_u32_le(job.len().to_u32())
-    p.workers[slot].tx.push_bytes(job)
+    let own = p.brief_network(slot, job)
+    if own is .Some(text) { put_job(mut p.workers[slot].tx, text) } else { put_job(mut p.workers[slot].tx, job) }
     p.workers[slot].tx_at = 0
     p.push_out(mut poller, slot)
 }
@@ -266,6 +299,7 @@ priv fn Pool.finish(mut p: Pool, mut poller: std.sys.Poller, slot: u64, move end
 /// Handles an event whose token has `WORKER_TOKEN`. What finished is in `p.finished` afterwards.
 pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEvent) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     let slot = ev.token.raw & 0xFF_FFFF
+    if slot & NET_SLOT != 0 { p.network_event(mut poller, slot & ~NET_SLOT, ev.token); return }
     if slot >= p.workers.len() || token_of(slot, p.workers[slot].gen) != ev.token || p.workers[slot].fd < 0 { return }
     if ev.writable { p.push_out(mut poller, slot) }
     if !(ev.readable || ev.hangup || ev.error) { return }
@@ -313,6 +347,8 @@ pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEv
         p.workers[slot].rx.push_bytes(p.scratch.view_range(0, n.to_u64()))
         if n.to_u64() < want { break }
     }
+    // It has answered, and only its network process has something left to say.
+    if p.workers[slot].answer.is_some() && !p.workers[slot].rx.is_empty() { p.finish(mut poller, slot, .Crashed("it broke the protocol")); return }
     if p.workers[slot].rx.len() < 4 { return }
     let size = std.bytes.load_u32_le(p.workers[slot].rx, 0).to_u64()
     if p.workers[slot].state is .Starting {
@@ -343,6 +379,17 @@ pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEv
     let meta_end = p.workers[slot].rx.len()
     let end: End = try { .Answer(Output.decode(p.workers[slot].rx.view_range(4,meta_end))?) } catch { BadFrame {} => .Crashed("its answer didn't decode") }
     if end is .Crashed(_) { p.finish(mut poller, slot, move end); return }
+    p.workers[slot].rss = rss
+    if p.workers[slot].net.fd >= 0 {
+        if move end is .Answer(o) { p.ask_network(mut poller, slot, move o) }
+        return
+    }
+    p.answered(mut poller, slot, move end)
+}
+
+/// The job in `slot` has its result.
+pub fn Pool.answered(mut p: Pool, mut poller: std.sys.Poller, slot: u64, move end: End) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let rss = p.workers[slot].rss
     let relay = std.mem.replace(mut p.workers[slot].relay,Relay {})
     release_pipe(mut relay)
     relay.transferred = 0

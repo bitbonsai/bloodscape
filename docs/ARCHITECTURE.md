@@ -22,12 +22,29 @@ blood-browser serve                 blood-browser screenshot URL
 page process
   main thread   js + web + dom + css + layout + paint     no host services
       │  net.Cmd ▼      ▲ net.Event                       (channels in pkg/net/protocol.blood)
-  I/O thread    sockets, TLS, proxies, cookies, cache, files
+  I/O thread    files (fonts, `file:` pages), and on macOS the socket to the network process
+      │  net.PageCmd ▼  ▲ net.Event                       (pkg/net/page_wire.blood)
+network process, one for each browser context (macOS)
+  a thread per page   sockets, TLS, proxies, cache        cookies are shared by the threads
 ```
+
+Elsewhere than on macOS there is no network process yet: the page's I/O thread has the sockets, cookies and cache itself.
 
 The page runs on the main thread because it has the big stack. It waits for events with `Handle.next(timeout)`, where the timeout is its next timer. A synchronous need (sync XHR, a font during forced layout, `document.cookie`) sends a command and waits for the answer, which costs about 20 µs.
 
 Two packages share the `net` namespace. The engine depends only on `pkg/net`, whose capability list is empty. The app also depends on `pkg/netio`, which provides `net.run` and `net.with_io`. Only this second package needs authority to open sockets, read files, or get host randomness. The I/O thread sends a poller waker and the initial clock and seed through a boot channel. The page consumes its linear handle with `Handle.close` (which sends `Quit` and wakes the loop) before `with_io` joins the thread.
+
+## The network process
+
+On macOS a page process can't open a connection: Seatbelt denies it all of them, and the system's name service (`direct network: blocked` in `tests/sandbox`). It starts with one end of a socket pair as descriptor 3, and the browser process passes the other end to the network process of the page's context, together with the page's `net.Config`. That process has no engine, reads no file of the user, and can't connect to the port that drives the browser.
+
+- **What a page can say is a type.** `net.PageCmd` has requests, uploads, `document.cookie` and WebSockets for the page's own use, and nothing else. All other commands (`AllCookies`, `LoadCookies`, `PutCookies`, `ClearCookies`, `SetHeaders`, `ProxyLogin`, `IgnoreCertificateErrors`, `ReadFile`, `BeginPage`, the cache's) have no form on that socket. A frame that isn't a `PageCmd` ends the connection, and `file:` addresses are refused.
+- **The rest comes from the browser process** over a second socket (`net.HostCmd`, `front_network.blood`, `pool_network.blood`). It reads a client's command before it passes it to the page, and orders what follows from it. An order is in the socket before the page hears of the command. The browser process never takes such an order from a page, nor the list of cookies.
+- **Uploads** are read by the browser process and sent to the page. **Fonts** the page process reads itself: Seatbelt lets it read the font folders and nothing of the user.
+- **The home network** (`space.blood`): a page from a public address gets nothing from `localhost`, private, link-local or unique local addresses, by whatever name, also not through a redirect or a name that turns into such an address after the first look. It fails with `net::ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS`. A page that is itself at home may. The user may go there: a navigation that a client or the command line asks for is announced by the browser process, and one that a page starts isn't. This rule also holds where there is no network process, but there a page process that has been taken over could ignore it.
+- Behind a proxy the browser doesn't look names up, so only the address in the URL counts.
+- When a network process ends, the pages of its context end as crashed, and new ones get a new process.
+- The browser process keeps its copy of a passed socket until the network process says it has it (`HostSay.Attached`). macOS can drop a Unix socket that nobody holds while it is on its way.
 
 ## Pages, popups and processes
 

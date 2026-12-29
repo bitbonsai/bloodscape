@@ -10,6 +10,8 @@ namespace net
 
 priv const NONE: u32 = 0xffff_ffff
 priv const WAKE: u64 = 1
+/// The socket between a page process and the network process.
+priv const TOKEN_LINK: u64 = 2
 /// Token layout: kind in the top bits, then generation, attempt and slot.
 priv const TOKEN_CONN: u64 = 1u64 << 62
 priv const TOKEN_DNS: u64 = 1u64 << 61
@@ -65,6 +67,8 @@ priv struct Job {
     validation_protocol: str = ""
     validation_headers: Vec<Header> = []
     keep: Vec<CacheKeep> = []
+    /// Asked for by a page from the internet, which gets nothing from the home network.
+    guarded: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -86,6 +90,7 @@ priv struct Group {
     paused: bool = false
     root_pending: bool = false
     root_attempts: Vec<[u8; 32]> = []
+    guarded: bool = false
 }
 
 /// `tx` holds what a TCP connection has still to send from `tx_at` on, and `rx` part of an answer.
@@ -114,8 +119,24 @@ pub linear struct Io {
     lookups: Vec<DnsWait>
     roots: Vec<tls12.Client>
     root_checks: Vec<RootCheck>
-    jar: Jar
+    jar: std.sync.Shared<std.sync.Mutex<Jar>>
     cache: Cache
+    /// One when there are two processes: the other's end of the wire (`link.blood`).
+    link: Vec<Link>
+    /// One in the network process: where the browser process speaks (`service.blood`).
+    desk: Vec<std.sync.Shared<std.sync.Mutex<Desk>>>
+    /// This page's number at the desk.
+    link_id: u32 = 0
+    /// The last job's cache was still here for this one.
+    kept: bool = false
+    /// What is known of the home network and of who may go there: `space.blood`.
+    exposed: bool = false
+    windows: u32 = 1
+    grants: Vec<str> = []
+    public_hops: Vec<str> = []
+    homes: Vec<str> = []
+    back: bool = false
+    spaces: Map<str, Space>
     permissions: Vec<PreflightPermission> = []
     sockets: Vec<WsState>
     issuers: Vec<Issuer> = []
@@ -210,8 +231,9 @@ pub fn run_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: st
         .Ok(io) => {
             let left = io
             net.drop_bell(std.mem.replace(mut left.bell, move bell))
+            if config.link >= 0 && !left.link_open(Link.new(std.os.from_raw(config.link), false)) { left.link_break() }
             io_loop(mut left, cmds)
-            let stopped = left.quit
+            let stopped = left.quit && left.link_over()
             left.close()
             stopped
         }
@@ -224,10 +246,11 @@ priv fn page_ms(config: net.Config) -> f64 needs { std.sys.Clock } {
     if config.clock_ms > 0.0 { config.clock_ms } else { std.sys.Clock.wall().ns.to_f64() / 1000000.0 }
 }
 
-priv fn send_boot(boot: std.sync.Channel<net.Boot>, move w: std.sys.Waker, ms: f64, seed: [u8; 32]) needs { std.sys.Fs } {
+priv fn send_boot(boot: std.sync.Channel<net.Boot>, move w: std.sys.Waker, ms: f64, seed: [u8; 32], linked: bool) needs { std.sys.Fs } {
     let ns = std.perf.now_ns()
     let info = net.Boot.make(move w, ms, ns, seed)
     info.offline = startup_offline()
+    info.linked = linked
     match move boot.send(move info) {
         .Ok(_) => {}
         .Err(e) => match move e { .Full { item } => item.release(), .Closed { item } => item.release() }
@@ -246,7 +269,7 @@ priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.
         let p = std.sys.Poll.open()?
         let w = try p.waker(std.sys.Token { raw: WAKE })
         match move w {
-            .Ok(w) => { send_boot(boot, move w, page_ms(config), seed); p }
+            .Ok(w) => { send_boot(boot, move w, page_ms(config), seed, config.link >= 0); p }
             .Err(e) => { let _ = try std.sys.Poll.close(mut p); fail e }
         }
     } catch {
@@ -264,7 +287,7 @@ priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.
         conns: Vec.new_linear<Conn>(), free_conns: [], open: 0
         dns: blank_dns(sip), lookups: Vec.new_linear<DnsWait>()
         roots: [], root_checks: Vec.new_linear<RootCheck>()
-        jar: Jar.new(), cache: Cache.new(config.cache_bytes, config.cache_dir), sockets: []
+        jar: std.sync.Shared.new_mutex(Jar.new()), link: Vec.new_linear<Link>(), exposed: config.exposed, desk: Vec.new_linear<std.sync.Shared<std.sync.Mutex<Desk>>>(), spaces: Map.new(), cache: Cache.new(config.cache_bytes, config.cache_dir), sockets: []
         rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
         net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
     }
@@ -283,7 +306,7 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
         match c {
             .Quit => return
             .Start { id, .. } | .ReadFile { id, .. } | .ReadParts { id, .. } | .ReadUpload { id, .. } | .WsOpen { id, .. } => { let _ = events.send(.Failed { id, kind: .Connect, message: "networking could not start: $why" }) }
-            .Cookie { id, .. } => { let _ = events.send(.Cookies { id, text: "" }) }
+            .Cookie { id, .. } | .RequestCookies { id, .. } => { let _ = events.send(.Cookies { id, text: "" }) }
             .BeginPage {id,..} => { let _ = events.send(.Done {id,bytes:[]}) }
             .SnapshotHttp(id) => { let _ = events.send(.Done { id, bytes: [] }) }
             .AllCookies(id) => { let _ = events.send(.CookieList { id, cookies: [] }) }
@@ -297,7 +320,10 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
 
 pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
     for i in 0..io.conns.len_linear() { io.conn_shut(i.to_u32(), true) }
-    let Io { events, bell, poller, conns, lookups, root_checks, font_lock, .. } = move io
+    let Io { events, bell, poller, conns, lookups, root_checks, font_lock, jar, link, desk, .. } = move io
+    jar.release_mutex()
+    Vec.drain_with(move link, { move l => l.close() })
+    Vec.drain_with(move desk, { move d => d.release_mutex_with({ move s => s.close() }) })
     Vec.drain_with(move font_lock, { move fd => std.sys.Fs.close_quiet(move fd) })
     Vec.drain_with(move root_checks, { move item => { let RootCheck { child, .. } = move item; child.abort() } })
     Vec.drain_with(move conns, { move c => c.discard() })
@@ -313,6 +339,10 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
     while true {
         if !io.root_checks.is_empty_linear() { io.poll_roots() }
         io.settle()
+        // What changed cookies reaches the browser process before the page hears of anything.
+        io.tell_cookies()
+        io.link_flush()
+        if io.quit { return }
         io.now = std.sys.Clock.now()
         let wait: Option<u64> = if io.next == std.u64.MAX { .None } else { .Some(if io.next > io.now { io.next - io.now } else { 0 }) }
         evs.clear()
@@ -328,14 +358,18 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
         }
         io.now = std.sys.Clock.now()
         io.unix = std.sys.Clock.wall().ns / 1_000_000_000
+        let wire = false
         for e in evs {
             let t = e.token.raw
+            if t == TOKEN_LINK { wire = true; continue }
             if (t & TOKEN_CONN) != 0 && t != std.u64.MAX {
                 io.conn_event((t & 0xff_ffff).to_u32(), ((t >> 24) & 0xff).to_u32(), ((t >> 32) & 0xff_ffff).to_u32(), e.readable || e.hangup || e.error, e.writable || e.hangup || e.error)
             } else if (t & TOKEN_DNS) != 0 && t != std.u64.MAX {
                 io.dns_event(t & 0xffff_ffff, ((t >> 32) & 0xff_ffff).to_u32())
             }
         }
+        // The browser process speaks first: what it said before a page did is in force when that is read.
+        io.hear_browser()
         while true {
             match move cmds.try_recv() {
                 .Ok(c) => io.command(c.clone())
@@ -345,6 +379,7 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
             if io.quit { break }
         }
         if io.quit { return }
+        if wire { io.link_read() }
         if io.now >= io.next { io.tick() }
     }
 }
@@ -448,10 +483,15 @@ priv fn Io.request_fonts(mut io: Io, id: ReqId, until: u64) needs { std.sys.Fs }
     io.emit(.Fonts { id, files: move files, watch: move w.entries, index: move index })
 }
 
-priv fn Io.command(mut io: Io, move c: net.Cmd)
+pub fn Io.command(mut io: Io, move c: net.Cmd)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    let c = move c
+    if !io.link.is_empty_linear() && !io.link[0].serves {
+        let .Some(here) = io.pass_on(move c) else { return }
+        c = move here
+    }
     match move c {
-        .ParkPage(ticket) => park_page(mut io,ticket)
+        .ParkPage(ticket) => { let _ = io.link_over(); park_page(mut io,ticket) }
         .BeginPage {id,previous,config} => begin_page(mut io,id,previous,move config)
         .Start { id, req } => io.job_start(id, move req)
         .PreflightAnswer { parent, status, headers } => {
@@ -472,18 +512,20 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
         }
         .PutCookies(lines) => {
             for i in 0..lines.len() {
-                if (try std.url.parse(lines[i].0)).ok() is .Some(u) { io.jar.set_line(u, lines[i].1, CookieFrom.Http, .Same, true, io.unix) }
+                let now = io.unix
+                if (try std.url.parse(lines[i].0)).ok() is .Some(u) { io.jar.with_mutex({ mut jar => jar.set_line(u, lines[i].1, CookieFrom.Http, .Same, true, now) }) }
             }
         }
-        .RestoreHttp(text) => restore_http(mut io.cache, text)
+        .RequestCookies { id, url, top, ancestor } => { let text = io.request_cookies(url, top, ancestor); io.emit(.Cookies { id, text: move text }) }
+        .RestoreHttp(text) => if !io.kept { restore_http(mut io.cache, text) }
         .SnapshotHttp(id) => {
             let bytes = snapshot_http(io.cache)
             io.emit(.Done { id, bytes: move bytes })
         }
-        .AllCookies(id) => { let all = io.jar.all(io.unix); io.emit(.CookieList { id, cookies: move all }) }
-        .LoadCookies(list) => { for i in 0..list.len() { io.jar.put(list[i].clone(), io.unix) } }
+        .AllCookies(id) => { let now = io.unix; let all = io.jar.with_mutex({ mut jar => jar.all(now) }); io.emit(.CookieList { id, cookies: move all }) }
+        .LoadCookies(list) => { let now = io.unix; io.jar.with_mutex({ mut jar => for i in 0..list.len() { jar.put(list[i].clone(), now) } }) }
         .ClearHttp => io.cache = Cache.new(io.config.cache_bytes, io.config.cache_dir)
-        .ClearCookies => io.jar.clear()
+        .ClearCookies => io.jar.with_mutex({ mut jar => jar.clear() })
         .ReadFile { id, path, sample } => {
             match move (try read_local_file(path, sample)) {
                 .Ok(bytes) => io.emit(.Done { id, bytes: std.bytes.Bytes.into_vec(move bytes) })
@@ -541,6 +583,10 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
             io.config.insecure = ignore
         }
         .SetHeaders(h) => { io.config.headers = move h }
+        .AllowNavigation(url) => io.allow_navigation(url)
+        .AllowHistory => io.back = true
+        .Windows(n) => io.windows = n
+        .Finish { ticket, snapshot } => io.finish_job(ticket, snapshot)
         .Quit => { io.quit = true }
     }
 }

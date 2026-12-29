@@ -86,6 +86,8 @@ pub struct Conn {
     streams: Vec<(u32, u32)> = []
     /// Index into `Io.sockets` for a WebSocket's connection.
     ws: u32 = 0xffff_ffff
+    /// For a page from the internet: no address of the home network will do.
+    guarded: bool = false
 }
 
 pub fn Conn.discard(move c: Conn) needs { std.sys.Net } {
@@ -113,7 +115,7 @@ priv fn via_for(cfg: net.Config, host: str, port: u16, secure: bool, tunnel: boo
 }
 
 /// Open a connection for a group, or for a WebSocket when `ws` is not `NONE`.
-pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, ws: u32) -> u32
+pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, ws: u32, guarded: bool) -> u32
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let via = via_for(io.config, host, port, secure, secure || ws != NONE)
     // Tunnels and SOCKS may resolve both target and proxy, even if the
@@ -134,7 +136,7 @@ pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, 
         outer: [], inner: []
         mid: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new()
         deadline_ns: io.now + std.num.min(io.config.connect_timeout_ms, 1u64 << 40) * 1_000_000
-        h2: [], ws
+        h2: [], ws, guarded
     }
     if fresh { io.conns.push_linear(move c) } else { std.mem.replace(mut io.conns[slot.to_u64()], move c).discard() }
     io.open += 1
@@ -227,9 +229,12 @@ pub fn Io.conn_resolved(mut io: Io, ci: u32, addrs: Vec<std.sys.IpAddr>) needs {
         return
     }
     let list = dial_order(addrs)
-    if io.conns[c].via == .Direct && !io.config.allow_private {
+    if io.conns[c].via == .Direct { io.note_space(io.conns[c].host.clone(), addrs) }
+    if io.conns[c].via == .Direct && (!io.config.allow_private || io.conns[c].guarded) {
+        // The addresses the name has now, not those of an earlier question: a name can change its mind.
         let open: Vec<std.sys.IpAddr> = []
         for a in list { if is_public(a) { open.push(a) } }
+        if open.is_empty() && io.config.allow_private { let why = home_refusal(io.conns[c].host); io.conn_fail(ci, .Blocked, why); return }
         if open.is_empty() { io.conn_fail(ci, .Blocked, "${io.conns[c].host} is on a private network (${addrs[0].text()})"); return }
         list = move open
     }

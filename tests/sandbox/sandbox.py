@@ -10,6 +10,7 @@ nothing. The shipping `blood-browser` binary does not include hostile probes or 
 Every file it reads, writes or tries to is one it made itself, in a new folder under out/ (which is in
 the home folder) that it leaves behind. Programs started are `/usr/bin/true`; services are only looked up.
 """
+import base64
 import ctypes
 import errno
 import http.server
@@ -138,12 +139,16 @@ def hostile():
             "Launch Services": "service:com.apple.coreservices.launchservicesd",
             "Unix socket of another program": f"unix:{unix_path}",
             "the browser's own control port": f"tcp:{port}",
+            "direct network: a connection to another port": f"tcp:{open_port}",
+            "direct network: the system's name service": "unix:/var/run/mDNSResponder",
+            "read the hosts file": "read:/etc/hosts",
             "listen on a port": "listen:",
             "replace the sandbox with an open one": f"unlock:{d}/secret",
         }
 
-    allowed = {"read a system font": "read:/System/Library/Fonts/Helvetica.ttc", "read the hosts file": "read:/etc/hosts",
-               "reach another port of this machine": f"tcp:{open_port}"}
+    allowed = {"read a system font": "read:/System/Library/Fonts/Helvetica.ttc"}
+    # What the network process is for, and a page process may not.
+    connects = {"reach another port of this machine": f"tcp:{open_port}", "read the hosts file": "read:/etc/hosts"}
 
     _, control_plan = plan("control")
     got = attack(["--control"], [*control_plan.values(), *allowed.values(), "spawn:/bin/echo"], port)
@@ -159,7 +164,18 @@ def hostile():
         check(f"locked probe, still possible: {name}", got[a] == 0, got[a])
     # What the process says is one thing, what is on disk another.
     files = {p.name: p.read_text() for p in d.iterdir() if p.is_file()}
+    check("direct network: blocked", all(got[a] == errno.EPERM for n, a in attacks.items() if n.startswith("direct network")), got)
     check("locked probe: files unchanged", files == dict.fromkeys(("secret", "overwrite", "rename", "delete"), SECRET), files)
+
+    d, attacks = plan("network")
+    attacks = {n: a for n, a in attacks.items() if a not in connects.values()}
+    got = attack(["--network"], [*attacks.values(), *connects.values()], port)
+    for name, a in attacks.items():
+        check(f"locked network process, refused: {name}  (error {got[a]})", got[a] != 0, "THE ATTACK SUCCEEDED")
+    for name, a in connects.items():
+        check(f"locked network process, possible: {name}", got[a] == 0, got[a])
+    files = {p.name: p.read_text() for p in d.iterdir() if p.is_file()}
+    check("locked network process: files unchanged", files == dict.fromkeys(("secret", "overwrite", "rename", "delete"), SECRET), files)
 
     # Shipping blood-browser must not expose __sandbox-control or --hostile probes.
     d_ship, _ = plan("ship")
@@ -195,12 +211,12 @@ def control_ports():
                 port = control.getsockname()[1]
                 tried.add(port)
                 blocked = f"tcp:{port}"
-                got = attack([], [blocked, allowed], port)
+                got = attack(["--network"], [blocked, allowed], port)
                 if got[blocked] != errno.EPERM or got[allowed] != 0:
                     failures.append(got)
                 if got[allowed] == 0:
                     other.accept()[0].close()
-    check(f"{len(tried)} control ports denied with EPERM, another port reachable each time",
+    check(f"{len(tried)} control ports denied with EPERM to a network process, another port reachable each time",
           len(tried) >= 100 and not failures, failures)
 
 
@@ -272,8 +288,23 @@ def real_processes():
         check("a web page loads in a locked process", c.until(s, "document.title", "web") == "web")
         got = c.value(s, "fetch('http://127.0.0.1:%d/json/version',{mode:'no-cors'}).then(()=>true,()=>false)" % b.port)
         check("a web page cannot reach its actual DevTools listener", got is False, got)
-        pids = b.children()
+        pids = b.page_processes()
         check(f"all {len(pids)} running page processes are locked, seen from outside", pids and all(map(sandboxed, pids)), pids)
+        networks = b.network_processes()
+        check("one network process serves them, and is locked too", len(networks) == 1 and sandboxed(networks[0]), networks)
+        other = c.send("Target.createBrowserContext")["result"]["browserContextId"]
+        target = c.send("Target.createTarget", url=base, browserContextId=other)["result"]["targetId"]
+        s2 = c.send("Target.attachToTarget", targetId=target, flatten=True)["result"]["sessionId"]
+        check("another profile has a network process of its own", c.until(s2, "document.title", "web") == "web" and len(b.network_processes()) == 2, b.network_processes())
+        c.value(s2, "document.cookie='mine=1'")
+        c.value(s, "document.cookie='yours=2'")
+        got = [c.value(x, "document.cookie") for x in (s, s2)]
+        check("and its own cookies", got == ["yours=2", "mine=1"], got)
+        c.send("Target.disposeBrowserContext", browserContextId=other)
+        end = time.time() + 3
+        while len(b.network_processes()) > 1 and time.time() < end:
+            time.sleep(0.05)
+        check("which ends with the profile", b.network_processes() == networks, b.network_processes())
         check("the browser process itself is not", not sandboxed(b.p.pid))
         c.send("Page.navigate", s, url=FILE_URL("second.html"))
         got = c.until(s, "document.title", "second", 2)
@@ -356,6 +387,214 @@ def real_processes():
     web.shutdown()
 
 
+# ---- The home network
+
+class Home(http.server.BaseHTTPRequestHandler):
+    """A device on the home network that lets anybody in: only the browser protects it."""
+    hits = []
+
+    def do_GET(self):
+        self.hits.append(self.path)
+        body = b"<!doctype html><title>home</title><p>home page"
+        self.send_response(200)
+        self.send_header("content-type", "text/html")
+        self.send_header("access-control-allow-origin", "*")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class Internet(http.server.BaseHTTPRequestHandler):
+    """The browser's proxy, which is all of the internet here: `http://public.example/`."""
+    home = ""
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        body = b"<!doctype html><title>public</title><p>public page"
+        self.send_response(302 if path == "/redirect-home" else 200)
+        if path == "/redirect-home":
+            self.send_header("location", self.home + "redirected")
+        self.send_header("content-type", "text/html")
+        self.send_header("access-control-allow-origin", "*")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+@section
+def home_network():
+    """Pages from the internet reach nothing at home. The user does, and so do pages that are there."""
+    home, internet = (http.server.ThreadingHTTPServer(("127.0.0.1", 0), h) for h in (Home, Internet))
+    for s in (home, internet):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    port = home.server_address[1]
+    at_home = Internet.home = f"http://127.0.0.1:{port}/"
+    public = "http://public.example/"
+    refused = "net::ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS"
+    # A name that the internet's name service says is here: DNS rebinding.
+    rules = f"--host-resolver-rules=MAP rebind.example 127.0.0.1:{port}"
+    with Browser(f"--proxy-server=http://127.0.0.1:{internet.server_address[1]}", "--proxy-bypass-list=rebind.example;192.168.77.7;10.77.7.7;172.16.77.7;169.254.169.254;[::1];[fe80::1];[fd00::7]", rules) as b:
+        c = Client(b.port)
+        _, s = c.page(public)
+        check("a public page loads", c.until(s, "document.title", "public") == "public")
+        c.send("Network.enable", s)
+
+        def failure(expression):
+            """Why the request that `expression` makes failed, as the network process says."""
+            c.events.clear()
+            c.value(s, expression)
+            end = time.time() + 5
+            while time.time() < end:
+                c.value(s, "1")
+                for e in c.events:
+                    if e.get("method") == "Network.loadingFailed":
+                        return e["params"]["errorText"]
+                time.sleep(0.02)
+            return "no failure"
+
+        fetch = lambda url: f"fetch({json.dumps(url)},{{mode:'no-cors'}}).then(()=>'loaded',()=>'refused')"
+        names = {"its address": at_home, "localhost": f"http://localhost:{port}/", "a name below localhost": f"http://x.localhost:{port}/",
+                 "[::1]": f"http://[::1]:{port}/", "192.168.0.0/16": "http://192.168.77.7/", "10.0.0.0/8": "http://10.77.7.7/",
+                 "172.16.0.0/12": "http://172.16.77.7/", "169.254.0.0/16": "http://169.254.169.254/", "fe80::/10": "http://[fe80::1]/",
+                 "fc00::/7": "http://[fd00::7]/", "a redirect": public + "redirect-home", "a public name for it (rebinding)": "http://rebind.example/"}
+        for name, url in names.items():
+            got = failure(fetch(url))
+            check(f"home network: blocked, by {name}", got == refused, got)
+        got = failure(f"new Promise(r=>{{const x=new XMLHttpRequest();x.onloadend=()=>r(x.status);x.open('GET','{at_home}xhr');x.send()}})")
+        check("home network: blocked, for XMLHttpRequest", got == refused, got)
+        got = failure(f"new Promise(r=>{{const i=new Image;i.onload=i.onerror=()=>r(1);i.src='{at_home}image'}})")
+        check("home network: blocked, for a picture", got == refused, got)
+        got = c.value(s, f"new Promise(r=>{{const w=new WebSocket('ws://127.0.0.1:{port}/socket');w.onopen=()=>r('open');w.onclose=()=>r('closed')}})")
+        check("home network: blocked, for a WebSocket", got == "closed", got)
+        c.value(s, f"new Promise(r=>{{const f=document.createElement('iframe');f.src='{at_home}frame';document.body.append(f);setTimeout(r,300)}})")
+        for features in ("", "noopener"):
+            c.send("Runtime.evaluate", s, expression=f"window.open('{at_home}popup','_blank','{features}');1", userGesture=True)
+        c.value(s, f"setTimeout(()=>{{location='{at_home}location'}},0)")
+        time.sleep(0.5)
+        check("home network: nothing of all that arrived there", Home.hits == [], Home.hits)
+
+        _, s = c.page(public)
+        c.until(s, "document.title", "public")
+        c.send("Page.navigate", s, url=at_home)
+        check("the user goes to localhost from a public page", c.until(s, "document.title", "home") == "home")
+        got = c.value(s, "fetch('/own').then(r=>r.text(),()=>'refused')")
+        check("a page of localhost fetches from there", "home page" in str(got), got)
+        _, s = c.page(f"http://localhost:{port}/")
+        check("the user opens localhost in a new tab", c.until(s, "document.title", "home") == "home")
+        c.send("Page.navigate", s, url=public)
+        check("and goes on to the internet", c.until(s, "document.title", "public") == "public")
+        got = c.value(s, fetch(at_home + "after"))
+        check("home network: blocked again for the page there", got == "refused" and "/after" not in Home.hits, (got, Home.hits))
+    r = run("markdown", at_home)
+    check("the command line opens a page of localhost", b"home page" in r.stdout, r)
+    for s in (home, internet):
+        s.shutdown()
+
+
+# ---- What clients order of the network
+
+class Echo(http.server.BaseHTTPRequestHandler):
+    """Tells a page what came with its request. As a proxy it wants a password."""
+    password = ""
+    challenged = 0
+
+    def do_GET(self):
+        want = "Basic " + base64.b64encode(self.password.encode()).decode()
+        refused = self.password and self.headers.get("proxy-authorization") != want
+        if refused:
+            Echo.challenged += 1
+        body = json.dumps({k.lower(): v for k, v in self.headers.items()}).encode()
+        self.send_response(407 if refused else 200)
+        if refused:
+            self.send_header("proxy-authenticate", 'Basic realm="x"')
+        self.send_header("content-type", "text/html")
+        self.send_header("cache-control", "no-store")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+@section
+def orders():
+    """What only the browser process may say still takes effect when a client asks for it."""
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{web.server_address[1]}/"
+    with Browser() as b:
+        c = Client(b.port)
+        _, s = c.page(base)
+        c.until(s, "location.href", base)
+        sent = lambda: json.loads(c.value(s, "fetch('/echo').then(r=>r.text())"))
+        c.send("Network.enable", s)
+        c.send("Network.setExtraHTTPHeaders", s, headers={"X-Extra": "one"})
+        check("order: extra headers", sent().get("x-extra") == "one", sent())
+        c.send("Network.setUserAgentOverride", s, userAgent="Agent/7", acceptLanguage="nl")
+        got = sent()
+        check("order: user agent and language", (got.get("user-agent"), got.get("accept-language"), got.get("x-extra")) == ("Agent/7", "nl", "one"), got)
+        c.send("Network.setCookie", s, url=base, name="hidden", value="1", httpOnly=True)
+        got = sent()
+        check("order: a cookie from the client", got.get("cookie") == "hidden=1", got)
+        check("which scripts don't see", c.value(s, "document.cookie") == "", c.value(s, "document.cookie"))
+        c.value(s, "document.cookie='script=2'")
+        got = c.send("Network.getCookies", s, urls=[base])["result"]["cookies"]
+        check("the client sees the page's cookie at once", sorted(x["name"] for x in got) == ["hidden", "script"], got)
+        c.send("Network.clearBrowserCookies", s)
+        got = sent()
+        check("order: cookies cleared", "cookie" not in got, got)
+        c.send("Fetch.enable", s, patterns=[{"urlPattern": "*made-up*"}])
+        c.events.clear()
+        c.value(s, "window.made=fetch('/made-up').then(r=>r.text());1")
+        end = time.time() + 5
+        paused = None
+        while not paused and time.time() < end:
+            c.value(s, "1")
+            paused = next((e for e in c.events if e.get("method") == "Fetch.requestPaused"), None)
+        c.send("Fetch.fulfillRequest", s, requestId=paused["params"]["requestId"], responseCode=200,
+               responseHeaders=[{"name": "Set-Cookie", "value": "made=3; Path=/"}], body="bWFkZQ==")
+        got = (c.value(s, "window.made"), sent().get("cookie"))
+        check("order: a made-up answer sets its cookie", got == ("made", "made=3"), got)
+        c.send("Fetch.disable", s)
+        c.send("Page.reload", s)
+        c.until(s, "document.readyState", "complete")
+        check("a page of localhost reloads", c.value(s, "location.href") == base)
+    Echo.password = "me:secret"
+    with Browser(f"--proxy-server={base}") as b:
+        c = Client(b.port)
+        _, s = c.page()
+        c.send("Fetch.enable", s, handleAuthRequests=True)
+        c.send("Page.enable", s)
+        c.events.clear()
+        c.seq += 1
+        c.value(s, "setTimeout(()=>{location='http://proxied.example/'},0);1")
+        done = set()
+        end = time.time() + 8
+        while time.time() < end and c.value(s, "location.host") != "proxied.example":
+            for e in list(c.events):
+                i = (e.get("method"), e.get("params", {}).get("requestId"))
+                if i in done or i[1] is None:
+                    continue
+                done.add(i)
+                if i[0] == "Fetch.requestPaused":
+                    c.send("Fetch.continueRequest", s, requestId=i[1])
+                elif i[0] == "Fetch.authRequired":
+                    c.send("Fetch.continueWithAuth", s, requestId=i[1], authChallengeResponse=dict(response="ProvideCredentials", username="me", password="secret"))
+            time.sleep(0.02)
+        c.send("Fetch.disable", s)
+        got = c.value(s, "location.host+' '+document.body.textContent")
+        check("order: a login for the proxy", Echo.challenged >= 1 and str(got).startswith("proxied.example {"), (Echo.challenged, got))
+    Echo.password = ""
+    web.shutdown()
+
+
 @section
 def pool_reuse():
     """Going through /dev/fd must still work behind the lock, while scripted or injected processes are not reused when files are enabled."""
@@ -365,7 +604,7 @@ def pool_reuse():
         for _ in range(6):
             target, s = c.page()
             c.send("Page.getFrameTree", s)
-            seen.append(tuple(sorted(b.children())))
+            seen.append(tuple(sorted(b.page_processes())))
             c.send("Target.closeTarget", targetId=target)
             time.sleep(0.15)
         every = {p for t in seen for p in t}
@@ -375,7 +614,7 @@ def pool_reuse():
         for _ in range(5):
             target, s = c.page()
             c.value(s, "1")
-            seen_scripted.append(tuple(sorted(b.children())))
+            seen_scripted.append(tuple(sorted(b.page_processes())))
             c.send("Target.closeTarget", targetId=target)
             time.sleep(0.15)
         every_scripted = {p for t in seen_scripted for p in t}
@@ -385,7 +624,7 @@ def pool_reuse():
         for _ in range(5):
             target, s = c.page()
             c.send("Page.setDocumentContent", s, frameId=target, html="<p>x")
-            seen_content.append(tuple(sorted(b.children())))
+            seen_content.append(tuple(sorted(b.page_processes())))
             c.send("Target.closeTarget", targetId=target)
             time.sleep(0.15)
         every_content = {p for t in seen_content for p in t}
@@ -397,7 +636,7 @@ def pool_reuse():
         for _ in range(6):
             target, s = c.page()
             c.value(s, "1")
-            seen_nofile.append(tuple(sorted(b.children())))
+            seen_nofile.append(tuple(sorted(b.page_processes())))
             c.send("Target.closeTarget", targetId=target)
             time.sleep(0.15)
         every_nofile = {p for t in seen_nofile for p in t}

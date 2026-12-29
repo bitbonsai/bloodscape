@@ -1,0 +1,276 @@
+/// One page's network when it is in another process: both ends of the socket between them.
+///
+/// The page process keeps its I/O thread, which has no sockets there. It answers what stays local
+/// (`data:`, a file the user opened, fonts) and passes the rest on. In the network process a thread for
+/// each page runs the same loop (`io.blood`) with the page's commands coming from here. They are of a type
+/// that can't say anything privileged (`net.PageCmd`), and a page that sends anything else is cut off.
+namespace net
+
+/// How long either side waits for the other to finish with a page.
+priv const OVER_NS: u64 = 2_000_000_000
+
+@derive(Copy, Eq)
+priv enum Waits { Answer, Cookies, Socket }
+
+pub linear struct Link {
+    /// One descriptor, none once the other side is gone.
+    fd: Vec<std.os.Fd>
+    /// This is the network process.
+    serves: bool
+    /// It serves one page after the other.
+    keep: bool = false
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_at: u64 = 0
+    /// The poller tells when more can be written.
+    writing: bool = false
+    /// Nothing is under way: before the first job, and after `PageCmd.Over`.
+    over: bool = false
+    /// Network process: what the loop says to the page.
+    out: Vec<std.sync.Channel<Event>>
+    /// Page process: what waits for an answer from over there.
+    waits: Map<u64, Waits>
+}
+
+pub fn Link.new(move fd: std.os.Fd, serves: bool) -> Link {
+    let fds = Vec.new_linear<std.os.Fd>()
+    fds.push_linear(move fd)
+    Link { fd: move fds, serves, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), out: Vec.new_linear<std.sync.Channel<Event>>(), waits: Map.new() }
+}
+
+pub fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { fd, out, serves, .. } = move l
+    // A page process has one socket for all its pages.
+    Vec.drain_with(move fd, { move f => if serves { std.sys.Net.close_quiet(move f) } else { let _ = std.os.into_raw(move f) } })
+    Vec.drain_with(move out, { move c => c.release() })
+}
+
+/// Take the socket into the poller. False when it is no good.
+pub fn Io.link_open(mut io: Io, move l: Link) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let ok = (try std.sys.Net.set_nonblocking(l.fd[0], true)).is_ok()
+        && (try std.sys.Poll.register_fd(mut io.poller, l.fd[0].borrow(), std.sys.Token { raw: TOKEN_LINK }, std.sys.Interest.of(.Readable))).is_ok()
+    io.link.push_linear(move l)
+    ok
+}
+
+pub fn Io.linked(io: Io) -> bool { !io.link.is_empty_linear() && !io.link[0].fd.is_empty_linear() }
+
+/// A new page over the same socket.
+pub fn Io.link_begin(mut io: Io) { if !io.link.is_empty_linear() { io.link[0].over = false } }
+
+// ---- The page process
+
+/// Whether the page process answers a request by itself.
+priv fn is_local(url: str) -> bool {
+    let t = lower(url[0..url.floor_char_boundary(std.num.min(url.len(), 64))]).trim()
+    !(t.starts_with("http:") || t.starts_with("https:"))
+}
+
+/// Send a command on its way to the network process. Gives back what is answered here.
+pub fn Io.pass_on(mut io: Io, move c: Cmd) -> Option<Cmd> needs { std.sys.Net, std.sys.Poll } {
+    match c {
+        .Start { req, .. } if is_local(req.url) => return .Some(move c)
+        .Cancel(id) if io.ids.contains(id.raw) => return .Some(move c)
+        // The browser process has all of these, and tells the network process itself.
+        .AllCookies(id) => { io.emit(.CookieList { id, cookies: [] }); return .None }
+        .SnapshotHttp(id) => { io.emit(.Done { id, bytes: [] }); return .None }
+        .PutCookies(_) | .LoadCookies(_) | .ClearCookies | .RestoreHttp(_) | .ClearHttp | .ProxyLogin | .SetHeaders(_)
+            | .IgnoreCertificateErrors(_) | .AllowNavigation(_) | .AllowHistory | .Windows(_) | .Finish => return .None
+        .ParkPage(_) | .BeginPage | .ReadFile | .ReadParts | .ReadUpload | .ListFonts(_) | .FinishFonts(_) | .CheckFonts
+            | .LoadCache | .SaveCache | .Quit => return .Some(move c)
+        _ => {}
+    }
+    let .Some(out) = PageCmd.of(move c) else { return .None }
+    let wait: Option<(u64, Waits)> = match out {
+        .Start { id, .. } => .Some((id.raw, .Answer))
+        .Cookie { id, .. } | .RequestCookies { id, .. } => .Some((id.raw, .Cookies))
+        .WsOpen { id, .. } => .Some((id.raw, .Socket))
+        _ => .None
+    }
+    if wait is .Some(w) {
+        io.link[0].waits.insert(w.0, w.1)
+        if !io.linked() { io.link_answer_all(); return .None }
+    }
+    if io.linked() { put_command(mut io.link[0].tx, out) }
+    .None
+}
+
+/// The network process is gone. Whoever waits for it hears that.
+pub fn Io.link_answer_all(mut io: Io) {
+    let waits = std.mem.replace(mut io.link[0].waits, Map.new())
+    let list: Vec<(u64, Waits)> = []
+    waits.for_each { k, w => list.push((k, w)) }
+    for w in list {
+        let id = ReqId { raw: w.0 }
+        match w.1 {
+            .Answer => io.emit(.Failed { id, kind: .Connect, message: "the network process has ended" })
+            .Cookies => io.emit(.Cookies { id, text: "" })
+            .Socket => io.emit(.WsClosed { id, code: 1006, reason: "", clean: false })
+        }
+    }
+}
+
+pub fn Io.link_heard(mut io: Io, e: Event) {
+    let done: Option<u64> = match e {
+        .Done { id, .. } | .Failed { id, .. } | .Cookies { id, .. } | .WsClosed { id, .. } => .Some(id.raw)
+        // The page sends the next hop as a request of its own.
+        .Head { id, head } if !head.hop.is_empty() => .Some(id.raw)
+        _ => .None
+    }
+    if done is .Some(raw) { let _ = io.link[0].waits.remove(raw) }
+}
+
+/// This page is finished with the network. True when the other side has said so too, and nothing more
+/// can come: the next page starts on a quiet wire.
+pub fn Io.link_over(mut io: Io) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    if io.link.is_empty_linear() || io.link[0].serves || io.link[0].over { return true }
+    io.link[0].waits = Map.new()
+    if !io.linked() { return false }
+    put_command(mut io.link[0].tx, .Over)
+    let until = std.sys.Clock.now() + OVER_NS
+    let evs: Vec<std.sys.PollEvent> = []
+    while true {
+        io.link_flush()
+        io.link_read()
+        if io.link[0].over { return true }
+        let now = std.sys.Clock.now()
+        if !io.linked() || now >= until { return false }
+        evs.clear()
+        if (try std.sys.Poll.wait(mut io.poller, mut evs, .Some(until - now))).is_err() { return false }
+    }
+    false
+}
+
+// ---- Both
+
+/// The other side has gone, or isn't who it should be.
+pub fn Io.link_break(mut io: Io) needs { std.sys.Net, std.sys.Poll } {
+    if move (try io.link[0].fd.pop_linear()) is .Ok(f) {
+        let _ = try std.sys.Poll.deregister_fd(mut io.poller, f.borrow())
+        // The number stays taken in a page process, so that no other descriptor gets it.
+        if io.link[0].serves { std.sys.Net.close_quiet(move f) } else { let _ = std.os.into_raw(move f) }
+    }
+    io.link[0].tx.clear()
+    io.link[0].tx_at = 0
+    if io.link[0].serves { io.quit = true } else { io.link_answer_all() }
+}
+
+/// Write what there is to say, as much as the socket takes.
+pub fn Io.link_flush(mut io: Io) needs { std.sys.Net, std.sys.Poll } {
+    if io.link.is_empty_linear() { return }
+    if io.link[0].serves {
+        while move io.link[0].out[0].try_recv() is .Ok(e) { put_event(mut io.link[0].tx, e) }
+    }
+    if !io.linked() { return }
+    while io.link[0].tx_at < io.link[0].tx.len() {
+        match try write_packet(io.link[0].fd, io.link[0].tx, io.link[0].tx_at) {
+            .Ok(n) => io.link[0].tx_at += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { io.link_break(); return }
+                if !io.link[0].writing { io.link_watch(true) }
+                return
+            }
+        }
+    }
+    if io.link[0].tx.len() > 0 {
+        // Don't hold on to the room a large answer took.
+        if io.link[0].tx.len() > 262_144 { io.link[0].tx = std.bytes.Bytes.new() } else { io.link[0].tx.clear() }
+        io.link[0].tx_at = 0
+    }
+    if io.link[0].writing { io.link_watch(false) }
+}
+
+pub fn Io.link_watch(mut io: Io, writing: bool) needs { std.sys.Net, std.sys.Poll } {
+    io.link[0].writing = writing
+    let want = if writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.modify_fd(mut io.poller, io.link[0].fd[0].borrow(), std.sys.Token { raw: TOKEN_LINK }, want)).is_err() { io.link_break() }
+}
+
+/// Take what has come and act on it.
+pub fn Io.link_read(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    if io.link.is_empty_linear() { return }
+    // A bound on each turn, so that other events get theirs. The poller tells again.
+    for _ in 0..64 {
+        // A page process that ends still listens for the other side's `Over`.
+        if !io.linked() || io.quit && io.link[0].serves { return }
+        let rx = std.mem.replace(mut io.link[0].rx, std.bytes.Bytes.new())
+        let got = read_packet(io.link[0].fd, mut rx, 262_144)
+        io.link[0].rx = move rx
+        if got == -1 { return }
+        if got <= 0 { io.link_break(); return }
+        let at: u64 = 0
+        while true {
+            let end = frame_end(io.link[0].rx.view_range(at, io.link[0].rx.len()))
+            if end is .None { io.link_break(); return }
+            let n = end ?? 0
+            if n == 0 { break }
+            if !io.link_frame(at, at + n) { io.link_break(); return }
+            if io.link[0].fd.is_empty_linear() { return }
+            at += n
+        }
+        io.link[0].rx.consume(at)
+        if io.link[0].rx.is_empty() && at > 262_144 { io.link[0].rx = std.bytes.Bytes.new() }
+        if got < 65_536 { return }
+    }
+}
+
+/// One frame of the input. False when it is not what the other side may send.
+pub fn Io.link_frame(mut io: Io, from: u64, to: u64) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    if !io.link[0].serves {
+        match move read_event(io.link[0].rx.view_range(from, to)) {
+            .Event(e) => {
+                // What still comes for a page that is over is nobody's.
+                io.link_heard(e)
+                io.emit(move e)
+            }
+            .Over => io.link[0].over = true
+            .Broken => return false
+        }
+        return true
+    }
+    // A page speaks only between the browser's `Begin` and its own `Over`.
+    if io.link[0].over { return false }
+    let .Some(said) = read_command(io.link[0].rx.view_range(from, to)) else { return false }
+    let .Some(c) = said.command() else { io.page_over(); return true }
+    // Files are the page process's own affair, under the system's lock.
+    if c is .Start { id, req } && is_local(req.url) { io.refuse(id, .Blocked, "only web addresses are fetched here"); return true }
+    io.command(move c)
+    true
+}
+
+// ---- The network process
+
+/// The page has no more to say: end what is under way, and say so behind everything else.
+pub fn Io.page_over(mut io: Io) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    stop_page(mut io, true)
+    io.link[0].over = true
+    io.tell_cookies()
+    io.link_flush()
+    if !io.linked() { return }
+    put_over(mut io.link[0].tx)
+    io.link_flush()
+    if io.link[0].keep { return }
+    let until = std.sys.Clock.now() + OVER_NS
+    while io.linked() && io.link[0].tx.len() > 0 && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(1))
+        io.link_flush()
+    }
+    io.quit = true
+}
+
+/// The browser process has the job's result and wants the rest. The page said `Over` before it gave
+/// that result, so it is in the socket already.
+pub fn Io.finish_job(mut io: Io, ticket: u64, snapshot: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    if io.link.is_empty_linear() || io.desk.is_empty_linear() { return }
+    if !io.link[0].over { io.link_read() }
+    let ok = io.link[0].over
+    let now = io.unix
+    let cookies = if snapshot && ok { io.jar.with_mutex({ mut jar => jar.all(now) }) } else { [] }
+    let http = if snapshot && ok { std.text.from_utf8(snapshot_http(io.cache)) ?? "" } else { "" }
+    let link = io.link_id
+    let said = HostSay.Snapshot { link, ok, cookies: move cookies, http: move http }
+    io.desk[0].with_mutex({ mut d => d.say(said) })
+    if ok { park_page(mut io, ticket) } else { io.link_break() }
+}

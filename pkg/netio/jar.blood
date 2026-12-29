@@ -5,9 +5,29 @@ pub enum CookieFrom { Http, Script }
 
 /// Creation order is stable across replacement. The bounded vector also gives us ordered
 /// export without maintaining a second index.
-pub struct Jar { priv list: Vec<Cookie> }
+pub struct Jar {
+    priv list: Vec<Cookie>
+    /// Counts what servers and scripts changed, and how much of that the browser process has heard.
+    priv changes: u64 = 0
+    priv told: u64 = 0
+}
 pub fn Jar.new() -> Jar { Jar { list: [] } }
-pub fn Jar.clear(mut jar: Jar) { jar.list.clear() }
+pub fn Jar.clear(mut jar: Jar) { jar.list.clear(); jar.changes += 1 }
+
+
+/// Exactly these cookies, as the browser process has them.
+pub fn Jar.replace(mut jar: Jar, list: Vec<Cookie>, now: i64) {
+    jar.list.clear()
+    for c in list { jar.put(c.clone(), now) }
+    jar.told = jar.changes
+}
+
+/// All cookies if any changed since the last call.
+pub fn Jar.news(mut jar: Jar, now: i64) -> Option<Vec<Cookie>> {
+    if jar.told == jar.changes { return .None }
+    jar.told = jar.changes
+    .Some(jar.all(now))
+}
 
 priv fn matches_domain(host: str, domain: str) -> bool {
     host == domain || (host.len() > domain.len() && host.ends_with(domain)
@@ -52,6 +72,7 @@ pub fn Jar.put(mut jar: Jar, move c: Cookie, now: i64) {
     for i in 0..jar.list.len() {
         if jar.list[i].domain != c.domain || jar.list[i].partition != c.partition || jar.list[i].cross_site_ancestor != c.cross_site_ancestor { continue }
         if jar.list[i].name == c.name && jar.list[i].path == c.path && jar.list[i].host_only == c.host_only {
+            jar.changes += 1
             if stale(c, now) { let _ = try jar.list.remove(i) } else { jar.list[i] = move c }
             return
         }
@@ -59,6 +80,7 @@ pub fn Jar.put(mut jar: Jar, move c: Cookie, now: i64) {
         if first > i { first = i }
     }
     if stale(c, now) { return }
+    jar.changes += 1
     if count >= 180 { let _ = try jar.list.remove(first) }
     if jar.list.len() >= 3000 { let _ = try jar.list.remove(0) }
     jar.list.push(move c)
@@ -229,6 +251,16 @@ pub fn Io.document_cookie(mut io: Io, url: str, set: str, top: str, above: [str]
     let ancestor = if top == url { false } else if (try std.url.parse(top)).ok() is .Some(t) { site_rel(t,u) == .Cross || strangers(u, above) } else { true }
     // In a frame below another site only `SameSite=None` cookies are there, for scripts too.
     let rel: SiteRel = if ancestor { .Cross } else { .Same }
-    if !set.is_empty() { io.jar.set_line(u, set, .Script, rel, false, io.unix,top,ancestor) }
-    io.jar.header(u, rel, false, io.unix, true,top,ancestor)
+    let now = io.unix
+    io.jar.with_mutex({ mut jar =>
+        if !set.is_empty() { jar.set_line(u, set, .Script, rel, false, now,top,ancestor) }
+        jar.header(u, rel, false, now, true,top,ancestor)
+    })
+}
+
+/// What a `Cookie` header to `url` would hold, HttpOnly cookies included.
+pub fn Io.request_cookies(io: Io, url: str, top: str, ancestor: bool) -> str {
+    let .Some(u) = (try std.url.parse(url)).ok() else { return "" }
+    let now = io.unix
+    io.jar.with_mutex({ mut jar => jar.header(u, .Same, true, now, false, top, ancestor) })
 }
