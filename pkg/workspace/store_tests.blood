@@ -20,7 +20,10 @@ test "SpacesIndex excludes private profiles and round-trips through JSON" {
     assert idx.profiles[1].name == "Work"
     assert idx.profiles[1].spaces.len() == 1
 
-    let encoded = encode_spaces_index(idx)
+    let encoded = match encode_spaces_index(idx) {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
     let decoded = match decode_spaces_index(encoded) {
         .Ok(v) => v
         .Err(_) => { assert false; SpacesIndex {} }
@@ -28,19 +31,22 @@ test "SpacesIndex excludes private profiles and round-trips through JSON" {
     assert decoded == idx
 }
 
-test "WorkspaceSnapshot round-trips through JSON, omits private profiles, and restores dormant" {
+test "WorkspaceSnapshot round-trips through JSON, omits private profiles, strips credentials, and restores dormant" {
     let w = Workspace.new()
     let sid = w.active_space_id ?? 0
     let fid = w.create_folder(sid, "Daily") ?? 0
 
-    let (t1_o, _) = w.create_tab(sid, "https://docs.test/guide?q=\"hello\"&a=1", "Guide & \"Notes\"", true)
+    let (t1_o, _) = w.create_tab(sid, "https://pinuser:pinpass@docs.test/guide?q=\"hello\"&a=1", "Guide & \"Notes\"", true)
     let (t2_o, _) = w.create_tab(sid, "https://news.test", "News", true)
     let (t3_o, _) = w.create_tab(sid, "https://chat.test", "Chat", true)
     let t1 = t1_o ?? 0
     let t2 = t2_o ?? 0
     let t3 = t3_o ?? 0
 
-    assert w.add_pin_to_folder(sid, fid, t1)
+    let (add_ok, _) = w.add_pin_to_folder(sid, fid, t1)
+    assert add_ok
+    // Navigate pinned tab to another credential-bearing URL.
+    assert w.update_tab_page(t1, "https://alice:password@docs.test/guide?q=\"hello\"&a=1", "Guide & \"Notes\"", 0.0)
     assert w.favorite_tab(t2)
     assert w.update_tab_page(t3, "https://chat.test/room", "Chat Room", 312.25)
     assert w.set_tab_flags(t3, TabFlags { playing_audio: true, has_beforeunload: true })
@@ -50,13 +56,23 @@ test "WorkspaceSnapshot round-trips through JSON, omits private profiles, and re
     let priv_sid = w.create_space(priv_pid, "Secret", "eye-off", 0x000000) ?? 0
     let (_, _) = w.create_tab(priv_sid, "https://secret.test", "Secret", false)
 
-    // Archive one tab so archived[] round-trip is tested too.
-    let (t_arch_o, _) = w.create_tab(sid, "https://archived.test", "Archived", false)
+    // Archive one credential-bearing tab so archived[] sanitization & round-trip are tested.
+    let (t_arch_o, _) = w.create_tab(sid, "https://archuser:archpass@archived.test/page", "Archived", false)
     let _ = t_arch_o
     let _ = w.tick_lifecycle(600, LifecycleConfig { sleep_after_secs: 600, archive_after_secs: 600 })
 
     let snap = w.to_snapshot()
-    let json = encode_snapshot(snap)
+    let json = match encode_snapshot(snap) {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+
+    // Encoded snapshot must never contain embedded credentials.
+    assert !json.contains("pinuser")
+    assert !json.contains("pinpass")
+    assert !json.contains("alice:password")
+    assert !json.contains("archuser")
+    assert !json.contains("archpass")
 
     let restored = match decode_workspace(json) {
         .Ok(v) => v
@@ -70,15 +86,17 @@ test "WorkspaceSnapshot round-trips through JSON, omits private profiles, and re
     assert restored.spaces[0].folders[0].pins == [t1]
     assert restored.profiles[0].favorites == [t2]
     assert restored.archived.len() == 1
-    assert restored.archived[0].url == "https://archived.test"
+    assert restored.archived[0].url == "https://archived.test/page"
     assert restored.open_secs == 600
 
-    // Every restored tab starts Sleeping with clean runtime flags.
+    // Every restored tab starts Sleeping with clean runtime flags and sanitized URLs.
     assert restored.tabs.len() == 3
     for i in 0..restored.tabs.len() {
         assert restored.tabs[i].lifecycle == .Sleeping
         assert restored.tabs[i].flags == TabFlags {}
     }
+    assert restored.tabs[0].url == "https://docs.test/guide?q=\"hello\"&a=1"
+    assert restored.tabs[0].canonical_url == "https://docs.test/guide?q=\"hello\"&a=1"
     assert restored.tabs[0].title == "Guide & \"Notes\""
     assert restored.tabs[2].scroll_y == 312.25
 }
@@ -119,4 +137,101 @@ test "decoder rejects future schema versions, malformed JSON, and oversized fiel
     }
     many.push_str("]}]}")
     assert decode_spaces_index(many.to_str() ?? "") is .Err(.LimitExceeded)
+}
+
+test "decoder rejects corrupt membership, cross-profile selections, duplicates, orphans, and exhausted IDs" {
+    // 1. Cross-profile active_tab (Space 2 in Profile 1 selects Tab 5 belonging to Space 4 in Profile 3).
+    let foreign_active = "{\"schema_version\":1,\"active_space_id\":2,\"open_secs\":0,\"next_id\":10,\"profiles\":[{\"id\":1,\"name\":\"P1\",\"icon\":\"\",\"color\":0,\"is_private\":false,\"favorites\":[],\"spaces\":[2]},{\"id\":3,\"name\":\"P2\",\"icon\":\"\",\"color\":0,\"is_private\":false,\"favorites\":[],\"spaces\":[4]}],\"spaces\":[{\"id\":2,\"profile_id\":1,\"name\":\"S1\",\"icon\":\"\",\"color\":0,\"pins\":[],\"folders\":[],\"today\":[],\"active_tab\":5},{\"id\":4,\"profile_id\":3,\"name\":\"S2\",\"icon\":\"\",\"color\":0,\"pins\":[],\"folders\":[],\"today\":[5],\"active_tab\":5}],\"tabs\":[{\"id\":5,\"space_id\":4,\"kind\":\"today\",\"url\":\"https://x.test\",\"canonical_url\":\"\",\"title\":\"\",\"scroll_y\":0,\"last_viewed_open_secs\":0}],\"archived\":[]}"
+    assert decode_snapshot(foreign_active) is .Err(.InvalidField)
+
+    // 2. Foreign tab ID inside a folder of another Profile.
+    let foreign_folder = "{\"schema_version\":1,\"active_space_id\":2,\"open_secs\":0,\"next_id\":10,\"profiles\":[{\"id\":1,\"name\":\"P1\",\"icon\":\"\",\"color\":0,\"is_private\":false,\"favorites\":[],\"spaces\":[2]},{\"id\":3,\"name\":\"P2\",\"icon\":\"\",\"color\":0,\"is_private\":false,\"favorites\":[],\"spaces\":[4]}],\"spaces\":[{\"id\":2,\"profile_id\":1,\"name\":\"S1\",\"icon\":\"\",\"color\":0,\"pins\":[],\"folders\":[{\"id\":6,\"name\":\"F\",\"open\":true,\"pins\":[5]}],\"today\":[],\"active_tab\":null},{\"id\":4,\"profile_id\":3,\"name\":\"S2\",\"icon\":\"\",\"color\":0,\"pins\":[],\"folders\":[],\"today\":[],\"active_tab\":null}],\"tabs\":[{\"id\":5,\"space_id\":4,\"kind\":\"pinned\",\"url\":\"https://x.test\",\"canonical_url\":\"\",\"title\":\"\",\"scroll_y\":0,\"last_viewed_open_secs\":0}],\"archived\":[]}"
+    assert decode_snapshot(foreign_folder) is .Err(.InvalidField)
+
+    // 3. Orphan tab (present in tabs[] but not in today/pins/folders/favorites).
+    let orphan_tab = "{\"schema_version\":1,\"active_space_id\":2,\"open_secs\":0,\"next_id\":10,\"profiles\":[{\"id\":1,\"name\":\"P1\",\"icon\":\"\",\"color\":0,\"is_private\":false,\"favorites\":[],\"spaces\":[2]}],\"spaces\":[{\"id\":2,\"profile_id\":1,\"name\":\"S1\",\"icon\":\"\",\"color\":0,\"pins\":[],\"folders\":[],\"today\":[],\"active_tab\":null}],\"tabs\":[{\"id\":5,\"space_id\":2,\"kind\":\"today\",\"url\":\"https://x.test\",\"canonical_url\":\"\",\"title\":\"\",\"scroll_y\":0,\"last_viewed_open_secs\":0}],\"archived\":[]}"
+    assert decode_snapshot(orphan_tab) is .Err(.InvalidField)
+
+    // 4. Non-reciprocal Profile/Space (Space 2 missing from Profile 1's spaces list).
+    let non_recip = "{\"schema_version\":1,\"active_space_id\":2,\"open_secs\":0,\"next_id\":10,\"profiles\":[{\"id\":1,\"name\":\"P1\",\"icon\":\"\",\"color\":0,\"is_private\":false,\"favorites\":[],\"spaces\":[]}],\"spaces\":[{\"id\":2,\"profile_id\":1,\"name\":\"S1\",\"icon\":\"\",\"color\":0,\"pins\":[],\"folders\":[],\"today\":[],\"active_tab\":null}],\"tabs\":[],\"archived\":[]}"
+    assert decode_snapshot(non_recip) is .Err(.InvalidField)
+
+    // 5. Duplicate space ID in SpacesIndex across two profiles.
+    let dup_idx = "{\"schema_version\":1,\"profiles\":[{\"profile_id\":1,\"name\":\"P1\",\"icon\":\"\",\"color\":0,\"spaces\":[{\"id\":10,\"name\":\"A\",\"icon\":\"\",\"color\":0}]},{\"profile_id\":2,\"name\":\"P2\",\"icon\":\"\",\"color\":0,\"spaces\":[{\"id\":10,\"name\":\"B\",\"icon\":\"\",\"color\":0}]}]}"
+    assert decode_spaces_index(dup_idx) is .Err(.InvalidField)
+
+    // 6. Missing original Space for an archived entry IS valid (deleted Space remains restorable).
+    let arch_missing_space = "{\"schema_version\":1,\"active_space_id\":2,\"open_secs\":0,\"next_id\":10,\"profiles\":[{\"id\":1,\"name\":\"P1\",\"icon\":\"\",\"color\":0,\"is_private\":false,\"favorites\":[],\"spaces\":[2]}],\"spaces\":[{\"id\":2,\"profile_id\":1,\"name\":\"S1\",\"icon\":\"\",\"color\":0,\"pins\":[],\"folders\":[],\"today\":[],\"active_tab\":null}],\"tabs\":[],\"archived\":[{\"id\":9,\"space_id\":777,\"url\":\"https://old.test\",\"title\":\"Old\",\"archived_at_open_secs\":10}]}"
+    assert decode_snapshot(arch_missing_space) is .Ok(_)
+
+    // 7. Exhausted entity ID / next_id (u64::MAX = 18446744073709551615) rejected on decode.
+    let max_next = "{\"schema_version\":1,\"active_space_id\":null,\"open_secs\":0,\"next_id\":18446744073709551615,\"profiles\":[],\"spaces\":[],\"tabs\":[],\"archived\":[]}"
+    assert decode_snapshot(max_next) is .Err(.LimitExceeded)
+
+    // 8. Workspace.from_snapshot with max_seen == MAX_ENTITY_ID does not overflow and blocks further allocs.
+    let max_snap = WorkspaceSnapshot {
+        active_space_id: .Some(MAX_ENTITY_ID),
+        next_id: 1,
+        profiles: [Profile { id: 1, name: "P", icon: "", color: 0, spaces: [MAX_ENTITY_ID] }],
+        spaces: [Space { id: MAX_ENTITY_ID, profile_id: 1, name: "S", icon: "", color: 0 }],
+    }
+    let max_w = Workspace.from_snapshot(max_snap)
+    let (over_tab, _) = max_w.create_tab(MAX_ENTITY_ID, "https://x.test", "X", false)
+    assert over_tab.is_none()
+}
+
+test "fallible bounded encode refuses snapshots and indexes exceeding byte limits" {
+    // 1. SpacesIndex exceeding MAX_INDEX_BYTES (512 KiB): 32 profiles * 64 spaces * 256-byte names > 512 KiB.
+    let big_name_b = std.bytes.Bytes.with_capacity(256)
+    for _ in 0..256 { big_name_b.push_str("n") }
+    let big_name = big_name_b.to_str() ?? "n"
+
+    let big_idx = SpacesIndex { schema_version: SCHEMA_VERSION }
+    let sid_counter: u64 = 100
+    for pi in 0..MAX_PROFILES {
+        let pe = ProfileIndexEntry {
+            profile_id: pi + 1,
+            name: big_name.clone(),
+            icon: "",
+            color: 0,
+        }
+        for _ in 0..MAX_SPACES_PER_PROFILE {
+            pe.spaces.push(SpaceIndexEntry {
+                id: sid_counter,
+                name: big_name.clone(),
+                icon: "",
+                color: 0,
+            })
+            sid_counter += 1
+        }
+        big_idx.profiles.push(move pe)
+    }
+    assert encode_spaces_index(big_idx) is .Err(.TooLarge)
+
+    // 2. WorkspaceSnapshot exceeding MAX_SNAPSHOT_BYTES (16 MiB): 260 tabs with 65,000-byte URLs > 16 MiB.
+    let big_url_b = std.bytes.Bytes.with_capacity(65_000)
+    big_url_b.push_str("https://x.test/")
+    for _ in 0..64_985 { big_url_b.push_str("a") }
+    let big_url = big_url_b.to_str() ?? "https://x.test/"
+
+    let big_snap = WorkspaceSnapshot {
+        schema_version: SCHEMA_VERSION,
+        active_space_id: .Some(2),
+        next_id: 1000,
+        profiles: [Profile { id: 1, name: "P", icon: "", color: 0, spaces: [2] }],
+        spaces: [Space { id: 2, profile_id: 1, name: "S", icon: "", color: 0 }],
+    }
+    for i in 0..260 {
+        let tid = 10 + i
+        big_snap.spaces[0].today.push(tid)
+        big_snap.tabs.push(TabItem {
+            id: tid,
+            space_id: 2,
+            kind: .Today,
+            url: big_url.clone(),
+            canonical_url: "",
+            title: "",
+        })
+    }
+    assert encode_snapshot(big_snap) is .Err(.TooLarge)
 }

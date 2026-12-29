@@ -2,7 +2,10 @@
 ///
 /// Security & memory guarantees:
 /// - Rejects unsupported newer schema versions (`> 1`) and version `0`.
-/// - Enforces strict byte, count, depth, and string-length bounds before/during decode.
+/// - Enforces strict byte, count, depth, and string-length bounds on both encode and decode.
+/// - Validates unique entity IDs, reciprocal Profile/Space membership, exact 1-list ownership per
+///   live tab, and legal Space selections before decode succeeds.
+/// - Strips embedded URL userinfo credentials before persistence.
 /// - Never panics on malformed, truncated, or adversarial JSON.
 /// - Never serializes private profiles, runtime flags, cookies, tokens, or secrets.
 /// - Every tab restored via `Workspace.from_snapshot` / `decode_workspace` starts `Sleeping`.
@@ -12,7 +15,12 @@ pub const SCHEMA_VERSION: u64 = 1
 pub const MAX_SNAPSHOT_BYTES: u64 = 16_777_216
 pub const MAX_INDEX_BYTES: u64 = 524_288
 pub const MAX_JSON_DEPTH: u64 = 16
-pub const MAX_TOTAL_TABS: u64 = 32_000
+
+@derive(Copy, Eq)
+pub enum EncodeError {
+    TooLarge
+    LimitExceeded
+}
 
 @derive(Copy, Eq)
 pub enum DecodeError {
@@ -90,7 +98,8 @@ pub fn Workspace.spaces_index(w: Workspace) -> SpacesIndex {
     idx
 }
 
-/// Export a persistent `WorkspaceSnapshot`, excluding private profiles and transient runtime flags.
+/// Export a persistent `WorkspaceSnapshot`, excluding private profiles, transient flags,
+/// and any embedded URL credentials.
 pub fn Workspace.to_snapshot(w: Workspace) -> WorkspaceSnapshot {
     let snap = WorkspaceSnapshot {
         schema_version: SCHEMA_VERSION,
@@ -114,7 +123,10 @@ pub fn Workspace.to_snapshot(w: Workspace) -> WorkspaceSnapshot {
         let sid = w.tabs[ti].space_id
         if w.is_space_private(sid) { continue }
         let t = w.tabs[ti].clone()
-        // Persist dormant state & clear runtime-only flags.
+        t.url = sanitize_url(t.url)
+        if t.canonical_url != "" {
+            t.canonical_url = sanitize_url(t.canonical_url)
+        }
         t.lifecycle = .Sleeping
         t.flags = TabFlags {}
         snap.tabs.push(move t)
@@ -122,13 +134,17 @@ pub fn Workspace.to_snapshot(w: Workspace) -> WorkspaceSnapshot {
     for ai in 0..w.archived.len() {
         let sid = w.archived[ai].space_id
         if w.is_space_private(sid) { continue }
-        snap.archived.push(w.archived[ai].clone())
+        let a = w.archived[ai].clone()
+        a.url = sanitize_url(a.url)
+        snap.archived.push(move a)
     }
     snap
 }
 
 /// Restore a `Workspace` from a `WorkspaceSnapshot`.
 /// Dormant-by-default: EVERY restored tab, Pin, and Favorite starts in `TabLifecycle.Sleeping`.
+/// Overflow-safe: if `max_seen` reaches `MAX_ENTITY_ID`, `next_id` saturates so future allocations
+/// return `None` instead of wrapping.
 pub fn Workspace.from_snapshot(snap: WorkspaceSnapshot) -> Workspace {
     let max_seen: u64 = 0
     for i in 0..snap.profiles.len() {
@@ -146,7 +162,12 @@ pub fn Workspace.from_snapshot(snap: WorkspaceSnapshot) -> Workspace {
     for i in 0..snap.archived.len() {
         if snap.archived[i].id > max_seen { max_seen = snap.archived[i].id }
     }
-    let next_id = if snap.next_id > max_seen { snap.next_id } else { max_seen + 1 }
+    let next_id = if max_seen >= MAX_ENTITY_ID {
+        0xFFFF_FFFF_FFFF_FFFF
+    } else {
+        let min_next = max_seen + 1
+        if snap.next_id >= min_next { snap.next_id } else { min_next }
+    }
     let w = Workspace {
         profiles: snap.profiles.clone(),
         spaces: snap.spaces.clone(),
@@ -161,7 +182,7 @@ pub fn Workspace.from_snapshot(snap: WorkspaceSnapshot) -> Workspace {
 }
 
 // ---------------------------------------------------------------------------
-// JSON encoding helpers
+// Bounded JSON encoding
 // ---------------------------------------------------------------------------
 
 priv fn push_u64_array(mut b: std.bytes.Bytes, xs: Vec<u64>) {
@@ -197,12 +218,18 @@ priv fn str_to_kind(s: str) -> Option<TabKind> {
 }
 
 /// Encode `SpacesIndex` as compact, versioned JSON (`schema_version: 1`).
-pub fn encode_spaces_index(idx: SpacesIndex) -> str {
+/// Fallible: refuses inputs exceeding count/string limits or `MAX_INDEX_BYTES` (including JSON escaping)
+/// so callers can retain the last good file on disk.
+pub fn encode_spaces_index(idx: SpacesIndex) -> Result<str, EncodeError> {
+    if idx.profiles.len() > MAX_PROFILES { return .Err(.LimitExceeded) }
     let b = std.bytes.Bytes.with_capacity(256)
     b.push_str("{\"schema_version\":${idx.schema_version},\"profiles\":[")
     for pi in 0..idx.profiles.len() {
         if pi > 0 { b.push_str(",") }
         let p = idx.profiles[pi]
+        if p.name.len() > MAX_NAME_BYTES || p.icon.len() > MAX_ICON_BYTES || p.spaces.len() > MAX_SPACES_PER_PROFILE {
+            return .Err(.LimitExceeded)
+        }
         b.push_str("{\"profile_id\":${p.profile_id},\"name\":")
         std.json.push_str(mut b, p.name)
         b.push_str(",\"icon\":")
@@ -211,20 +238,36 @@ pub fn encode_spaces_index(idx: SpacesIndex) -> str {
         for si in 0..p.spaces.len() {
             if si > 0 { b.push_str(",") }
             let s = p.spaces[si]
+            if s.name.len() > MAX_NAME_BYTES || s.icon.len() > MAX_ICON_BYTES {
+                return .Err(.LimitExceeded)
+            }
             b.push_str("{\"id\":${s.id},\"name\":")
             std.json.push_str(mut b, s.name)
             b.push_str(",\"icon\":")
             std.json.push_str(mut b, s.icon)
             b.push_str(",\"color\":${s.color & 0x00FF_FFFF}}")
+            if b.len() > MAX_INDEX_BYTES { return .Err(.TooLarge) }
         }
         b.push_str("]}")
+        if b.len() > MAX_INDEX_BYTES { return .Err(.TooLarge) }
     }
     b.push_str("]}")
-    b.to_str() ?? "{}"
+    if b.len() > MAX_INDEX_BYTES { return .Err(.TooLarge) }
+    .Ok(b.to_str() ?? "{}")
 }
 
 /// Encode `WorkspaceSnapshot` as compact, versioned JSON (`schema_version: 1`).
-pub fn encode_snapshot(snap: WorkspaceSnapshot) -> str {
+/// Strips embedded URL credentials and enforces count/string/byte limits (`MAX_SNAPSHOT_BYTES`
+/// including JSON escaping) so any `Ok` output is guaranteed decodable.
+pub fn encode_snapshot(snap: WorkspaceSnapshot) -> Result<str, EncodeError> {
+    if snap.profiles.len() > MAX_PROFILES
+        || snap.spaces.len() > MAX_PROFILES * MAX_SPACES_PER_PROFILE
+        || snap.tabs.len() > MAX_TOTAL_TABS
+        || snap.archived.len() > MAX_ARCHIVED_TABS
+    {
+        return .Err(.LimitExceeded)
+    }
+
     let b = std.bytes.Bytes.with_capacity(1024)
     b.push_str("{\"schema_version\":${snap.schema_version},\"active_space_id\":")
     if snap.active_space_id is .Some(sid) {
@@ -236,6 +279,13 @@ pub fn encode_snapshot(snap: WorkspaceSnapshot) -> str {
     for pi in 0..snap.profiles.len() {
         if pi > 0 { b.push_str(",") }
         let p = snap.profiles[pi]
+        if p.name.len() > MAX_NAME_BYTES
+            || p.icon.len() > MAX_ICON_BYTES
+            || p.favorites.len() > MAX_FAVORITES_PER_PROFILE
+            || p.spaces.len() > MAX_SPACES_PER_PROFILE
+        {
+            return .Err(.LimitExceeded)
+        }
         b.push_str("{\"id\":${p.id},\"name\":")
         std.json.push_str(mut b, p.name)
         b.push_str(",\"icon\":")
@@ -247,11 +297,19 @@ pub fn encode_snapshot(snap: WorkspaceSnapshot) -> str {
         b.push_str(",\"spaces\":")
         push_u64_array(mut b, p.spaces)
         b.push_str("}")
+        if b.len() > MAX_SNAPSHOT_BYTES { return .Err(.TooLarge) }
     }
     b.push_str("],\"spaces\":[")
     for si in 0..snap.spaces.len() {
         if si > 0 { b.push_str(",") }
         let s = snap.spaces[si]
+        if s.name.len() > MAX_NAME_BYTES
+            || s.icon.len() > MAX_ICON_BYTES
+            || s.folders.len() > MAX_FOLDERS_PER_SPACE
+            || s.tab_count() > MAX_TABS_PER_SPACE
+        {
+            return .Err(.LimitExceeded)
+        }
         b.push_str("{\"id\":${s.id},\"profile_id\":${s.profile_id},\"name\":")
         std.json.push_str(mut b, s.name)
         b.push_str(",\"icon\":")
@@ -262,6 +320,7 @@ pub fn encode_snapshot(snap: WorkspaceSnapshot) -> str {
         for fi in 0..s.folders.len() {
             if fi > 0 { b.push_str(",") }
             let f = s.folders[fi]
+            if f.name.len() > MAX_NAME_BYTES { return .Err(.LimitExceeded) }
             b.push_str("{\"id\":${f.id},\"name\":")
             std.json.push_str(mut b, f.name)
             b.push_str(",\"open\":")
@@ -279,39 +338,52 @@ pub fn encode_snapshot(snap: WorkspaceSnapshot) -> str {
             b.push_str("null")
         }
         b.push_str("}")
+        if b.len() > MAX_SNAPSHOT_BYTES { return .Err(.TooLarge) }
     }
     b.push_str("],\"tabs\":[")
     for ti in 0..snap.tabs.len() {
         if ti > 0 { b.push_str(",") }
         let t = snap.tabs[ti]
+        let clean_url = sanitize_url(t.url)
+        let clean_canon = if t.canonical_url != "" { sanitize_url(t.canonical_url) } else { "" }
+        if clean_url.len() > MAX_URL_BYTES || clean_canon.len() > MAX_URL_BYTES || t.title.len() > MAX_TITLE_BYTES {
+            return .Err(.LimitExceeded)
+        }
         b.push_str("{\"id\":${t.id},\"space_id\":${t.space_id},\"kind\":")
         std.json.push_str(mut b, kind_to_str(t.kind))
         b.push_str(",\"url\":")
-        std.json.push_str(mut b, t.url)
+        std.json.push_str(mut b, clean_url)
         b.push_str(",\"canonical_url\":")
-        std.json.push_str(mut b, t.canonical_url)
+        std.json.push_str(mut b, clean_canon)
         b.push_str(",\"title\":")
         std.json.push_str(mut b, t.title)
         b.push_str(",\"scroll_y\":")
         push_f64(mut b, t.scroll_y)
         b.push_str(",\"last_viewed_open_secs\":${t.last_viewed_open_secs}}")
+        if b.len() > MAX_SNAPSHOT_BYTES { return .Err(.TooLarge) }
     }
     b.push_str("],\"archived\":[")
     for ai in 0..snap.archived.len() {
         if ai > 0 { b.push_str(",") }
         let a = snap.archived[ai]
+        let clean_url = sanitize_url(a.url)
+        if clean_url.len() > MAX_URL_BYTES || a.title.len() > MAX_TITLE_BYTES {
+            return .Err(.LimitExceeded)
+        }
         b.push_str("{\"id\":${a.id},\"space_id\":${a.space_id},\"url\":")
-        std.json.push_str(mut b, a.url)
+        std.json.push_str(mut b, clean_url)
         b.push_str(",\"title\":")
         std.json.push_str(mut b, a.title)
         b.push_str(",\"archived_at_open_secs\":${a.archived_at_open_secs}}")
+        if b.len() > MAX_SNAPSHOT_BYTES { return .Err(.TooLarge) }
     }
     b.push_str("]}")
-    b.to_str() ?? "{}"
+    if b.len() > MAX_SNAPSHOT_BYTES { return .Err(.TooLarge) }
+    .Ok(b.to_str() ?? "{}")
 }
 
 // ---------------------------------------------------------------------------
-// Bounded JSON decoding helpers
+// Bounded JSON decoding & referential integrity validation
 // ---------------------------------------------------------------------------
 
 priv fn req_u64(obj: std.json.Value, key: str) -> Result<u64, DecodeError> {
@@ -320,10 +392,22 @@ priv fn req_u64(obj: std.json.Value, key: str) -> Result<u64, DecodeError> {
     .Ok(n)
 }
 
+priv fn req_entity_id(obj: std.json.Value, key: str) -> Result<u64, DecodeError> {
+    let n = match req_u64(obj, key) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if n == 0 { return .Err(.InvalidField) }
+    if n > MAX_ENTITY_ID { return .Err(.LimitExceeded) }
+    .Ok(n)
+}
+
 priv fn req_opt_u64(obj: std.json.Value, key: str) -> Result<Option<u64>, DecodeError> {
     let .Some(v) = obj.get_view(key) else { return .Ok(.None) }
     if v.is_null() { return .Ok(.None) }
     let .Some(n) = v.as_u64() else { return .Err(.InvalidField) }
+    if n == 0 { return .Err(.InvalidField) }
+    if n > MAX_ENTITY_ID { return .Err(.LimitExceeded) }
     .Ok(.Some(n))
 }
 
@@ -358,6 +442,8 @@ priv fn req_u64_array(obj: std.json.Value, key: str, max_len: u64) -> Result<Vec
     for i in 0..arr.len() {
         let .Some(elem) = arr.at_view(i) else { return .Err(.InvalidField) }
         let .Some(n) = elem.as_u64() else { return .Err(.InvalidField) }
+        if n == 0 { return .Err(.InvalidField) }
+        if n > MAX_ENTITY_ID { return .Err(.LimitExceeded) }
         out.push(n)
     }
     .Ok(move out)
@@ -373,7 +459,137 @@ priv fn check_schema_version(root: std.json.Value) -> Result<u64, DecodeError> {
     .Ok(ver)
 }
 
+/// Validate referential integrity, Profile isolation, unique IDs, exact 1-list ownership per
+/// live tab, and legal selections across a decoded `WorkspaceSnapshot`.
+priv fn validate_snapshot(snap: WorkspaceSnapshot) -> Result<bool, DecodeError> {
+    let seen_profiles: Set<u64> = Set.new()
+    let seen_spaces: Map<u64, u64> = Map.new() // space_id -> profile_id
+    let seen_folders: Set<u64> = Set.new()
+    let seen_tabs: Map<u64, u64> = Map.new() // tab_id -> index in snap.tabs
+    let seen_archived: Set<u64> = Set.new()
+    let all_ids: Set<u64> = Set.new()
+
+    // 1. Unique Profile IDs.
+    for pi in 0..snap.profiles.len() {
+        let pid = snap.profiles[pi].id
+        if !all_ids.insert(pid) || !seen_profiles.insert(pid) {
+            return .Err(.InvalidField)
+        }
+    }
+
+    // 2. Unique Space & Folder IDs, and Space.profile_id must exist.
+    for si in 0..snap.spaces.len() {
+        let s = snap.spaces[si]
+        if !seen_profiles.contains(s.profile_id) { return .Err(.InvalidField) }
+        if !all_ids.insert(s.id) { return .Err(.InvalidField) }
+        seen_spaces.insert(s.id, s.profile_id)
+        for fi in 0..s.folders.len() {
+            let fid = s.folders[fi].id
+            if !all_ids.insert(fid) || !seen_folders.insert(fid) {
+                return .Err(.InvalidField)
+            }
+        }
+    }
+
+    // 3. Reciprocal Profile <-> Space membership.
+    let claimed_spaces: Set<u64> = Set.new()
+    for pi in 0..snap.profiles.len() {
+        let p = snap.profiles[pi]
+        for k in 0..p.spaces.len() {
+            let sid = p.spaces[k]
+            let owner_pid = seen_spaces.get(sid) catch { std.NotFound { .. } => return .Err(.InvalidField) }
+            if owner_pid != p.id { return .Err(.InvalidField) }
+            if !claimed_spaces.insert(sid) { return .Err(.InvalidField) }
+        }
+    }
+    if claimed_spaces.len() != snap.spaces.len() {
+        return .Err(.InvalidField)
+    }
+
+    // 4. Unique Tab IDs, and every Tab.space_id must exist.
+    for ti in 0..snap.tabs.len() {
+        let t = snap.tabs[ti]
+        if !seen_spaces.contains(t.space_id) { return .Err(.InvalidField) }
+        if !all_ids.insert(t.id) { return .Err(.InvalidField) }
+        seen_tabs.insert(t.id, ti)
+    }
+
+    // 5. Unique Archived IDs (missing original Space is explicitly allowed).
+    for ai in 0..snap.archived.len() {
+        let a = snap.archived[ai]
+        if !all_ids.insert(a.id) || !seen_archived.insert(a.id) {
+            return .Err(.InvalidField)
+        }
+    }
+
+    // 6. Exact 1-list ownership per live tab with matching kind & Profile/Space.
+    let owned_tabs: Set<u64> = Set.new()
+    for pi in 0..snap.profiles.len() {
+        let p = snap.profiles[pi]
+        for k in 0..p.favorites.len() {
+            let tid = p.favorites[k]
+            let ti = seen_tabs.get(tid) catch { std.NotFound { .. } => return .Err(.InvalidField) }
+            let t = snap.tabs[ti]
+            if !(t.kind is .Favorite) { return .Err(.InvalidField) }
+            let t_pid = seen_spaces.get(t.space_id) catch { std.NotFound { .. } => return .Err(.InvalidField) }
+            if t_pid != p.id { return .Err(.InvalidField) }
+            if !owned_tabs.insert(tid) { return .Err(.InvalidField) }
+        }
+    }
+    for si in 0..snap.spaces.len() {
+        let s = snap.spaces[si]
+        for k in 0..s.pins.len() {
+            let tid = s.pins[k]
+            let ti = seen_tabs.get(tid) catch { std.NotFound { .. } => return .Err(.InvalidField) }
+            let t = snap.tabs[ti]
+            if !(t.kind is .Pinned) || t.space_id != s.id { return .Err(.InvalidField) }
+            if !owned_tabs.insert(tid) { return .Err(.InvalidField) }
+        }
+        for fi in 0..s.folders.len() {
+            let f = s.folders[fi]
+            for k in 0..f.pins.len() {
+                let tid = f.pins[k]
+                let ti = seen_tabs.get(tid) catch { std.NotFound { .. } => return .Err(.InvalidField) }
+                let t = snap.tabs[ti]
+                if !(t.kind is .Pinned) || t.space_id != s.id { return .Err(.InvalidField) }
+                if !owned_tabs.insert(tid) { return .Err(.InvalidField) }
+            }
+        }
+        for k in 0..s.today.len() {
+            let tid = s.today[k]
+            let ti = seen_tabs.get(tid) catch { std.NotFound { .. } => return .Err(.InvalidField) }
+            let t = snap.tabs[ti]
+            if !(t.kind is .Today) || t.space_id != s.id { return .Err(.InvalidField) }
+            if !owned_tabs.insert(tid) { return .Err(.InvalidField) }
+        }
+    }
+    if owned_tabs.len() != snap.tabs.len() {
+        return .Err(.InvalidField)
+    }
+
+    // 7. Legal selections: active_space_id and every Space.active_tab.
+    if snap.active_space_id is .Some(sid) {
+        if !seen_spaces.contains(sid) { return .Err(.InvalidField) }
+    }
+    for si in 0..snap.spaces.len() {
+        let s = snap.spaces[si]
+        if s.active_tab is .Some(tid) {
+            let ti = seen_tabs.get(tid) catch { std.NotFound { .. } => return .Err(.InvalidField) }
+            let t = snap.tabs[ti]
+            if t.kind is .Favorite {
+                let t_pid = seen_spaces.get(t.space_id) catch { std.NotFound { .. } => return .Err(.InvalidField) }
+                if t_pid != s.profile_id { return .Err(.InvalidField) }
+            } else if t.space_id != s.id {
+                return .Err(.InvalidField)
+            }
+        }
+    }
+
+    .Ok(true)
+}
+
 /// Decode a bounded, versioned `SpacesIndex` JSON document.
+/// Rejects duplicate/ambiguous Profile or Space IDs and exhausted entity IDs.
 pub fn decode_spaces_index(text: str) -> Result<SpacesIndex, DecodeError> {
     let bytes = std.bytes.of_str(text)
     if bytes.len() > MAX_INDEX_BYTES { return .Err(.TooLarge) }
@@ -389,11 +605,14 @@ pub fn decode_spaces_index(text: str) -> Result<SpacesIndex, DecodeError> {
     if !p_arr.is_array() { return .Err(.InvalidField) }
     if p_arr.len() > MAX_PROFILES { return .Err(.LimitExceeded) }
 
+    let seen_profiles: Set<u64> = Set.new()
+    let seen_spaces: Set<u64> = Set.new()
     let out = SpacesIndex { schema_version: ver }
     for pi in 0..p_arr.len() {
         let .Some(pv) = p_arr.at_view(pi) else { return .Err(.InvalidField) }
         if !pv.is_object() { return .Err(.InvalidField) }
-        let profile_id = match req_u64(pv, "profile_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let profile_id = match req_entity_id(pv, "profile_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if !seen_profiles.insert(profile_id) { return .Err(.InvalidField) }
         let name = match req_str(pv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let icon = match req_str(pv, "icon", MAX_ICON_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let color = match req_color(pv, "color") { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -405,7 +624,8 @@ pub fn decode_spaces_index(text: str) -> Result<SpacesIndex, DecodeError> {
         for si in 0..s_arr.len() {
             let .Some(sv) = s_arr.at_view(si) else { return .Err(.InvalidField) }
             if !sv.is_object() { return .Err(.InvalidField) }
-            let sid = match req_u64(sv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let sid = match req_entity_id(sv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if !seen_spaces.insert(sid) { return .Err(.InvalidField) }
             let sname = match req_str(sv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
             let sicon = match req_str(sv, "icon", MAX_ICON_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
             let scolor = match req_color(sv, "color") { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -430,7 +650,7 @@ pub fn decode_snapshot(text: str) -> Result<WorkspaceSnapshot, DecodeError> {
     }
     let active_space_id = match req_opt_u64(root, "active_space_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
     let open_secs = match req_u64(root, "open_secs") { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let next_id = match req_u64(root, "next_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let next_id = match req_entity_id(root, "next_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
 
     let snap = WorkspaceSnapshot {
         schema_version: ver,
@@ -446,7 +666,7 @@ pub fn decode_snapshot(text: str) -> Result<WorkspaceSnapshot, DecodeError> {
     for pi in 0..p_arr.len() {
         let .Some(pv) = p_arr.at_view(pi) else { return .Err(.InvalidField) }
         if !pv.is_object() { return .Err(.InvalidField) }
-        let id = match req_u64(pv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let id = match req_entity_id(pv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
         let name = match req_str(pv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let icon = match req_str(pv, "icon", MAX_ICON_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let color = match req_color(pv, "color") { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -471,8 +691,8 @@ pub fn decode_snapshot(text: str) -> Result<WorkspaceSnapshot, DecodeError> {
     for si in 0..s_arr.len() {
         let .Some(sv) = s_arr.at_view(si) else { return .Err(.InvalidField) }
         if !sv.is_object() { return .Err(.InvalidField) }
-        let id = match req_u64(sv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let profile_id = match req_u64(sv, "profile_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let id = match req_entity_id(sv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let profile_id = match req_entity_id(sv, "profile_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
         let name = match req_str(sv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let icon = match req_str(sv, "icon", MAX_ICON_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let color = match req_color(sv, "color") { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -488,7 +708,7 @@ pub fn decode_snapshot(text: str) -> Result<WorkspaceSnapshot, DecodeError> {
         for fi in 0..f_arr.len() {
             let .Some(fv) = f_arr.at_view(fi) else { return .Err(.InvalidField) }
             if !fv.is_object() { return .Err(.InvalidField) }
-            let fid = match req_u64(fv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let fid = match req_entity_id(fv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
             let fname = match req_str(fv, "name", MAX_NAME_BYTES, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
             let open = match req_bool(fv, "open") { .Ok(v) => v, .Err(e) => return .Err(e) }
             let fpins = match req_u64_array(fv, "pins", MAX_TABS_PER_SPACE) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -518,8 +738,8 @@ pub fn decode_snapshot(text: str) -> Result<WorkspaceSnapshot, DecodeError> {
     for ti in 0..t_arr.len() {
         let .Some(tv) = t_arr.at_view(ti) else { return .Err(.InvalidField) }
         if !tv.is_object() { return .Err(.InvalidField) }
-        let id = match req_u64(tv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let space_id = match req_u64(tv, "space_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let id = match req_entity_id(tv, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let space_id = match req_entity_id(tv, "space_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
         let kind_s = match req_str(tv, "kind", 16, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let .Some(kind) = str_to_kind(kind_s) else { return .Err(.InvalidField) }
         let url = match req_str(tv, "url", MAX_URL_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -533,8 +753,8 @@ pub fn decode_snapshot(text: str) -> Result<WorkspaceSnapshot, DecodeError> {
             id,
             space_id,
             kind,
-            url,
-            canonical_url,
+            url: sanitize_url(url),
+            canonical_url: if canonical_url != "" { sanitize_url(canonical_url) } else { "" },
             title,
             scroll_y,
             last_viewed_open_secs,
@@ -549,15 +769,18 @@ pub fn decode_snapshot(text: str) -> Result<WorkspaceSnapshot, DecodeError> {
     for ai in 0..a_arr.len() {
         let .Some(av) = a_arr.at_view(ai) else { return .Err(.InvalidField) }
         if !av.is_object() { return .Err(.InvalidField) }
-        let id = match req_u64(av, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let space_id = match req_u64(av, "space_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let id = match req_entity_id(av, "id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let space_id = match req_entity_id(av, "space_id") { .Ok(v) => v, .Err(e) => return .Err(e) }
         let url = match req_str(av, "url", MAX_URL_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let title = match req_str(av, "title", MAX_TITLE_BYTES, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let archived_at_open_secs = match req_u64(av, "archived_at_open_secs") { .Ok(v) => v, .Err(e) => return .Err(e) }
-        snap.archived.push(ArchivedTab { id, space_id, url, title, archived_at_open_secs })
+        snap.archived.push(ArchivedTab { id, space_id, url: sanitize_url(url), title, archived_at_open_secs })
     }
 
-    .Ok(move snap)
+    match validate_snapshot(snap) {
+        .Ok(_) => .Ok(move snap)
+        .Err(e) => .Err(e)
+    }
 }
 
 /// Decode a JSON snapshot directly into a dormant-by-default `Workspace`.

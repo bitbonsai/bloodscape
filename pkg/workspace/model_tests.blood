@@ -62,8 +62,9 @@ test "reorder today tabs and pins" {
     assert w.reorder_today_tab(sid, t3, 10)
     assert w.spaces[0].today == [t1, t2, t3]
 
-    assert w.pin_tab(t1)
-    assert w.pin_tab(t2)
+    let (p1_ok, _) = w.pin_tab(t1)
+    let (p2_ok, _) = w.pin_tab(t2)
+    assert p1_ok && p2_ok
     assert w.spaces[0].pins == [t1, t2]
     assert w.reorder_pin(sid, t2, 0)
     assert w.spaces[0].pins == [t2, t1]
@@ -77,7 +78,8 @@ test "pin, canonical_url reset, unpin, and profile-wide favorites" {
 
     let (t1_o, _) = w.create_tab(s1, "https://mail.test/inbox", "Mail", true)
     let t1 = t1_o ?? 0
-    assert w.pin_tab(t1)
+    let (pin_ok, _) = w.pin_tab(t1)
+    assert pin_ok
     assert w.tabs[0].kind == .Pinned
     assert w.tabs[0].canonical_url == "https://mail.test/inbox"
 
@@ -103,15 +105,20 @@ test "pin, canonical_url reset, unpin, and profile-wide favorites" {
     assert w.spaces[1].active_tab == .Some(t1)
     assert fav_acts == [.ActivateTab { tab_id: t1 }]
 
-    // Unfavorite returns to Today in original space.
-    assert w.unfavorite_tab(t1)
+    // Unfavorite returns to Today in original space AND clears s2's selection + demotes t1.
+    let (unfav_ok, unfav_acts) = w.unfavorite_tab(t1)
+    assert unfav_ok
     assert w.profiles[0].favorites.is_empty()
     assert w.spaces[0].today == [t1]
+    assert w.spaces[1].active_tab == .None
+    assert unfav_acts == [.DemoteToWarm { tab_id: t1 }]
 
     // Pin then unpin round-trip.
-    assert w.pin_tab(t1)
+    let (p_ok, _) = w.pin_tab(t1)
+    assert p_ok
     assert w.unpin_tab(t1)
     assert w.tabs[0].kind == .Today
+    assert w.tabs[0].canonical_url == ""
     assert w.spaces[0].today == [t1]
 }
 
@@ -130,8 +137,9 @@ test "folders: create, rename, toggle, add/remove pin, delete with archive" {
     let t1 = t1_o ?? 0
     let t2 = t2_o ?? 0
 
-    assert w.add_pin_to_folder(sid, fid, t1)
-    assert w.add_pin_to_folder(sid, fid, t2)
+    let (f1_ok, _) = w.add_pin_to_folder(sid, fid, t1)
+    let (f2_ok, _) = w.add_pin_to_folder(sid, fid, t2)
+    assert f1_ok && f2_ok
     assert w.spaces[0].folders[0].pins == [t1, t2]
 
     assert w.remove_pin_from_folder(sid, fid, t2)
@@ -219,4 +227,190 @@ test "same-profile tab move demotes active tab without CrossProfileMove and wake
     assert w.tabs[1].lifecycle == .Warm
     assert w.spaces[0].active_tab == .Some(t1)
     assert w.spaces[1].today == [t2]
+}
+
+test "moved, pinned, unfavorited, or filed Favorite repairs visible and background sibling Space B" {
+    let w = Workspace.new()
+    let p1 = w.profiles[0].id
+    let s_a = w.active_space_id ?? 0
+    let s_b = w.create_space(p1, "Sibling B", "star", 0x10B981) ?? 0
+    let s_d = w.create_space(p1, "Sibling D", "book", 0x3B82F6) ?? 0
+
+    let p2 = w.create_profile("Work", "briefcase", 0xF59E0B, false) ?? 0
+    let s_c = w.create_space(p2, "Space C", "building", 0xF59E0B) ?? 0
+
+    let (fav_o, _) = w.create_tab(s_a, "https://fav.test", "Fav", true)
+    let fav = fav_o ?? 0
+    assert w.favorite_tab(fav)
+
+    // Give Space B its own neighbor tab so repair has a real target to wake.
+    let (b_tab_o, _) = w.create_tab(s_b, "https://b.test", "B Tab", false)
+    let b_tab = b_tab_o ?? 0
+
+    // Case 1: Visible sibling Space B selects Favorite, then Favorite moves to same-Profile Space D -> B keeps selection!
+    let _ = w.switch_space(s_b)
+    let _ = w.select_tab(fav, 5)
+    assert w.spaces[1].active_tab == .Some(fav)
+    let same_prof_acts = w.move_tab_to_space(fav, s_d)
+    assert same_prof_acts.is_empty()
+    assert w.spaces[1].active_tab == .Some(fav)
+    assert w.tabs[0].lifecycle == .Active
+
+    // Case 2: Visible sibling Space B selects Favorite, then Favorite is pinned in D -> B repaired & wakes b_tab!
+    let (pin_ok, pin_acts) = w.pin_tab(fav)
+    assert pin_ok
+    assert w.spaces[1].active_tab == .Some(b_tab)
+    assert pin_acts.len() == 2
+    assert pin_acts[0] == .DemoteToWarm { tab_id: fav }
+    assert pin_acts[1] == .WakeTab { tab_id: b_tab, url: "https://b.test", scroll_y: 0.0 }
+
+    // Case 3: Re-favorite, select in visible B, file into folder in D -> B repaired & activates Warm b_tab!
+    let fid = w.create_folder(s_d, "F") ?? 0
+    assert w.favorite_tab(fav)
+    let _ = w.select_tab(fav, 10)
+    assert w.spaces[1].active_tab == .Some(fav)
+    let (file_ok, file_acts) = w.add_pin_to_folder(s_d, fid, fav)
+    assert file_ok
+    assert w.spaces[1].active_tab == .Some(b_tab)
+    assert file_acts.len() == 2
+    assert file_acts[0] == .DemoteToWarm { tab_id: fav }
+    assert file_acts[1] == .ActivateTab { tab_id: b_tab }
+
+    // Case 4: Re-favorite, select in visible B, then move cross-Profile to Space C -> terminates fav, wakes/activates b_tab!
+    assert w.favorite_tab(fav)
+    let _ = w.select_tab(fav, 15)
+    assert w.spaces[1].active_tab == .Some(fav)
+    let cross_vis = w.move_tab_to_space(fav, s_c)
+    assert w.spaces[1].active_tab == .Some(b_tab)
+    assert cross_vis.len() == 3
+    assert cross_vis[0] == .TerminateWorker { tab_id: fav }
+    assert cross_vis[1] == .CrossProfileMove {
+        tab_id: fav,
+        from_profile_id: p1,
+        to_profile_id: p2,
+        to_space_id: s_c,
+        url: "https://fav.test",
+    }
+    assert cross_vis[2] == .ActivateTab { tab_id: b_tab }
+
+    // Case 5: Background sibling Space B selects a Favorite, user switches to A, then Favorite moves to C.
+    // B must be repaired silently and switching back to B must wake/activate b_tab, never C's tab.
+    let (fav2_o, _) = w.create_tab(s_a, "https://fav2.test", "Fav2", false)
+    let fav2 = fav2_o ?? 0
+    assert w.favorite_tab(fav2)
+    let _ = w.switch_space(s_b)
+    let _ = w.select_tab(fav2, 20)
+    assert w.spaces[1].active_tab == .Some(fav2)
+    let _ = w.switch_space(s_a)
+    assert w.active_space_id == .Some(s_a)
+
+    let cross_bg = w.move_tab_to_space(fav2, s_c)
+    assert w.spaces[1].active_tab == .Some(b_tab)
+    assert cross_bg.len() == 2
+    assert cross_bg[0] == .TerminateWorker { tab_id: fav2 }
+    assert cross_bg[1] == .CrossProfileMove {
+        tab_id: fav2,
+        from_profile_id: p1,
+        to_profile_id: p2,
+        to_space_id: s_c,
+        url: "https://fav2.test",
+    }
+    let back_to_b = w.switch_space(s_b)
+    assert back_to_b == [.ActivateTab { tab_id: b_tab }]
+}
+
+test "cross-profile move strips credentials (including navigated Pin), clears flags, and timestamps Active exit" {
+    let w = Workspace.new()
+    let p1 = w.profiles[0].id
+    let s1 = w.active_space_id ?? 0
+    let p2 = w.create_profile("Work", "briefcase", 0xF59E0B, false) ?? 0
+    let s2 = w.create_space(p2, "Office", "building", 0xF59E0B) ?? 0
+
+    // Navigated Pin with credentials in both canonical_url and current url.
+    let (pin_o, _) = w.create_tab(s1, "https://pinuser:pinpass@example.test/home", "Home", true)
+    let pin_id = pin_o ?? 0
+    let (pin_ok, _) = w.pin_tab(pin_id)
+    assert pin_ok
+    assert w.update_tab_page(pin_id, "https://alice:secret@example.test/sub?email=a@b.test", "Sub", 50.0)
+
+    let pin_acts = w.move_tab_to_space(pin_id, s2)
+    assert pin_acts[1] == .CrossProfileMove {
+        tab_id: pin_id,
+        from_profile_id: p1,
+        to_profile_id: p2,
+        to_space_id: s2,
+        url: "https://example.test/sub?email=a@b.test",
+    }
+    assert w.tabs[0].url == "https://example.test/sub?email=a@b.test"
+    assert w.tabs[0].canonical_url == "https://example.test/home"
+
+    // Playing Today tab moved cross-profile: flags must be cleared so it does not stay exempt forever.
+    let (play_o, _) = w.create_tab(s1, "https://music.test", "Music", true)
+    let play_id = play_o ?? 0
+    assert w.set_tab_flags(play_id, TabFlags { playing_audio: true, captured: true, has_beforeunload: true })
+    let _ = w.move_tab_to_space(play_id, s2)
+    let play_idx = w.tab_idx(play_id) ?? 0
+    assert w.tabs[play_idx].flags == TabFlags {}
+    assert w.tabs[play_idx].lifecycle == .Sleeping
+
+    // Active tab kept open for 12h then moved cross-profile: last_viewed_open_secs updated to open_secs,
+    // so the next short tick does NOT immediately archive it.
+    let (long_o, _) = w.create_tab(s1, "https://long.test", "Long", true)
+    let long_id = long_o ?? 0
+    let cfg = LifecycleConfig { sleep_after_secs: 600, archive_after_secs: 1200 }
+    let _ = w.tick_lifecycle(600, cfg)
+    let _ = w.tick_lifecycle(600, cfg)
+    assert w.open_secs == 1200
+    let _ = w.move_tab_to_space(long_id, s2)
+    let long_idx = w.tab_idx(long_id) ?? 0
+    assert w.tabs[long_idx].last_viewed_open_secs == 1200
+
+    // Next 600s tick archives play_id (whose flags were cleared and last_viewed was 0),
+    // but does NOT archive long_id (idle only 600s < 1200s).
+    let _ = w.tick_lifecycle(600, cfg)
+    assert w.tab_idx(play_id).is_none()
+    assert w.tab_idx(long_id).is_some()
+}
+
+test "re-pinning and re-favoriting after unpin + navigation captures new canonical_url" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    let (t_o, _) = w.create_tab(sid, "https://a.test", "A", true)
+    let t = t_o ?? 0
+
+    let (p1, _) = w.pin_tab(t)
+    assert p1
+    assert w.unpin_tab(t)
+    assert w.update_tab_page(t, "https://b.test", "B", 10.0)
+    let (p2, _) = w.pin_tab(t)
+    assert p2
+    assert w.update_tab_page(t, "https://b.test/sub", "B Sub", 20.0)
+    assert w.reset_pin_to_canonical(t) == .Some("https://b.test")
+
+    // Same for Favorite -> unfavorite -> navigate -> re-favorite -> reset.
+    assert w.favorite_tab(t)
+    let (uf, _) = w.unfavorite_tab(t)
+    assert uf
+    assert w.update_tab_page(t, "https://c.test", "C", 30.0)
+    assert w.favorite_tab(t)
+    assert w.update_tab_page(t, "https://c.test/sub", "C Sub", 40.0)
+    assert w.reset_pin_to_canonical(t) == .Some("https://c.test")
+}
+
+test "entity ID allocation exhaustion fails cleanly without wrapping" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    w.next_id = MAX_ENTITY_ID
+
+    let (last_ok, _) = w.create_tab(sid, "https://last.test", "Last", false)
+    assert last_ok == .Some(MAX_ENTITY_ID)
+    assert w.next_id == 0xFFFF_FFFF_FFFF_FFFF
+
+    // Next allocations fail cleanly instead of overflowing.
+    let (t_fail, acts) = w.create_tab(sid, "https://overflow.test", "Overflow", false)
+    assert t_fail.is_none()
+    assert acts.is_empty()
+    assert w.create_profile("Extra", "x", 0, false).is_none()
+    assert w.create_space(w.profiles[0].id, "Extra", "x", 0).is_none()
+    assert w.create_folder(sid, "Extra").is_none()
 }
