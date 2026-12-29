@@ -1,0 +1,179 @@
+namespace workspace
+
+priv fn test_key(seed: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..32 { k[i] = seed ^ i.to_u8() }
+    k
+}
+
+priv fn bytes_contain(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] { matched = false; break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+test "cookie AES-256-GCM seal/open roundtrip and tamper/profile-isolation rejection" {
+    provide { std.sys.Random.Live, crypto.Unaudited } {
+        let k1 = test_key(0xA5)
+        let k2 = test_key(0x5A)
+        let sealed1 = seal_cookie_value(k1, 1, "example.com", "/", "sid", "secret-token-alice")?
+        let sealed2 = seal_cookie_value(k1, 1, "example.com", "/", "sid", "secret-token-alice")?
+        // Fresh random nonce per seal means two ciphertexts for identical plaintext differ.
+        assert !std.bytes.eq(sealed1, sealed2)
+        // Plaintext must not appear in sealed bytes.
+        assert !bytes_contain(sealed1, std.bytes.of_str("secret-token-alice"))
+
+        // Correct key + matching AAD decrypts cleanly.
+        let plain = open_cookie_value(k1, 1, "example.com", "/", "sid", sealed1)?
+        assert plain == "secret-token-alice"
+
+        // Wrong key fails authentication.
+        assert (try open_cookie_value(k2, 1, "example.com", "/", "sid", sealed1)).is_err()
+        // Wrong profile_id AAD fails authentication (prevents cross-profile cookie transplant).
+        assert (try open_cookie_value(k1, 2, "example.com", "/", "sid", sealed1)).is_err()
+        // Wrong domain AAD fails authentication.
+        assert (try open_cookie_value(k1, 1, "evil.com", "/", "sid", sealed1)).is_err()
+        // Flipped bit fails authentication.
+        let tampered = sealed1.clone()
+        tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0x01
+        assert (try open_cookie_value(k1, 1, "example.com", "/", "sid", tampered)).is_err()
+    }
+}
+
+test "bsqlite WAL profile DB roundtrips encrypted cookies, storage, history, permissions without plaintext leak" {
+    provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited } {
+        let root = "/navita-test-db"
+        let key = test_key(0x33)
+        let secret_val = "ULTRA_SECRET_SESSION_COOKIE_998877"
+        let cookies: Vec<StoredCookie> = [
+            StoredCookie {
+                domain: "app.example",
+                path: "/",
+                name: "session",
+                value: secret_val.clone(),
+                host_only: true,
+                secure: true,
+                http_only: true,
+                same_site: "Lax",
+                expires: 1_900_000_000,
+                source_scheme: "Secure",
+            },
+        ]
+        assert save_profile_cookies_db(root, 1, key, cookies)
+
+        // Raw SQLite file bytes on disk MUST NOT contain the plaintext cookie value.
+        let raw_db = std.sys.Fs.read_regular_bounded(profile_db_path(root, 1), 4_194_304)?
+        assert !bytes_contain(raw_db.view_range(0, raw_db.len()), std.bytes.of_str(secret_val))
+        // Per-profile cache directory was created alongside profile.sqlite.
+        assert (std.sys.Fs.exists(profile_cache_dir(root, 1)) ?? false)
+
+        // Decrypt with right key succeeds; wrong key yields empty list.
+        let loaded = load_profile_cookies_db(root, 1, key)
+        assert loaded.len() == 1
+        assert loaded[0].name == "session"
+        assert loaded[0].value == secret_val
+        assert loaded[0].http_only
+        assert loaded[0].secure
+        assert load_profile_cookies_db(root, 1, test_key(0x99)).is_empty()
+
+        // localStorage roundtrip.
+        let storage: Vec<StoredOriginStorage> = [
+            StoredOriginStorage { origin: "https://app.example", items_json: "{\"user\":\"alice\"}" },
+        ]
+        assert save_profile_storage_db(root, 1, storage)
+        let loaded_s = load_profile_storage_db(root, 1)
+        assert loaded_s.len() == 1
+        assert loaded_s[0].origin == "https://app.example"
+        assert loaded_s[0].items_json == "{\"user\":\"alice\"}"
+
+        // History strips embedded credentials and returns newest first.
+        assert add_profile_history_db(root, 1, "https://alice:pw@app.example/dash", "Dashboard", 100)
+        assert add_profile_history_db(root, 1, "https://app.example/settings", "Settings", 200)
+        let hist = load_profile_history_db(root, 1, 10)
+        assert hist.len() == 2
+        assert hist[0].url == "https://app.example/settings"
+        assert hist[1].url == "https://app.example/dash"
+
+        // Permissions roundtrip.
+        assert set_profile_permission_db(root, 1, "https://app.example", "notifications", "granted", 300)
+        let perms = load_profile_permissions_db(root, 1)
+        assert perms.len() == 1
+        assert perms[0].permission == "notifications"
+        assert perms[0].state == "granted"
+    }
+}
+
+test "lazy SpacesIndex loads only active Profile on startup and keeps two Profiles isolated after restart" {
+    provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
+        let root = "/navita-lazy-test"
+        let w = Workspace.new()
+        let p1 = w.profiles[0].id
+        let s1 = w.spaces[0].id
+        let (t1, _) = w.create_tab(s1, "https://app.example/personal", "Personal Home", true)
+        assert t1.is_some()
+
+        // Create a second Profile ("Work") with its own Space & tab.
+        let .Some(p2) = w.create_profile("Work", "briefcase", 0xF97316, false) else { assert false; return }
+        let .Some(s2) = w.create_space(p2, "Work Space", "briefcase", 0xF97316) else { assert false; return }
+        let (t2, _) = w.create_tab(s2, "https://app.example/work", "Work Home", false)
+        assert t2.is_some()
+
+        // Save spaces + registry + distinct encrypted cookies & localStorage for the SAME origin.
+        let store = ProfileDiskStore.new(root)
+        assert store.save_all_loaded(w)
+        assert store.save_cookies(p1, [
+            StoredCookie { domain: "app.example", name: "acct", value: "alice-personal", expires: 1_900_000_000 },
+        ])
+        assert store.save_storage(p1, [
+            StoredOriginStorage { origin: "https://app.example", items_json: "{\"role\":\"personal\"}" },
+        ])
+        assert store.save_cookies(p2, [
+            StoredCookie { domain: "app.example", name: "acct", value: "alice-work", expires: 1_900_000_000 },
+        ])
+        assert store.save_storage(p2, [
+            StoredOriginStorage { origin: "https://app.example", items_json: "{\"role\":\"work\"}" },
+        ])
+
+        // Simulate full restart: open ONLY profiles.json.
+        let .Some(reopened) = ProfileDiskStore.open(root) else { assert false; return }
+        assert reopened.registry.index.profiles.len() == 2
+        assert reopened.registry.index.profiles[0].name == "Personal"
+        assert reopened.registry.index.profiles[1].name == "Work"
+        assert reopened.loaded_profiles.is_empty()
+        assert reopened.opened_dbs.is_empty()
+
+        // Startup loads ONLY active Profile (p1); p2 stays completely unloaded & DB unopened!
+        let .Some(w2) = reopened.load_startup_workspace() else { assert false; return }
+        assert reopened.is_profile_loaded(p1)
+        assert !reopened.is_profile_loaded(p2)
+        assert !reopened.is_db_opened(p1)
+        assert !reopened.is_db_opened(p2)
+        assert w2.profiles.len() == 1
+        assert w2.profiles[0].id == p1
+
+        // Load p1's cookies & storage: p2's DB is STILL unopened.
+        let c1 = reopened.load_cookies(p1)
+        let st1 = reopened.load_storage(p1)
+        assert reopened.is_db_opened(p1)
+        assert !reopened.is_db_opened(p2)
+        assert c1.len() == 1 && c1[0].value == "alice-personal"
+        assert st1.len() == 1 && st1[0].items_json == "{\"role\":\"personal\"}"
+
+        // Now user switches to Profile 2: lazily load p2's spaces + cookies + storage.
+        assert reopened.load_profile_into(mut w2, p2)
+        assert reopened.is_profile_loaded(p2)
+        assert w2.profiles.len() == 2
+        let c2 = reopened.load_cookies(p2)
+        let st2 = reopened.load_storage(p2)
+        assert reopened.is_db_opened(p2)
+        assert c2.len() == 1 && c2[0].value == "alice-work"
+        assert st2.len() == 1 && st2[0].items_json == "{\"role\":\"work\"}"
+    }
+}

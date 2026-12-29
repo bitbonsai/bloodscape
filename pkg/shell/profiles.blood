@@ -1,0 +1,276 @@
+/// Persistent Profile keys (macOS Keychain via `ui.desktop.CredentialHost` or deterministic
+/// test keys), CDP cookie/localStorage serialization, and `motion` spring slide/fade transitions.
+namespace shell
+
+priv const KEYCHAIN_SERVICE: str = "com.navita.browser.profile-key"
+
+/// Live Keychain-backed `workspace.ProfileKeyHost` using Blood's `ui.desktop.CredentialHost`.
+/// Stores one 32-byte AES-256 key per Profile under `com.navita.browser.profile-key / profile-<id>`.
+pub layer KeychainProfileKeys: workspace.ProfileKeyHost needs { ui.desktop.CredentialHost } {
+    fn get(profile_id: u64) -> Option<[u8; 32]> {
+        let raw = ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, "profile-$profile_id") catch { _ => return .None }
+        if raw.len() != workspace.PROFILE_KEY_LEN { return .None }
+        let out: [u8; 32] = [0u8; 32]
+        for i in 0..workspace.PROFILE_KEY_LEN { out[i] = raw[i] }
+        .Some(out)
+    }
+
+    fn set(profile_id: u64, key: [u8; 32]) -> bool {
+        (try ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, "profile-$profile_id", key[0..32])).is_ok()
+    }
+
+    fn delete(profile_id: u64) {
+        let _ = try ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, "profile-$profile_id")
+    }
+}
+
+/// Deterministic test key provider for `--data-dir` probes and headless tests.
+/// Never touches macOS Keychain so automated tests never trigger a system prompt,
+/// while producing the exact same per-profile key across restarts.
+pub layer TestDeterministicKeys: workspace.ProfileKeyHost needs { crypto.Crypto } {
+    fn get(profile_id: u64) -> Option<[u8; 32]> {
+        .Some(workspace.deterministic_test_key("navita-probe-key-seed-v1", profile_id))
+    }
+
+    fn set(_profile_id: u64, _key: [u8; 32]) -> bool { true }
+
+    fn delete(_profile_id: u64) {}
+}
+
+// ---------------------------------------------------------------------------
+// Same-window Profile switch slide + crossfade spring transition (`pkg/motion`)
+// ---------------------------------------------------------------------------
+
+/// Horizontal travel distance in points for the Profile switch slide.
+pub const PROFILE_SLIDE_PT: f32 = 96.0
+/// Initial opacity at the start of the crossfade.
+pub const PROFILE_FADE_START: f32 = 0.18
+/// Maximum settle time in seconds before snapping cleanly to rest.
+priv const PROFILE_SETTLE_SECS: f32 = 0.38
+
+@derive(Copy, Eq)
+pub enum SlideDir {
+    None
+    /// Moving to a higher-index Profile: new content slides in from the right (moving left).
+    Left
+    /// Moving to a lower-index Profile: new content slides in from the left (moving right).
+    Right
+}
+
+/// Spring-driven horizontal slide + crossfade state for same-window Profile switches.
+@derive(Copy)
+pub struct ProfileTransition {
+    pub active: bool = false
+    pub dir: SlideDir = .None
+    pub start_ns: u64 = 0
+    pub slide_seg: motion.Segment = motion.Segment { target: 0.0, x0: 0.0, v0: 0.0, form: .Rest }
+    pub fade_seg: motion.Segment = motion.Segment { target: 1.0, x0: 1.0, v0: 0.0, form: .Rest }
+    /// Current horizontal offset in points (+ = shifted right, - = shifted left, 0 = settled).
+    pub offset_x: f32 = 0.0
+    /// Current opacity in `[0.18, 1.0]`.
+    pub opacity: f32 = 1.0
+    pub from_color: u32 = workspace.DEFAULT_PROFILE_COLOR
+    pub to_color: u32 = workspace.DEFAULT_PROFILE_COLOR
+}
+
+/// Direction of a Profile switch by index order.
+pub fn slide_direction(from_index: u64, to_index: u64) -> SlideDir {
+    if to_index > from_index {
+        .Left
+    } else if to_index < from_index {
+        .Right
+    } else {
+        .None
+    }
+}
+
+/// Start a smooth horizontal slide + fade spring transition between two Profiles.
+pub fn ProfileTransition.begin(
+    from_index: u64,
+    to_index: u64,
+    from_color: u32,
+    to_color: u32,
+    now_ns: u64,
+) -> ProfileTransition {
+    let dir = slide_direction(from_index, to_index)
+    if dir is .None {
+        return ProfileTransition { to_color, from_color }
+    }
+    let start_x: f32 = if dir is .Left { PROFILE_SLIDE_PT } else { 0.0 - PROFILE_SLIDE_PT }
+    let spring = motion.GLIDE.enter
+    ProfileTransition {
+        active: true,
+        dir,
+        start_ns: now_ns,
+        slide_seg: motion.segment(spring, start_x, 0.0, 0.0),
+        fade_seg: motion.segment(spring, PROFILE_FADE_START, 0.0, 1.0),
+        offset_x: start_x,
+        opacity: PROFILE_FADE_START,
+        from_color,
+        to_color,
+    }
+}
+
+/// Advance the transition to `now_ns`. Returns `true` while still animating, `false` once settled.
+pub fn ProfileTransition.step(mut tr: ProfileTransition, now_ns: u64) -> bool {
+    if !tr.active { return false }
+    let elapsed_ns = if now_ns > tr.start_ns { now_ns - tr.start_ns } else { 0 }
+    let t = elapsed_ns.to_f64() / 1_000_000_000.0
+    let tf = t.to_f32()
+    if tf >= PROFILE_SETTLE_SECS {
+        tr.offset_x = 0.0
+        tr.opacity = 1.0
+        tr.active = false
+        return false
+    }
+    let sp = motion.pose(tr.slide_seg, tf)
+    let fp = motion.pose(tr.fade_seg, tf)
+    tr.offset_x = sp.x
+    tr.opacity = std.f32.max(0.0, std.f32.min(1.0, fp.x))
+    if sp.x.abs() < 0.4 && (1.0 - tr.opacity).abs() < 0.01 && tf > 0.12 {
+        tr.offset_x = 0.0
+        tr.opacity = 1.0
+        tr.active = false
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// CDP Cookie & localStorage JSON conversion
+// ---------------------------------------------------------------------------
+
+priv fn json_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? fallback } else { fallback }
+}
+
+priv fn json_f64(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(x) { x.as_f64() ?? fallback } else { fallback }
+}
+
+/// Parse `Storage.getCookies` response `{ "cookies": [...] }` into `StoredCookie` rows.
+pub fn cookies_from_cdp(body: std.json.Value) -> Vec<workspace.StoredCookie> {
+    let out: Vec<workspace.StoredCookie> = []
+    let .Some(list) = body.get_view("cookies") else { return out }
+    let n = std.num.min(list.len(), workspace.MAX_PROFILE_COOKIES)
+    for i in 0..n {
+        let .Some(item) = list.at_view(i) else { continue }
+        let name = text_of(item, "name")
+        let domain_raw = text_of(item, "domain")
+        if name == "" || domain_raw == "" { continue }
+        let host_only = !domain_raw.starts_with(".")
+        let domain = if host_only { domain_raw } else { domain_raw[1..].clone() }
+        let path = text_of(item, "path")
+        if path == "" { path = "/" }
+        let value = text_of(item, "value")
+        let expires_f = json_f64(item, "expires", -1.0)
+        let expires: i64 = if expires_f >= 0.0 { expires_f.to_i64() } else { -1 }
+        let secure = json_bool(item, "secure", false)
+        let http_only = json_bool(item, "httpOnly", false)
+        let same_site = text_of(item, "sameSite")
+        let source_scheme = text_of(item, "sourceScheme")
+        let partition = ""
+        let cross_site_ancestor = false
+        if item.get_view("partitionKey") is .Some(pk) {
+            partition = text_of(pk, "topLevelSite")
+            cross_site_ancestor = json_bool(pk, "hasCrossSiteAncestor", false)
+        }
+        out.push(workspace.StoredCookie {
+            domain, path, name, value, partition, host_only, secure, http_only,
+            same_site, expires, cross_site_ancestor, source_scheme,
+        })
+    }
+    out
+}
+
+/// Build `Storage.setCookies` params JSON for `context_id` (empty for default/home context).
+pub fn cookies_to_cdp_params(context_id: str, cookies: [workspace.StoredCookie]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{")
+    if context_id != "" {
+        b.push_str("\"browserContextId\":")
+        b.push_str(quoted(context_id))
+        b.push_str(",")
+    }
+    b.push_str("\"cookies\":[")
+    for i in 0..cookies.len() {
+        let c = cookies[i]
+        if i > 0 { b.push_str(",") }
+        let dom = if c.host_only { c.domain.clone() } else { ".${c.domain}" }
+        b.push_str("{\"name\":")
+        b.push_str(quoted(c.name))
+        b.push_str(",\"value\":")
+        b.push_str(quoted(c.value))
+        b.push_str(",\"domain\":")
+        b.push_str(quoted(dom))
+        b.push_str(",\"path\":")
+        b.push_str(quoted(c.path))
+        b.push_str(",\"secure\":")
+        b.push_str(if c.secure { "true" } else { "false" })
+        b.push_str(",\"httpOnly\":")
+        b.push_str(if c.http_only { "true" } else { "false" })
+        if c.same_site != "" {
+            b.push_str(",\"sameSite\":")
+            b.push_str(quoted(c.same_site))
+        }
+        if c.expires >= 0 {
+            b.push_str(",\"expires\":${c.expires}")
+        }
+        if c.source_scheme != "" {
+            b.push_str(",\"sourceScheme\":")
+            b.push_str(quoted(c.source_scheme))
+        }
+        if c.partition != "" {
+            b.push_str(",\"partitionKey\":{\"topLevelSite\":")
+            b.push_str(quoted(c.partition))
+            b.push_str(",\"hasCrossSiteAncestor\":")
+            b.push_str(if c.cross_site_ancestor { "true" } else { "false" })
+            b.push_str("}")
+        }
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+/// Parse `Storage.navitaGetStorage` response `{ "storage": [[origin, {...}], ...] }`.
+pub fn storage_from_cdp(body: std.json.Value) -> Vec<workspace.StoredOriginStorage> {
+    let out: Vec<workspace.StoredOriginStorage> = []
+    let .Some(list) = body.get_view("storage") else { return out }
+    let n = std.num.min(list.len(), workspace.MAX_PROFILE_ORIGINS)
+    for i in 0..n {
+        let .Some(pair) = list.at_view(i) else { continue }
+        if pair.at_view(0) is .Some(o) && pair.at_view(1) is .Some(items) {
+            let origin = o.as_str() ?? continue
+            if origin == "" || !items.is_object() { continue }
+            out.push(workspace.StoredOriginStorage { origin, items_json: items.to_owned().encode() })
+        }
+    }
+    out
+}
+
+/// Build `Storage.navitaSetStorage` params JSON for `context_id` (empty for default/home context).
+pub fn storage_to_cdp_params(context_id: str, items: [workspace.StoredOriginStorage]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{")
+    if context_id != "" {
+        b.push_str("\"browserContextId\":")
+        b.push_str(quoted(context_id))
+        b.push_str(",")
+    }
+    b.push_str("\"storage\":[")
+    let wrote: u64 = 0
+    for i in 0..items.len() {
+        let it = items[i]
+        if it.origin == "" || it.items_json == "" || it.items_json == "{}" { continue }
+        if wrote > 0 { b.push_str(",") }
+        b.push_str("[")
+        b.push_str(quoted(it.origin))
+        b.push_str(",")
+        b.push_str(it.items_json)
+        b.push_str("]")
+        wrote += 1
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}

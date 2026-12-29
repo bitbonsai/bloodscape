@@ -59,6 +59,11 @@ pub enum Msg {
     Folder { id: u64 }
     NewSpace
     PickSpace { id: u64 }
+    // Profiles (same-window switch with slide + fade transition).
+    NewProfile
+    PickProfile { id: u64 }
+    StepProfile { forward: bool }
+    ProfileAnim
     Archive
     Unarchive { id: u64 }
     Menu(TabMenu)
@@ -99,6 +104,16 @@ pub struct Scene {
     pub menu: Option<TabMenu> = .None
     pub archive_open: bool = false
     pub setup: Setup = Setup {}
+    /// Same-window Profile switch horizontal slide + fade spring animation.
+    pub transition: ProfileTransition = ProfileTransition {}
+    /// Persistent on-disk Profile store (when `setup.data_dir != ""`).
+    pub profile_store: Option<workspace.ProfileDiskStore> = .None
+    /// Profile ID waiting for lazy cookie/storage load from `profile.sqlite`.
+    pub pending_profile_seed: Option<u64> = .None
+    /// Lazily-unloaded Profile ID requested by the UI, to be loaded from `spaces.json` in `Shown.turn`.
+    pub pending_profile_switch: Option<u64> = .None
+    /// Monotonic timestamp (ns) updated by `Shown.turn` and tests for spring evaluation.
+    pub now_ns: u64 = 0
     /// The window's size in points and its scale, 0 before it is known.
     wide: f32 = 0.0
     high: f32 = 0.0
@@ -209,6 +224,7 @@ pub fn act_of(e: ui.InputEvent) -> Option<Act> {
 
 const CMD: ui.Mods = ui.Mods { cmd: true }
 const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+const CMD_ALT: ui.Mods = ui.Mods { cmd: true, opt: true }
 const TAB_ON: ui.Mods = ui.Mods { ctrl: true }
 const TAB_BACK: ui.Mods = ui.Mods { ctrl: true, shift: true }
 
@@ -235,6 +251,13 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
             .Char { ch: 'w' } | .Char { ch: 'W' } => .Some(.Close)
             .Char { ch: ']' } | .Char { ch: '}' } => .Some(.Step { forward: true })
             .Char { ch: '[' } | .Char { ch: '{' } => .Some(.Step { forward: false })
+            _ => .None
+        }
+    }
+    if mods == CMD_ALT {
+        return match key {
+            .Char { ch: ']' } | .Right => .Some(.StepProfile { forward: true })
+            .Char { ch: '[' } | .Left => .Some(.StepProfile { forward: false })
             _ => .None
         }
     }
@@ -339,26 +362,37 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
         font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.text), radius: 7.0, border_w: 1.0, border: .Some(t.border)
         bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border)
     })
+    let p_color = if s.browser.active_profile() is .Some(p) { p.color } else { workspace.DEFAULT_PROFILE_COLOR }
+    let accent_bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p_color, 1.0)) })
+    let page_opacity = if s.transition.active { s.transition.opacity } else { 1.0 }
+    let page_slide_pad = if s.transition.active {
+        let ox = s.transition.offset_x
+        if ox > 0.0 { ui.Insets { left: ox } } else if ox < 0.0 { ui.Insets { right: 0.0 - ox } } else { ui.Insets {} }
+    } else { ui.Insets {} }
+    let page_anim = v.style(ui.Style { bg: .Some(t.bg), opacity: page_opacity, pad: page_slide_pad, clip_children: true })
     v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.row("strip", ui.Box { h: .Fixed(STRIP), align: .Center, gap: 12.0, style: strip }) { mut v =>
+        v.rect("profile_accent", ui.Box { h: .Fixed(2.0), style: accent_bar })
+        v.row("strip", ui.Box { h: .Fixed(STRIP - 2.0), align: .Center, gap: 12.0, style: strip }) { mut v =>
             let message = s.message()
             if message == "" { v.text("title", s.title(), name) } else { v.text("message", message, quiet) }
         }
         draw_bar(s, mut v)
         let trouble = s.trouble()
         v.stack("page", ui.Box { h: .Fill, style: page_bg }) { mut v =>
-            // At its own size, not stretched: while the window changes size, text keeps its shape until
-            // the page's next picture.
-            if trouble != "" {
-                v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
-                    v.text("words", trouble, quiet)
-                    if s.browser.gone == "" && s.browser.page.state is .Crashed { v.button_box("again", "Reload", .Fixed(96.0), .Fixed(30.0), push, .Reload { hard: false }) }
-                }
-            } else if s.layers_live && s.shown is .Some(size) {
-                if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
-            } else if s.page_slot_live && s.shown is .Some(size) {
-                if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
-            } else if s.waits_for_page() { v.text("wait", "Loading…", quiet) }
+            v.stack("page_anim", ui.Box { w: .Fill, h: .Fill, style: page_anim }) { mut v =>
+                // At its own size, not stretched: while the window changes size, text keeps its shape until
+                // the page's next picture.
+                if trouble != "" {
+                    v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+                        v.text("words", trouble, quiet)
+                        if s.browser.gone == "" && s.browser.page.state is .Crashed { v.button_box("again", "Reload", .Fixed(96.0), .Fixed(30.0), push, .Reload { hard: false }) }
+                    }
+                } else if s.layers_live && s.shown is .Some(size) {
+                    if ui.ExternalSlot.new(LAYER_SLOT) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
+                } else if s.page_slot_live && s.shown is .Some(size) {
+                    if ui.ExternalSlot.new(PAGE_SLOT) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
+                } else if s.waits_for_page() { v.text("wait", "Loading…", quiet) }
+            }
         }
         v.on_input { move e =>
             if e.kind is .Key { key, .. } {
@@ -384,6 +418,10 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
         // Window shortcuts when the keyboard isn't with the page.
         for ch in CMD_KEYS { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
         for ch in CMD_SHIFT_KEYS { if window_key(.Char { ch }, CMD_SHIFT) is .Some(m) { v.key(.Char { ch }, CMD_SHIFT, move m) } }
+        v.key(.Char { ch: '[' }, CMD_ALT, .StepProfile { forward: false })
+        v.key(.Char { ch: ']' }, CMD_ALT, .StepProfile { forward: true })
+        v.key(.Left, CMD_ALT, .StepProfile { forward: false })
+        v.key(.Right, CMD_ALT, .StepProfile { forward: true })
         v.key(.Tab, TAB_ON, .Step { forward: true })
         v.key(.Tab, TAB_BACK, .Step { forward: false })
         if !s.editing {
@@ -406,6 +444,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.reaping { sh.every("reap", std.time.millis(50), .Wake) }
     if s.behind { sh.every("retry", std.time.millis(4), .Retry) }
     if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
+    if s.transition.active { sh.every("profile_anim", std.time.millis(16), .ProfileAnim) }
     if !s.closing && s.browser.gone == "" { sh.every("tick", std.time.seconds(s.setup.tick_secs.to_i64()), .Tick) }
     if s.follow_system && !s.closing { sh.every("theme", std.time.millis(1000), .CheckTheme) }
 }
@@ -491,6 +530,35 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Folder { id } => s.browser.toggle_folder(id)
         .NewSpace => { s.browser.new_space(); s.settled(mut cmds) }
         .PickSpace { id } => { s.browser.pick_space(id); s.settled(mut cmds) }
+        .NewProfile => {
+            if s.browser.new_profile() is .Some((from_i, to_i, from_c, to_c)) {
+                s.transition = ProfileTransition.begin(from_i, to_i, from_c, to_c, s.now_ns)
+                s.pending_profile_seed = .Some(s.browser.active_profile_id())
+                s.settled(mut cmds)
+            }
+        }
+        .PickProfile { id } => {
+            s.pick_profile_in_window(id, mut cmds)
+        }
+        .StepProfile { forward } => {
+            let chips = s.profile_chips()
+            if chips.len() > 1 {
+                let active_id = s.browser.active_profile_id()
+                if chips.find_index({ c => c.id == active_id }) is .Some(cur) {
+                    let next_ix: Option<u64> = if forward {
+                        if cur + 1 < chips.len() { .Some(cur + 1) } else { .None }
+                    } else {
+                        if cur > 0 { .Some(cur - 1) } else { .None }
+                    }
+                    if next_ix is .Some(ni) {
+                        s.pick_profile_in_window(chips[ni].id, mut cmds)
+                    }
+                }
+            }
+        }
+        .ProfileAnim => {
+            let _ = s.transition.step(s.now_ns)
+        }
         .Archive => s.archive_open = !s.archive_open
         .Unarchive { id } => { s.browser.restore_tab(id); s.settled(mut cmds) }
         .Menu(m) => s.menu = .Some(m)
@@ -504,6 +572,26 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.browser.tick(s.setup.tick_secs, s.setup.life)
             s.save_due = true
         }
+    }
+}
+
+/// Switches to `id` in the same window. If `id` is already loaded in `workspace`, switches
+/// immediately and starts the horizontal slide + crossfade transition; if it is lazily unloaded
+/// in `profile_store`, queues `pending_profile_switch` for `Shown.turn` to load from disk.
+pub fn Scene.pick_profile_in_window(mut s: Scene, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let cur_id = s.browser.active_profile_id()
+    if id == 0 || id == cur_id { return }
+    if s.browser.profile_index(id).is_none() {
+        s.pending_profile_switch = .Some(id)
+        return
+    }
+    let chips = s.profile_chips()
+    let from_chip_ix = chips.find_index({ c => c.id == cur_id }) ?? (s.browser.profile_index(cur_id) ?? 0)
+    let to_chip_ix = chips.find_index({ c => c.id == id }) ?? (s.browser.profile_index(id) ?? 0)
+    if s.browser.pick_profile(id) is .Some((_, _, from_c, to_c)) {
+        s.transition = ProfileTransition.begin(from_chip_ix, to_chip_ix, from_c, to_c, s.now_ns)
+        s.pending_profile_seed = .Some(id)
+        s.settled(mut cmds)
     }
 }
 
@@ -534,8 +622,51 @@ pub linear struct Shown {
     saved: str = ""
 }
 
+/// Loads cookies & localStorage for `profile_id` from `profile.sqlite` using Keychain (or
+/// deterministic test keys when `use_keychain == false`) and seeds `browser`.
+priv fn seed_profile_from_disk(mut scene: Scene, profile_id: u64) needs { std.sys.Fs, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } {
+    if profile_id == 0 { return }
+    let .Some(store) = std.mem.replace(mut scene.profile_store, .None) else { return }
+    let cookies: Vec<workspace.StoredCookie> = []
+    if scene.setup.use_keychain {
+        provide { KeychainProfileKeys } {
+            cookies = store.load_cookies(profile_id)
+        }
+    } else {
+        provide { TestDeterministicKeys } {
+            cookies = store.load_cookies(profile_id)
+        }
+    }
+    let storage = store.load_storage(profile_id)
+    scene.profile_store = .Some(move store)
+    scene.browser.seed_profile_data(profile_id, cookies, storage)
+}
+
+/// Flushes any cookies / localStorage received from the child browser into `profile.sqlite`.
+priv fn flush_profile_db_saves(mut scene: Scene) needs { std.sys.Fs, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } {
+    if scene.browser.pending_cookie_saves.is_empty() && scene.browser.pending_storage_saves.is_empty() { return }
+    let .Some(store) = std.mem.replace(mut scene.profile_store, .None) else {
+        scene.browser.pending_cookie_saves = []
+        scene.browser.pending_storage_saves = []
+        return
+    }
+    let cookie_saves = std.mem.take(mut scene.browser.pending_cookie_saves)
+    for (pid, cookies) in move cookie_saves {
+        if scene.setup.use_keychain {
+            provide { KeychainProfileKeys } { let _ = store.save_cookies(pid, cookies) }
+        } else {
+            provide { TestDeterministicKeys } { let _ = store.save_cookies(pid, cookies) }
+        }
+    }
+    let storage_saves = std.mem.take(mut scene.browser.pending_storage_saves)
+    for (pid, items) in move storage_saves {
+        let _ = store.save_storage(pid, items)
+    }
+    scene.profile_store = .Some(move store)
+}
+
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
-pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup) -> Shown needs { CoreFoundation, compositor.Metal, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
+pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup) -> Shown needs { CoreFoundation, compositor.Metal, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Threads, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } fails { std.os.Errno } {
     let view = view_of(if setup.bare { START_W } else { START_W - SIDEBAR }, START_H, TOP, 2.0)
     let child = Child.start(child_args(program, view.w, view.h))?
     let scene = Scene.new(view)
@@ -544,14 +675,36 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     let _ = scene.set_theme(system_appearance())
     scene.sidebar = !setup.bare
     scene.setup = move setup
-    match if scene.setup.file == "" { Saved.Nothing } else { read_tabs(scene.setup.file) } {
-        .Tabs(w) => scene.browser.restore(w.clone(), url)
-        .Nothing => if url != "" { scene.browser.go(url) }
-        .Broken => {
-            // It may be from a newer version, so it isn't written over.
-            scene.setup.file = ""
-            if url != "" { scene.browser.go(url) }
-            scene.browser.hint = "The saved tabs can't be read. They stay as they are, and this window doesn't save its own."
+    scene.now_ns = std.perf.now_ns()
+    if scene.setup.data_dir != "" {
+        match workspace.ProfileDiskStore.open(scene.setup.data_dir) {
+            .Some(store) => {
+                // Lazy startup: load ONLY the active Profile's spaces.json; inactive Profiles stay unloaded.
+                if store.load_startup_workspace() is .Some(w) {
+                    scene.browser.restore(move w, url)
+                } else if url != "" {
+                    scene.browser.go(url)
+                }
+                scene.profile_store = .Some(move store)
+            }
+            .None => {
+                scene.profile_store = .Some(workspace.ProfileDiskStore.new(scene.setup.data_dir))
+                if url != "" { scene.browser.go(url) }
+            }
+        }
+        // Seed ONLY the active Profile's encrypted cookies & localStorage from profile.sqlite.
+        let active_pid = scene.browser.active_profile_id()
+        seed_profile_from_disk(mut scene, active_pid)
+    } else {
+        match if scene.setup.file == "" { Saved.Nothing } else { read_tabs(scene.setup.file) } {
+            .Tabs(w) => scene.browser.restore(w.clone(), url)
+            .Nothing => if url != "" { scene.browser.go(url) }
+            .Broken => {
+                // It may be from a newer version, so it isn't written over.
+                scene.setup.file = ""
+                if url != "" { scene.browser.go(url) }
+                scene.browser.hint = "The saved tabs can't be read. They stay as they are, and this window doesn't save its own."
+            }
         }
     }
     scene.at_tab = scene.browser.tab
@@ -574,8 +727,14 @@ priv fn clear_page_slot(mut runner: ui.app.Runner<WindowId, Msg>) needs { ui.Win
 pub fn note_needs_redraw(n: Note) -> bool { !(n is .Reply { .. } | .Layers(_)) }
 
 /// Writes the tabs down when they have changed.
-priv fn Shown.save(mut w: Shown) needs { std.sys.Fs } {
+priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } {
     w.scene.save_due = false
+    flush_profile_db_saves(mut w.scene)
+    if std.mem.replace(mut w.scene.profile_store, .None) is .Some(store) {
+        w.scene.browser.note_tab()
+        let _ = store.save_all_loaded(w.scene.browser.workspace)
+        w.scene.profile_store = .Some(move store)
+    }
     if w.scene.setup.file == "" { return }
     let text = w.scene.browser.saved()
     if text == "" || text == w.saved { return }
@@ -584,9 +743,37 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs } {
 
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
-pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, compositor.Metal, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, compositor.Metal, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } {
+    w.scene.now_ns = std.perf.now_ns()
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
     took = .None
+    let changed = false
+    // Lazily load an unloaded Profile from `profiles/<id>/spaces.json` when switched to.
+    if std.mem.replace(mut w.scene.pending_profile_switch, .None) is .Some(target_pid) {
+        if std.mem.replace(mut w.scene.profile_store, .None) is .Some(store) {
+            let loaded = store.load_profile_into(mut w.scene.browser.workspace, target_pid)
+            w.scene.profile_store = .Some(move store)
+            if loaded {
+                let chips = w.scene.profile_chips()
+                let cur_id = w.scene.browser.active_profile_id()
+                let from_ix = chips.find_index({ c => c.id == cur_id }) ?? 0
+                let to_ix = chips.find_index({ c => c.id == target_pid }) ?? 0
+                if w.scene.browser.pick_profile(target_pid) is .Some((_, _, from_c, to_c)) {
+                    w.scene.transition = ProfileTransition.begin(from_ix, to_ix, from_c, to_c, w.scene.now_ns)
+                    w.scene.pending_profile_seed = .Some(target_pid)
+                    w.scene.save_due = true
+                    changed = true
+                }
+            }
+        }
+    }
+    if std.mem.replace(mut w.scene.pending_profile_seed, .None) is .Some(seed_pid) {
+        seed_profile_from_disk(mut w.scene, seed_pid)
+    }
+    if w.scene.transition.active {
+        let _ = w.scene.transition.step(std.perf.now_ns())
+        changed = true
+    }
     if std.mem.replace(mut w.scene.check_theme, false) && w.scene.follow_system {
         if w.scene.set_theme(system_appearance()) { w.runner.invalidate(.Main) }
     }
@@ -606,12 +793,12 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     let was_fwd = w.scene.browser.can_forward()
     let was_reload = w.scene.browser.can_reload()
     let was_load = w.scene.browser.is_loading()
-    let changed = false
     for n in move notes {
         if note_needs_redraw(n) { changed = true }
         w.scene.browser.hear(move n)
         if w.scene.browser.gone != "" { break }
     }
+    flush_profile_db_saves(mut w.scene)
     if w.scene.browser.gone != "" {
         w.scene.shown = .None
         w.scene.page_slot_live = false
@@ -660,7 +847,28 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
 }
 
 /// The window goes first, so closing feels immediate, then the child and its pages. False if it had to be killed.
-pub fn Shown.close(move w: Shown) -> bool needs { compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+pub fn Shown.close(move w: Shown) -> bool needs { compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, crypto.Crypto, ui.desktop.CredentialHost } {
+    // Request a final cookie & storage sync for all active/created Profiles before closing.
+    if w.scene.profile_store.is_some() && w.scene.browser.gone == "" {
+        let active_pid = w.scene.browser.active_profile_id()
+        if active_pid != 0 { w.scene.browser.request_profile_sync(active_pid) }
+        for j in w.scene.browser.jars {
+            if j.profile != active_pid { w.scene.browser.request_profile_sync(j.profile) }
+        }
+        let text = std.mem.take(mut w.scene.browser.out)
+        if text != "" { w.child.say(text) }
+        let deadline = std.perf.now_ns() + 250_000_000
+        while std.perf.now_ns() < deadline && w.scene.browser.gone == "" {
+            let notes: Vec<Note> = []
+            w.child.hear(mut notes)
+            for n in move notes { w.scene.browser.hear(move n) }
+            if !w.scene.browser.pending_cookie_saves.is_empty() || !w.scene.browser.pending_storage_saves.is_empty() {
+                flush_profile_db_saves(mut w.scene)
+            }
+            if !w.scene.browser.waits.any({ x => x.ask is .SaveCookies { .. } | .SaveStorage { .. } }) { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
     w.save()
     let Shown { runner, child, scene, .. } = move w
     // The window lets go of the last frame before the GPU does.

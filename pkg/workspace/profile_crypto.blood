@@ -1,0 +1,130 @@
+/// Per-profile symmetric key storage (`ProfileKeyHost`) and AES-256-GCM cookie encryption.
+///
+/// Cookie values are sealed with a fresh 12-byte random nonce and AAD binding `(profile_id, domain,
+/// path, name)` so ciphertexts cannot be swapped across cookies or Profiles.
+///
+/// `ProfileKeyHost.Memory` provides a deterministic in-memory key store for unit tests and
+/// `--data-dir` probes without touching macOS Keychain.
+namespace workspace
+
+pub const PROFILE_KEY_LEN: u64 = 32
+pub const COOKIE_NONCE_LEN: u64 = 12
+pub const COOKIE_TAG_LEN: u64 = 16
+
+/// Capability-gated key store for per-profile 32-byte AES-256 keys.
+/// Live shell code backs this with `ui.desktop.CredentialHost` (macOS Keychain);
+/// headless tests and `--data-dir` probes use `ProfileKeyHost.Memory` or deterministic keys.
+pub service ProfileKeyHost {
+    fn get(profile_id: u64) -> Option<[u8; 32]>
+    fn set(profile_id: u64, key: [u8; 32]) -> bool
+    fn delete(profile_id: u64)
+}
+
+priv struct MemKeyEntry {
+    profile_id: u64
+    key: [u8; 32]
+}
+
+priv struct MemKeyState {
+    entries: Vec<MemKeyEntry> = []
+}
+
+/// In-memory key store for automated tests and ephemeral/temp `--data-dir` runs.
+pub layer ProfileKeyHost.Memory: ProfileKeyHost {
+    let state: Shared<Mutex<MemKeyState>> = Shared.new_mutex(MemKeyState {})
+
+    fn get(profile_id: u64) -> Option<[u8; 32]> {
+        state.with_mutex { st =>
+            for i in 0..st.entries.len() {
+                if st.entries[i].profile_id == profile_id {
+                    return .Some(st.entries[i].key)
+                }
+            }
+            .None
+        }
+    }
+
+    fn set(profile_id: u64, key: [u8; 32]) -> bool {
+        state.with_mutex { mut st =>
+            for i in 0..st.entries.len() {
+                if st.entries[i].profile_id == profile_id {
+                    st.entries[i].key = key
+                    return true
+                }
+            }
+            st.entries.push(MemKeyEntry { profile_id, key })
+            true
+        }
+    }
+
+    fn delete(profile_id: u64) {
+        state.with_mutex { mut st =>
+            st.entries.retain { e => e.profile_id != profile_id }
+        }
+    }
+}
+
+/// Derive a deterministic 32-byte key for a `(seed, profile_id)` pair.
+/// Used ONLY for headless `--data-dir` test probes so restarts reuse the same key without
+/// prompting macOS Keychain.
+pub fn deterministic_test_key(seed: str, profile_id: u64) -> [u8; 32] needs { crypto.Crypto } {
+    let tag = "navita-test-key-v1:$profile_id"
+    let key_bytes = std.bytes.of_str(seed)
+    let data_bytes = std.bytes.of_str(tag)
+    let h = crypto.Crypto.hmac_sha256(key_bytes, data_bytes) catch { _ => [0u8; 32] }
+    h
+}
+
+/// Retrieve the 32-byte encryption key for `profile_id`, generating and persisting one if absent.
+pub fn ensure_profile_key(profile_id: u64) -> Option<[u8; 32]> needs { ProfileKeyHost, std.sys.Random } {
+    if ProfileKeyHost.get(profile_id) is .Some(k) { return .Some(k) }
+    let raw = std.sys.Random.bytes(PROFILE_KEY_LEN) ?? return .None
+    if raw.len() != PROFILE_KEY_LEN { return .None }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..PROFILE_KEY_LEN { key[i] = raw[i] }
+    if !ProfileKeyHost.set(profile_id, key) { return .None }
+    .Some(key)
+}
+
+priv fn cookie_aad(profile_id: u64, domain: str, path: str, name: str) -> str {
+    "navita:cookie:v1:$profile_id|$domain|$path|$name"
+}
+
+/// Seal a cookie value with AES-256-GCM. Returns `nonce (12B) || ciphertext || tag (16B)`.
+pub fn seal_cookie_value(
+    key: [u8; 32],
+    profile_id: u64,
+    domain: str,
+    path: str,
+    name: str,
+    plaintext: str,
+) -> Vec<u8> needs { crypto.Crypto, std.sys.Random } fails { crypto.Error } {
+    let raw_nonce = std.sys.Random.bytes(COOKIE_NONCE_LEN) ?? fail crypto.Error.Backend
+    if raw_nonce.len() != COOKIE_NONCE_LEN { fail crypto.Error.InvalidNonceLength }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..COOKIE_NONCE_LEN { nonce[i] = raw_nonce[i] }
+    let aad = cookie_aad(profile_id, domain, path, name)
+    let out: Vec<u8> = Vec.with_capacity(COOKIE_NONCE_LEN + plaintext.len() + COOKIE_TAG_LEN)
+    for i in 0..COOKIE_NONCE_LEN { out.push(nonce[i]) }
+    crypto.Crypto.aes_gcm_seal_into(key[0..32], nonce, std.bytes.of_str(aad), std.bytes.of_str(plaintext), mut out)?
+    out
+}
+
+/// Open a sealed cookie value (`nonce (12B) || ciphertext || tag (16B)`).
+/// Fails with `crypto.Error.AuthFailed` on truncation, wrong key, wrong profile, or tampering.
+pub fn open_cookie_value(
+    key: [u8; 32],
+    profile_id: u64,
+    domain: str,
+    path: str,
+    name: str,
+    sealed: [u8],
+) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    if sealed.len() < COOKIE_NONCE_LEN + COOKIE_TAG_LEN { fail crypto.Error.AuthFailed }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..COOKIE_NONCE_LEN { nonce[i] = sealed[i] }
+    let aad = cookie_aad(profile_id, domain, path, name)
+    let plain: Vec<u8> = []
+    crypto.Crypto.aes_gcm_open_into(key[0..32], nonce, std.bytes.of_str(aad), sealed[COOKIE_NONCE_LEN..sealed.len()], mut plain)?
+    std.text.from_utf8(plain) catch { _ => fail crypto.Error.AuthFailed }
+}

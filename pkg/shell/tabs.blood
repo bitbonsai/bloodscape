@@ -25,6 +25,13 @@ pub struct Held {
 /// The browser context, with cookies and storage of its own, of a Profile other than the first.
 priv struct Jar { profile: u64, context: str }
 
+/// Queued cookies & localStorage waiting for a Profile's `Target.createBrowserContext` reply.
+priv struct PendingSeed {
+    profile: u64
+    cookies: Vec<workspace.StoredCookie>
+    storage: Vec<workspace.StoredOriginStorage>
+}
+
 fn Browser.held_ix(b: Browser, tab: u64) -> Option<u64> { b.held.find_index({ h => h.tab == tab }) }
 
 /// The tab whose page is `target`, 0 for none.
@@ -122,8 +129,72 @@ fn Browser.context_came(mut b: Browser, tab: u64, profile: u64, failed: bool, bo
         let _ = b.at_tab(tab, { mut b => b.crash_page() })
         return
     }
-    if !b.jars.any({ j => j.profile == profile }) { b.jars.push(Jar { profile, context }) }
+    if !b.jars.any({ j => j.profile == profile }) { b.jars.push(Jar { profile, context: context.clone() }) }
+    // Apply any queued cookie/localStorage seed for this Profile BEFORE creating its page target.
+    b.flush_pending_seed(profile, context)
     if tab == b.tab || b.held_ix(tab).is_some() { b.new_target(tab) }
+}
+
+priv fn Browser.flush_pending_seed(mut b: Browser, profile: u64, context: str) {
+    let i: u64 = 0
+    while i < b.pending_seeds.len() {
+        if b.pending_seeds[i].profile == profile {
+            let seed = b.pending_seeds.remove(i) catch { _ => break }
+            if !seed.cookies.is_empty() {
+                b.ask_for(0, "", "Storage.setCookies", cookies_to_cdp_params(context, seed.cookies), .Nothing)
+            }
+            if !seed.storage.is_empty() {
+                b.ask_for(0, "", "Storage.navitaSetStorage", storage_to_cdp_params(context, seed.storage), .Nothing)
+            }
+            if !b.seeded_profiles.contains(profile) { b.seeded_profiles.push(profile) }
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Returns `Some("")` for the default/home Profile context, `Some(contextId)` for another Profile
+/// whose browser context already exists, or `None` if not yet created.
+pub fn Browser.context_of_profile(b: Browser, profile_id: u64) -> Option<str> {
+    if profile_id == 0 { return .None }
+    if profile_id == b.home_profile { return .Some("") }
+    if b.jars.find_index({ j => j.profile == profile_id }) is .Some(i) {
+        return .Some(b.jars[i].context.clone())
+    }
+    .None
+}
+
+/// Seed a Profile's cookies and `localStorage` into its isolated browser context.
+/// If the context does not exist yet (lazy Profile), queues the seed until `Target.createBrowserContext` replies.
+pub fn Browser.seed_profile_data(
+    mut b: Browser,
+    profile_id: u64,
+    cookies: Vec<workspace.StoredCookie>,
+    storage: Vec<workspace.StoredOriginStorage>,
+) {
+    if profile_id == 0 || b.seeded_profiles.contains(profile_id) { return }
+    if b.context_of_profile(profile_id) is .Some(ctx) {
+        if !cookies.is_empty() {
+            b.ask_for(0, "", "Storage.setCookies", cookies_to_cdp_params(ctx, cookies), .Nothing)
+        }
+        if !storage.is_empty() {
+            b.ask_for(0, "", "Storage.navitaSetStorage", storage_to_cdp_params(ctx, storage), .Nothing)
+        }
+        b.seeded_profiles.push(profile_id)
+        return
+    }
+    b.pending_seeds.retain { s => s.profile != profile_id }
+    b.pending_seeds.push(PendingSeed { profile: profile_id, cookies: cookies.clone(), storage: storage.clone() })
+}
+
+/// Ask the child browser process for `profile_id`'s current cookies and `localStorage`.
+/// Only queries Profiles whose browser context has actually been created (never spawns contexts lazily).
+pub fn Browser.request_profile_sync(mut b: Browser, profile_id: u64) {
+    if b.gone != "" { return }
+    let .Some(ctx) = b.context_of_profile(profile_id) else { return }
+    let params = if ctx == "" { "{}" } else { "{\"browserContextId\":${quoted(ctx)}}" }
+    b.ask_for(0, "", "Storage.getCookies", params.clone(), .SaveCookies { profile: profile_id })
+    b.ask_for(0, "", "Storage.navitaGetStorage", params, .SaveStorage { profile: profile_id })
 }
 
 /// The answer to `Target.createTarget`. The page has been announced already, before it was known to be ours.
@@ -365,6 +436,73 @@ pub fn Browser.pick_space(mut b: Browser, space: u64) {
     if b.gone != "" { return }
     let acts = b.workspace.switch_space(space)
     b.settle(acts)
+}
+
+/// Colours of new Profiles, in turn (distinct from Personal's blue `0x3B82F6`).
+priv const PROFILE_COLORS: [u32; 6] = [0x3B82F6, 0xF97316, 0x10B981, 0xEC4899, 0x8B5CF6, 0x0EA5E9]
+priv const PROFILE_NAMES: [str; 4] = ["Personal", "Work", "Play", "Research"]
+
+pub fn Browser.active_profile(b: Browser) -> Option<workspace.Profile> {
+    let s = b.space()?
+    let i = b.workspace.profiles.find_index({ p => p.id == s.profile_id })?
+    .Some(b.workspace.profiles[i].clone())
+}
+
+pub fn Browser.active_profile_id(b: Browser) -> u64 {
+    if b.space() is .Some(s) { s.profile_id } else { 0 }
+}
+
+pub fn Browser.profile_index(b: Browser, profile_id: u64) -> Option<u64> {
+    b.workspace.profiles.find_index({ p => p.id == profile_id })
+}
+
+/// Switches to `profile_id` in the SAME window, returning `(from_idx, to_idx, from_color, to_color)`
+/// for the horizontal slide + fade transition.
+pub fn Browser.pick_profile(mut b: Browser, profile_id: u64) -> Option<(u64, u64, u32, u32)> {
+    if b.gone != "" { return .None }
+    let from_profile = b.active_profile()
+    let from_id = if from_profile is .Some(fp) { fp.id } else { 0 }
+    if from_id == profile_id { return .None }
+    let from_idx = b.profile_index(from_id) ?? 0
+    let from_color = if from_profile is .Some(fp) { fp.color } else { workspace.DEFAULT_PROFILE_COLOR }
+    let to_idx = b.profile_index(profile_id)?
+    let to_profile = b.workspace.profiles[to_idx].clone()
+    let target_space: u64 = if !to_profile.spaces.is_empty() {
+        to_profile.spaces[0]
+    } else {
+        b.workspace.create_space(profile_id, to_profile.name.clone(), "circle", to_profile.color)?
+    }
+    // Snapshot outgoing Profile's cookies & localStorage before leaving.
+    if from_id != 0 { b.request_profile_sync(from_id) }
+    b.pick_space(target_space)
+    .Some((from_idx, to_idx, from_color, to_profile.color))
+}
+
+/// Creates a new persistent Profile with a default Space and switches to it in the same window.
+pub fn Browser.new_profile(mut b: Browser) -> Option<(u64, u64, u32, u32)> {
+    if b.gone != "" { return .None }
+    let n = b.workspace.profiles.len()
+    let name = if n < PROFILE_NAMES.len() { PROFILE_NAMES[n].clone() } else { "Profile ${n + 1}" }
+    let color = PROFILE_COLORS[n % 6]
+    let .Some(pid) = b.workspace.create_profile(name.clone(), "person", color, false) else {
+        b.hint = "There is no room for another Profile."
+        return .None
+    }
+    let _ = b.workspace.create_space(pid, name, "circle", color)
+    b.pick_profile(pid)
+}
+
+/// Steps to the next (`forward == true`) or previous (`forward == false`) Profile in order.
+pub fn Browser.step_profile(mut b: Browser, forward: bool) -> Option<(u64, u64, u32, u32)> {
+    let n = b.workspace.profiles.len()
+    if n <= 1 { return .None }
+    let cur = b.profile_index(b.active_profile_id()) ?? 0
+    let target = if forward {
+        if cur + 1 < n { cur + 1 } else { return .None }
+    } else {
+        if cur > 0 { cur - 1 } else { return .None }
+    }
+    b.pick_profile(b.workspace.profiles[target].id)
 }
 
 /// Colours of new Spaces, in turn.
