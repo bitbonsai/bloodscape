@@ -2,7 +2,16 @@
 /// test keys), chunked CDP cookie/localStorage serialization, and `motion` spring slide/fade transitions.
 namespace shell
 
-priv const KEYCHAIN_SERVICE: str = "com.navita.browser.profile-key"
+priv const KEYCHAIN_SERVICE: str = "org.bloodscape.browser.profile-key"
+
+priv struct CachedProfileKey {
+    profile_id: u64
+    key: [u8; 32]
+}
+
+priv struct KeychainCache {
+    entries: Vec<CachedProfileKey> = []
+}
 
 priv fn map_cred_err(e: ui.desktop.CredentialError) -> workspace.KeyError {
     match e {
@@ -14,16 +23,39 @@ priv fn map_cred_err(e: ui.desktop.CredentialError) -> workspace.KeyError {
 }
 
 /// Live Keychain-backed `workspace.ProfileKeyHost` using Blood's `ui.desktop.CredentialHost`.
+/// Caches keys in memory per `profile_id` (populated on `get` hit and `set`, cleared on `delete`)
+/// so macOS Keychain is accessed at most once per profile per session.
 /// Propagates `AccessDenied` / `Unsupported` / `Failed` distinctly from `NotFound` so a locked
 /// or unavailable Keychain never causes a new key to overwrite an existing one.
 pub layer KeychainProfileKeys: workspace.ProfileKeyHost needs { ui.desktop.CredentialHost } {
+    let cache: Shared<Mutex<KeychainCache>> = Shared.new_mutex(KeychainCache {})
+
     fn get(profile_id: u64) -> Result<[u8; 32], workspace.KeyError> {
+        let hit: Option<[u8; 32]> = cache.with_mutex { st =>
+            for i in 0..st.entries.len() {
+                if st.entries[i].profile_id == profile_id {
+                    return .Some(st.entries[i].key)
+                }
+            }
+            .None
+        }
+        if hit is .Some(k) { return .Ok(k) }
+
         let raw = ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, "profile-$profile_id") catch {
             e => return .Err(map_cred_err(e))
         }
         if raw.len() != workspace.PROFILE_KEY_LEN { return .Err(.Failed) }
         let out: [u8; 32] = [0u8; 32]
         for i in 0..workspace.PROFILE_KEY_LEN { out[i] = raw[i] }
+        cache.with_mutex { mut st =>
+            for i in 0..st.entries.len() {
+                if st.entries[i].profile_id == profile_id {
+                    st.entries[i].key = out
+                    return
+                }
+            }
+            st.entries.push(CachedProfileKey { profile_id, key: out })
+        }
         .Ok(out)
     }
 
@@ -31,10 +63,22 @@ pub layer KeychainProfileKeys: workspace.ProfileKeyHost needs { ui.desktop.Crede
         ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, "profile-$profile_id", key[0..32]) catch {
             e => return .Err(map_cred_err(e))
         }
+        cache.with_mutex { mut st =>
+            for i in 0..st.entries.len() {
+                if st.entries[i].profile_id == profile_id {
+                    st.entries[i].key = key
+                    return
+                }
+            }
+            st.entries.push(CachedProfileKey { profile_id, key })
+        }
         .Ok(())
     }
 
     fn delete(profile_id: u64) {
+        cache.with_mutex { mut st =>
+            st.entries.retain { e => e.profile_id != profile_id }
+        }
         let _ = try ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, "profile-$profile_id")
     }
 }
