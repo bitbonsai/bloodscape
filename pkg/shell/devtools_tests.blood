@@ -51,7 +51,7 @@ test "parse_exception_thrown formats uncaught exception details and location" {
 test "DevToolsState console ring buffer enforces DEVTOOLS_MAX_CONSOLE bound" {
     let dt = DevToolsState {}
     for i in 0u64..(DEVTOOLS_MAX_CONSOLE + 15) {
-        dt.push_console(.Log, "msg-$i", "")
+        let _ = dt.push_console(.Log, "msg-$i", "")
     }
     assert dt.console.len() == DEVTOOLS_MAX_CONSOLE
     assert dt.console[0].text == "msg-15"
@@ -225,4 +225,141 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     assert close_out.contains("DOM.disable")
     assert close_out.contains("Emulation.setDeviceMetricsOverride")
     assert s.page_view().h == full_h
+}
+
+test "DevTools close clears console/network/DOM while preserving REPL history so reopen does not duplicate" {
+    let s = at("https://example.com/")
+    does(mut s, .DevToolsToggle)
+    let _ = sent(mut s)
+
+    // Populate console, network, DOM, and REPL history
+    event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"boot\"}]}")
+    event(mut s, "Network.requestWillBeSent", "{\"requestId\":\"r1\",\"timestamp\":1.0,\"type\":\"Document\",\"request\":{\"url\":\"https://example.com/\",\"method\":\"GET\"}}")
+    s.browser.devtools.selected_request = "r1"
+    s.devtools_repl.set("1 + 2")
+    does(mut s, .DevToolsReplSubmit)
+    let eval_id = id_of(sent(mut s), "Runtime.evaluate")
+    heard(mut s, "{\"id\":$eval_id,\"result\":{\"result\":{\"type\":\"number\",\"description\":\"3\"}}}")
+    does(mut s, .DevToolsTab(.Elements))
+    let dom_id = id_of(sent(mut s), "DOM.getDocument")
+    heard(mut s, "{\"id\":$dom_id,\"result\":{\"root\":{\"nodeId\":1,\"nodeType\":9,\"nodeName\":\"#document\",\"childNodeCount\":0}}}")
+    assert s.browser.devtools.console.len() == 3
+    assert s.browser.devtools.network.len() == 1
+    assert s.browser.devtools.dom_root.is_some()
+    assert s.browser.devtools.repl_history.len() == 1
+
+    // Close clears per-tab state but keeps REPL command history
+    does(mut s, .DevToolsClose)
+    let _ = sent(mut s)
+    assert s.browser.devtools.console.is_empty()
+    assert s.browser.devtools.network.is_empty()
+    assert s.browser.devtools.selected_request == ""
+    assert s.browser.devtools.dom_root.is_none()
+    assert s.browser.devtools.repl_history.len() == 1
+
+    // Reopen re-enables domains, fetches fresh DOM (still on Elements), and replayed log is not duplicated
+    does(mut s, .DevToolsToggle)
+    let reopen_out = sent(mut s)
+    assert reopen_out.contains("Runtime.enable")
+    assert reopen_out.contains("DOM.getDocument")
+    event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"boot\"}]}")
+    assert s.browser.devtools.console.len() == 1
+    assert s.browser.devtools.console[0].text == "boot"
+}
+
+test "DevTools disables outgoing tab domains and resets state on tab switch and popup open/close" {
+    let s = at("https://a.example/")
+    let tab_a = s.browser.tab
+    does(mut s, .DevToolsToggle)
+    let _ = sent(mut s)
+    assert s.browser.page.devtools_enabled
+
+    // Populate tab A console and network
+    event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"from-a\"}]}")
+    event(mut s, "Network.requestWillBeSent", "{\"requestId\":\"ra\",\"timestamp\":1.0,\"type\":\"Fetch\",\"request\":{\"url\":\"https://a.example/api\",\"method\":\"GET\"}}")
+    assert s.browser.devtools.console.len() == 1
+    assert s.browser.devtools.network.len() == 1
+
+    // Switch to a new tab B: tab A must be demoted with domains disabled and DevTools data cleared
+    does(mut s, .NewTab)
+    let out_b = sent(mut s)
+    assert out_b.contains("Runtime.disable")
+    assert out_b.contains("Network.disable")
+    assert out_b.contains("DOM.disable")
+    assert s.browser.devtools.console.is_empty()
+    assert s.browser.devtools.network.is_empty()
+    assert s.browser.held.len() == 1
+    assert !s.browser.held[0].page.devtools_enabled
+
+    // Switch back to warm tab A: reactivates and re-enables domains cleanly
+    does(mut s, .PickTab { id: tab_a })
+    let out_back = sent(mut s)
+    assert out_back.contains("Runtime.enable")
+    assert out_back.contains("Network.enable")
+    assert out_back.contains("DOM.enable")
+    assert s.browser.page.devtools_enabled
+}
+
+test "DevTools syncs and resets on child-initiated popup open and close" {
+    let s = at("https://a.example/")
+    let tab_a = s.browser.tab
+    does(mut s, .DevToolsToggle)
+    let _ = sent(mut s)
+    assert s.browser.page.devtools_enabled
+
+    // Child-initiated popup open & close (no Scene.settled involved)
+    event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"before-popup\"}]}")
+    assert s.browser.devtools.console.len() == 1
+    s.browser.act(.Press { x: 10.0, y: 10.0, mods: 0, button: .Left, clicks: 1 })
+    let _ = sent(mut s)
+    heard(mut s, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"POP\",\"type\":\"page\",\"openerId\":\"T\"}}}")
+    let pop_out = sent(mut s)
+    assert pop_out.contains("Runtime.disable")
+    assert s.browser.devtools.console.is_empty()
+    let attach_id = id_of(pop_out, "Target.attachToTarget")
+    heard(mut s, "{\"id\":$attach_id,\"result\":{\"sessionId\":\"SPOP\"}}")
+    let pop_attach_out = sent(mut s)
+    assert pop_attach_out.contains("Runtime.enable")
+    assert s.browser.page.devtools_enabled
+
+    // Popup logs something, then closes itself via Target.targetDestroyed
+    heard(mut s, "{\"method\":\"Runtime.consoleAPICalled\",\"sessionId\":\"SPOP\",\"params\":{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"in-popup\"}]}}")
+    assert s.browser.devtools.console.len() == 1
+    heard(mut s, "{\"method\":\"Target.targetDestroyed\",\"params\":{\"targetId\":\"POP\"}}")
+    let return_out = sent(mut s)
+    assert s.browser.tab == tab_a
+    assert s.browser.devtools.console.is_empty()
+    assert return_out.contains("Runtime.enable")
+    assert s.browser.page.devtools_enabled
+}
+
+test "DevTools REPL enriches object and array results without preview via Runtime.getProperties" {
+    let s = at("https://example.com/")
+    does(mut s, .DevToolsToggle)
+    let _ = sent(mut s)
+
+    // Object result without preview
+    s.devtools_repl.set("({a: 1, b: 'hi'})")
+    does(mut s, .DevToolsReplSubmit)
+    let eval_id = id_of(sent(mut s), "Runtime.evaluate")
+    heard(mut s, "{\"id\":$eval_id,\"result\":{\"result\":{\"type\":\"object\",\"className\":\"Object\",\"description\":\"Object\",\"objectId\":\"obj-1\"}}}")
+    let props_out = sent(mut s)
+    assert props_out.contains("Runtime.getProperties")
+    assert props_out.contains("\"objectId\":\"obj-1\"")
+    assert props_out.contains("\"ownProperties\":true")
+    let props_id = id_of(props_out, "Runtime.getProperties")
+    heard(mut s, "{\"id\":$props_id,\"result\":{\"result\":[{\"name\":\"a\",\"value\":{\"type\":\"number\",\"description\":\"1\"},\"enumerable\":true},{\"name\":\"b\",\"value\":{\"type\":\"string\",\"value\":\"hi\"},\"enumerable\":true},{\"name\":\"hidden\",\"value\":{\"type\":\"number\",\"description\":\"9\"},\"enumerable\":false}]}}")
+    assert s.browser.devtools.console.len() == 2
+    assert s.browser.devtools.console[1].text == "{a: 1, b: \"hi\"}"
+
+    // Array result without preview
+    s.devtools_repl.set("[1, 'two']")
+    does(mut s, .DevToolsReplSubmit)
+    let eval_id2 = id_of(sent(mut s), "Runtime.evaluate")
+    heard(mut s, "{\"id\":$eval_id2,\"result\":{\"result\":{\"type\":\"object\",\"subtype\":\"array\",\"className\":\"Array\",\"description\":\"Array(2)\",\"objectId\":\"obj-2\"}}}")
+    let props_out2 = sent(mut s)
+    let props_id2 = id_of(props_out2, "Runtime.getProperties")
+    heard(mut s, "{\"id\":$props_id2,\"result\":{\"result\":[{\"name\":\"0\",\"value\":{\"type\":\"number\",\"description\":\"1\"},\"enumerable\":true},{\"name\":\"1\",\"value\":{\"type\":\"string\",\"value\":\"two\"},\"enumerable\":true},{\"name\":\"length\",\"value\":{\"type\":\"number\",\"description\":\"2\"},\"enumerable\":false}]}}")
+    assert s.browser.devtools.console.len() == 4
+    assert s.browser.devtools.console[3].text == "[1, \"two\"]"
 }

@@ -311,6 +311,68 @@ pub fn devtools_eval_params(expr: str) -> str {
     "{\"expression\":${quoted(expr)},\"returnByValue\":false,\"generatePreview\":true,\"includeCommandLineAPI\":true,\"objectGroup\":\"devtools-console\"}"
 }
 
+/// CDP `Runtime.getProperties` params for fetching own properties of a REPL object result.
+pub fn devtools_get_properties_params(object_id: str) -> str {
+    "{\"objectId\":${quoted(object_id)},\"ownProperties\":true}"
+}
+
+/// If a `Runtime.evaluate` reply returned a non-null object with an `objectId` and no `preview`,
+/// returns `(object_id, is_array)` so the shell can fetch its own properties via `Runtime.getProperties`.
+pub fn eval_result_object_id(body: std.json.Value, failed: bool) -> Option<(str, bool)> {
+    if failed { return .None }
+    if body.get_view("exceptionDetails") is .Some(d) && d.is_object() { return .None }
+    let .Some(res) = body.get_view("result") else { return .None }
+    let obj = res.to_owned()
+    if !obj.is_object() { return .None }
+    if text_of(obj, "type") != "object" || text_of(obj, "subtype") == "null" { return .None }
+    if obj.get_view("preview") is .Some(p) && p.is_object() { return .None }
+    let oid = text_of(obj, "objectId")
+    if oid == "" { return .None }
+    .Some((oid, text_of(obj, "subtype") == "array"))
+}
+
+/// Formats a `Runtime.getProperties` reply into a compact object/array preview string.
+pub fn format_properties_preview(body: std.json.Value, is_array: bool, desc: str) -> Option<str> {
+    let .Some(list) = body.get_view("result") else { return .None }
+    if !list.is_array() { return .None }
+    let parts: Vec<str> = []
+    let overflow = false
+    for i in 0..list.len() {
+        let .Some(pv) = list.at_view(i) else { continue }
+        let p = pv.to_owned()
+        if !p.is_object() { continue }
+        if p.get_view("enumerable") is .Some(en) && en.as_bool() == .Some(false) { continue }
+        if parts.len() >= 8 {
+            overflow = true
+            break
+        }
+        let pname = sanitize_devtools_text(text_of(p, "name"), 64)
+        let shown = if p.get_view("value") is .Some(vv) {
+            let vo = vv.to_owned()
+            let vtext = format_remote_object(vo)
+            if text_of(vo, "type") == "string" { "\"$vtext\"" } else { vtext }
+        } else {
+            "(accessor)"
+        }
+        if is_array {
+            parts.push(shown)
+        } else {
+            parts.push("$pname: $shown")
+        }
+    }
+    if overflow { parts.push("…") }
+    let out = if is_array {
+        "[${std.text.join(parts, ", ")}]"
+    } else if parts.is_empty() {
+        if desc != "" && desc != "Object" { "$desc {}" } else { "{}" }
+    } else if desc != "" && desc != "Object" {
+        "$desc {${std.text.join(parts, ", ")}}"
+    } else {
+        "{${std.text.join(parts, ", ")}}"
+    }
+    .Some(sanitize_devtools_text(out, DEVTOOLS_MAX_TEXT))
+}
+
 /// Formats a `Runtime.evaluate` reply into `(level, text)` for the console output stream.
 pub fn format_eval_reply(body: std.json.Value, failed: bool) -> (ConsoleLevel, str) {
     if failed {
@@ -492,8 +554,8 @@ priv fn toggle_dom_walk(mut node: DomNode, node_id: u64) -> (bool, bool) {
     (false, false)
 }
 
-/// Pushes a console entry, evicting the oldest when exceeding `DEVTOOLS_MAX_CONSOLE`.
-pub fn DevToolsState.push_console(mut d: DevToolsState, level: ConsoleLevel, text: str, source: str) {
+/// Pushes a console entry, evicting the oldest when exceeding `DEVTOOLS_MAX_CONSOLE`. Returns its entry ID.
+pub fn DevToolsState.push_console(mut d: DevToolsState, level: ConsoleLevel, text: str, source: str) -> u64 {
     let id = d.console_next_id
     d.console_next_id += 1
     if d.console.len() >= DEVTOOLS_MAX_CONSOLE {
@@ -505,11 +567,33 @@ pub fn DevToolsState.push_console(mut d: DevToolsState, level: ConsoleLevel, tex
         source: sanitize_devtools_text(source, 96)
     })
     d.dirty = true
+    id
 }
 
 pub fn DevToolsState.clear_console(mut d: DevToolsState) {
     d.console.clear()
     d.dirty = true
+}
+
+/// Clears all per-tab DevTools inspection data (console, network, selection, DOM) while keeping
+/// drawer open/tab state and REPL command history intact.
+pub fn DevToolsState.reset_tab_data(mut d: DevToolsState) {
+    d.console.clear()
+    d.network.clear()
+    d.selected_request = ""
+    d.dom_root = .None
+    d.selected_node = 0
+    d.dirty = true
+}
+
+/// Updates an existing console entry's text by ID (used when async `Runtime.getProperties` resolves).
+pub fn DevToolsState.apply_properties_preview(mut d: DevToolsState, entry_id: u64, is_array: bool, body: std.json.Value) -> bool {
+    let ix = d.console.find_index({ e => e.id == entry_id }) ?? return false
+    let desc = d.console[ix].text.clone()
+    let preview = format_properties_preview(body, is_array, desc) ?? return false
+    d.console[ix].text = preview
+    d.dirty = true
+    true
 }
 
 /// Records a submitted REPL expression in history + console echo, returning the eval sequence number.
@@ -526,7 +610,7 @@ pub fn DevToolsState.record_repl_input(mut d: DevToolsState, expr: str) -> u64 {
     }
     d.repl_cursor = .None
     d.repl_draft = ""
-    d.push_console(.Input, trimmed, "")
+    let _ = d.push_console(.Input, trimmed, "")
     d.eval_seq += 1
     d.eval_seq
 }
@@ -567,17 +651,17 @@ pub fn DevToolsState.step_repl_history(mut d: DevToolsState, current_text: str, 
 
 pub fn DevToolsState.on_console_api_called(mut d: DevToolsState, params: std.json.Value) {
     if parse_console_api_called(params) is .Some((level, msg, src)) {
-        d.push_console(level, msg, src)
+        let _ = d.push_console(level, msg, src)
     }
 }
 
 pub fn DevToolsState.on_exception_thrown(mut d: DevToolsState, params: std.json.Value) {
     if parse_exception_thrown(params) is .Some((msg, src)) {
-        d.push_console(.Error, msg, src)
+        let _ = d.push_console(.Error, msg, src)
     }
 }
 
-pub fn DevToolsState.on_eval_reply(mut d: DevToolsState, failed: bool, body: std.json.Value) {
+pub fn DevToolsState.on_eval_reply(mut d: DevToolsState, failed: bool, body: std.json.Value) -> u64 {
     let (level, text) = format_eval_reply(body, failed)
     d.push_console(level, text, "")
 }

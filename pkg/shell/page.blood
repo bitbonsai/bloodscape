@@ -99,6 +99,8 @@ priv enum Ask {
     ContextHit { css_x: f32, css_y: f32 }
     /// DevTools REPL `Runtime.evaluate` reply.
     DevToolsEval
+    /// DevTools REPL `Runtime.getProperties` reply for object preview enrichment.
+    DevToolsProps { entry_id: u64, is_array: bool }
     /// DevTools Elements `DOM.getDocument` reply.
     DevToolsDom
 }
@@ -352,17 +354,25 @@ pub fn Browser.devtools_open_drawer(mut b: Browser, tab: Option<DevToolsTab>) {
     b.devtools_sync_tab()
 }
 
-/// Closes the in-window DevTools drawer and disables CDP subscriptions on the active tab for zero idle overhead.
-pub fn Browser.devtools_close_drawer(mut b: Browser) {
-    if !b.devtools.open { return }
-    b.devtools.open = false
-    b.devtools.dirty = true
+/// Disables CDP `Runtime`, `Network`, and `DOM` domains on the active tab when enabled.
+pub fn Browser.devtools_disable_domains(mut b: Browser) {
     if b.gone == "" && b.page.state is .Live && b.page.devtools_enabled {
         b.page.devtools_enabled = false
         b.tell("Runtime.disable", "{}", .Nothing)
         b.tell("Network.disable", "{}", .Nothing)
         b.tell("DOM.disable", "{}", .Nothing)
+    } else {
+        b.page.devtools_enabled = false
     }
+}
+
+/// Closes the in-window DevTools drawer, disables CDP subscriptions, and clears per-tab data
+/// (keeping REPL command history) so reopening never duplicates replayed console entries or shows stale DOM.
+pub fn Browser.devtools_close_drawer(mut b: Browser) {
+    if !b.devtools.open { return }
+    b.devtools.open = false
+    b.devtools_disable_domains()
+    b.devtools.reset_tab_data()
 }
 
 /// Evaluates a JavaScript expression from the DevTools Console REPL.
@@ -371,7 +381,7 @@ pub fn Browser.devtools_eval(mut b: Browser, expr: str) {
     if trimmed == "" { return }
     let _ = b.devtools.record_repl_input(trimmed)
     if b.gone != "" || !(b.page.state is .Live) {
-        b.devtools.push_console(.Error, "Page is not live", "")
+        let _ = b.devtools.push_console(.Error, "Page is not live", "")
         return
     }
     b.devtools_sync_tab()
@@ -801,7 +811,15 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
         }
         .DevToolsEval => {
             if !b.aside {
-                b.devtools.on_eval_reply(failed, body)
+                let entry_id = b.devtools.on_eval_reply(failed, body)
+                if b.devtools.open && eval_result_object_id(body, failed) is .Some((oid, is_array)) {
+                    b.tell("Runtime.getProperties", devtools_get_properties_params(oid), .DevToolsProps { entry_id, is_array })
+                }
+            }
+        }
+        .DevToolsProps { entry_id, is_array } => {
+            if !b.aside && !failed {
+                let _ = b.devtools.apply_properties_preview(entry_id, is_array, body)
             }
         }
         .DevToolsDom => {
