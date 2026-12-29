@@ -192,7 +192,7 @@ uint64_t navita_gpu_video(uint64_t handle, uint32_t slot, uint64_t pixel) {
         if (!surface || CVPixelBufferGetPixelFormatType(p) != kCVPixelFormatType_32BGRA) return 0;
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
             width:CVPixelBufferGetWidth(p) height:CVPixelBufferGetHeight(p) mipmapped:NO];
-        d.storageMode = MTLStorageModeShared;
+        d.storageMode = g->device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
         d.usage = MTLTextureUsageShaderRead;
         id<MTLTexture> t = [g->device newTextureWithDescriptor:d iosurface:surface plane:0];
         if (!t) return 0;

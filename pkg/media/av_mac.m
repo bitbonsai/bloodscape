@@ -3,6 +3,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <Metal/Metal.h>
+#include <stdatomic.h>
 
 @interface NavitaMedia : NSObject <AVAssetResourceLoaderDelegate> {
 @public
@@ -11,6 +12,9 @@
     AVPlayer *player;
     AVPlayerItemVideoOutput *output;
     CVPixelBufferRef frame;
+    double seekTarget;
+    uint64_t seekSerial;
+    _Atomic uint64_t pendingSeek;
 }
 @end
 @implementation NavitaMedia
@@ -63,7 +67,7 @@ void navita_media_close(uint64_t handle) {
     }
 }
 
-typedef struct { double duration, time; uint64_t pixel; uint32_t w, h, playing, ended; } State;
+typedef struct { double duration, time; uint64_t pixel; uint32_t w, h, playing, ended, seeking; } State;
 void navita_media_tick(uint64_t handle, double rate, double volume, double seek, State *s) {
     @autoreleasepool {
         NavitaMedia *m = (__bridge NavitaMedia *)(void *)handle;
@@ -81,15 +85,28 @@ void navita_media_tick(uint64_t handle, double rate, double volume, double seek,
         double duration = CMTimeGetSeconds(item.duration);
         if (!isfinite(duration) || duration <= 0) { s->duration = -1; return; }
         s->duration = duration;
-        if (seek >= 0) [p seekToTime:CMTimeMakeWithSeconds(MIN(duration,seek), 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+        if (seek >= 0) {
+            m->seekTarget = MIN(duration, seek);
+            uint64_t serial = ++m->seekSerial;
+            atomic_store(&m->pendingSeek, serial);
+            __weak NavitaMedia *owner = m;
+            [p seekToTime:CMTimeMakeWithSeconds(m->seekTarget, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
+                completionHandler:^(BOOL finished) {
+                    // A cancelled seek may finish after its replacement was submitted.
+                    NavitaMedia *current = owner;
+                    uint64_t expected = serial;
+                    if (current) atomic_compare_exchange_strong(&current->pendingSeek, &expected, 0);
+                }];
+        }
+        s->seeking = atomic_load(&m->pendingSeek) != 0;
         CMTime at = item.currentTime;
         double now = CMTimeGetSeconds(at);
-        s->time = seek >= 0 ? MIN(duration, seek) : isfinite(now) ? now : 0;
-        s->ended = seek < 0 && s->time >= duration && rate > 0;
+        s->time = s->seeking ? m->seekTarget : isfinite(now) ? now : 0;
+        s->ended = !s->seeking && seek < 0 && s->time >= duration && rate > 0;
         if (p.volume != (float)volume) p.volume = volume;
         if (!s->ended && p.rate != (float)rate) p.rate = rate;
         s->playing = p.timeControlStatus == AVPlayerTimeControlStatusPlaying;
-        if ([m->output hasNewPixelBufferForItemTime:at]) {
+        if (!s->seeking && [m->output hasNewPixelBufferForItemTime:at]) {
             CVPixelBufferRef next = [m->output copyPixelBufferForItemTime:at itemTimeForDisplay:NULL];
             if (next) {
                 if (m->frame) CVPixelBufferRelease(m->frame);
