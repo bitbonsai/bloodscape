@@ -1,36 +1,44 @@
 #!/usr/bin/env bash
-# Package out/navita and out/blood-browser into a local macOS app bundle (out/Bloodscape.app).
+# Package shell and browser binaries into a local macOS app bundle (out/Bloodscape.app).
 set -euo pipefail
 
-NAVITA_BIN="out/navita"
+SHELL_BIN="out/navita"
 BROWSER_BIN="out/blood-browser"
 OUT_APP="out/Bloodscape.app"
 BUNDLE_ID="org.bloodscape.Bloodscape"
 BUNDLE_NAME="Bloodscape"
 VERSION="0.1"
+SIGN_ID="${BLOODSCAPE_SIGN_ID:-}"
 
 usage() {
     cat <<EOF
-usage: $0 [--navita PATH] [--browser PATH] [--out PATH] [--version VER]
+usage: $0 [--shell PATH | --navita PATH] [--browser PATH] [--out PATH] [--version VER] [--sign IDENTITY]
 
 Packages the native shell (default: out/navita) and browser engine (default: out/blood-browser)
-into a macOS application bundle (default: out/Bloodscape.app).
+into a signed macOS application bundle (default: out/Bloodscape.app).
+
+Signing identity resolution:
+  1. --sign IDENTITY
+  2. BLOODSCAPE_SIGN_ID environment variable
+  3. First valid "Developer ID Application: ..." identity in Keychain
+  4. Ad-hoc "-" fallback (only when no Developer ID Application identity is installed)
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --navita) NAVITA_BIN="$2"; shift 2 ;;
+        --shell|--navita) SHELL_BIN="$2"; shift 2 ;;
         --browser) BROWSER_BIN="$2"; shift 2 ;;
         --out) OUT_APP="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
+        --sign) SIGN_ID="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "bundle_macos.sh: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
 
-if [ ! -f "$NAVITA_BIN" ]; then
-    echo "bundle_macos.sh: missing shell binary: $NAVITA_BIN" >&2
+if [ ! -f "$SHELL_BIN" ]; then
+    echo "bundle_macos.sh: missing shell binary: $SHELL_BIN" >&2
     exit 1
 fi
 if [ ! -f "$BROWSER_BIN" ]; then
@@ -44,7 +52,7 @@ RESOURCES_DIR="$CONTENTS/Resources"
 
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-install -m 0755 "$NAVITA_BIN" "$MACOS_DIR/$BUNDLE_NAME"
+install -m 0755 "$SHELL_BIN" "$MACOS_DIR/$BUNDLE_NAME"
 install -m 0755 "$BROWSER_BIN" "$MACOS_DIR/blood-browser"
 
 cat > "$CONTENTS/Info.plist" <<EOF
@@ -121,9 +129,44 @@ with open(out_path, "wb") as f:
     f.write(icns)
 PY
 
-if command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign - --identifier "${BUNDLE_ID}.browser" "$MACOS_DIR/blood-browser" >/dev/null 2>&1 || true
-    codesign --force --sign - --identifier "${BUNDLE_ID}" "$OUT_APP" >/dev/null 2>&1 || true
+if ! command -v codesign >/dev/null 2>&1; then
+    echo "bundle_macos.sh: codesign not found" >&2
+    exit 1
 fi
 
-echo "Bundled $OUT_APP ($BUNDLE_ID $VERSION)"
+if [ -z "$SIGN_ID" ]; then
+    if command -v security >/dev/null 2>&1; then
+        SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+            | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' \
+            | head -n 1 || true)"
+    fi
+    if [ -z "$SIGN_ID" ]; then
+        SIGN_ID="-"
+        echo "bundle_macos.sh: note: no 'Developer ID Application' identity found; falling back to ad-hoc signing (-)" >&2
+    fi
+fi
+
+sign_item() {
+    local target="$1"
+    local ident="$2"
+    local -a opts=(--force --options runtime --sign "$SIGN_ID")
+    if [ -n "$ident" ]; then
+        opts+=(--identifier "$ident")
+    fi
+    if [ "$SIGN_ID" != "-" ]; then
+        if ! codesign "${opts[@]}" --timestamp "$target" 2>/dev/null; then
+            echo "bundle_macos.sh: note: timestamp server unavailable for $target; signing without --timestamp" >&2
+            codesign "${opts[@]}" --timestamp=none "$target"
+        fi
+    else
+        codesign "${opts[@]}" "$target"
+    fi
+}
+
+sign_item "$MACOS_DIR/blood-browser" "${BUNDLE_ID}.browser"
+sign_item "$MACOS_DIR/$BUNDLE_NAME" "${BUNDLE_ID}"
+sign_item "$OUT_APP" "${BUNDLE_ID}"
+
+codesign --verify --deep --strict "$OUT_APP"
+
+echo "Bundled $OUT_APP ($BUNDLE_ID $VERSION), signed with: $SIGN_ID"
