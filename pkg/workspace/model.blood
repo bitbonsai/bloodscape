@@ -1,0 +1,946 @@
+/// Data model and core mutations for Profiles, Spaces, Folders, Tabs, and Archived Tabs.
+///
+/// Rule: a Profile isolates cookies, storage, and logins; Spaces only organize tabs within
+/// their Profile. Moving a tab to a Space in another Profile emits `CrossProfileMove` so the
+/// shell reloads it in the target Profile without carrying logins across.
+namespace workspace
+
+pub const MAX_PROFILES: u64 = 32
+pub const MAX_SPACES_PER_PROFILE: u64 = 64
+pub const MAX_TABS_PER_SPACE: u64 = 1000
+pub const MAX_TOTAL_TABS: u64 = 32_000
+pub const MAX_FAVORITES_PER_PROFILE: u64 = 64
+pub const MAX_FOLDERS_PER_SPACE: u64 = 128
+pub const MAX_ARCHIVED_TABS: u64 = 500
+pub const MAX_URL_BYTES: u64 = 65_536
+pub const MAX_TITLE_BYTES: u64 = 4_096
+pub const MAX_NAME_BYTES: u64 = 256
+pub const MAX_ICON_BYTES: u64 = 64
+/// Maximum assignable entity ID (`u64::MAX - 1`), so `id + 1` never overflows.
+pub const MAX_ENTITY_ID: u64 = 0xFFFF_FFFF_FFFF_FFFE
+
+pub const DEFAULT_PROFILE_COLOR: u32 = 0x3B82F6
+pub const DEFAULT_SPACE_COLOR: u32 = 0x6366F1
+
+priv fn is_special_scheme(bytes: [u8], end: u64) -> bool {
+    if end == 2 {
+        let a = bytes[0] | 32
+        let b = bytes[1] | 32
+        return a == 119 && b == 115 // "ws"
+    }
+    if end == 3 {
+        let a = bytes[0] | 32
+        let b = bytes[1] | 32
+        let c = bytes[2] | 32
+        return (a == 119 && b == 115 && c == 115) // "wss"
+            || (a == 102 && b == 116 && c == 112) // "ftp"
+    }
+    if end == 4 {
+        return (bytes[0] | 32) == 104 && (bytes[1] | 32) == 116
+            && (bytes[2] | 32) == 116 && (bytes[3] | 32) == 112 // "http"
+    }
+    if end == 5 {
+        return (bytes[0] | 32) == 104 && (bytes[1] | 32) == 116
+            && (bytes[2] | 32) == 116 && (bytes[3] | 32) == 112
+            && (bytes[4] | 32) == 115 // "https"
+    }
+    false
+}
+
+/// Strip embedded `userinfo@` credentials from the authority of a scheme-bearing URL.
+/// Follows WHATWG URL preprocessing (trims leading/trailing C0 controls/space and removes
+/// ASCII tab/CR/LF before scheme parsing). For special non-file schemes (`http`, `https`,
+/// `ws`, `wss`, `ftp`), skips 0 or more `/` or `\` after `:`; for `file:` and other schemes,
+/// requires and consumes only the two authority slashes so `file:///alice@notes/report`
+/// preserves its empty authority and path `@`.
+pub fn sanitize_url(url: str) -> str {
+    let raw = std.bytes.of_str(url)
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && raw[start] <= 32 { start += 1 }
+    while end > start && raw[end - 1] <= 32 { end -= 1 }
+    if start >= end { return "" }
+
+    // Strip ASCII tab (9), LF (10), CR (13) per WHATWG URL parser.
+    let bytes: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end {
+        let c = raw[i]
+        if c == 9 || c == 10 || c == 13 { continue }
+        bytes.push(c)
+    }
+    let n = bytes.len()
+    if n == 0 { return "" }
+
+    // Find scheme delimiter ':'.
+    let colon: u64 = 0
+    while colon < n && bytes[colon] != 58 { colon += 1 }
+    if colon >= n || colon == 0 { return url.clone() }
+
+    // RFC 3986 scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+    let b0 = bytes[0]
+    let first_ok = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)
+    if !first_ok { return url.clone() }
+    for k in 1..colon {
+        let c = bytes[k]
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+        if !ok { return url.clone() }
+    }
+
+    let special = is_special_scheme(bytes[0..colon], colon)
+    let slash_start = colon + 1
+    let auth_start = slash_start
+    if special {
+        // Special non-file schemes: skip 0 or more '/' (47) or '\' (92).
+        while auth_start < n && (bytes[auth_start] == 47 || bytes[auth_start] == 92) {
+            auth_start += 1
+        }
+    } else {
+        // file: and non-special schemes: require and consume ONLY 2 authority slashes
+        // so `file:///alice@notes/report` keeps its empty authority.
+        if slash_start + 1 >= n { return url.clone() }
+        let s1 = bytes[slash_start]
+        let s2 = bytes[slash_start + 1]
+        if !(s1 == 47 || s1 == 92) || !(s2 == 47 || s2 == 92) {
+            return url.clone()
+        }
+        auth_start = slash_start + 2
+    }
+
+    let auth_end = auth_start
+    while auth_end < n {
+        let c = bytes[auth_end]
+        // Authority terminates at '/', '\', '?', or '#'
+        if c == 47 || c == 92 || c == 63 || c == 35 { break }
+        auth_end += 1
+    }
+
+    // Find the last '@' inside [auth_start..auth_end) per WHATWG URL rules.
+    let last_at: Option<u64> = .None
+    for k in auth_start..auth_end {
+        if bytes[k] == 64 { last_at = .Some(k) }
+    }
+    let .Some(at_pos) = last_at else { return url.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(n - (at_pos + 1 - auth_start))
+    out.push_bytes(bytes[0..auth_start])
+    if at_pos + 1 < n {
+        out.push_bytes(bytes[at_pos + 1..n])
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy, Eq)
+pub enum TabKind {
+    Today
+    Pinned
+    Favorite
+}
+
+@derive(Copy, Eq)
+pub enum TabLifecycle {
+    /// Foreground tab: live page process + Metal GPU compositor.
+    Active
+    /// Background tab: live page process with Metal textures dropped and caches trimmed.
+    Warm
+    /// Dormant tab: zero page process (~0 MiB RAM), retains URL, title, and scroll_y.
+    Sleeping
+}
+
+@derive(Copy, Eq)
+pub struct TabFlags {
+    pub playing_audio: bool = false
+    pub captured: bool = false
+    pub has_beforeunload: bool = false
+    pub crashed: bool = false
+}
+
+pub struct TabItem {
+    pub id: u64
+    pub space_id: u64
+    pub kind: TabKind
+    pub url: str
+    /// Pinned URL for Pinned/Favorite tabs so resetting returns to the pinned destination.
+    pub canonical_url: str
+    pub title: str
+    pub scroll_y: f64 = 0.0
+    pub last_viewed_open_secs: u64 = 0
+    pub lifecycle: TabLifecycle = .Sleeping
+    pub flags: TabFlags = TabFlags {}
+}
+
+pub struct Folder {
+    pub id: u64
+    pub name: str
+    pub open: bool = true
+    pub pins: Vec<u64> = []
+}
+
+pub struct Space {
+    pub id: u64
+    pub profile_id: u64
+    pub name: str
+    pub icon: str
+    pub color: u32
+    pub pins: Vec<u64> = []
+    pub folders: Vec<Folder> = []
+    pub today: Vec<u64> = []
+    pub active_tab: Option<u64> = .None
+}
+
+pub struct Profile {
+    pub id: u64
+    pub name: str
+    pub icon: str
+    pub color: u32
+    pub is_private: bool = false
+    pub favorites: Vec<u64> = []
+    pub spaces: Vec<u64> = []
+}
+
+pub struct ArchivedTab {
+    pub id: u64
+    pub space_id: u64
+    pub url: str
+    pub title: str
+    pub archived_at_open_secs: u64
+}
+
+/// Explicit side-effects returned to `pkg/shell` for execution against page workers.
+@derive(Eq)
+pub enum TabAction {
+    /// Drop Metal GPU textures and send `Page.navitaTrimMemory` immediately.
+    DemoteToWarm { tab_id: u64 }
+    /// Spawn page worker for a sleeping tab, navigate to `url`, and restore `scroll_y`.
+    WakeTab { tab_id: u64, url: str, scroll_y: f64 }
+    /// Bring an already-warm tab to the foreground.
+    ActivateTab { tab_id: u64 }
+    /// Terminate the page worker process completely (~0 MiB RAM).
+    TerminateWorker { tab_id: u64 }
+    /// Tab moved across Profiles: reload in `to_profile_id` without carrying logins or cookies.
+    CrossProfileMove {
+        tab_id: u64
+        from_profile_id: u64
+        to_profile_id: u64
+        to_space_id: u64
+        url: str
+    }
+}
+
+pub struct Workspace {
+    pub profiles: Vec<Profile> = []
+    pub spaces: Vec<Space> = []
+    pub tabs: Vec<TabItem> = []
+    pub archived: Vec<ArchivedTab> = []
+    pub active_space_id: Option<u64> = .None
+    pub open_secs: u64 = 0
+    pub next_id: u64 = 1
+}
+
+/// An empty workspace with no profiles or spaces.
+pub fn Workspace.empty() -> Workspace { Workspace {} }
+
+/// A default workspace with one "Personal" profile and one "Default" space selected.
+pub fn Workspace.new() -> Workspace {
+    let w = Workspace {}
+    let pid = w.create_profile("Personal", "person", DEFAULT_PROFILE_COLOR, false) ?? 1
+    let sid = w.create_space(pid, "Default", "globe", DEFAULT_SPACE_COLOR)
+    w.active_space_id = sid
+    w
+}
+
+fn Workspace.remaining_id_capacity(w: Workspace) -> u64 {
+    if w.next_id == 0 || w.next_id > MAX_ENTITY_ID { return 0 }
+    (MAX_ENTITY_ID - w.next_id) + 1
+}
+
+fn Workspace.alloc_id(mut w: Workspace) -> Option<u64> {
+    if w.next_id == 0 || w.next_id > MAX_ENTITY_ID { return .None }
+    let id = w.next_id
+    w.next_id += 1
+    .Some(id)
+}
+
+fn Workspace.profile_idx(w: Workspace, profile_id: u64) -> Option<u64> {
+    for i in 0..w.profiles.len() {
+        if w.profiles[i].id == profile_id { return .Some(i) }
+    }
+    .None
+}
+
+fn Workspace.space_idx(w: Workspace, space_id: u64) -> Option<u64> {
+    for i in 0..w.spaces.len() {
+        if w.spaces[i].id == space_id { return .Some(i) }
+    }
+    .None
+}
+
+fn Workspace.tab_idx(w: Workspace, tab_id: u64) -> Option<u64> {
+    for i in 0..w.tabs.len() {
+        if w.tabs[i].id == tab_id { return .Some(i) }
+    }
+    .None
+}
+
+fn Workspace.archive_idx(w: Workspace, archive_id: u64) -> Option<u64> {
+    for i in 0..w.archived.len() {
+        if w.archived[i].id == archive_id { return .Some(i) }
+    }
+    .None
+}
+
+fn Space.folder_idx(s: Space, folder_id: u64) -> Option<u64> {
+    for i in 0..s.folders.len() {
+        if s.folders[i].id == folder_id { return .Some(i) }
+    }
+    .None
+}
+
+fn Space.tab_count(s: Space) -> u64 {
+    let total = s.today.len() + s.pins.len()
+    for i in 0..s.folders.len() {
+        total += s.folders[i].pins.len()
+    }
+    total
+}
+
+fn find_u64(xs: Vec<u64>, target: u64) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+fn remove_u64(mut xs: Vec<u64>, target: u64) -> Option<u64> {
+    if find_u64(xs, target) is .Some(i) {
+        let _ = try xs.remove(i)
+        return .Some(i)
+    }
+    .None
+}
+
+fn reorder_u64(mut xs: Vec<u64>, target: u64, to_index: u64) -> bool {
+    let .Some(from) = find_u64(xs, target) else { return false }
+    let n = xs.len()
+    if n <= 1 { return true }
+    let dest = if to_index >= n { n - 1 } else { to_index }
+    if from == dest { return true }
+    let _ = try xs.remove(from)
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..xs.len() {
+        if i == dest { out.push(target) }
+        out.push(xs[i])
+    }
+    if dest >= xs.len() { out.push(target) }
+    xs = move out
+    true
+}
+
+pub fn Workspace.profile_of_space(w: Workspace, space_id: u64) -> Option<u64> {
+    let .Some(si) = w.space_idx(space_id) else { return .None }
+    .Some(w.spaces[si].profile_id)
+}
+
+pub fn Workspace.is_space_private(w: Workspace, space_id: u64) -> bool {
+    let .Some(pid) = w.profile_of_space(space_id) else { return false }
+    let .Some(pi) = w.profile_idx(pid) else { return false }
+    w.profiles[pi].is_private
+}
+
+pub fn Workspace.tab_count_in_space(w: Workspace, space_id: u64) -> u64 {
+    let .Some(si) = w.space_idx(space_id) else { return 0 }
+    w.spaces[si].tab_count()
+}
+
+pub fn Workspace.active_tab_id(w: Workspace) -> Option<u64> {
+    let .Some(sid) = w.active_space_id else { return .None }
+    let .Some(si) = w.space_idx(sid) else { return .None }
+    w.spaces[si].active_tab
+}
+
+/// Whether `space_id` is legally permitted to select `tab_id`.
+/// Favorites belong to their Profile and are selectable in any Space of that Profile;
+/// Today and Pinned tabs are selectable only in their own Space.
+fn Workspace.space_can_select_tab(w: Workspace, space_id: u64, tab_id: u64) -> bool {
+    let .Some(si) = w.space_idx(space_id) else { return false }
+    let .Some(ti) = w.tab_idx(tab_id) else { return false }
+    if w.tabs[ti].kind is .Favorite {
+        return w.profile_of_space(w.tabs[ti].space_id) == .Some(w.spaces[si].profile_id)
+    }
+    w.tabs[ti].space_id == space_id
+}
+
+/// Repair every Space whose `active_tab == Some(tab_id)` when `tab_id` is no longer legal there.
+/// Preserves valid same-Profile Favorite selections, demotes `tab_id` if it was Active in a
+/// repaired visible Space, and wakes/activates the visible Space's replacement neighbor.
+fn Workspace.reconcile_tab_selections(
+    mut w: Workspace,
+    tab_id: u64,
+    removed_today_space: Option<u64>,
+    removed_today_idx: Option<u64>,
+) -> Vec<TabAction> {
+    let actions: Vec<TabAction> = []
+    let visible_repaired = false
+    for si in 0..w.spaces.len() {
+        let sid = w.spaces[si].id
+        if w.spaces[si].active_tab == .Some(tab_id) && !w.space_can_select_tab(sid, tab_id) {
+            let idx_hint: Option<u64> = if removed_today_space == .Some(sid) { removed_today_idx } else { .None }
+            w.spaces[si].active_tab = w.pick_neighbor_tab(sid, idx_hint)
+            if w.active_space_id == .Some(sid) {
+                visible_repaired = true
+            }
+        }
+    }
+    if visible_repaired {
+        if w.tab_idx(tab_id) is .Some(ti) {
+            if w.tabs[ti].lifecycle is .Active {
+                w.tabs[ti].lifecycle = .Warm
+                w.tabs[ti].last_viewed_open_secs = w.open_secs
+                actions.push(.DemoteToWarm { tab_id })
+            }
+        }
+        if w.active_tab_id() is .Some(next_id) {
+            if next_id != tab_id {
+                if w.tab_idx(next_id) is .Some(nti) {
+                    w.tabs[nti].last_viewed_open_secs = w.open_secs
+                    match w.tabs[nti].lifecycle {
+                        .Sleeping => {
+                            w.tabs[nti].lifecycle = .Active
+                            actions.push(.WakeTab {
+                                tab_id: next_id,
+                                url: w.tabs[nti].url.clone(),
+                                scroll_y: w.tabs[nti].scroll_y,
+                            })
+                        }
+                        .Warm => {
+                            w.tabs[nti].lifecycle = .Active
+                            actions.push(.ActivateTab { tab_id: next_id })
+                        }
+                        .Active => {}
+                    }
+                }
+            }
+        }
+    }
+    actions
+}
+
+/// Create a new Profile. Returns `None` if limits, ID space, or string bounds are exceeded.
+pub fn Workspace.create_profile(
+    mut w: Workspace,
+    name: str,
+    icon: str,
+    color: u32,
+    is_private: bool,
+) -> Option<u64> {
+    if w.profiles.len() >= MAX_PROFILES { return .None }
+    if name == "" || name.len() > MAX_NAME_BYTES || icon.len() > MAX_ICON_BYTES { return .None }
+    let .Some(id) = w.alloc_id() else { return .None }
+    w.profiles.push(Profile {
+        id,
+        name: name.clone(),
+        icon: icon.clone(),
+        color: color & 0x00FF_FFFF,
+        is_private,
+    })
+    .Some(id)
+}
+
+pub fn Workspace.rename_profile(mut w: Workspace, profile_id: u64, name: str) -> bool {
+    if name == "" || name.len() > MAX_NAME_BYTES { return false }
+    let .Some(pi) = w.profile_idx(profile_id) else { return false }
+    w.profiles[pi].name = name.clone()
+    true
+}
+
+/// Create a new Space belonging to `profile_id`.
+pub fn Workspace.create_space(
+    mut w: Workspace,
+    profile_id: u64,
+    name: str,
+    icon: str,
+    color: u32,
+) -> Option<u64> {
+    if name == "" || name.len() > MAX_NAME_BYTES || icon.len() > MAX_ICON_BYTES { return .None }
+    let .Some(pi) = w.profile_idx(profile_id) else { return .None }
+    if w.profiles[pi].spaces.len() >= MAX_SPACES_PER_PROFILE { return .None }
+    let .Some(id) = w.alloc_id() else { return .None }
+    w.spaces.push(Space {
+        id,
+        profile_id,
+        name: name.clone(),
+        icon: icon.clone(),
+        color: color & 0x00FF_FFFF,
+    })
+    w.profiles[pi].spaces.push(id)
+    if w.active_space_id.is_none() {
+        w.active_space_id = .Some(id)
+    }
+    .Some(id)
+}
+
+pub fn Workspace.rename_space(mut w: Workspace, space_id: u64, name: str) -> bool {
+    if name == "" || name.len() > MAX_NAME_BYTES { return false }
+    let .Some(si) = w.space_idx(space_id) else { return false }
+    w.spaces[si].name = name.clone()
+    true
+}
+
+/// Switch the active Space in the window.
+/// Demotes the previous Space's Active tab to Warm, and wakes or activates the target Space's active tab.
+pub fn Workspace.switch_space(mut w: Workspace, space_id: u64) -> Vec<TabAction> {
+    let actions: Vec<TabAction> = []
+    if w.active_space_id == .Some(space_id) { return actions }
+    let .Some(target_si) = w.space_idx(space_id) else { return actions }
+
+    // Demote any currently Active tab in the workspace to Warm.
+    for i in 0..w.tabs.len() {
+        if w.tabs[i].lifecycle is .Active {
+            w.tabs[i].lifecycle = .Warm
+            w.tabs[i].last_viewed_open_secs = w.open_secs
+            actions.push(.DemoteToWarm { tab_id: w.tabs[i].id })
+        }
+    }
+
+    w.active_space_id = .Some(space_id)
+    let target_tab = w.spaces[target_si].active_tab
+    if target_tab is .Some(tid) {
+        if w.tab_idx(tid) is .Some(ti) {
+            w.tabs[ti].last_viewed_open_secs = w.open_secs
+            match w.tabs[ti].lifecycle {
+                .Sleeping => {
+                    w.tabs[ti].lifecycle = .Active
+                    actions.push(.WakeTab {
+                        tab_id: tid,
+                        url: w.tabs[ti].url.clone(),
+                        scroll_y: w.tabs[ti].scroll_y,
+                    })
+                }
+                .Warm => {
+                    w.tabs[ti].lifecycle = .Active
+                    actions.push(.ActivateTab { tab_id: tid })
+                }
+                .Active => {}
+            }
+        }
+    }
+    actions
+}
+
+/// Create a new Today tab (`Cmd+T`).
+/// When `activate` is true, switches to `space_id` if needed, demotes any prior Active tab,
+/// and emits `WakeTab` so the shell spawns a worker. When false, starts `Sleeping`.
+pub fn Workspace.create_tab(
+    mut w: Workspace,
+    space_id: u64,
+    url: str,
+    title: str,
+    activate: bool,
+) -> (Option<u64>, Vec<TabAction>) {
+    let actions: Vec<TabAction> = []
+    if url.len() > MAX_URL_BYTES || title.len() > MAX_TITLE_BYTES { return (.None, actions) }
+    if w.tabs.len() >= MAX_TOTAL_TABS { return (.None, actions) }
+    let .Some(si) = w.space_idx(space_id) else { return (.None, actions) }
+    if w.spaces[si].tab_count() >= MAX_TABS_PER_SPACE { return (.None, actions) }
+
+    let .Some(id) = w.alloc_id() else { return (.None, actions) }
+    w.tabs.push(TabItem {
+        id,
+        space_id,
+        kind: .Today,
+        url: url.clone(),
+        canonical_url: "",
+        title: title.clone(),
+        scroll_y: 0.0,
+        last_viewed_open_secs: w.open_secs,
+        lifecycle: .Sleeping,
+    })
+    w.spaces[si].today.push(id)
+
+    if activate {
+        let sel = w.select_tab(id, w.open_secs)
+        return (.Some(id), move sel)
+    }
+    (.Some(id), actions)
+}
+
+/// Pick a clean neighbor tab in `space_id` after removing a tab at `removed_today_idx`.
+fn Workspace.pick_neighbor_tab(w: Workspace, space_id: u64, removed_today_idx: Option<u64>) -> Option<u64> {
+    let .Some(si) = w.space_idx(space_id) else { return .None }
+    let today_len = w.spaces[si].today.len()
+    if today_len > 0 {
+        if removed_today_idx is .Some(idx) {
+            let pick = if idx < today_len { idx } else { today_len - 1 }
+            return .Some(w.spaces[si].today[pick])
+        }
+        return .Some(w.spaces[si].today[today_len - 1])
+    }
+    if !w.spaces[si].pins.is_empty() {
+        return .Some(w.spaces[si].pins[w.spaces[si].pins.len() - 1])
+    }
+    for f in 0..w.spaces[si].folders.len() {
+        if !w.spaces[si].folders[f].pins.is_empty() {
+            return .Some(w.spaces[si].folders[f].pins[0])
+        }
+    }
+    let pid = w.spaces[si].profile_id
+    if w.profile_idx(pid) is .Some(pi) {
+        if !w.profiles[pi].favorites.is_empty() {
+            return .Some(w.profiles[pi].favorites[0])
+        }
+    }
+    .None
+}
+
+/// Remove `tab_id` from all Space/Folder/Profile lists where it might appear.
+/// Returns the index in `today` if it was a Today tab.
+fn Workspace.detach_tab_from_lists(mut w: Workspace, tab_id: u64, space_id: u64) -> Option<u64> {
+    let removed_today: Option<u64> = .None
+    if w.space_idx(space_id) is .Some(si) {
+        if remove_u64(mut w.spaces[si].today, tab_id) is .Some(idx) {
+            removed_today = .Some(idx)
+        }
+        let _ = remove_u64(mut w.spaces[si].pins, tab_id)
+        for f in 0..w.spaces[si].folders.len() {
+            let _ = remove_u64(mut w.spaces[si].folders[f].pins, tab_id)
+        }
+        let pid = w.spaces[si].profile_id
+        if w.profile_idx(pid) is .Some(pi) {
+            let _ = remove_u64(mut w.profiles[pi].favorites, tab_id)
+        }
+    } else {
+        for pi in 0..w.profiles.len() {
+            let _ = remove_u64(mut w.profiles[pi].favorites, tab_id)
+        }
+    }
+    removed_today
+}
+
+/// Close a tab (`Cmd+W`). Terminates its worker if live and selects a clean neighbor.
+pub fn Workspace.close_tab(mut w: Workspace, tab_id: u64) -> Vec<TabAction> {
+    let actions: Vec<TabAction> = []
+    let .Some(ti) = w.tab_idx(tab_id) else { return actions }
+    let space_id = w.tabs[ti].space_id
+    let lc = w.tabs[ti].lifecycle
+
+    if lc is .Active | .Warm {
+        actions.push(.TerminateWorker { tab_id })
+    }
+
+    let _ = try w.tabs.remove(ti)
+    let removed_today = w.detach_tab_from_lists(tab_id, space_id)
+
+    // Clear active_tab in any space pointing to this tab (favorites can be active in any space of the profile).
+    let active_space_affected = false
+    for si in 0..w.spaces.len() {
+        if w.spaces[si].active_tab == .Some(tab_id) {
+            let neighbor = w.pick_neighbor_tab(w.spaces[si].id, if w.spaces[si].id == space_id { removed_today } else { .None })
+            w.spaces[si].active_tab = neighbor
+            if w.active_space_id == .Some(w.spaces[si].id) {
+                active_space_affected = true
+            }
+        }
+    }
+
+    if active_space_affected {
+        if w.active_tab_id() is .Some(next_id) {
+            if w.tab_idx(next_id) is .Some(nti) {
+                w.tabs[nti].last_viewed_open_secs = w.open_secs
+                match w.tabs[nti].lifecycle {
+                    .Sleeping => {
+                        w.tabs[nti].lifecycle = .Active
+                        actions.push(.WakeTab {
+                            tab_id: next_id,
+                            url: w.tabs[nti].url.clone(),
+                            scroll_y: w.tabs[nti].scroll_y,
+                        })
+                    }
+                    .Warm => {
+                        w.tabs[nti].lifecycle = .Active
+                        actions.push(.ActivateTab { tab_id: next_id })
+                    }
+                    .Active => {}
+                }
+            }
+        }
+    }
+    actions
+}
+
+/// Reorder a Today tab within its Space.
+pub fn Workspace.reorder_today_tab(mut w: Workspace, space_id: u64, tab_id: u64, to_index: u64) -> bool {
+    let .Some(si) = w.space_idx(space_id) else { return false }
+    reorder_u64(mut w.spaces[si].today, tab_id, to_index)
+}
+
+/// Reorder a top-level Pin within its Space.
+pub fn Workspace.reorder_pin(mut w: Workspace, space_id: u64, tab_id: u64, to_index: u64) -> bool {
+    let .Some(si) = w.space_idx(space_id) else { return false }
+    reorder_u64(mut w.spaces[si].pins, tab_id, to_index)
+}
+
+/// Pin a Today or Favorite tab into its Space's top-level pins.
+/// If a Favorite was selected in a sibling Space, repairs that selection and returns actions.
+pub fn Workspace.pin_tab(mut w: Workspace, tab_id: u64) -> (bool, Vec<TabAction>) {
+    let empty: Vec<TabAction> = []
+    let .Some(ti) = w.tab_idx(tab_id) else { return (false, empty) }
+    if w.tabs[ti].kind is .Pinned { return (true, empty) }
+    let space_id = w.tabs[ti].space_id
+    let .Some(si) = w.space_idx(space_id) else { return (false, empty) }
+    let was_today = w.tabs[ti].kind is .Today
+    if w.tabs[ti].kind is .Favorite && w.spaces[si].tab_count() >= MAX_TABS_PER_SPACE {
+        return (false, empty)
+    }
+    let _ = w.detach_tab_from_lists(tab_id, space_id)
+    if was_today || w.tabs[ti].canonical_url == "" {
+        w.tabs[ti].canonical_url = w.tabs[ti].url.clone()
+    }
+    w.tabs[ti].kind = .Pinned
+    w.spaces[si].pins.push(tab_id)
+    let acts = w.reconcile_tab_selections(tab_id, .None, .None)
+    (true, move acts)
+}
+
+/// Unpin a Pinned tab (top-level or inside a Folder) back into its Space's Today list.
+/// Clears `canonical_url` so a future re-pin captures the current URL.
+pub fn Workspace.unpin_tab(mut w: Workspace, tab_id: u64) -> bool {
+    let .Some(ti) = w.tab_idx(tab_id) else { return false }
+    if !(w.tabs[ti].kind is .Pinned) { return false }
+    let space_id = w.tabs[ti].space_id
+    let .Some(si) = w.space_idx(space_id) else { return false }
+    let _ = w.detach_tab_from_lists(tab_id, space_id)
+    w.tabs[ti].kind = .Today
+    w.tabs[ti].canonical_url = ""
+    w.spaces[si].today.push(tab_id)
+    true
+}
+
+/// Reset a Pinned or Favorite tab back to its `canonical_url`. Returns the canonical URL if reset.
+pub fn Workspace.reset_pin_to_canonical(mut w: Workspace, tab_id: u64) -> Option<str> {
+    let .Some(ti) = w.tab_idx(tab_id) else { return .None }
+    if w.tabs[ti].kind is .Today || w.tabs[ti].canonical_url == "" { return .None }
+    w.tabs[ti].url = w.tabs[ti].canonical_url.clone()
+    w.tabs[ti].scroll_y = 0.0
+    .Some(w.tabs[ti].url.clone())
+}
+
+/// Promote a Today or Pinned tab to a Profile-wide Favorite.
+pub fn Workspace.favorite_tab(mut w: Workspace, tab_id: u64) -> bool {
+    let .Some(ti) = w.tab_idx(tab_id) else { return false }
+    if w.tabs[ti].kind is .Favorite { return true }
+    let space_id = w.tabs[ti].space_id
+    let .Some(pid) = w.profile_of_space(space_id) else { return false }
+    let .Some(pi) = w.profile_idx(pid) else { return false }
+    if w.profiles[pi].favorites.len() >= MAX_FAVORITES_PER_PROFILE { return false }
+    let was_today = w.tabs[ti].kind is .Today
+    let _ = w.detach_tab_from_lists(tab_id, space_id)
+    if was_today || w.tabs[ti].canonical_url == "" {
+        w.tabs[ti].canonical_url = w.tabs[ti].url.clone()
+    }
+    w.tabs[ti].kind = .Favorite
+    w.profiles[pi].favorites.push(tab_id)
+    true
+}
+
+/// Demote a Favorite back into its Space's Today list, clearing `canonical_url`.
+/// Repairs any sibling Spaces that had this Favorite selected and returns resulting actions.
+pub fn Workspace.unfavorite_tab(mut w: Workspace, tab_id: u64) -> (bool, Vec<TabAction>) {
+    let empty: Vec<TabAction> = []
+    let .Some(ti) = w.tab_idx(tab_id) else { return (false, empty) }
+    if !(w.tabs[ti].kind is .Favorite) { return (false, empty) }
+    let space_id = w.tabs[ti].space_id
+    let .Some(si) = w.space_idx(space_id) else { return (false, empty) }
+    if w.spaces[si].tab_count() >= MAX_TABS_PER_SPACE { return (false, empty) }
+    let _ = w.detach_tab_from_lists(tab_id, space_id)
+    w.tabs[ti].kind = .Today
+    w.tabs[ti].canonical_url = ""
+    w.spaces[si].today.push(tab_id)
+    let acts = w.reconcile_tab_selections(tab_id, .None, .None)
+    (true, move acts)
+}
+
+/// Create a flat Folder inside a Space.
+pub fn Workspace.create_folder(mut w: Workspace, space_id: u64, name: str) -> Option<u64> {
+    if name == "" || name.len() > MAX_NAME_BYTES { return .None }
+    let .Some(si) = w.space_idx(space_id) else { return .None }
+    if w.spaces[si].folders.len() >= MAX_FOLDERS_PER_SPACE { return .None }
+    let .Some(id) = w.alloc_id() else { return .None }
+    w.spaces[si].folders.push(Folder { id, name: name.clone(), open: true })
+    .Some(id)
+}
+
+pub fn Workspace.rename_folder(mut w: Workspace, space_id: u64, folder_id: u64, name: str) -> bool {
+    if name == "" || name.len() > MAX_NAME_BYTES { return false }
+    let .Some(si) = w.space_idx(space_id) else { return false }
+    let .Some(fi) = w.spaces[si].folder_idx(folder_id) else { return false }
+    w.spaces[si].folders[fi].name = name.clone()
+    true
+}
+
+/// Toggle a Folder's open/collapsed state. Returns the new `open` state.
+pub fn Workspace.toggle_folder(mut w: Workspace, space_id: u64, folder_id: u64) -> Option<bool> {
+    let .Some(si) = w.space_idx(space_id) else { return .None }
+    let .Some(fi) = w.spaces[si].folder_idx(folder_id) else { return .None }
+    let next = !w.spaces[si].folders[fi].open
+    w.spaces[si].folders[fi].open = next
+    .Some(next)
+}
+
+/// File a tab into a Folder (pinning it if it was a Today or Favorite tab).
+/// If a Favorite was selected in a sibling Space, repairs that selection and returns actions.
+pub fn Workspace.add_pin_to_folder(mut w: Workspace, space_id: u64, folder_id: u64, tab_id: u64) -> (bool, Vec<TabAction>) {
+    let empty: Vec<TabAction> = []
+    let .Some(ti) = w.tab_idx(tab_id) else { return (false, empty) }
+    if w.tabs[ti].space_id != space_id { return (false, empty) }
+    let .Some(si) = w.space_idx(space_id) else { return (false, empty) }
+    let .Some(fi) = w.spaces[si].folder_idx(folder_id) else { return (false, empty) }
+    let was_today = w.tabs[ti].kind is .Today
+    if w.tabs[ti].kind is .Favorite && w.spaces[si].tab_count() >= MAX_TABS_PER_SPACE {
+        return (false, empty)
+    }
+    let _ = w.detach_tab_from_lists(tab_id, space_id)
+    if was_today || w.tabs[ti].canonical_url == "" {
+        w.tabs[ti].canonical_url = w.tabs[ti].url.clone()
+    }
+    w.tabs[ti].kind = .Pinned
+    w.spaces[si].folders[fi].pins.push(tab_id)
+    let acts = w.reconcile_tab_selections(tab_id, .None, .None)
+    (true, move acts)
+}
+
+/// Remove a pin from a Folder back to the Space's top-level pins.
+pub fn Workspace.remove_pin_from_folder(mut w: Workspace, space_id: u64, folder_id: u64, tab_id: u64) -> bool {
+    let .Some(si) = w.space_idx(space_id) else { return false }
+    let .Some(fi) = w.spaces[si].folder_idx(folder_id) else { return false }
+    if remove_u64(mut w.spaces[si].folders[fi].pins, tab_id).is_none() { return false }
+    w.spaces[si].pins.push(tab_id)
+    true
+}
+
+/// Push an entry into the bounded archive ring, evicting the oldest if full.
+/// Sanitizes embedded URL credentials. Returns `false` without mutating state if ID space is exhausted.
+fn Workspace.push_archived(mut w: Workspace, space_id: u64, url: str, title: str) -> bool {
+    let .Some(aid) = w.alloc_id() else { return false }
+    if w.archived.len() >= MAX_ARCHIVED_TABS {
+        let _ = try w.archived.remove(0)
+    }
+    w.archived.push(ArchivedTab {
+        id: aid,
+        space_id,
+        url: sanitize_url(url),
+        title: title.clone(),
+        archived_at_open_secs: w.open_secs,
+    })
+    true
+}
+
+/// Delete a Folder cleanly. Its pins are removed (and optionally archived when not in a private profile),
+/// and any live workers for those pins are terminated.
+/// When `archive_pins` is true on a non-private Space, preflights ID capacity before detaching
+/// the folder so ID exhaustion never silently drops tabs.
+pub fn Workspace.delete_folder(
+    mut w: Workspace,
+    space_id: u64,
+    folder_id: u64,
+    archive_pins: bool,
+) -> Vec<TabAction> {
+    let actions: Vec<TabAction> = []
+    let .Some(si) = w.space_idx(space_id) else { return actions }
+    let .Some(fi) = w.spaces[si].folder_idx(folder_id) else { return actions }
+    let is_priv = w.is_space_private(space_id)
+
+    if archive_pins && !is_priv {
+        let needed: u64 = 0
+        for i in 0..w.spaces[si].folders[fi].pins.len() {
+            if w.tab_idx(w.spaces[si].folders[fi].pins[i]).is_some() {
+                needed += 1
+            }
+        }
+        if w.remaining_id_capacity() < needed {
+            return actions
+        }
+    }
+
+    let removed = w.spaces[si].folders.remove(fi) catch { std.NotFound { .. } => return actions }
+
+    for i in 0..removed.pins.len() {
+        let tid = removed.pins[i]
+        if w.tab_idx(tid) is .Some(ti) {
+            if archive_pins && !is_priv {
+                let u = w.tabs[ti].url.clone()
+                let t = w.tabs[ti].title.clone()
+                if !w.push_archived(space_id, u, t) { continue }
+            }
+            let close_acts = w.close_tab(tid)
+            for a in close_acts { actions.push(a.clone()) }
+        }
+    }
+    actions
+}
+
+/// Move a tab to another Space.
+/// - Same Profile: moves the tab cleanly without reloading (preserves valid Favorite selections).
+/// - Different Profile: terminates any live worker, resets transient flags, timestamps Active exit,
+///   sanitizes URL credentials, sets the tab to Sleeping in the target Space, emits `CrossProfileMove`,
+///   and repairs every Space in the old Profile that had this tab selected.
+pub fn Workspace.move_tab_to_space(mut w: Workspace, tab_id: u64, target_space_id: u64) -> Vec<TabAction> {
+    let actions: Vec<TabAction> = []
+    let .Some(ti) = w.tab_idx(tab_id) else { return actions }
+    let from_space_id = w.tabs[ti].space_id
+    if from_space_id == target_space_id { return actions }
+    let .Some(from_pid) = w.profile_of_space(from_space_id) else { return actions }
+    let .Some(to_pid) = w.profile_of_space(target_space_id) else { return actions }
+    let .Some(to_si) = w.space_idx(target_space_id) else { return actions }
+    let cross_profile = from_pid != to_pid
+    let adds_to_space_list = cross_profile || !(w.tabs[ti].kind is .Favorite)
+    if adds_to_space_list && w.spaces[to_si].tab_count() >= MAX_TABS_PER_SPACE {
+        return actions
+    }
+
+    let old_lc = w.tabs[ti].lifecycle
+    let removed_today = w.detach_tab_from_lists(tab_id, from_space_id)
+
+    w.tabs[ti].space_id = target_space_id
+    match w.tabs[ti].kind {
+        .Today => { w.spaces[to_si].today.push(tab_id) }
+        .Pinned => { w.spaces[to_si].pins.push(tab_id) }
+        .Favorite => {
+            if cross_profile {
+                w.tabs[ti].kind = .Pinned
+                w.spaces[to_si].pins.push(tab_id)
+            } else {
+                // Same-profile favorite stays in profile.favorites.
+                if w.profile_idx(from_pid) is .Some(pi) {
+                    w.profiles[pi].favorites.push(tab_id)
+                }
+            }
+        }
+    }
+
+    if cross_profile {
+        if old_lc is .Active | .Warm {
+            actions.push(.TerminateWorker { tab_id })
+        }
+        if old_lc is .Active {
+            w.tabs[ti].last_viewed_open_secs = w.open_secs
+        }
+        w.tabs[ti].lifecycle = .Sleeping
+        w.tabs[ti].flags = TabFlags {}
+        let clean_url = sanitize_url(w.tabs[ti].url)
+        w.tabs[ti].url = clean_url.clone()
+        if w.tabs[ti].canonical_url != "" {
+            w.tabs[ti].canonical_url = sanitize_url(w.tabs[ti].canonical_url)
+        }
+        actions.push(.CrossProfileMove {
+            tab_id,
+            from_profile_id: from_pid,
+            to_profile_id: to_pid,
+            to_space_id: target_space_id,
+            url: clean_url,
+        })
+    }
+
+    let rec = w.reconcile_tab_selections(tab_id, .Some(from_space_id), removed_today)
+    for a in rec { actions.push(a.clone()) }
+    actions
+}
