@@ -1,0 +1,141 @@
+/// The code of a program on its way to the window, from pages that are honest and from pages that aren't.
+namespace webgl
+
+test "the window's translation of the code is the page's own" {
+    for c in msl_cases() {
+        let p = msl_program(c.vs,c.fs)?
+        for bottom_up in [true,false] {
+            let o = MslOptions { bottom_up }
+            let here = msl_emit(p,o)?
+            let there = try { translate(ir_program(p),o)? } catch { MslUnsupported { why } => { assert why == c.name; return } }
+            assert there.source == here.source && there.uniforms_size == here.uniforms_size && there.flat == here.flat && there.sets_depth == here.sets_depth
+            assert there.attributes.len() == here.attributes.len() && there.textures.len() == here.textures.len() && there.outputs.len() == here.outputs.len() && there.ranges.len() == here.ranges.len()
+            for i in 0..here.ranges.len() {
+                assert there.ranges[i].from == here.ranges[i].from && there.ranges[i].count == here.ranges[i].count && there.ranges[i].word == here.ranges[i].word && there.ranges[i].vertex == here.ranges[i].vertex
+            }
+            for i in 0..here.textures.len() { assert there.textures[i].unit == here.textures[i].unit && there.textures[i].place() == here.textures[i].place() && there.textures[i].fetch == here.textures[i].fetch }
+        }
+    }
+}
+
+test "every operation has a number of its own" {
+    for i in 0..IR_OPS.len() { assert IR_OPS.find_index({ o => o == IR_OPS[i] }) == .Some(i) }
+    // Each case compiles to code that reads back the same.
+    for c in msl_cases() {
+        let p = msl_program(c.vs,c.fs)?
+        let q = ir_read(ir_program(p))?
+        assert ir_program(q) == ir_program(p)
+    }
+}
+
+test "code that was bent never traps, and what is let through stays inside its arrays" (seed: u64) {
+    let x = seed*0x9E37_79B9+88172645463325252
+    let list = msl_cases()
+    let passed: u64 = 0
+    for k in 0..list.len() {
+        let good = ir_program(msl_program(list[k].vs,list[k].fs)?)
+        for _ in 0..60u64 {
+            let bent = good.clone()
+            for _ in 0..1+x%3 {
+                x = x^((x&0x7_FFFF_FFFF_FFFF)<<13)
+                x = x^(x>>7)
+                x = x^((x&0x7FFF_FFFF_FFFF)<<17)
+                // Whole words, as that is what the numbers are: small ones, large ones, and ones a bit off.
+                let at = (x>>8)%(bent.len()/4)*4
+                let was = std.bytes.load_u32_le(bent,at)
+                bent.put_u32_le(at,match x%6 { 0 => 0, 1 => 0xffffffff, 2 => was.wrapping_add(1), 3 => was.wrapping_sub(1), 4 => ((x>>40)&127).to_u32(), _ => (x>>30).to_u32() })
+            }
+            if (try translate(bent,MslOptions {})) is .Ok(m) { msl_check(m); passed += 1 }
+        }
+    }
+    assert passed > 20
+}
+
+priv fn ir_reads(p: Program) -> bool { (try ir_read(ir_program(p))).is_ok() }
+
+test "a number that names something outside is refused" {
+    let p = Program { linked:true,vertex:Stage { vertex:true,seed:Vec.filled(21,0.0) },fragment:Stage { vertex:false,seed:Vec.filled(40,0.0),output:21 } }
+    assert ir_reads(p)
+    for (good,c) in [
+        (true,Ins { op:.Add,dst:39,a:39,b:39 }),(false,Ins { op:.Add,dst:40,a:0,b:0 }),(false,Ins { op:.Add,dst:22,a:40,b:0 }),(false,Ins { op:.Add,dst:22,a:0,b:4294967295 })
+        (true,Ins { op:.Mad,dst:22,a:0,b:0,c:39 }),(false,Ins { op:.Mad,dst:22,a:0,b:0,c:40 }),(true,Ins { op:.Add,dst:22,a:0,b:0,c:40 })
+        (true,Ins { op:.Fill,dst:22,a:0,b:18 }),(false,Ins { op:.Fill,dst:22,a:0,b:19 }),(false,Ins { op:.Fill,dst:39,a:0,b:4294967295 })
+        (true,Ins { op:.Repeat,dst:0,a:22 }),(false,Ins { op:.Repeat,dst:1,a:22 }),(true,Ins { op:.Skip,dst:1,a:22 }),(false,Ins { op:.Skip,dst:0,a:22 }),(false,Ins { op:.Skip,dst:2,a:22 })
+        // Four steps of five reach 16 registers.
+        (true,Ins { op:.Load,dst:22,a:20,b:0,c:0 }),(false,Ins { op:.Load,dst:22,a:25,b:0,c:0 }),(false,Ins { op:.Load,dst:22,a:20,b:0,c:1 })
+        (true,Ins { op:.Store,dst:20,a:0,b:0,c:0 }),(false,Ins { op:.Store,dst:25,a:0,b:0,c:0 })
+        (true,Ins { op:.Sample,dst:36,a:0,b:0,c:0 }),(false,Ins { op:.Sample,dst:37,a:0,b:0,c:0 }),(false,Ins { op:.Size,dst:22,a:0,b:0,c:1 })
+    ] {
+        let q = p.fragment.clone()
+        q.code = [c]
+        q.steps = [Steps { count:4,stride:5 }]
+        q.lookups = [Lookup { slot:0,unit:30 }]
+        assert ir_reads(Program { linked:true,vertex:p.vertex.clone(),fragment:move q }) == good
+    }
+    for (good,l) in [
+        (true,Lookup { slot:3,at:37,dx:37,dy:37,unit:39,compare:39,lod:39 }),(false,Lookup { slot:4 }),(false,Lookup { slot:2,shadow:true }),(false,Lookup { slot:0,shadow:true,kind:INT }),(false,Lookup { slot:0,kind:7 })
+        (false,Lookup { slot:0,at:38 }),(false,Lookup { slot:0,dx:38 }),(false,Lookup { slot:0,dy:38 }),(false,Lookup { slot:0,unit:40 }),(false,Lookup { slot:0,compare:40 }),(false,Lookup { slot:0,lod:40 })
+        (false,Lookup { slot:0,how:4 }),(true,Lookup { slot:0,offset:[-8,7,0] }),(false,Lookup { slot:0,offset:[-9,0,0] }),(false,Lookup { slot:0,offset:[0,0,8] })
+    ] {
+        let q = p.fragment.clone()
+        q.lookups = [l]
+        assert ir_reads(Program { linked:true,vertex:p.vertex.clone(),fragment:move q }) == good
+    }
+    for (good,t) in [(true,Steps { count:1,stride:65536 }),(false,Steps { count:0,stride:1 }),(false,Steps { count:1,stride:0 }),(false,Steps { count:65537,stride:1 }),(false,Steps { count:1,stride:1,mask:40 })] {
+        let q = p.fragment.clone()
+        q.steps = [t]
+        assert ir_reads(Program { linked:true,vertex:p.vertex.clone(),fragment:move q }) == good
+    }
+    // Attributes that overlap or go past the last, and varyings of more than there is room for.
+    for (good,loc,kind,vs) in [(true,0u32,35666u32,2u32),(true,15,35666,2),(false,16,35666,2),(false,13,35676,2),(true,12,35676,2),(false,0,35666,18),(false,0,35678,2),(false,0,1,2)] {
+        let q = p.clone()
+        q.attrs.push(Entry { name:"",kind,n:width(kind),count:1,loc,vs })
+        assert ir_reads(q) == good
+        // Another in the same place.
+        q.attrs.push(Entry { name:"",kind:5126,n:1,count:1,loc:15,vs:2 })
+        assert ir_reads(q) == (good && loc == 0)
+    }
+    for (good,n,vs,fs) in [(true,4u32,17u32,36u32),(false,4,18,36),(false,4,17,37),(false,0,0,0),(false,65,0,0)] {
+        let q = p.clone()
+        q.vary.push(Entry { name:"",kind:FLOAT,n,count:1,loc:0,vs,fs })
+        assert ir_reads(q) == good
+    }
+}
+
+test "uniforms can't be where the machine keeps its own registers" {
+    for vertex in [true,false] {
+        for block in [true,false] {
+            for (good,at,n) in [(false,20u32,2u32),(false,20,1),(false,0,1),(false,2,30),(true,21,2),(true,38,2),(false,39,2)] {
+                let s = Stage { vertex,seed:Vec.filled(40,0.0),output:21 }
+                let v = Val { at,n,kind:FLOAT }
+                if block { s.blocks.push(Block { name:"",fields:[BlockField { name:"",v,offset:0,stride:0 }] }) }
+                else { s.vars.push(Var { name:"",kind:100000+FLOAT,v,used:true }) }
+                // The emitter by itself has to get through it too, and leave the ranges of the stage before alone.
+                let words = MSL_FIXED
+                let ranges: Vec<MslRange> = []
+                if at+n <= 40 {
+                    let _ = msl_stage(s,true,mut words,mut ranges)?
+                    assert ranges.len() == (if at+n > 21 { 1u64 } else { 0u64 })
+                    if !ranges.is_empty() { assert ranges[0].from == std.num.max(at,21) && ranges[0].count == at+n-ranges[0].from }
+                }
+                let other = Stage { vertex:!vertex,seed:Vec.filled(40,0.0),output:21 }
+                let p = if vertex { Program { linked:true,vertex:move s,fragment:move other } } else { Program { linked:true,vertex:move other,fragment:move s } }
+                assert (try translate(ir_program(p),MslOptions {})).is_ok() == good
+            }
+        }
+    }
+}
+
+test "work that would hold up the window is refused before it is begun" {
+    let q = Stage { vertex:false,seed:Vec.filled(60000,0.0),output:21,steps:[Steps { count:50000,stride:1 }] }
+    for _ in 0..100 { q.code.push(Ins { op:.Load,dst:22,a:100,b:0,c:0 }) }
+    let p = Program { linked:true,vertex:Stage { vertex:true,seed:Vec.filled(21,0.0) },fragment:move q }
+    match try ir_read(ir_program(p)) { .Ok(_) => { assert false }, .Err(e) => { assert e.why == "shader too long" } }
+    // Source grows faster than code: names of registers are long.
+    let r = Stage { vertex:false,seed:Vec.filled(65000,0.0),output:21 }
+    for i in 0u32..90000 { r.code.push(Ins { op:.Mad,dst:60000+i%4000,a:60001+i%4000,b:60002+i%4000,c:60003+i%4000 }) }
+    let p = Program { linked:true,vertex:Stage { vertex:true,seed:Vec.filled(21,0.0) },fragment:move r }
+    let m = try translate(ir_program(p),MslOptions {})
+    assert m.is_ok() || m is .Err(e) && e.why == "shader too long"
+    if m is .Ok(x) { assert x.source.len() < 9_000_000 }
+}

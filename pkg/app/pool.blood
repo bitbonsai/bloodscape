@@ -13,6 +13,8 @@ pub struct PoolConfig {
     pub memory: u64 = 1_073_741_824
     /// A worker is replaced after this many pages.
     pub max_pages: u64 = 200
+    /// Draw WebGL canvases of pages that ask for it: gpu_shot.blood.
+    pub gpu: bool = false
 }
 
 /// The interpreter weighs the whole process, including retained allocator
@@ -87,6 +89,8 @@ pub struct Pool {
     next_look: u64
     page_size: u64
     scratch: std.bytes.Bytes
+    /// Slots whose page waits for its canvases: `Pool.draw_canvases`.
+    pub asks: Vec<u64> = []
 }
 
 /// Poll tokens for workers have this bit; the caller's must not.
@@ -377,6 +381,10 @@ pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEv
         return
     }
     let meta_end = p.workers[slot].rx.len()
+    if p.config.gpu && asks_gpu(p.workers[slot].rx.view_range(4, meta_end)) {
+        if !p.asks.contains(slot) { p.asks.push(slot) }
+        return
+    }
     let end: End = try { .Answer(Output.decode(p.workers[slot].rx.view_range(4,meta_end))?) } catch { BadFrame {} => .Crashed("its answer didn't decode") }
     if end is .Crashed(_) { p.finish(mut poller, slot, move end); return }
     p.workers[slot].rss = rss
@@ -385,6 +393,21 @@ pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEv
         return
     }
     p.answered(mut poller, slot, move end)
+}
+
+/// Draws the canvases of the pages that wait for that. `screen` opens for the first.
+pub fn Pool.draw_canvases(mut p: Pool, mut poller: std.sys.Poller, mut screen: compositor.Screen) needs { std.sys.Poll, std.sys.ProcSys, Sys, compositor.Metal } {
+    for slot in std.mem.take(mut p.asks) {
+        if !(p.workers[slot].state is .Busy) || p.workers[slot].rx.len() < 12 || !asks_gpu(p.workers[slot].rx.view_range(4, p.workers[slot].rx.len())) { continue }
+        // Only once, whether that works or not.
+        if screen.gpu.why == compositor.Gpu.none().why { screen = compositor.Screen.open() }
+        let .Some(answer) = gpu_answer(mut screen, p.workers[slot].rx.view_range(4, p.workers[slot].rx.len())) else { p.finish(mut poller, slot, .Crashed("it broke the protocol")); continue }
+        p.workers[slot].rx = std.bytes.Bytes.new()
+        p.workers[slot].tx.clear()
+        p.workers[slot].tx_at = 0
+        put_job(mut p.workers[slot].tx, answer)
+        p.push_out(mut poller, slot)
+    }
 }
 
 /// The job in `slot` has its result.

@@ -7,6 +7,8 @@ priv const GL_BUDGET: u64 = 201_326_592
 priv const GL_CANVASES: u64 = 12
 /// A canvas has four samples a pixel only up to this many bytes. One that would take more has one, and says so.
 priv const GL_KEPT_SMOOTH: u64 = 100_663_296
+/// Layers of a texture go in messages of about this size.
+priv const GL_PART: u64 = 16_777_216
 
 /// A canvas in the window, by the texture it is there.
 @derive(Copy)
@@ -128,19 +130,25 @@ priv fn gl_messages(g: webgl.Context, head: compositor.Head, id: u32, f: webgl.G
     if !free.is_empty() { out.push(compositor.encode_gl_free(head, id, free)) }
     for n in f.needs {
         match n {
-            .Program { id: program } => if g.gpu_program(program) is .Some(m) {
-                out.push(compositor.encode_gl_program(head, id, program, compositor.GlProgram {
-                    source: m.source.clone(), uniforms: m.uniforms_size
-                    inputs: m.attributes.map({ a => compositor.GlInput { location: a.location, kind: a.kind } })
-                    samplers: m.textures.map({ t => compositor.GlSampler { vertex: t.vertex, index: t.index } })
-                }))
-            }
+            // The window writes the Metal source from this.
+            .Program { id: program } => out.push(compositor.encode_gl_program(head, id, program, g.gpu_code(program)))
             .Buffer { slot, id: buffer, version, size, from, to, index, fresh } =>
                 out.push(compositor.encode_gl_buffer(head, id, slot, size.to_u32(), from.to_u32(), index, fresh, g.gpu_buffer(buffer, version)[from..to]))
             .Texture { slot, id: texture, version } => {
-                let (levels, srgb) = g.gpu_levels(texture, version)
-                let (w, h) = g.gpu_level_size(texture, version, 0)
-                for k in 0..levels { out.push(compositor.encode_gl_texture(head, id, slot, w, h, levels, srgb, k, g.gpu_level(texture, version, k))) }
+                let t = g.gpu_texture(texture, version)
+                let to = compositor.GlTexture { w: t.w, h: t.h, d: t.d, shape: t.shape, format: t.format, levels: t.levels }
+                for level in 0..t.levels {
+                    // Faces of a cube lie apart. Layers go together, as many as make a message of a sensible size.
+                    let layers = to.level(level).2
+                    let most = if t.shape == 1 { 1 } else { std.num.clamp(GL_PART / to.layer_bytes(level), 1, layers.to_u64()).to_u32() }
+                    let z: u32 = 0
+                    while z < layers {
+                        let n = std.num.min(most, layers - z)
+                        if g.gpu_layers(texture, version, level, z, n) is .Some(px) { out.push(compositor.encode_gl_texture(head, id, slot, to, level, z, n, px)) }
+                        else { out.push(compositor.encode_gl_texture(head, id, slot, to, level, z, n, g.gpu_converted(texture, version, level, z, n))) }
+                        z += n
+                    }
+                }
             }
             .FreeBuffer { .. } | .FreeTexture { .. } => {}
         }
@@ -161,7 +169,7 @@ priv fn gl_messages(g: webgl.Context, head: compositor.Head, id: u32, f: webgl.G
         }
         for x in d.looks {
             to.looks.push(compositor.GlLook {
-                vertex: if x.vertex { 1 } else { 0 }, index: x.index, slot: x.slot, min: x.min, mag: x.mag, wrap_s: x.wrap[0], wrap_t: x.wrap[1]
+                vertex: if x.vertex { 1 } else { 0 }, index: x.index, slot: x.slot, min: x.min, mag: x.mag, wrap_s: x.wrap[0], wrap_t: x.wrap[1], wrap_r: x.wrap[2], compare: x.compare
                 min_lod: std.f32.clamp(x.min_lod, -1000.0, 1000.0), max_lod: std.f32.clamp(x.max_lod, -1000.0, 1000.0)
             })
         }

@@ -1,0 +1,119 @@
+/// WebGL on the GPU without a window: `--gpu`. A page process never calls Metal, with a window or without. Before it takes
+/// a picture it sends the logs of its canvases to the process that started it, as it would to a window. That checks them
+/// the same way, draws them on a compositor of its own and answers with their pixels.
+///
+/// What the GPU can't do stays logged, and the CPU draws it when the page is painted.
+namespace app
+
+/// Where the length of an answer's head would be. No answer has one like it.
+priv const GPU_MARK: u32 = 0xFFFF_FFFF
+/// Canvases, their buffers and textures of one page, in one frame.
+priv const GPU_REQUEST: u64 = 134_217_728
+
+/// Has what the page has logged on its canvases drawn. `ask` is `gpu_ask`.
+priv fn draw_canvases(mut p: web.Page, ask: [u8] -> Vec<u8>) {
+    let began = std.perf.now_ns()
+    let (asked, request) = gpu_request(mut p)
+    if !asked.is_empty() { gpu_take(mut p, asked, ask(request)) }
+    for why in p.gpu_misses() { p.host.note("--gpu: a WebGL canvas was drawn on the CPU: $why") }
+    p.host.clock.add("webgl gpu", (std.perf.now_ns() - began) / 1000)
+}
+
+priv fn canvas_behind(mut p: web.Page, key: u64) -> bool {
+    let behind = false
+    let _ = p.edit_webgl(key) { mut g => behind = g.behind() }
+    behind
+}
+priv fn canvas_take(mut p: web.Page, key: u64, px: [u8]) {
+    let _ = p.edit_webgl(key) { mut g => { let _ = g.take_pixels(px.to_vec()) } }
+}
+
+/// The canvases that have something to draw, and the frame that asks for it.
+priv fn gpu_request(mut p: web.Page) -> (Vec<GlCast>, Vec<u8>) {
+    let l = LayerCast { enabled: true }
+    for x in gl_live(p, false) {
+        if canvas_behind(mut p, x.key) { l.gl.push(GlCast { key: x.key, node: x.node, id: l.gl.len().to_u32() + 1 }) }
+    }
+    let out = LayerOut {}
+    gl_send(mut l, mut p, compositor.Head {}, mut out)
+    let asked: Vec<GlCast> = l.gl.filter({ x => x.told })
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(GPU_MARK)
+    b.push_u32_le(asked.len().to_u32())
+    for x in asked { for n in [x.id, x.w, x.h] { b.push_u32_le(n) } }
+    for m in out.messages {
+        if b.len() + m.len() > GPU_REQUEST { p.host.note("--gpu: too much for one request"); return ([], []) }
+        b.push_u32_le(m.len().to_u32())
+        b.push_bytes(m)
+    }
+    (asked, b.into_vec())
+}
+
+/// Puts the pixels of an answer in their canvases.
+priv fn gpu_take(mut p: web.Page, asked: [GlCast], answer: [u8]) {
+    let at: u64 = 0
+    for x in asked {
+        let n = x.w.to_u64() * x.h.to_u64() * 4
+        if at >= answer.len() { p.host.note("--gpu: a WebGL canvas was drawn on the CPU: no answer from the GPU"); return }
+        let drawn = answer[at] == 1
+        at += 1
+        if !drawn { p.host.note("--gpu: a WebGL canvas was drawn on the CPU: Metal refused it"); continue }
+        if n > answer.len() - at { return }
+        canvas_take(mut p, x.key, answer[at..at + n])
+        at += n
+    }
+}
+
+/// Sends a request to the process that started this one, and waits for the answer.
+priv fn gpu_ask(request: [u8]) -> Vec<u8> needs { Sys } {
+    let head: [u8; 4] = [0; 4]
+    if !write_frame(request) || !read_full(mut head) { return [] }
+    let n = std.bytes.load_u32_le(head, 0).to_u64()
+    if n > GPU_REQUEST * 2 { return [] }
+    let answer: Vec<u8> = Vec.filled(n, 0u8)
+    if !read_full(mut answer) { return [] }
+    answer
+}
+
+/// Whether a frame of a page process asks for this rather than being its answer.
+priv fn asks_gpu(frame: [u8]) -> bool { frame.len() >= 8 && std.bytes.load_u32_le(frame, 0) == GPU_MARK }
+
+/// Draws what a page process has asked for: for each canvas a one and its pixels, or a zero. `None` for a page that
+/// breaks the protocol. Nothing of one page is left for the next.
+priv fn gpu_answer(mut s: compositor.Screen, frame: [u8]) -> Option<Vec<u8>> needs { compositor.Metal } {
+    let count = std.bytes.load_u32_le(frame, 4).to_u64()
+    let at = 8 + count * 12
+    if count == 0 || count > GL_CANVASES || at > frame.len() { return .None }
+    let all: u64 = 0
+    for i in 0..count {
+        let w = std.bytes.load_u32_le(frame, 12 + i * 12)
+        let h = std.bytes.load_u32_le(frame, 16 + i * 12)
+        if w == 0 || h == 0 || w > compositor.MAX_SIDE || h > compositor.MAX_SIDE { return .None }
+        all += w.to_u64() * h.to_u64() * 4
+    }
+    if all > GL_BUDGET { return .None }
+    defer {
+        s.clear()
+        // A page writes its own epochs. A high one would have the next page's messages ignored.
+        s.state.epoch = 0
+    }
+    while at < frame.len() {
+        if frame.len() - at < 4 { return .None }
+        let n = std.bytes.load_u32_le(frame, at).to_u64()
+        at += 4
+        if n > frame.len() - at { return .None }
+        let m = frame[at..at + n]
+        at += n
+        // Canvases only, and nothing that would outlast this page.
+        if n < 2 || !(m[1] is compositor.OP_GL_CANVAS | compositor.OP_GL_PROGRAM | compositor.OP_GL_BUFFER | compositor.OP_GL_TEXTURE | compositor.OP_GL_FREE | compositor.OP_GL_FRAME) { return .None }
+        if s.gpu.is_open() && s.receive(m) is .Err(_) { return .None }
+    }
+    let out = std.bytes.Bytes.with_capacity(all + count)
+    for i in 0..count {
+        let id = std.bytes.load_u32_le(frame, 8 + i * 12)
+        let n = std.bytes.load_u32_le(frame, 12 + i * 12).to_u64() * std.bytes.load_u32_le(frame, 16 + i * 12).to_u64() * 4
+        let px: Vec<u8> = Vec.filled(n, 0u8)
+        if id != 0 && id < compositor.FIRST_VIDEO && s.gpu.gl_read(id, mut px) { out.push_byte(1); out.push_bytes(px) } else { out.push_byte(0) }
+    }
+    .Some(out.into_vec())
+}

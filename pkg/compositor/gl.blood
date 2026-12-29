@@ -1,5 +1,6 @@
-/// WebGL canvases. The page process logs what a canvas draws and sends it with the shaders as Metal source; the window
-/// draws it into a texture that layers show like any other. Row 0 of that texture is WebGL's bottom row.
+/// WebGL canvases. The page process logs what a canvas draws and sends it with the code of its shaders, from which the
+/// window writes Metal source (`webgl.translate`); no source of the page's ever gets to Metal. The window draws the log
+/// into a texture that layers show like any other. Row 0 of that texture is WebGL's bottom row.
 ///
 /// A draw reaches Metal only after everything it can read was found to be there: the page process may be hostile, and
 /// a GPU doesn't stop at the end of a buffer.
@@ -16,6 +17,12 @@ pub const MAX_GL_UNIFORMS: u32 = 65_536
 /// A frame's message.
 pub const MAX_GL_FRAME: u64 = 8_388_608
 pub const MAX_GL_LEVELS: u32 = 14
+/// Of each side of a 3D texture, and the layers of an array.
+pub const MAX_GL_VOLUME: u32 = 2048
+/// Indices of a frame that the window writes for draws Metal has no way of its own for.
+pub const MAX_GL_EXTRA: u64 = 4_194_304
+/// `GlCmd.index_slot` of those. No page can name it.
+priv const GL_EXTRA: u32 = 4_294_967_295
 /// Uniforms of a frame where Metal can bind them, 256 bytes apart. All words a message holds, each used once, fit.
 pub const MAX_GL_ALIGNED: u64 = 9_437_184
 
@@ -45,8 +52,8 @@ pub enum GlOp {
     Program { slot: u32, program: GlProgram }
     /// `message[at..at + len]` goes to byte `from`. `fresh` makes the buffer anew.
     Buffer { slot: u32, size: u32, from: u32, index: bool, fresh: bool, at: u64, len: u64 }
-    /// A whole level as RGBA. Level 0 makes the texture anew.
-    Texture { slot: u32, w: u32, h: u32, levels: u32, srgb: bool, level: u32, at: u64, len: u64 }
+    /// `n` layers of a level from `z` on. All come in order: level 0 and layer 0 first, which makes the texture anew.
+    Texture { slot: u32, image: GlTexture, level: u32, z: u32, n: u32, at: u64, len: u64 }
     /// Buffers and textures that go: kind and slot.
     Free(Vec<(u8, u32)>)
     Frame(GlFrame)
@@ -58,16 +65,65 @@ pub struct GlInput {
     /// GL enum of what the shader reads: FLOAT, INT or UNSIGNED_INT.
     pub kind: u32
 }
-/// A 2D texture that a stage reads.
+/// A texture that a stage reads.
 @derive(Copy, Eq, Show)
-pub struct GlSampler { pub vertex: bool, pub index: u32 }
+pub struct GlSampler {
+    pub vertex: bool
+    pub index: u32
+    /// `GlTexture.shape`.
+    pub shape: u32 = 0
+    /// Compares with a depth.
+    pub shadow: bool = false
+    /// GL enum of what its texels are: FLOAT, INT or UNSIGNED_INT.
+    pub kind: u32 = 5126
+}
+@derive(Copy, Eq, Show) @repr(C)
+pub struct GlTexture {
+    pub w: u32
+    pub h: u32
+    /// Faces of a cube, layers of an array, or depth.
+    pub d: u32 = 1
+    /// 0 2D, 1 cube, 2 3D, 3 2D array.
+    pub shape: u32 = 0
+    /// 0 RGBA of bytes, 1 the same as sRGB, 2 RGBA of halves, 3 of floats, 4 depth as a float, 5 RGBA of 32-bit integers, 6 without sign.
+    pub format: u32 = 0
+    pub levels: u32 = 1
+}
 
+/// Bytes of a texel.
+pub fn GlTexture.texel(t: GlTexture) -> u64 { match t.format { 0 | 1 | 4 => 4, 2 => 8, _ => 16 } }
+/// Width, height and layers of a level.
+pub fn GlTexture.level(t: GlTexture, level: u32) -> (u32, u32, u32) {
+    (std.num.max(t.w >> level, 1), std.num.max(t.h >> level, 1), if t.shape == 2 { std.num.max(t.d >> level, 1) } else { t.d })
+}
+/// Bytes of one layer of a level.
+pub fn GlTexture.layer_bytes(t: GlTexture, level: u32) -> u64 { let (w, h, _) = t.level(level); w.to_u64() * h.to_u64() * t.texel() }
+fn GlTexture.byte_len(t: GlTexture) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.levels { n += t.layer_bytes(i) * t.level(i).2.to_u64() }
+    n
+}
+priv fn GlTexture.sound(t: GlTexture) -> bool {
+    if t.shape > 3 || t.format > 6 || t.w == 0 || t.h == 0 || t.d == 0 || t.w > MAX_SIDE || t.h > MAX_SIDE || t.levels == 0 || t.levels > MAX_GL_LEVELS { return false }
+    let fits = match t.shape { 0 => t.d == 1, 1 => t.d == 6 && t.w == t.h, 2 => t.w <= MAX_GL_VOLUME && t.h <= MAX_GL_VOLUME && t.d <= MAX_GL_VOLUME && t.format != 4, _ => t.d <= MAX_GL_VOLUME }
+    let side = std.num.max(std.num.max(t.w, t.h), if t.shape == 2 { t.d } else { 1 })
+    fits && (side >> (t.levels - 1)) != 0
+}
+/// Whether a program may read this texture here.
+priv fn GlSampler.takes(s: GlSampler, t: GlTexture) -> bool {
+    let kind: u32 = match t.format { 5 => 5124, 6 => 5125, _ => 5126 }
+    s.shape == t.shape && s.kind == kind && (!s.shadow || t.format == 4)
+}
+
+/// What `webgl.translate` makes of a page's program. The source is the window's own.
 pub struct GlProgram {
     /// Has `nv_vertex` and `nv_fragment`, with the uniforms in buffer 16.
     pub source: str
     pub uniforms: u32
     pub inputs: Vec<GlInput> = []
     pub samplers: Vec<GlSampler> = []
+    /// Has varyings that a primitive takes from its last vertex. Metal takes them from the first.
+    pub flat: bool = false
 }
 
 /// Where an input comes from. Without a slot it is `value` for all vertices.
@@ -95,6 +151,11 @@ pub struct GlLook {
     pub mag: u32 = 9729
     pub wrap_s: u32 = 10497
     pub wrap_t: u32 = 10497
+    pub wrap_r: u32 = 10497
+    /// GL enum of the comparison of a shadow sampler, 0 for others.
+    pub compare: u32 = 0
+    /// Which black to read without a slot: shape, and four times 0 float, 1 int, 2 uint, 3 depth. The window writes it.
+    pub what: u32 = 0
     pub pad: u32 = 0
     pub min_lod: f32 = -1000.0
     pub max_lod: f32 = 1000.0
@@ -139,6 +200,8 @@ pub struct GlFrame {
     pub attrs: Vec<GlAttr> = []
     pub looks: Vec<GlLook> = []
     pub words: Vec<u32> = []
+    /// Indices that the window has written.
+    extra: Vec<u32> = []
 }
 
 /// Bytes a pixel of a canvas takes on the GPU. `tiled`: samples and depth that aren't kept never leave its tile memory.
@@ -157,14 +220,11 @@ pub fn encode_gl_canvas(h: Head, id: u32, w: u32, height: u32, flags: u32) -> Ve
     for x in [id, w, height, flags] { b.push_u32_le(x) }
     b.into_vec()
 }
-pub fn encode_gl_program(h: Head, id: u32, slot: u32, p: GlProgram) -> Vec<u8> {
-    let b = start(h, OP_GL_PROGRAM, p.source.len() + 256)
-    for x in [id, slot, p.uniforms] { b.push_u32_le(x) }
-    b.push_byte(p.inputs.len().to_u8())
-    b.push_byte(p.samplers.len().to_u8())
-    for i in p.inputs { b.push_byte(i.location.to_u8()); b.push_u32_le(i.kind) }
-    for s in p.samplers { b.push_byte(if s.vertex { 1 } else { 0 }); b.push_byte(s.index.to_u8()) }
-    b.push_str(p.source)
+/// `code` is from `webgl.Context.gpu_code`.
+pub fn encode_gl_program(h: Head, id: u32, slot: u32, code: [u8]) -> Vec<u8> {
+    let b = start(h, OP_GL_PROGRAM, code.len() + 8)
+    for x in [id, slot] { b.push_u32_le(x) }
+    b.push_bytes(code)
     b.into_vec()
 }
 /// `bytes` go to byte `from` of a buffer `size` long.
@@ -175,12 +235,11 @@ pub fn encode_gl_buffer(h: Head, id: u32, slot: u32, size: u32, from: u32, index
     b.push_bytes(bytes)
     b.into_vec()
 }
-pub fn encode_gl_texture(h: Head, id: u32, slot: u32, w: u32, height: u32, levels: u32, srgb: bool, level: u32, bytes: [u8]) -> Vec<u8> {
-    let b = start(h, OP_GL_TEXTURE, bytes.len() + 32)
-    for x in [id, slot, w, height] { b.push_u32_le(x) }
-    b.push_byte(levels.to_u8())
-    b.push_byte(if srgb { 1 } else { 0 })
-    b.push_byte(level.to_u8())
+/// `bytes` are layers `z` to `z + n` of a level, rows without gaps and the one at t = 0 first.
+pub fn encode_gl_texture(h: Head, id: u32, slot: u32, t: GlTexture, level: u32, z: u32, n: u32, bytes: [u8]) -> Vec<u8> {
+    let b = start(h, OP_GL_TEXTURE, bytes.len() + 48)
+    for x in [id, slot, t.w, t.h, t.d, z, n] { b.push_u32_le(x) }
+    for x in [t.shape, t.format, t.levels, level] { b.push_byte(x.to_u8()) }
     b.push_bytes(bytes)
     b.into_vec()
 }
@@ -192,7 +251,7 @@ pub fn encode_gl_free(h: Head, id: u32, slots: [(u8, u32)]) -> Vec<u8> {
     b.into_vec()
 }
 pub fn encode_gl_frame(h: Head, id: u32, f: GlFrame) -> Vec<u8> {
-    let b = start(h, OP_GL_FRAME, 64 + f.cmds.len() * 240 + f.attrs.len() * 48 + f.looks.len() * 40 + f.words.len() * 4)
+    let b = start(h, OP_GL_FRAME, 64 + f.cmds.len() * 240 + f.attrs.len() * 48 + f.looks.len() * 44 + f.words.len() * 4)
     b.push_u32_le(id)
     b.push_u32_le(f.start.fresh)
     b.push_u32_le(f.start.stencil)
@@ -208,7 +267,7 @@ pub fn encode_gl_frame(h: Head, id: u32, f: GlFrame) -> Vec<u8> {
         for x in a.value { b.push_u32_le(x) }
     }
     for l in f.looks {
-        for x in [l.vertex, l.index, l.slot, l.min, l.mag, l.wrap_s, l.wrap_t] { b.push_u32_le(x) }
+        for x in [l.vertex, l.index, l.slot, l.min, l.mag, l.wrap_s, l.wrap_t, l.wrap_r, l.compare] { b.push_u32_le(x) }
         put(mut b, l.min_lod)
         put(mut b, l.max_lod)
     }
@@ -231,28 +290,15 @@ fn gl_op(op: u8, d: [u8], mut r: Reader) -> Result<(u32, GlOp), Bad> {
         }
         OP_GL_PROGRAM => {
             let slot = u32_of(d, mut r)
-            let p = GlProgram { source: "", uniforms: u32_of(d, mut r) }
-            let inputs = u8_of(d, mut r)
-            let samplers = u8_of(d, mut r)
             if r.bad { return .Err(.Form) }
-            if inputs > 16 || samplers > 32 { return .Err(.Count) }
             if slot == 0 || slot > MAX_GL_SLOTS { return .Err(.Id) }
-            if p.uniforms == 0 || p.uniforms > MAX_GL_UNIFORMS || p.uniforms % 4 != 0 { return .Err(.Range) }
-            for _ in 0..inputs {
-                let i = GlInput { location: u8_of(d, mut r).to_u32(), kind: u32_of(d, mut r) }
-                if i.location >= 16 || !(i.kind is 5124 | 5125 | 5126) || p.inputs.any({ x => x.location == i.location }) { return .Err(.Range) }
-                p.inputs.push(i)
-            }
-            for _ in 0..samplers {
-                let v = u8_of(d, mut r)
-                let s = GlSampler { vertex: v == 1, index: u8_of(d, mut r).to_u32() }
-                if v > 1 || s.index >= 16 || p.samplers.any({ x => x == s }) { return .Err(.Range) }
-                p.samplers.push(s)
-            }
-            if r.bad { return .Err(.Form) }
-            p.source = std.text.from_utf8(std.slice.to_vec(d[r.at..])) catch { std.Malformed { .. } => return .Err(.Form) }
-            if !plain_source(p.source) { return .Err(.Form) }
-            .Ok((id, .Program { slot, program: move p }))
+            let m = webgl.translate(d[r.at..], webgl.MslOptions { uniform_buffer: 16 }) catch { webgl.MslUnsupported { .. } => return .Err(.Form) }
+            if !m.fits_canvas() || m.uniforms_size > MAX_GL_UNIFORMS || m.attributes.len() > 16 || m.textures.len() > 32 { return .Err(.Form) }
+            .Ok((id, .Program { slot, program: GlProgram {
+                source: m.source.clone(), uniforms: m.uniforms_size, flat: m.flat
+                inputs: m.attributes.map({ a => GlInput { location: a.location, kind: a.kind } })
+                samplers: m.textures.map({ t => GlSampler { vertex: t.vertex, index: t.index, shape: t.slot, shadow: t.shadow, kind: t.kind } })
+            } }))
         }
         OP_GL_BUFFER => {
             let slot = u32_of(d, mut r)
@@ -266,18 +312,20 @@ fn gl_op(op: u8, d: [u8], mut r: Reader) -> Result<(u32, GlOp), Bad> {
             .Ok((id, .Buffer { slot, size, from, index: (how & 1) != 0, fresh: (how & 2) != 0, at: r.at, len }))
         }
         OP_GL_TEXTURE => {
-            let slot = u32_of(d, mut r)
-            let w = u32_of(d, mut r)
-            let h = u32_of(d, mut r)
-            let levels = u8_of(d, mut r).to_u32()
-            let srgb = u8_of(d, mut r)
-            let level = u8_of(d, mut r).to_u32()
-            if r.bad || srgb > 1 { return .Err(.Form) }
+            let v: [u32; 6] = [0; 6]
+            for i in 0u64..6u64 { v[i] = u32_of(d, mut r) }
+            let k: [u32; 4] = [0; 4]
+            for i in 0u64..4u64 { k[i] = u8_of(d, mut r).to_u32() }
+            let t = GlTexture { w: v[1], h: v[2], d: v[3], shape: k[0], format: k[1], levels: k[2] }
+            let (slot, z, n, level) = (v[0], v[4], v[5], k[3])
+            if r.bad { return .Err(.Form) }
             if slot == 0 || slot > MAX_GL_SLOTS { return .Err(.Id) }
-            if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || levels == 0 || levels > MAX_GL_LEVELS || level >= levels || (std.num.max(w, h) >> (levels - 1)) == 0 { return .Err(.Range) }
+            if !t.sound() || level >= t.levels { return .Err(.Range) }
+            let layers = t.level(level).2
+            if n == 0 || n > layers || z > layers - n { return .Err(.Range) }
             let len = d.len() - r.at
-            if len != level_bytes(w, h, level) { return .Err(.Form) }
-            .Ok((id, .Texture { slot, w, h, levels, srgb: srgb == 1, level, at: r.at, len }))
+            if len != t.layer_bytes(level) * n.to_u64() { return .Err(.Form) }
+            .Ok((id, .Texture { slot, image: t, level, z, n, at: r.at, len }))
         }
         OP_GL_FREE => {
             let n = u16_of(d, mut r).to_u64()
@@ -299,18 +347,6 @@ fn gl_op(op: u8, d: [u8], mut r: Reader) -> Result<(u32, GlOp), Bad> {
     }
 }
 
-priv fn level_bytes(w: u32, h: u32, level: u32) -> u64 { std.num.max(w >> level, 1).to_u64() * std.num.max(h >> level, 1).to_u64() * 4 }
-
-/// The translator writes one include and no other directive. Nothing else in the source may reach files, however it is
-/// spelled.
-priv fn plain_source(s: str) -> bool {
-    let head = "#include <metal_stdlib>\nusing namespace metal;\n"
-    if !s.starts_with(head) { return false }
-    let rest = s[head.len()..]
-    for bad in ["#", "\\", "\"", "'", "??", "%:", "\0"] { if rest.contains(bad) { return false } }
-    true
-}
-
 priv fn gl_frame(d: [u8], mut r: Reader) -> Result<GlFrame, Bad> {
     let f = GlFrame {}
     f.start.fresh = u32_of(d, mut r)
@@ -321,7 +357,7 @@ priv fn gl_frame(d: [u8], mut r: Reader) -> Result<GlFrame, Bad> {
     for i in 0u64..4u64 { n[i] = u32_of(d, mut r).to_u64() }
     if r.bad { return .Err(.Form) }
     if n[0] > MAX_GL_STEPS || n[1] > MAX_GL_STEPS * 16 || n[2] > MAX_GL_STEPS * 32 || n[3] > MAX_GL_FRAME { return .Err(.Count) }
-    if d.len() - r.at != n[0] * 236 + n[1] * 48 + n[2] * 36 + n[3] * 4 { return .Err(.Form) }
+    if d.len() - r.at != n[0] * 236 + n[1] * 48 + n[2] * 44 + n[3] * 4 { return .Err(.Form) }
     if f.start.fresh > 1 || f.start.stencil > 255 || !unit(f.start.depth) || !f.start.color.all({ x => unit(x) }) { return .Err(.Range) }
     let vertices: u64 = 0
     for _ in 0..n[0] {
@@ -347,14 +383,15 @@ priv fn gl_frame(d: [u8], mut r: Reader) -> Result<GlFrame, Bad> {
         f.attrs.push(a)
     }
     for _ in 0..n[2] {
-        let v: [u32; 7] = [0; 7]
-        for i in 0u64..7u64 { v[i] = u32_of(d, mut r) }
-        let l = GlLook { vertex: v[0], index: v[1], slot: v[2], min: v[3], mag: v[4], wrap_s: v[5], wrap_t: v[6] }
+        let v: [u32; 9] = [0; 9]
+        for i in 0u64..9u64 { v[i] = u32_of(d, mut r) }
+        let l = GlLook { vertex: v[0], index: v[1], slot: v[2], min: v[3], mag: v[4], wrap_s: v[5], wrap_t: v[6], wrap_r: v[7], compare: v[8] }
         l.min_lod = f32_of(d, mut r)
         l.max_lod = f32_of(d, mut r)
         if l.slot > MAX_GL_SLOTS { return .Err(.Id) }
         if l.vertex > 1 || l.index >= 16 || !(l.min is 9728 | 9729 | 9984 | 9985 | 9986 | 9987) || !(l.mag is 9728 | 9729)
-            || !(l.wrap_s is 10497 | 33071 | 33648) || !(l.wrap_t is 10497 | 33071 | 33648)
+            || !(l.wrap_s is 10497 | 33071 | 33648) || !(l.wrap_t is 10497 | 33071 | 33648) || !(l.wrap_r is 10497 | 33071 | 33648)
+            || !(l.compare == 0 || gl_function(l.compare))
             || !(l.min_lod >= -65536.0 && l.min_lod <= 65536.0 && l.max_lod >= -65536.0 && l.max_lod <= 65536.0) { return .Err(.Range) }
         f.looks.push(l)
     }
@@ -399,7 +436,7 @@ priv fn gl_state_ok(c: GlCmd) -> bool {
         for i in 39u64..44u64 { if !unit(f[i]) { return false } }
         return (c.clear & ~17664u32) == 0 && s[44] <= 255 && s[28] <= 255
     }
-    if !gl_function(s[11]) || !(s[12] is 1028 | 1029 | 1032) || !(c.mode is 0 | 1 | 3 | 4 | 5) || !(c.index is 0 | 2 | 4) { return false }
+    if !gl_function(s[11]) || !(s[12] is 1028 | 1029 | 1032) || c.mode > 6 || !(c.index is 0 | 1 | 2 | 4) { return false }
     for i in 13u64..17u64 { if !blend_factor(s[i]) { return false } }
     if !blend_equation(s[17]) || !blend_equation(s[18]) { return false }
     for i in 19u64..23u64 { if !unit(f[i]) { return false } }
@@ -416,9 +453,11 @@ priv struct GlBuffer {
     bytes: Vec<u8> = []
     tops: Vec<(u32, u32, u32, u32)> = []
 }
+/// `level` and `z` are what comes next: until all is there, the rest holds what the GPU's memory held before.
 @derive(Copy)
-priv struct GlImage { w: u32 = 0, h: u32 = 0, levels: u32 = 0, srgb: bool = false, got: u32 = 0 }
-priv struct GlShape { uniforms: u32 = 0, inputs: Vec<GlInput> = [], samplers: Vec<GlSampler> = [] }
+priv struct GlImage { is: GlTexture = GlTexture { w: 0, h: 0, d: 0, levels: 0 }, level: u32 = 0, z: u32 = 0 }
+priv fn GlImage.whole(t: GlImage) -> bool { t.is.levels != 0 && t.level == t.is.levels }
+priv struct GlShape { uniforms: u32 = 0, inputs: Vec<GlInput> = [], samplers: Vec<GlSampler> = [], flat: bool = false }
 
 pub struct GlCanvas {
     pub id: u32
@@ -434,12 +473,6 @@ pub struct GlCanvas {
     pub bytes: u64 = 0
     /// `Screen.quarantine`.
     priv dead: bool = false
-}
-
-priv fn image_bytes(t: GlImage) -> u64 {
-    let n: u64 = 0
-    for i in 0..t.levels { n += level_bytes(t.w, t.h, i) }
-    n
 }
 
 pub fn Compositor.canvas(c: Compositor, id: u32) -> Option<u64> { c.canvases.find_index({ x => x.id == id }) }
@@ -495,7 +528,7 @@ pub fn Compositor.gl(mut c: Compositor, id: u32, op: GlOp, message: [u8]) -> Res
         .Canvas { .. } | .Frame(_) => return .Err(.Form)
         .Program { slot, program } => {
             while c.canvases[i].programs.len() <= slot { c.canvases[i].programs.push(GlShape {}) }
-            c.canvases[i].programs[slot] = GlShape { uniforms: program.uniforms, inputs: program.inputs.clone(), samplers: program.samplers.clone() }
+            c.canvases[i].programs[slot] = GlShape { uniforms: program.uniforms, inputs: program.inputs.clone(), samplers: program.samplers.clone(), flat: program.flat }
         }
         .Buffer { slot, size, from, index, fresh, at, len } => {
             while c.canvases[i].buffers.len() <= slot { c.canvases[i].buffers.push(GlBuffer {}) }
@@ -510,18 +543,18 @@ pub fn Compositor.gl(mut c: Compositor, id: u32, op: GlOp, message: [u8]) -> Res
                 c.canvases[i].buffers[slot].tops.clear()
             }
         }
-        .Texture { slot, w, h, levels, srgb, level, .. } => {
+        .Texture { slot, image, level, z, n, .. } => {
             while c.canvases[i].images.len() <= slot { c.canvases[i].images.push(GlImage {}) }
-            let old = c.canvases[i].images[slot]
-            let next = GlImage { w, h, levels, srgb, got: 1 }
-            if level == 0 {
-                if others - image_bytes(old) + image_bytes(next) > MAX_GL_BYTES { return .Err(.Memory) }
-                c.canvases[i].bytes = c.canvases[i].bytes - image_bytes(old) + image_bytes(next)
-            } else {
-                if old.w != w || old.h != h || old.levels != levels || old.srgb != srgb { return .Err(.Partial) }
-                next.got = old.got | (1u32 << level)
-            }
-            c.canvases[i].images[slot] = next
+            let now = c.canvases[i].images[slot]
+            if level == 0 && z == 0 {
+                let (old, new) = (now.is.byte_len(), image.byte_len())
+                if others - old + new > MAX_GL_BYTES { return .Err(.Memory) }
+                c.canvases[i].bytes = c.canvases[i].bytes - old + new
+                now = GlImage { is: image }
+            } else if now.is != image || now.level != level || now.z != z { return .Err(.Partial) }
+            now.z = z + n
+            if now.z == image.level(level).2 { now.level = level + 1; now.z = 0 }
+            c.canvases[i].images[slot] = now
         }
         .Free(slots) => for s in slots {
             if s.0 == GL_BUFFER {
@@ -530,7 +563,7 @@ pub fn Compositor.gl(mut c: Compositor, id: u32, op: GlOp, message: [u8]) -> Res
                 c.canvases[i].buffers[s.1] = GlBuffer {}
             } else {
                 if s.1.to_u64() >= c.canvases[i].images.len() { continue }
-                c.canvases[i].bytes -= image_bytes(c.canvases[i].images[s.1])
+                c.canvases[i].bytes -= c.canvases[i].images[s.1].is.byte_len()
                 c.canvases[i].images[s.1] = GlImage {}
             }
         }
@@ -538,7 +571,8 @@ pub fn Compositor.gl(mut c: Compositor, id: u32, op: GlOp, message: [u8]) -> Res
     .Ok(())
 }
 
-/// Checks a frame of canvas `id`, and leaves its uniforms where Metal can bind them.
+/// Checks a frame of canvas `id`, and leaves its uniforms where Metal can bind them, with indices for what Metal
+/// can't draw as it is.
 pub fn Compositor.gl_frame(mut c: Compositor, id: u32, mut f: GlFrame) -> Result<(), Bad> {
     let i = c.canvas(id) ?? return .Err(.Id)
     if f.start.fresh == 0 && ((c.canvases[i].flags & GL_KEEP) == 0 || !c.canvases[i].drawn) { return .Err(.Order) }
@@ -557,6 +591,8 @@ priv fn GlCanvas.admit(mut g: GlCanvas, mut f: GlFrame) -> Result<(), Bad> {
         if aligned > MAX_GL_ALIGNED { return .Err(.Count) }
     }
     let words: Vec<u32> = Vec.with_capacity(aligned / 4)
+    let looked: Vec<GlLook> = []
+    f.extra.clear()
     for k in 0..f.cmds.len() {
         let c = f.cmds[k]
         let s = c.state
@@ -567,7 +603,7 @@ priv fn GlCanvas.admit(mut g: GlCanvas, mut f: GlFrame) -> Result<(), Bad> {
         if c.word_count * 4 != g.programs[c.program].uniforms { return .Err(.Form) }
         if c.count == 0 || c.instances == 0 { return .Err(.Range) }
         let top = c.first.to_u64() + c.count.to_u64() - 1
-        if c.index != 0 { top = g.top_index(c)?.to_u64() }
+        if c.index != 0 { top = g.top_index(c)?.to_u64() } else if top >= GL_EXTRA.to_u64() { return .Err(.Range) }
         let p: view GlShape = g.programs[c.program]
         let attrs: [GlAttr] = f.attrs[c.attrs.to_u64()..c.attrs.to_u64() + c.attr_count.to_u64()]
         let looks: [GlLook] = f.looks[c.looks.to_u64()..c.looks.to_u64() + c.look_count.to_u64()]
@@ -582,13 +618,34 @@ priv fn GlCanvas.admit(mut g: GlCanvas, mut f: GlFrame) -> Result<(), Bad> {
             let last = if a.divisor == 0 { top } else { ((c.instances - 1) / a.divisor).to_u64() }
             if a.offset.to_u64() + last * a.stride.to_u64() + attr_bytes(a).to_u64() > g.buffers[a.slot].size.to_u64() { return .Err(.Range) }
         }
+        // Draws may share these too, but each has a program of its own.
+        let first = looked.len()
         for want in p.samplers {
             let n = looks.find_index({ l => l.index == want.index && (l.vertex == 1) == want.vertex }) ?? return .Err(.Id)
-            let slot = looks[n].slot
-            if slot == 0 { continue }
-            if slot.to_u64() >= g.images.len() || g.images[slot].levels == 0 { return .Err(.Id) }
-            if g.images[slot].got != (1u32 << g.images[slot].levels) - 1 { return .Err(.Partial) }
+            let l = looks[n]
+            if l.slot != 0 {
+                if l.slot.to_u64() >= g.images.len() || g.images[l.slot].is.levels == 0 { return .Err(.Id) }
+                if !g.images[l.slot].whole() { return .Err(.Partial) }
+                if !want.takes(g.images[l.slot].is) { return .Err(.Form) }
+            }
+            // Black compares as nothing does, and integers can't be filtered.
+            l.compare = if !want.shadow { 0 } else if l.slot == 0 || l.compare == 0 { 512 } else { l.compare }
+            if want.kind != 5126 { l.min = 9728; l.mag = 9728 }
+            l.what = want.shape + 4 * (if want.shadow { 3u32 } else { match want.kind { 5124 => 1, 5125 => 2, _ => 0 } })
+            looked.push(l)
         }
+        let turned = p.flat && c.mode != 0
+        if c.index == 1 || c.mode == 2 || c.mode == 6 || turned {
+            let at = f.extra.len()
+            if at + 3 * c.count.to_u64() > MAX_GL_EXTRA { return .Err(.Count) }
+            g.expand(c, turned, mut f.extra)
+            f.cmds[k].index = 4
+            f.cmds[k].index_slot = GL_EXTRA
+            f.cmds[k].first = at.to_u32() * 4
+            f.cmds[k].count = (f.extra.len() - at).to_u32()
+            f.cmds[k].mode = if c.mode == 0 { 0 } else if c.mode < 4 { 1 } else { 4 }
+        }
+        f.cmds[k].looks = first.to_u32()
         // Where every GPU can bind them.
         let from = words.len()
         for x in f.words[c.words.to_u64()..c.words.to_u64() + c.word_count.to_u64()] { words.push(x) }
@@ -596,7 +653,43 @@ priv fn GlCanvas.admit(mut g: GlCanvas, mut f: GlFrame) -> Result<(), Bad> {
         f.cmds[k].words = from.to_u32()
     }
     f.words = move words
+    f.looks = move looked
     .Ok(())
+}
+
+/// The vertices of a draw that has been checked, as points, lines or triangles of their own. `turned`: each begins with
+/// the vertex WebGL takes flat values from, its last, and goes around the same way.
+priv fn GlCanvas.expand(g: GlCanvas, c: GlCmd, turned: bool, mut out: Vec<u32>) {
+    let n = c.count
+    match c.mode {
+        0 => for i in 0..n { out.push(g.vertex_at(c, i)) }
+        1 | 2 | 3 => {
+            let i: u32 = 0
+            while i + 1 < n {
+                put_line(mut out, g.vertex_at(c, i), g.vertex_at(c, i + 1), turned)
+                i += if c.mode == 1 { 2 } else { 1 }
+            }
+            if c.mode == 2 && n > 1 { put_line(mut out, g.vertex_at(c, n - 1), g.vertex_at(c, 0), turned) }
+        }
+        _ => {
+            let i: u32 = 2
+            while i < n {
+                let (a, b) = if c.mode == 6 { (g.vertex_at(c, 0), g.vertex_at(c, i - 1)) } else if c.mode == 5 && i % 2 != 0 { (g.vertex_at(c, i - 1), g.vertex_at(c, i - 2)) } else { (g.vertex_at(c, i - 2), g.vertex_at(c, i - 1)) }
+                for x in if turned { [g.vertex_at(c, i), a, b] } else { [a, b, g.vertex_at(c, i)] } { out.push(x) }
+                i += if c.mode == 4 { 3 } else { 1 }
+            }
+        }
+    }
+}
+priv fn put_line(mut out: Vec<u32>, a: u32, b: u32, turned: bool) {
+    out.push(if turned { b } else { a })
+    out.push(if turned { a } else { b })
+}
+priv fn GlCanvas.vertex_at(g: GlCanvas, c: GlCmd, i: u32) -> u32 {
+    if c.index == 0 { return c.first + i }
+    let d: [u8] = g.buffers[c.index_slot].bytes
+    let at = c.first.to_u64() + i.to_u64() * c.index.to_u64()
+    match c.index { 1 => d[at].to_u32(), 2 => std.bytes.load_u16_le(d, at).to_u32(), _ => std.bytes.load_u32_le(d, at) }
 }
 
 /// The highest vertex an indexed draw names.
@@ -608,7 +701,7 @@ priv fn GlCanvas.top_index(mut g: GlCanvas, c: GlCmd) -> Result<u32, Bad> {
     let top: u32 = 0
     let at = c.first.to_u64()
     for _ in 0..c.count {
-        let x = if c.index == 2 { std.bytes.load_u16_le(d, at).to_u32() } else { std.bytes.load_u32_le(d, at) }
+        let x = if c.index == 1 { d[at].to_u32() } else if c.index == 2 { std.bytes.load_u16_le(d, at).to_u32() } else { std.bytes.load_u32_le(d, at) }
         if x > top { top = x }
         at += c.index.to_u64()
     }
