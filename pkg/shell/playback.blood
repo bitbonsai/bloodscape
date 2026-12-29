@@ -1,0 +1,87 @@
+namespace shell
+
+pub struct Playback {
+    slot: u32, page: u64, ix: u32, generation: u64, size: u64
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    player: media.Player = media.Player.new()
+    pub loaded: bool = false
+    seek: u64 = 0
+    report: u64 = 0
+    pub last: media.State = media.State {}
+}
+
+fn Browser.stop_media(mut b: Browser) needs { media.AV } {
+    for x in mut b.players { x.player.close() }
+    b.players.clear()
+}
+
+priv fn Browser.remove_player(mut b: Browser, mut s: compositor.Screen, id: u32) needs { media.AV, compositor.Metal } {
+    let i = b.players.find_index({ x => x.slot == id }) ?? return
+    b.players[i].player.close()
+    let _ = try b.players.swap_remove(i)
+    s.state.drop_texture(id)
+    s.gpu.free_texture(id)
+}
+
+priv fn Browser.media_command(mut b: Browser, mut s: compositor.Screen, v: std.json.Value) needs { media.AV, compositor.Metal } {
+    let slot = number_of(v,"slot")
+    if slot < compositor.FIRST_VIDEO.to_f64() || slot > compositor.MAX_TEXTURES.to_f64() || slot.round() != slot { return }
+    let id = slot.to_u32()
+    if number_of(v,"close") == 1.0 { b.remove_player(mut s,id); return }
+    let page = std.num.parse_u64(text_of(v,"page")) ?? return
+    let size = number_of(v,"size")
+    if size < 1.0 || size > 32_000_000.0 { return }
+    let from = number_of(v,"from")
+    let ix = std.f64.clamp(number_of(v,"ix"),0.0,4294967295.0).to_u32()
+    let generation = std.f64.clamp(number_of(v,"generation"),0.0,4294967295.0).to_u64()
+    let data = text_of(v,"data")
+    if data.len() > 1_048_576 { return }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? return
+    if from == 0.0 {
+        b.remove_player(mut s,id)
+        b.players.push(Playback { slot: id, page, ix, generation, size: size.to_u64() })
+    }
+    let i = b.players.find_index({ x => x.slot == id && x.page == page && x.ix == ix && x.generation == generation }) ?? return
+    let x = b.players.swap_remove(i) ?? return
+    let at = if x.loaded { x.size } else { x.bytes.len() }
+    if from == at.to_f64() && at + bytes.len() <= x.size {
+        if !x.loaded {
+            x.bytes.push_bytes(bytes)
+            if x.bytes.len() == x.size {
+                x.player.open(x.bytes)
+                x.loaded = true
+                x.bytes = std.bytes.Bytes.new()
+            }
+        }
+        let seek = std.f64.clamp(number_of(v,"seek"),0.0,4294967295.0).to_u64()
+        if x.seek != seek || from == 0.0 && number_of(v,"time") > 0.0 { x.player.seek = std.f64.clamp(number_of(v,"time"),0.0,1.0e9) }
+        x.seek = seek
+        x.player.rate = std.f64.clamp(number_of(v,"rate"),0.0,8.0)
+        x.player.volume = std.f64.clamp(number_of(v,"volume"),0.0,1.0)
+        x.player.looping = number_of(v,"loop") == 1.0
+        x.report = 0
+    }
+    b.players.push(move x)
+}
+
+fn Browser.tick_media(mut b: Browser, mut s: compositor.Screen, now: u64) -> u64 needs { media.AV, compositor.Metal } {
+    for v in std.mem.take(mut b.media_notes) { b.media_command(mut s,v) }
+    let reports: Vec<str> = []
+    let wake: u64 = 0
+    for x in mut b.players {
+        if !x.loaded { continue }
+        let f = x.player.tick()
+        if f.pixel != 0 && !s.video(x.slot,f.pixel,f.w,f.h) { f.duration = -1.0 }
+        if f.duration != 0.0 && (x.report == 0 || now >= x.report && f.time != x.last.time || f.w != x.last.w || f.h != x.last.h || f.playing != x.last.playing || f.ended != x.last.ended) {
+            reports.push("{\"epoch\":${b.epoch},\"page\":\"${x.page}\",\"ix\":${x.ix},\"generation\":${x.generation},\"seek\":${x.seek},\"duration\":${f.duration},\"time\":${f.time},\"w\":${f.w},\"h\":${f.h},\"playing\":${f.playing != 0},\"ended\":${f.ended != 0}}")
+            x.report = now + 250_000_000
+        }
+        f.pixel = 0
+        x.last = f
+        if f.duration < 0.0 { x.player.close(); x.loaded = false; continue }
+        if f.ended != 0 { x.player.rate = 0.0 }
+        if x.player.rate > 0.0 || f.duration == 0.0 || f.seeking != 0 || x.player.seek >= 0.0 { wake = now + LAYER_FRAME }
+    }
+    for params in reports { b.tell("Page.navitaMediaStatus",params,.Nothing) }
+    wake
+}

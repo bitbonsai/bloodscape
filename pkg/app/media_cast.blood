@@ -1,0 +1,60 @@
+namespace app
+
+/// Slots above the tile allocator. Only compressed bytes cross the pipe, never a URL or GPU handle.
+priv struct MediaCast {
+    ix: u32, node: u32, id: u32, generation: u64
+    sent: u64 = 0
+    controls: str = ""
+    w: u32 = 0
+    h: u32 = 0
+}
+
+priv fn media_cast(mut c: Cdp, h: web.Host) {
+    let session = c.casts[0].session
+    let epoch = c.casts[0].layers.epoch
+    let page = c.casts[0].layers.page
+    let players = std.mem.take(mut c.casts[0].layers.media)
+    let k: u64 = 0
+    while k < players.len() {
+        let i = players[k].ix
+        if i < h.html_api.media.len() && h.html_api.media[i].doc == h.at && h.html_api.media[i].active && h.html_api.media[i].generation == players[k].generation { k += 1; continue }
+        c.emit_to(session, "Page.navitaMedia", "{\"epoch\":$epoch,\"slot\":${players[k].id},\"close\":1}")
+        let _ = try players.swap_remove(k)
+        c.casts[0].layers.replan = true
+    }
+    for i in 0u32..h.html_api.media.len().to_u32() {
+        let m: view web.HtmlMedia = h.html_api.media[i]
+        if m.doc != h.at || !m.active || m.bytes.is_empty() { continue }
+        if !players.any({ x => x.ix == i }) {
+            if players.len() >= 4 { continue }
+            let id = compositor.MAX_TEXTURES
+            while players.any({ x => x.id == id }) { id -= 1 }
+            players.push(MediaCast { ix: i, node: m.node.ix, id, generation: m.generation })
+        }
+        let j = players.find_index({ x => x.ix == i }) ?? continue
+        let from = players[j].sent
+        let end = std.num.min(from + 786432, m.bytes.len())
+        let controls = "\"seek\":${m.seek},\"rate\":${num(if m.paused { 0.0 } else { m.rate })},\"volume\":${num(if m.muted { 0.0 } else { m.volume })},\"loop\":${if m.looping { 1u32 } else { 0u32 }}"
+        if from == end && controls == players[j].controls { continue }
+        let data = std.enc.base64_str(m.bytes[from..end], .Standard)
+        c.emit_to(session, "Page.navitaMedia", "{\"epoch\":$epoch,\"page\":\"$page\",\"ix\":$i,\"generation\":${m.generation},\"slot\":${players[j].id},\"from\":$from,\"size\":${m.bytes.len()},\"data\":\"$data\",\"time\":${num(m.time)},$controls}")
+        players[j].sent = end
+        players[j].controls = controls
+    }
+    c.casts[0].layers.media = move players
+}
+
+priv fn media_status(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    if c.casts.len() != 1 || j_str(v,"page") != "${c.casts[0].layers.page}" || j_num(v,"epoch",-1.0) != c.casts[0].layers.epoch.to_f64() { return }
+    let k = c.casts[0].layers.media.find_index({ x => x.ix.to_f64() == j_num(v,"ix",-1.0) && x.generation.to_f64() == j_num(v,"generation",-1.0) }) ?? return
+    let w = std.f64.clamp(j_num(v,"w",0.0),0.0,16384.0).to_u32()
+    let height = std.f64.clamp(j_num(v,"h",0.0),0.0,16384.0).to_u32()
+    let m: view MediaCast = c.casts[0].layers.media[k]
+    p.host.enter(p.top)
+    p.host.media_status(m.ix, m.generation, std.f64.clamp(j_num(v,"seek",0.0),0.0,4294967295.0).to_u64(), j_num(v,"duration",-1.0), j_num(v,"time",0.0), w, height, j_bool(v,"playing",false), j_bool(v,"ended",false))
+    if m.w != w || m.h != height {
+        c.casts[0].layers.media[k].w = w
+        c.casts[0].layers.media[k].h = height
+        c.casts[0].layers.replan = true
+    }
+}

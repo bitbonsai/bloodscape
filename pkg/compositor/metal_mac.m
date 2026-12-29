@@ -8,6 +8,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 #include <stdatomic.h>
+#import <objc/runtime.h>
 
 // As in plan.blood.
 enum { FIRST_TARGET = 1025, SLOTS = FIRST_TARGET + 32, RING = 4, PIPES = 3, QUAD_BYTES = 224, CLIP_BYTES = 80, VAL_BYTES = 16 };
@@ -178,6 +179,27 @@ uint64_t navita_gpu_texture(uint64_t handle, uint32_t slot, uint32_t w, uint32_t
         d.storageMode = MTLStorageModePrivate;
         g->slots[slot] = [g->device newTextureWithDescriptor:d];
         return g->slots[slot] ? 1 : 0;
+    }
+}
+
+// Command buffers retain the texture. Pin its decoder buffer until the last GPU reader finishes.
+uint64_t navita_gpu_video(uint64_t handle, uint32_t slot, uint64_t pixel) {
+    if (!handle || !pixel || !slot || slot >= FIRST_TARGET) return 0;
+    @autoreleasepool {
+        NavitaGpu *g = gpu_of(handle);
+        CVPixelBufferRef p = (CVPixelBufferRef)(uintptr_t)pixel;
+        IOSurfaceRef surface = CVPixelBufferGetIOSurface(p);
+        if (!surface || CVPixelBufferGetPixelFormatType(p) != kCVPixelFormatType_32BGRA) return 0;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:CVPixelBufferGetWidth(p) height:CVPixelBufferGetHeight(p) mipmapped:NO];
+        d.storageMode = g->device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+        d.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> t = [g->device newTextureWithDescriptor:d iosurface:surface plane:0];
+        if (!t) return 0;
+        static char key;
+        objc_setAssociatedObject(t, &key, (__bridge id)p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        g->slots[slot] = t;
+        return 1;
     }
 }
 
