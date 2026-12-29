@@ -15,8 +15,8 @@
 | myArc (`--headless=new`) | 927.9 MiB (`bench1`: 924.7) | 8 | 924.1, 927.9, 928.8 |
 | Google Chrome (`--headless=new`) | 1147.0 MiB (`bench1`: 939.1) | 12 | 931.9, 1147.0, 1149.1 |
 
-Like for like with `bench1` that is 33% less memory. Chrome started two extra helper processes in two of its three runs, so
-its `bench1` number is as good as this one.
+Like for like with `bench1` that is 33% less memory. Chrome's total
+varied between runs, and its lowest one is close to `bench1`, so its `bench1` number is as good as this one.
 
 | Navita process | `bench1` | `bench2`, sidebar hidden | `bench2`, sidebar open |
 |---|---|---|---|
