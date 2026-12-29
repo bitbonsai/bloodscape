@@ -1,0 +1,77 @@
+/// WebGL canvases that the window's GPU draws. `webgl` logs their draws. Whoever shows the page takes the logs to the
+/// window and names the canvases it shows there. For everybody else, and for scripts that read pixels, the CPU draws.
+namespace web
+
+/// A canvas whose log is its whole picture.
+@derive(Copy, Eq)
+pub struct GpuCanvas {
+    pub key: u64
+    pub node: u32
+    pub w: u32
+    pub h: u32
+    pub settings: webgl.Attributes
+    pub samples: u32
+}
+
+/// Draws the pixels of a canvas that has only been logged.
+priv fn cv_catch_up(mut c: Drawing, pool: Option<webgl.Pool>) {
+    if c.gl.is_empty() || !c.gl[0].state.behind() { return }
+    c.gl[0].state.catch_up(pool)
+    gl_present(mut c)
+}
+priv fn cv_settle(mut rt: js.Runtime, r: Ref) {
+    if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { cv_catch_up(mut rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx,rt.host.gl_pool) }
+}
+
+/// The place of a kind of canvas in `smooth`: 1 with depth, 2 with stencil, 4 one that keeps its frames.
+pub fn smooth_kind(s: webgl.Attributes) -> u64 { (if s.depth { 1u64 } else { 0 }) + (if s.stencil { 2u64 } else { 0 }) + (if s.preserve { 4u64 } else { 0 }) }
+
+/// The window draws WebGL from here on, where it can. `smooth` says up to how many pixels it smooths edges.
+pub fn Page.record_canvases(mut p: Page, smooth: [u64; 8]) {
+    if p.host.canvases.gpu && p.host.canvases.smooth == smooth { return }
+    p.host.canvases.gpu = true
+    p.host.canvases.smooth = smooth
+    let keys = p.host.canvases.nodes.keys()
+    for k in keys { let _ = p.edit_webgl(k) { mut g => g.record(smooth[smooth_kind(g.settings)]) } }
+}
+
+/// Changes the WebGL state of a canvas in the page. False when there is none.
+pub fn Page.edit_webgl(mut p: Page, key: u64, f: (mut webgl.Context) -> ()) -> bool {
+    let .Some(r) = p.host.canvases.nodes.lookup(key) else { return false }
+    let .Some(realm) = cv_realm(p, key) else { return false }
+    if r.cls != CLS_CANVAS_RENDERING_CONTEXT2_D || cv(p.runtimes[realm], r).gl.is_empty() { return false }
+    f(mut p.runtimes[realm].host.slots.canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state)
+    // It may have been given back to the CPU.
+    if gl_of(p.runtimes[realm], r).state.dirty() { gl_present(mut p.runtimes[realm].host.slots.canvas_rendering_context2_d.at[r.ix].ctx) }
+    true
+}
+
+/// Canvases of the document on show that the window could draw.
+pub fn Page.gpu_canvases(p: Page) -> Vec<GpuCanvas> {
+    let out: Vec<GpuCanvas> = []
+    if !p.host.canvases.gpu { return out }
+    for k in p.host.canvases.nodes.keys_view() {
+        if k >> 32 != p.host.at.to_u64() { continue }
+        let .Some(r) = p.host.canvases.nodes.lookup(k) else { continue }
+        let .Some(realm) = cv_realm(p, k) else { continue }
+        if r.cls != CLS_CANVAS_RENDERING_CONTEXT2_D || cv(p.runtimes[realm], r).gl.is_empty() { continue }
+        let g: view webgl.Context = gl_of(p.runtimes[realm], r).state
+        if g.gpu_ready() { out.push(GpuCanvas { key: k, node: k.to_u32(), w: g.width(), h: g.height(), settings: g.settings, samples: g.samples() }) }
+    }
+    out
+}
+
+/// The window shows these, and nobody else needs their pixels.
+pub fn Page.show_canvases(mut p: Page, keys: [u64]) {
+    p.host.canvases.shown.clear()
+    for k in keys { p.host.canvases.shown.push(k) }
+}
+/// Whether a canvas in the window has something new for it.
+pub fn Page.canvases_wait(p: Page) -> bool {
+    for k in p.host.canvases.shown {
+        let .Some(r) = p.host.canvases.nodes.lookup(k) else { continue }
+        let .Some(realm) = cv_realm(p, k) else { continue }
+        if !cv(p.runtimes[realm], r).gl.is_empty() && gl_of(p.runtimes[realm], r).state.gpu_waits() { return true }
+    }
+    false
+}

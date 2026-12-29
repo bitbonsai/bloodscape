@@ -15,6 +15,17 @@ typedef struct { uint32_t pipe, source, quad, pad, cut[4]; } Cmd;
 typedef struct { uint32_t slot, clear, first, count; float ink[4]; } Pass;
 _Static_assert(sizeof(Cmd) == 32 && sizeof(Pass) == 32, "plan.blood");
 
+// As in gl.blood.
+enum { GL_SLOTS = 1025, GL_DEPTH = 1, GL_STENCIL = 2, GL_SMOOTH = 4, GL_KEEP = 8, UNIFORMS = 16 };
+typedef struct { uint32_t location, slot, offset, stride, divisor, kind, size, flags, value[4]; } GlAttr;
+typedef struct { uint32_t vertex, index, slot, min, mag, wrap_s, wrap_t, pad; float min_lod, max_lod; } GlLook;
+typedef struct {
+    uint32_t clear, program, mode, first, count, instances, index, index_slot, attrs, attr_count, looks, look_count, words, word_count;
+    uint32_t state[45], pad[5];
+} GlCmd;
+typedef struct { uint32_t fresh, stencil; float depth; uint32_t pad; float color[4]; } GlStart;
+_Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 40 && sizeof(GlCmd) == 256 && sizeof(GlStart) == 32, "gl.blood");
+
 #define BUSY 0uLL
 #define FAILED UINT64_MAX
 
@@ -22,9 +33,40 @@ _Static_assert(sizeof(Cmd) == 32 && sizeof(Pass) == 32, "plan.blood");
 @interface NavitaTurns : NSObject {
 @public
     _Atomic uint64_t done, good, gpu_ns;
+    // The same for the frames of WebGL canvases.
+    _Atomic uint64_t gl_done, gl_ns;
 }
 @end
 @implementation NavitaTurns
+@end
+
+@interface NavitaProgram : NSObject {
+@public
+    id<MTLFunction> vertex, fragment;
+    uint32_t uniforms;
+    // It reads what gl.blood says and no more: looked at with its first pipeline.
+    bool checked, bad;
+}
+@end
+@implementation NavitaProgram
+@end
+
+// A WebGL canvas. What it shows is the texture in its slot.
+@interface NavitaCanvas : NSObject {
+@public
+    uint32_t w, h, flags;
+    // The GPU gave up on an upload or a frame, so what is in here isn't what the page has sent.
+    _Atomic bool broken;
+    id<MTLTexture> smooth, depth;
+    id<MTLBuffer> buffers[GL_SLOTS];
+    id<MTLTexture> textures[GL_SLOTS];
+    NSMutableDictionary<NSNumber *, NavitaProgram *> *programs;
+    NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *pipes;
+    NSMutableDictionary<NSData *, id<MTLDepthStencilState>> *depths;
+    NSMutableDictionary<NSData *, id<MTLSamplerState>> *samplers;
+}
+@end
+@implementation NavitaCanvas
 @end
 
 @interface NavitaGpu : NSObject {
@@ -39,6 +81,11 @@ _Static_assert(sizeof(Cmd) == 32 && sizeof(Pass) == 32, "plan.blood");
     uint64_t next;
     id<MTLCommandBuffer> last;
     NavitaTurns *turns;
+    NSMutableDictionary<NSNumber *, NavitaCanvas *> *canvases;
+    uint64_t gl_next;
+    id<MTLLibrary> gl_clear;
+    id<MTLTexture> black;
+    id<MTLCommandBuffer> gl_last;
 }
 @end
 @implementation NavitaGpu
@@ -85,6 +132,8 @@ uint64_t navita_gpu_open(const uint8_t *msl, size_t msl_len, uint8_t *why, size_
         g->queue = [g->device newCommandQueue];
         g->turns = [NavitaTurns new];
         g->next = 1;
+        g->gl_next = 1;
+        g->canvases = [NSMutableDictionary new];
         if (g->queue) {
             NSString *text = [[NSString alloc] initWithBytes:msl length:msl_len encoding:NSUTF8StringEncoding];
             id<MTLLibrary> lib = text ? [g->device newLibraryWithSource:text options:nil error:&error] : nil;
@@ -109,6 +158,7 @@ void navita_gpu_close(uint64_t handle) {
     @autoreleasepool {
         NavitaGpu *g = gpu_of(handle);
         [g->last waitUntilCompleted];
+        [g->gl_last waitUntilCompleted];
         CFRelease((void *)(uintptr_t)handle);
     }
 }
@@ -120,6 +170,7 @@ uint64_t navita_gpu_texture(uint64_t handle, uint32_t slot, uint32_t w, uint32_t
     @autoreleasepool {
         NavitaGpu *g = gpu_of(handle);
         g->slots[slot] = nil;
+        [g->canvases removeObjectForKey:@(slot)];
         if (w == 0 || h == 0) return 1;
         MTLTextureDescriptor *d = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:kind == 0 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
@@ -292,3 +343,566 @@ uint64_t navita_gpu_read(uint64_t handle, uint8_t *into, size_t len) {
     IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
     return row * h;
 }
+
+// WebGL canvases. gl.blood has checked every number that comes here against what the page has sent, so nothing below
+// can reach outside a buffer. The shaders are the page's: `program_ok` looks at what they bind.
+
+static NavitaCanvas *canvas_of(NavitaGpu *g, uint32_t slot) { return g->canvases[@(slot)]; }
+
+static void gl_ended(NavitaCanvas *c, bool failed) { if (failed) atomic_store(&c->broken, true); }
+static void gl_watch(NavitaCanvas *c, id<MTLCommandBuffer> cb) {
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { gl_ended(c, b.status == MTLCommandBufferStatusError); }];
+}
+
+// Whether something the GPU did for a canvas has failed since. Known once the work is done.
+uint64_t navita_gpu_gl_broken(uint64_t handle, uint32_t slot) {
+    if (!handle) return 0;
+    NavitaCanvas *c = canvas_of(gpu_of(handle), slot);
+    return c && atomic_load(&c->broken) ? 1 : 0;
+}
+// For tests: as if its last command buffer had ended in an error.
+void navita_gpu_gl_break(uint64_t handle, uint32_t slot) {
+    if (!handle) return;
+    NavitaCanvas *c = canvas_of(gpu_of(handle), slot);
+    if (c) gl_ended(c, true);
+}
+// Whether samples and depth of a canvas that doesn't keep them take no memory of their own.
+static bool tiled(NavitaGpu *g) { return [g->device supportsFamily:MTLGPUFamilyApple1]; }
+uint64_t navita_gpu_gl_tiled(uint64_t handle) { return handle && tiled(gpu_of(handle)) ? 1 : 0; }
+
+// Makes the canvas of a slot, or gives it another size. It is blank until its first frame.
+uint64_t navita_gpu_gl_canvas(uint64_t handle, uint32_t slot, uint32_t w, uint32_t h, uint32_t flags) {
+    if (!handle || slot == 0 || slot >= FIRST_TARGET || w == 0 || h == 0 || w > 16384 || h > 16384) return 0;
+    @autoreleasepool {
+        NavitaGpu *g = gpu_of(handle);
+        NavitaCanvas *c = canvas_of(g, slot);
+        if (!c) {
+            c = [NavitaCanvas new];
+            c->programs = [NSMutableDictionary new];
+            c->pipes = [NSMutableDictionary new];
+            c->depths = [NSMutableDictionary new];
+            c->samplers = [NSMutableDictionary new];
+            g->canvases[@(slot)] = c;
+        } else if (c->flags != flags) {
+            [c->pipes removeAllObjects];
+        }
+        c->w = w; c->h = h; c->flags = flags;
+        c->smooth = c->depth = nil;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        d.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> shown = [g->device newTextureWithDescriptor:d];
+        g->slots[slot] = shown;
+        // Samples and depth that no later frame needs stay in the tile memory of an Apple GPU.
+        MTLStorageMode mode = !(flags & GL_KEEP) && tiled(g) ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget;
+        d.storageMode = mode;
+        if (flags & GL_SMOOTH) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = 4; }
+        if (flags & GL_SMOOTH) c->smooth = [g->device newTextureWithDescriptor:d];
+        if (flags & (GL_DEPTH | GL_STENCIL)) {
+            d.pixelFormat = flags & GL_STENCIL ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
+            c->depth = [g->device newTextureWithDescriptor:d];
+        }
+        if (!shown || ((flags & GL_SMOOTH) && !c->smooth) || ((flags & (GL_DEPTH | GL_STENCIL)) && !c->depth)) return 0;
+        // Fresh memory may hold what another page has drawn.
+        MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor new];
+        p.colorAttachments[0].texture = shown;
+        p.colorAttachments[0].loadAction = MTLLoadActionClear;
+        p.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+        if (!e) return 0;
+        [e endEncoding];
+        gl_watch(c, cb);
+        [cb commit];
+        return 1;
+    }
+}
+
+// Writes bytes of a buffer, after the frames already sent. `fresh` makes it anew, and size 0 frees it.
+uint64_t navita_gpu_gl_buffer(uint64_t handle, uint32_t slot, uint32_t id_, uint32_t size, uint32_t from, uint32_t fresh, const uint8_t *px, size_t len) {
+    if (!handle || id_ == 0 || id_ >= GL_SLOTS) return 0;
+    @autoreleasepool {
+        NavitaGpu *g = gpu_of(handle);
+        NavitaCanvas *c = canvas_of(g, slot);
+        if (!c) return 0;
+        if (size == 0) { c->buffers[id_] = nil; return 1; }
+        if (!px || len == 0 || len > size || from > size - len) return 0;
+        if (fresh) {
+            id<MTLBuffer> b = [g->device newBufferWithLength:size options:MTLResourceStorageModeShared];
+            if (!b) return 0;
+            if (len != size) memset(b.contents, 0, size);
+            memcpy((uint8_t *)b.contents + from, px, len);
+            c->buffers[id_] = b;
+            return 1;
+        }
+        id<MTLBuffer> to = c->buffers[id_];
+        if (!to || to.length != size) return 0;
+        id<MTLBuffer> b = [g->device newBufferWithBytes:px length:len options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        if (!b || !e) return 0;
+        [e copyFromBuffer:b sourceOffset:0 toBuffer:to destinationOffset:from size:len];
+        [e endEncoding];
+        gl_watch(c, cb);
+        [cb commit];
+        return 1;
+    }
+}
+
+// Writes one level of a texture. Level 0 makes it anew, and w 0 frees it.
+uint64_t navita_gpu_gl_texture(uint64_t handle, uint32_t slot, uint32_t id_, uint32_t w, uint32_t h, uint32_t levels, uint32_t srgb, uint32_t level, const uint8_t *px, size_t len) {
+    if (!handle || id_ == 0 || id_ >= GL_SLOTS) return 0;
+    @autoreleasepool {
+        NavitaGpu *g = gpu_of(handle);
+        NavitaCanvas *c = canvas_of(g, slot);
+        if (!c) return 0;
+        if (w == 0) { c->textures[id_] = nil; return 1; }
+        if (level == 0) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:srgb ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+            d.mipmapLevelCount = levels;
+            d.usage = MTLTextureUsageShaderRead;
+            d.storageMode = MTLStorageModePrivate;
+            c->textures[id_] = [g->device newTextureWithDescriptor:d];
+        }
+        id<MTLTexture> t = c->textures[id_];
+        NSUInteger lw = MAX(w >> level, 1u), lh = MAX(h >> level, 1u);
+        if (!t || !px || level >= t.mipmapLevelCount || t.width != w || t.height != h || len != lw * lh * 4) return 0;
+        id<MTLBuffer> b = [g->device newBufferWithBytes:px length:len options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        if (!b || !e) return 0;
+        [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:lw * 4 sourceBytesPerImage:len sourceSize:MTLSizeMake(lw, lh, 1)
+                toTexture:t destinationSlice:0 destinationLevel:level destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [e endEncoding];
+        gl_watch(c, cb);
+        [cb commit];
+        return 1;
+    }
+}
+
+// Compiles a program. 0 when Metal can't.
+uint64_t navita_gpu_gl_program(uint64_t handle, uint32_t slot, uint32_t id_, uint32_t uniforms, const uint8_t *msl, size_t len) {
+    if (!handle || !msl || id_ == 0) return 0;
+    @autoreleasepool {
+        NavitaGpu *g = gpu_of(handle);
+        NavitaCanvas *c = canvas_of(g, slot);
+        if (!c) return 0;
+        [c->programs removeObjectForKey:@(id_)];
+        [c->pipes removeAllObjects];
+        NSString *text = [[NSString alloc] initWithBytes:msl length:len encoding:NSUTF8StringEncoding];
+        id<MTLLibrary> lib = text ? [g->device newLibraryWithSource:text options:nil error:nil] : nil;
+        NavitaProgram *p = [NavitaProgram new];
+        p->vertex = [lib newFunctionWithName:@"nv_vertex"];
+        p->fragment = [lib newFunctionWithName:@"nv_fragment"];
+        p->uniforms = uniforms;
+        if (!p->vertex || !p->fragment || p->vertex.functionType != MTLFunctionTypeVertex || p->fragment.functionType != MTLFunctionTypeFragment) return 0;
+        c->programs[@(id_)] = p;
+        return 1;
+    }
+}
+
+static MTLBlendFactor gl_factor(uint32_t x) {
+    switch (x) {
+        case 0: return MTLBlendFactorZero;
+        case 768: return MTLBlendFactorSourceColor;
+        case 769: return MTLBlendFactorOneMinusSourceColor;
+        case 770: return MTLBlendFactorSourceAlpha;
+        case 771: return MTLBlendFactorOneMinusSourceAlpha;
+        case 772: return MTLBlendFactorDestinationAlpha;
+        case 773: return MTLBlendFactorOneMinusDestinationAlpha;
+        case 774: return MTLBlendFactorDestinationColor;
+        case 775: return MTLBlendFactorOneMinusDestinationColor;
+        case 776: return MTLBlendFactorSourceAlphaSaturated;
+        case 32769: return MTLBlendFactorBlendColor;
+        case 32770: return MTLBlendFactorOneMinusBlendColor;
+        case 32771: return MTLBlendFactorBlendAlpha;
+        case 32772: return MTLBlendFactorOneMinusBlendAlpha;
+        default: return MTLBlendFactorOne;
+    }
+}
+static MTLBlendOperation gl_equation(uint32_t x) {
+    switch (x) {
+        case 32775: return MTLBlendOperationMin;
+        case 32776: return MTLBlendOperationMax;
+        case 32778: return MTLBlendOperationSubtract;
+        case 32779: return MTLBlendOperationReverseSubtract;
+        default: return MTLBlendOperationAdd;
+    }
+}
+static MTLCompareFunction gl_compare(uint32_t x) {
+    switch (x) {
+        case 512: return MTLCompareFunctionNever;
+        case 513: return MTLCompareFunctionLess;
+        case 514: return MTLCompareFunctionEqual;
+        case 515: return MTLCompareFunctionLessEqual;
+        case 516: return MTLCompareFunctionGreater;
+        case 517: return MTLCompareFunctionNotEqual;
+        case 518: return MTLCompareFunctionGreaterEqual;
+        default: return MTLCompareFunctionAlways;
+    }
+}
+static MTLStencilOperation gl_stencil(uint32_t x) {
+    switch (x) {
+        case 0: return MTLStencilOperationZero;
+        case 7681: return MTLStencilOperationReplace;
+        case 7682: return MTLStencilOperationIncrementClamp;
+        case 7683: return MTLStencilOperationDecrementClamp;
+        case 5386: return MTLStencilOperationInvert;
+        case 34055: return MTLStencilOperationIncrementWrap;
+        case 34056: return MTLStencilOperationDecrementWrap;
+        default: return MTLStencilOperationKeep;
+    }
+}
+static MTLVertexFormat gl_format(GlAttr a) {
+    static const MTLVertexFormat table[10][4] = {
+        { MTLVertexFormatUCharNormalized, MTLVertexFormatUChar2Normalized, MTLVertexFormatUChar3Normalized, MTLVertexFormatUChar4Normalized },
+        { MTLVertexFormatCharNormalized, MTLVertexFormatChar2Normalized, MTLVertexFormatChar3Normalized, MTLVertexFormatChar4Normalized },
+        { MTLVertexFormatUShortNormalized, MTLVertexFormatUShort2Normalized, MTLVertexFormatUShort3Normalized, MTLVertexFormatUShort4Normalized },
+        { MTLVertexFormatShortNormalized, MTLVertexFormatShort2Normalized, MTLVertexFormatShort3Normalized, MTLVertexFormatShort4Normalized },
+        { MTLVertexFormatUChar, MTLVertexFormatUChar2, MTLVertexFormatUChar3, MTLVertexFormatUChar4 },
+        { MTLVertexFormatChar, MTLVertexFormatChar2, MTLVertexFormatChar3, MTLVertexFormatChar4 },
+        { MTLVertexFormatUShort, MTLVertexFormatUShort2, MTLVertexFormatUShort3, MTLVertexFormatUShort4 },
+        { MTLVertexFormatShort, MTLVertexFormatShort2, MTLVertexFormatShort3, MTLVertexFormatShort4 },
+        { MTLVertexFormatHalf, MTLVertexFormatHalf2, MTLVertexFormatHalf3, MTLVertexFormatHalf4 },
+        { MTLVertexFormatFloat, MTLVertexFormatFloat2, MTLVertexFormatFloat3, MTLVertexFormatFloat4 },
+    };
+    uint32_t n = (a.size - 1) & 3, whole = a.flags == 2 ? 4 : 0;
+    switch (a.kind) {
+        case 5121: return table[whole + 0][n];
+        case 5120: return table[whole + 1][n];
+        case 5123: return table[whole + 2][n];
+        case 5122: return table[whole + 3][n];
+        case 5131: case 36193: return table[8][n];
+        case 5126: return table[9][n];
+        case 5125: return (MTLVertexFormat)(MTLVertexFormatUInt + n);
+        case 5124: return (MTLVertexFormat)(MTLVertexFormatInt + n);
+        case 36255: return MTLVertexFormatInt1010102Normalized;
+        case 33640: return MTLVertexFormatUInt1010102Normalized;
+        default: return MTLVertexFormatInvalid;
+    }
+}
+
+// Whether the shaders bind only what gl.blood has checked: the uniforms at their size, vertex buffers by way of the
+// descriptor, and plain textures at the places the page has named.
+static bool stage_ok(NSArray<id<MTLBinding>> *list, uint32_t uniforms, uint32_t inputs, uint32_t looks) {
+    for (id<MTLBinding> b in list) {
+        if (!b.used) continue;
+        if (b.type == MTLBindingTypeBuffer) {
+            if (b.index == UNIFORMS) { if (((id<MTLBufferBinding>)b).bufferDataSize > uniforms) return false; }
+            else if (b.index >= 16 || !(inputs & (1u << b.index))) return false;
+        } else if (b.type == MTLBindingTypeTexture) {
+            id<MTLTextureBinding> t = (id<MTLTextureBinding>)b;
+            if (b.index >= 16 || !(looks & (1u << b.index)) || t.textureType != MTLTextureType2D || t.depthTexture || t.textureDataType != MTLDataTypeFloat || t.arrayLength > 1) return false;
+        } else if (b.type == MTLBindingTypeSampler) {
+            if (b.index >= 16 || !(looks & (1u << b.index))) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct { uint32_t program, how, src, dst, src_a, dst_a, eq, eq_a; struct { uint32_t kind, size, flags, stride, divisor; } in[16]; } PipeKey;
+
+static id<MTLRenderPipelineState> gl_pipe(NavitaGpu *g, NavitaCanvas *c, const GlCmd *m, const GlAttr *attrs, const GlLook *looks) {
+    const uint32_t *s = m->state;
+    PipeKey key;
+    memset(&key, 0, sizeof key);
+    // Clears have no program: `how` keeps the colour mask and what else goes into a pipeline.
+    key.how = s[10] & 0xF81;
+    if (m->clear) {
+        key.how = m->clear & 16384 ? s[10] & 0xF00 : 0;
+    } else {
+        key.program = m->program;
+        if (s[10] & 1) { key.src = s[13]; key.dst = s[14]; key.src_a = s[15]; key.dst_a = s[16]; key.eq = s[17]; key.eq_a = s[18]; }
+        for (uint32_t i = 0; i < m->attr_count; i++) {
+            GlAttr a = attrs[i];
+            if (a.location >= 16) return nil;
+            if (a.slot) { key.in[a.location].kind = a.kind; key.in[a.location].size = a.size; key.in[a.location].flags = a.flags; key.in[a.location].stride = a.stride; key.in[a.location].divisor = a.divisor; }
+        }
+    }
+    NSData *name = [NSData dataWithBytes:&key length:sizeof key];
+    id<MTLRenderPipelineState> had = c->pipes[name];
+    if (had) return had;
+    NavitaProgram *p = m->clear ? nil : c->programs[@(m->program)];
+    if (!m->clear && (!p || p->bad)) return nil;
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = p ? p->vertex : [g->gl_clear newFunctionWithName:@"clear_vs"];
+    d.fragmentFunction = p ? p->fragment : [g->gl_clear newFunctionWithName:@"clear_fs"];
+    d.rasterSampleCount = c->flags & GL_SMOOTH ? 4 : 1;
+    if (c->depth) d.depthAttachmentPixelFormat = c->depth.pixelFormat;
+    if (c->flags & GL_STENCIL) d.stencilAttachmentPixelFormat = c->depth.pixelFormat;
+    MTLRenderPipelineColorAttachmentDescriptor *a = d.colorAttachments[0];
+    a.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    a.writeMask = (key.how & 0x100 ? MTLColorWriteMaskRed : 0) | (key.how & 0x200 ? MTLColorWriteMaskGreen : 0) | (key.how & 0x400 ? MTLColorWriteMaskBlue : 0) | (key.how & 0x800 ? MTLColorWriteMaskAlpha : 0);
+    uint32_t inputs = 0;
+    if (p) {
+        d.alphaToCoverageEnabled = (key.how & 0x80) && (c->flags & GL_SMOOTH);
+        if (key.how & 1) {
+            a.blendingEnabled = YES;
+            a.sourceRGBBlendFactor = gl_factor(key.src);
+            a.destinationRGBBlendFactor = gl_factor(key.dst);
+            a.sourceAlphaBlendFactor = gl_factor(key.src_a);
+            a.destinationAlphaBlendFactor = gl_factor(key.dst_a);
+            a.rgbBlendOperation = gl_equation(key.eq);
+            a.alphaBlendOperation = gl_equation(key.eq_a);
+        }
+        MTLVertexDescriptor *v = [MTLVertexDescriptor vertexDescriptor];
+        for (uint32_t i = 0; i < m->attr_count; i++) {
+            GlAttr x = attrs[i];
+            uint32_t n = x.location;
+            inputs |= 1u << n;
+            v.attributes[n].bufferIndex = n;
+            v.attributes[n].offset = 0;
+            if (x.slot) {
+                v.attributes[n].format = gl_format(x);
+                v.layouts[n].stride = x.stride;
+                v.layouts[n].stepFunction = x.divisor ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+                v.layouts[n].stepRate = x.divisor ? x.divisor : 1;
+            } else {
+                // The program says of which kind the value is.
+                v.attributes[n].format = x.kind == 5124 ? MTLVertexFormatInt4 : x.kind == 5125 ? MTLVertexFormatUInt4 : MTLVertexFormatFloat4;
+                v.layouts[n].stride = 16;
+                v.layouts[n].stepFunction = MTLVertexStepFunctionConstant;
+                v.layouts[n].stepRate = 0;
+            }
+        }
+        if (m->attr_count) d.vertexDescriptor = v;
+    }
+    NSError *error = nil;
+    id<MTLRenderPipelineState> made = nil;
+    if (p && !p->checked) {
+        MTLRenderPipelineReflection *seen = nil;
+        made = [g->device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&seen error:&error];
+        if (made) {
+            uint32_t reads[2] = { 0, 0 };
+            for (uint32_t i = 0; i < m->look_count; i++) if (looks[i].index < 16) reads[looks[i].vertex & 1] |= 1u << looks[i].index;
+            p->checked = true;
+            p->bad = !seen || !stage_ok(seen.vertexBindings, p->uniforms, inputs, reads[1]) || !stage_ok(seen.fragmentBindings, p->uniforms, 0, reads[0]);
+            if (p->bad) return nil;
+        }
+    } else {
+        made = [g->device newRenderPipelineStateWithDescriptor:d error:&error];
+    }
+    if (!made) return nil;
+    // A page can ask for any number of them.
+    if (c->pipes.count >= 512) [c->pipes removeAllObjects];
+    c->pipes[name] = made;
+    return made;
+}
+
+static MTLStencilDescriptor *gl_side(const uint32_t *s) {
+    MTLStencilDescriptor *d = [MTLStencilDescriptor new];
+    d.stencilCompareFunction = gl_compare(s[0]);
+    d.readMask = s[2];
+    d.writeMask = s[3];
+    d.stencilFailureOperation = gl_stencil(s[4]);
+    d.depthFailureOperation = gl_stencil(s[5]);
+    d.depthStencilPassOperation = gl_stencil(s[6]);
+    return d;
+}
+
+static id<MTLDepthStencilState> gl_depth(NavitaGpu *g, NavitaCanvas *c, const GlCmd *m) {
+    const uint32_t *s = m->state;
+    uint32_t key[16] = { 0 };
+    if (m->clear) {
+        key[0] = 1 | (m->clear & 1280);
+        key[1] = m->clear & 1024 ? s[28] : 0;
+    } else {
+        key[0] = 2 | (s[10] & 14) << 4;
+        key[1] = s[10] & 2 ? s[11] : 0;
+        if (s[10] & 8) for (int i = 0; i < 7; i++) { key[2 + i] = s[25 + i]; key[9 + i] = s[32 + i]; }
+        // The reference isn't part of the state object.
+        key[3] = key[10] = 0;
+    }
+    NSData *name = [NSData dataWithBytes:key length:sizeof key];
+    id<MTLDepthStencilState> had = c->depths[name];
+    if (had) return had;
+    MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+    if (m->clear) {
+        d.depthWriteEnabled = c->flags & GL_DEPTH && m->clear & 256;
+        if (c->flags & GL_STENCIL && m->clear & 1024) {
+            uint32_t set[7] = { 519, 0, 255, s[28], 7681, 7681, 7681 };
+            d.frontFaceStencil = d.backFaceStencil = gl_side(set);
+        }
+    } else {
+        if (c->flags & GL_DEPTH && s[10] & 2) {
+            d.depthCompareFunction = gl_compare(s[11]);
+            d.depthWriteEnabled = (s[10] & 4) != 0;
+        }
+        if (c->flags & GL_STENCIL && s[10] & 8) {
+            d.frontFaceStencil = gl_side(s + 25);
+            d.backFaceStencil = gl_side(s + 32);
+        }
+    }
+    id<MTLDepthStencilState> made = [g->device newDepthStencilStateWithDescriptor:d];
+    if (made) {
+        if (c->depths.count >= 512) [c->depths removeAllObjects];
+        c->depths[name] = made;
+    }
+    return made;
+}
+
+static MTLSamplerAddressMode gl_wrap(uint32_t x) {
+    return x == 33071 ? MTLSamplerAddressModeClampToEdge : x == 33648 ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeRepeat;
+}
+
+static id<MTLSamplerState> gl_sampler(NavitaGpu *g, NavitaCanvas *c, GlLook l) {
+    GlLook key = l;
+    key.vertex = key.index = key.slot = key.pad = 0;
+    NSData *name = [NSData dataWithBytes:&key length:sizeof key];
+    id<MTLSamplerState> had = c->samplers[name];
+    if (had) return had;
+    MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+    d.minFilter = l.min == 9728 || l.min == 9984 || l.min == 9986 ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
+    d.magFilter = l.mag == 9728 ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
+    d.mipFilter = l.min < 9984 ? MTLSamplerMipFilterNotMipmapped : l.min < 9986 ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
+    d.sAddressMode = gl_wrap(l.wrap_s);
+    d.tAddressMode = gl_wrap(l.wrap_t);
+    d.lodMinClamp = MAX(l.min_lod, 0);
+    d.lodMaxClamp = MAX(l.max_lod, d.lodMinClamp);
+    id<MTLSamplerState> made = [g->device newSamplerStateWithDescriptor:d];
+    if (made) {
+        if (c->samplers.count >= 256) [c->samplers removeAllObjects];
+        c->samplers[name] = made;
+    }
+    return made;
+}
+
+static NSString *const CLEAR_MSL = @"#include <metal_stdlib>\nusing namespace metal;\n"
+    "struct Clear { float4 color; float depth; };\n"
+    "vertex float4 clear_vs(uint v [[vertex_id]], constant Clear &c [[buffer(0)]]) { return float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, c.depth, 1); }\n"
+    "fragment float4 clear_fs(constant Clear &c [[buffer(0)]]) { return c.color; }\n";
+
+// Draws a frame of a canvas. Its turn, or FAILED when Metal can't do all of it.
+uint64_t navita_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *start, const GlCmd *cmds, size_t n_cmds, const GlAttr *attrs, size_t n_attrs,
+                             const GlLook *looks, size_t n_looks, const uint32_t *words, size_t n_words) {
+    if (!handle || !start) return FAILED;
+    @autoreleasepool {
+        NavitaGpu *g = gpu_of(handle);
+        NavitaCanvas *c = canvas_of(g, slot);
+        id<MTLTexture> shown = slot < FIRST_TARGET ? g->slots[slot] : nil;
+        if (!c || !shown || atomic_load(&c->broken)) return FAILED;
+        if (!g->gl_clear) g->gl_clear = [g->device newLibraryWithSource:CLEAR_MSL options:nil error:nil];
+        if (!g->black) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
+            g->black = [g->device newTextureWithDescriptor:d];
+            static const uint8_t px[4] = { 0, 0, 0, 255 };
+            [g->black replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:px bytesPerRow:4];
+        }
+        id<MTLBuffer> ub = buffer_of(g, words, n_words * 4);
+        id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+        if (!ub || !cb || !g->gl_clear || !g->black) return FAILED;
+        bool keep = c->flags & GL_KEEP;
+        MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor new];
+        MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
+        a.texture = c->smooth ? c->smooth : shown;
+        a.resolveTexture = c->smooth ? shown : nil;
+        a.loadAction = start->fresh ? MTLLoadActionClear : MTLLoadActionLoad;
+        a.storeAction = !c->smooth ? MTLStoreActionStore : keep ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionMultisampleResolve;
+        a.clearColor = MTLClearColorMake(start->color[0], start->color[1], start->color[2], start->color[3]);
+        if (c->depth) {
+            d.depthAttachment.texture = c->depth;
+            d.depthAttachment.loadAction = start->fresh ? MTLLoadActionClear : MTLLoadActionLoad;
+            d.depthAttachment.storeAction = keep ? MTLStoreActionStore : MTLStoreActionDontCare;
+            d.depthAttachment.clearDepth = start->depth;
+        }
+        if (c->flags & GL_STENCIL) {
+            d.stencilAttachment.texture = c->depth;
+            d.stencilAttachment.loadAction = start->fresh ? MTLLoadActionClear : MTLLoadActionLoad;
+            d.stencilAttachment.storeAction = keep ? MTLStoreActionStore : MTLStoreActionDontCare;
+            d.stencilAttachment.clearStencil = start->stencil;
+        }
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+        if (!e) return FAILED;
+        bool whole = true;
+        for (size_t k = 0; k < n_cmds; k++) {
+            const GlCmd *m = &cmds[k];
+            const uint32_t *s = m->state;
+            float f[45];
+            memcpy(f, s, sizeof f);
+            // As in the compositor's own frames: checked already, looked at again.
+            if (s[6] == 0 || s[7] == 0 || s[4] >= c->w || s[5] >= c->h || s[6] > c->w - s[4] || s[7] > c->h - s[5]) continue;
+            if ((size_t)m->attrs + m->attr_count > n_attrs || (size_t)m->looks + m->look_count > n_looks || (size_t)m->words + m->word_count > n_words) continue;
+            id<MTLRenderPipelineState> pipe = gl_pipe(g, c, m, attrs + m->attrs, looks + m->looks);
+            id<MTLDepthStencilState> depth = gl_depth(g, c, m);
+            if (!pipe || !depth) { whole = false; continue; }
+            [e setRenderPipelineState:pipe];
+            [e setDepthStencilState:depth];
+            [e setScissorRect:(MTLScissorRect){ s[4], s[5], s[6], s[7] }];
+            if (m->clear) {
+                struct { float color[4], depth, pad[3]; } v = { { f[39], f[40], f[41], f[42] }, f[43], { 0 } };
+                [e setViewport:(MTLViewport){ 0, 0, c->w, c->h, 0, 1 }];
+                [e setCullMode:MTLCullModeNone];
+                [e setDepthBias:0 slopeScale:0 clamp:0];
+                [e setStencilReferenceValue:s[44]];
+                [e setVertexBytes:&v length:sizeof v atIndex:0];
+                [e setFragmentBytes:&v length:sizeof v atIndex:0];
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                continue;
+            }
+            if (s[2] == 0 || s[3] == 0) continue;
+            [e setViewport:(MTLViewport){ (int32_t)s[0], (int32_t)s[1], s[2], s[3], f[8], f[9] }];
+            // The picture is upside down, which turns the triangles around.
+            [e setFrontFacingWinding:s[10] & 32 ? MTLWindingClockwise : MTLWindingCounterClockwise];
+            [e setCullMode:!(s[10] & 16) ? MTLCullModeNone : s[12] == 1028 ? MTLCullModeFront : MTLCullModeBack];
+            bool offset = (s[10] & 64) && m->mode >= 4;
+            [e setDepthBias:offset ? f[24] : 0 slopeScale:offset ? f[23] : 0 clamp:0];
+            [e setBlendColorRed:f[19] green:f[20] blue:f[21] alpha:f[22]];
+            [e setStencilFrontReferenceValue:s[26] backReferenceValue:s[33]];
+            [e setVertexBuffer:ub offset:(NSUInteger)m->words * 4 atIndex:UNIFORMS];
+            [e setFragmentBuffer:ub offset:(NSUInteger)m->words * 4 atIndex:UNIFORMS];
+            bool ready = true;
+            for (uint32_t i = 0; i < m->attr_count; i++) {
+                const GlAttr *x = &attrs[m->attrs + i];
+                if (x->slot) {
+                    id<MTLBuffer> b = x->slot < GL_SLOTS ? c->buffers[x->slot] : nil;
+                    if (!b || x->offset >= b.length) { ready = false; break; }
+                    [e setVertexBuffer:b offset:x->offset atIndex:x->location];
+                } else {
+                    [e setVertexBytes:x->value length:16 atIndex:x->location];
+                }
+            }
+            for (uint32_t i = 0; i < m->look_count && ready; i++) {
+                GlLook l = looks[m->looks + i];
+                id<MTLTexture> t = l.slot == 0 ? g->black : l.slot < GL_SLOTS ? c->textures[l.slot] : nil;
+                id<MTLSamplerState> r = gl_sampler(g, c, l);
+                if (!t || !r) { ready = false; break; }
+                if (l.vertex) { [e setVertexTexture:t atIndex:l.index]; [e setVertexSamplerState:r atIndex:l.index]; }
+                else { [e setFragmentTexture:t atIndex:l.index]; [e setFragmentSamplerState:r atIndex:l.index]; }
+            }
+            if (!ready) { whole = false; continue; }
+            static const MTLPrimitiveType shapes[6] = { MTLPrimitiveTypePoint, MTLPrimitiveTypeLine, MTLPrimitiveTypeLine, MTLPrimitiveTypeLineStrip, MTLPrimitiveTypeTriangle, MTLPrimitiveTypeTriangleStrip };
+            MTLPrimitiveType shape = shapes[MIN(m->mode, 5u)];
+            if (m->index) {
+                id<MTLBuffer> b = m->index_slot < GL_SLOTS ? c->buffers[m->index_slot] : nil;
+                if (!b || (uint64_t)m->first + (uint64_t)m->count * m->index > b.length) { whole = false; continue; }
+                [e drawIndexedPrimitives:shape indexCount:m->count indexType:m->index == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
+                             indexBuffer:b indexBufferOffset:m->first instanceCount:m->instances];
+            } else {
+                [e drawPrimitives:shape vertexStart:m->first vertexCount:m->count instanceCount:m->instances];
+            }
+        }
+        [e endEncoding];
+        uint64_t turn = g->gl_next++;
+        g->gl_last = cb;
+        NavitaTurns *turns = g->turns;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+            bool failed = b.status == MTLCommandBufferStatusError;
+            if (!failed) atomic_store(&turns->gl_ns, (uint64_t)((b.GPUEndTime - b.GPUStartTime) * 1e9));
+            // First, so that whoever hears of the turn also finds the error.
+            gl_ended(c, failed);
+            raise_to(&turns->gl_done, turn);
+        }];
+        [cb commit];
+        return whole ? turn : FAILED;
+    }
+}
+
+// The last turn of a canvas's frame that the GPU is through with, whether it worked or not.
+uint64_t navita_gpu_gl_done(uint64_t handle) { return handle ? atomic_load(&gpu_of(handle)->turns->gl_done) : 0; }
+
+// How long the GPU took for it.
+uint64_t navita_gpu_gl_time(uint64_t handle) { return handle ? atomic_load(&gpu_of(handle)->turns->gl_ns) : 0; }

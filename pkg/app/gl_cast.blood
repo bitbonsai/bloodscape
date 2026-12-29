@@ -1,0 +1,193 @@
+/// WebGL canvases on their way to the window: what `webgl` has logged, as messages of the compositor. A frame of a canvas
+/// goes by itself, with no new tree and nothing painted, so an animated canvas leaves the page around it alone.
+namespace app
+
+/// All canvases of a page in the window with their buffers and textures. The window stops at `compositor.MAX_GL_BYTES`.
+priv const GL_BUDGET: u64 = 201_326_592
+priv const GL_CANVASES: u64 = 12
+/// A canvas has four samples a pixel only up to this many bytes. One that would take more has one, and says so.
+priv const GL_KEPT_SMOOTH: u64 = 100_663_296
+
+/// A canvas in the window, by the texture it is there.
+@derive(Copy)
+priv struct GlCast { key: u64, node: u32, id: u32, told: bool = false, w: u32 = 0, h: u32 = 0, flags: u32 = 0, bytes: u64 = 0 }
+
+/// How many pixels a canvas of each `web.smooth_kind` may have for that.
+priv fn gl_smooth(tiled: bool) -> [u64; 8] {
+    let out: [u64; 8] = [0; 8]
+    for depth in [false, true] {
+        for stencil in [false, true] {
+            for preserve in [false, true] {
+                let s = webgl.Attributes { depth, stencil, preserve }
+                out[web.smooth_kind(s)] = GL_KEPT_SMOOTH / compositor.gl_pixel_bytes(gl_flags(s, 4), tiled)
+            }
+        }
+    }
+    out
+}
+
+/// `samples` is `webgl.Context.samples`, which scripts are told too.
+priv fn gl_flags(s: webgl.Attributes, samples: u32) -> u32 {
+    let f: u32 = 0
+    if s.depth { f = f | compositor.GL_DEPTH }
+    if s.stencil { f = f | compositor.GL_STENCIL }
+    if s.preserve { f = f | compositor.GL_KEEP }
+    if s.alpha && !s.premultiplied { f = f | compositor.GL_STRAIGHT }
+    if samples == 4 { f = f | compositor.GL_SMOOTH }
+    f
+}
+
+/// Canvases the window could take, for the plan.
+priv fn gl_live(p: web.Page, tiled: bool) -> Vec<web.GpuCanvas> {
+    let out: Vec<web.GpuCanvas> = []
+    for x in p.gpu_canvases() {
+        if out.len() >= GL_CANVASES || x.w > compositor.MAX_SIDE || x.h > compositor.MAX_SIDE { continue }
+        if compositor.gl_canvas_bytes(x.w, x.h, gl_flags(x.settings, x.samples), tiled) > GL_BUDGET { continue }
+        out.push(x)
+    }
+    out
+}
+
+/// Gives the canvases of the plan their textures, and frees those of others.
+priv fn gl_places(mut l: LayerCast, live: [web.GpuCanvas], mut gone: Vec<u32>) -> bool {
+    let shown: Vec<web.GpuCanvas> = []
+    if !l.flat { for x in live { if l.plan.nodes.any({ n => n.kind is .Canvas && n.node == x.node }) { shown.push(x) } } }
+    let i: u64 = 0
+    while i < l.gl.len() {
+        if shown.any({ x => x.key == l.gl[i].key }) { i += 1; continue }
+        let id = l.gl[i].id
+        let _ = try l.gl.swap_remove(i)
+        layer_free(mut l, id, 0, mut gone)
+    }
+    for x in shown {
+        if l.gl.any({ g => g.key == x.key }) { continue }
+        let id = layer_take(mut l)
+        if id == 0 { return false }
+        l.gl.push(GlCast { key: x.key, node: x.node, id })
+    }
+    true
+}
+
+priv fn gl_keys(l: LayerCast) -> Vec<u64> { l.gl.map({ g => g.key }) }
+
+/// Tells the window what is new on its canvases. The last frame is answered with `head.ack` once the GPU has got to it.
+/// A canvas that can't go there after all sets `replan`: the plan at hand has left it out of the page's own pixels.
+priv fn gl_send(mut l: LayerCast, mut p: web.Page, head: compositor.Head, mut out: LayerOut) {
+    let quiet = compositor.Head { session: head.session.clone(), epoch: head.epoch }
+    let last: Option<u64> = .None
+    let tiled = l.tiled
+    let refused = false
+    for i in 0..l.gl.len() {
+        let others: u64 = 0
+        for k in 0..l.gl.len() { if k != i { others += l.gl[k].bytes } }
+        let x = l.gl[i]
+        let _ = p.edit_webgl(x.key) { mut g =>
+            if !g.gpu_ready() { refused = true; return }
+            let (w, h) = (g.width(), g.height())
+            let flags = gl_flags(g.settings, g.samples())
+            let begins = !x.told || x.w != w || x.h != h || x.flags != flags
+            if begins { if x.told { g.gpu_restart() } else { g.gpu_forget() } }
+            let .Some(f) = g.gpu_frame() else {
+                if !g.gpu_ready() { refused = true }
+                return
+            }
+            let bytes = compositor.gl_canvas_bytes(w, h, flags, tiled) + g.gpu_bytes()
+            if others + bytes > GL_BUDGET { g.fall_back("too much for the GPU"); refused = true; return }
+            let messages = gl_messages(g, quiet, x.id, f)
+            // The window ends a page whose messages it can't take, so this side looks first.
+            for m in messages { if compositor.decode(m) is .Err(_) { g.fall_back("something Metal can't do"); refused = true; return } }
+            if begins { out.messages.push(compositor.encode_gl_canvas(quiet, x.id, w, h, flags)) }
+            for m in move messages { out.messages.push(move m) }
+            last = .Some(out.messages.len() - 1)
+            x.told = true
+            x.w = w
+            x.h = h
+            x.flags = flags
+            x.bytes = bytes
+        }
+        l.gl[i] = x
+    }
+    if refused { l.replan = true }
+    if last is .Some(k) {
+        // The only number in a head that is told apart: eight bytes after version, operation, session and epoch.
+        let at = 8 + std.num.min(std.bytes.of_str(head.session).len(), compositor.MAX_SESSION)
+        out.messages[k].put_u64_le(at, head.ack)
+        if head.ack != 0 { out.gl_frames += 1 }
+    }
+}
+
+/// What the window needs for a frame, and the frame.
+priv fn gl_messages(g: webgl.Context, head: compositor.Head, id: u32, f: webgl.GpuFrame) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    // First, what no draw of this frame needs any more.
+    let free: Vec<(u8, u32)> = []
+    for n in f.needs {
+        if n is .FreeBuffer { slot } { free.push((compositor.GL_BUFFER, slot)) }
+        if n is .FreeTexture { slot } { free.push((compositor.GL_TEXTURE, slot)) }
+    }
+    if !free.is_empty() { out.push(compositor.encode_gl_free(head, id, free)) }
+    for n in f.needs {
+        match n {
+            .Program { id: program } => if g.gpu_program(program) is .Some(m) {
+                out.push(compositor.encode_gl_program(head, id, program, compositor.GlProgram {
+                    source: m.source.clone(), uniforms: m.uniforms_size
+                    inputs: m.attributes.map({ a => compositor.GlInput { location: a.location, kind: a.kind } })
+                    samplers: m.textures.map({ t => compositor.GlSampler { vertex: t.vertex, index: t.index } })
+                }))
+            }
+            .Buffer { slot, id: buffer, version, size, from, to, index, fresh } =>
+                out.push(compositor.encode_gl_buffer(head, id, slot, size.to_u32(), from.to_u32(), index, fresh, g.gpu_buffer(buffer, version)[from..to]))
+            .Texture { slot, id: texture, version } => {
+                let (levels, srgb) = g.gpu_levels(texture, version)
+                let (w, h) = g.gpu_level_size(texture, version, 0)
+                for k in 0..levels { out.push(compositor.encode_gl_texture(head, id, slot, w, h, levels, srgb, k, g.gpu_level(texture, version, k))) }
+            }
+            .FreeBuffer { .. } | .FreeTexture { .. } => {}
+        }
+    }
+    let to = compositor.GlFrame { start: compositor.GlStart { fresh: if f.fresh { 1 } else { 0 }, stencil: f.clear_s, depth: f.clear_z, color: f.clear } }
+    for d in f.draws {
+        let c = compositor.GlCmd {
+            clear: d.clear, program: d.program, mode: d.mode, first: d.first, count: d.count, instances: d.instances, index: d.index, index_slot: d.index_slot
+            attrs: to.attrs.len().to_u32(), attr_count: d.attributes.len().to_u32(), looks: to.looks.len().to_u32(), look_count: d.looks.len().to_u32()
+            words: to.words.len().to_u32(), word_count: d.words.len().to_u32(), state: d.state
+        }
+        to.cmds.push(c)
+        for a in d.attributes {
+            to.attrs.push(compositor.GlAttr {
+                location: a.location, slot: a.slot, offset: a.offset, stride: a.stride, divisor: a.divisor, kind: a.kind, size: a.size
+                flags: if a.integer { 2 } else if a.normalized { 1 } else { 0 }, value: a.value
+            })
+        }
+        for x in d.looks {
+            to.looks.push(compositor.GlLook {
+                vertex: if x.vertex { 1 } else { 0 }, index: x.index, slot: x.slot, min: x.min, mag: x.mag, wrap_s: x.wrap[0], wrap_t: x.wrap[1]
+                min_lod: std.f32.clamp(x.min_lod, -1000.0, 1000.0), max_lod: std.f32.clamp(x.max_lod, -1000.0, 1000.0)
+            })
+        }
+        for w in d.words { to.words.push(w) }
+    }
+    out.push(compositor.encode_gl_frame(head, id, to))
+    out
+}
+
+/// A tick in which only canvases have changed.
+priv fn gl_cast(mut c: Cdp, mut p: web.Page, now: u64) {
+    let session = c.casts[0].session
+    let sid = c.sid_of(session) ?? return
+    let l = std.mem.replace(mut c.casts[0].layers, LayerCast {})
+    let out = LayerOut {}
+    gl_send(mut l, mut p, compositor.Head { session: sid, epoch: l.epoch, ack: c.casts[0].sent + 1 }, mut out)
+    c.casts[0].layers = move l
+    push_layers(mut c, session, out)
+    c.casts[0].at = now
+}
+
+/// `Page.navitaCanvasFailed`: the window's GPU can't draw a canvas after all.
+priv fn gl_failed(mut c: Cdp, mut p: web.Page, id: u32) {
+    for i in 0..c.casts.len() {
+        let keys: Vec<u64> = []
+        for x in c.casts[i].layers.gl { if x.id == id { keys.push(x.key) } }
+        for k in keys { let _ = p.edit_webgl(k) { mut g => g.fall_back("Metal refused it") }; c.casts[i].layers.replan = true }
+    }
+}
