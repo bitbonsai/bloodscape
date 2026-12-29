@@ -1,0 +1,222 @@
+/// Unit tests for Profiles, Spaces, Folders, Tabs, Pins, Favorites, Reorder, Close, and Cross-Profile Move.
+namespace workspace
+
+test "create_tab (Cmd+T) and close_tab (Cmd+W) select clean neighbors" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    assert sid != 0
+
+    let (t1_opt, a1) = w.create_tab(sid, "https://one.test", "One", true)
+    let t1 = t1_opt ?? 0
+    assert t1 != 0
+    assert a1.len() == 1
+    assert a1[0] == .WakeTab { tab_id: t1, url: "https://one.test", scroll_y: 0.0 }
+    assert w.active_tab_id() == .Some(t1)
+
+    let (t2_opt, a2) = w.create_tab(sid, "https://two.test", "Two", true)
+    let t2 = t2_opt ?? 0
+    assert a2.len() == 2
+    assert a2[0] == .DemoteToWarm { tab_id: t1 }
+    assert a2[1] == .WakeTab { tab_id: t2, url: "https://two.test", scroll_y: 0.0 }
+
+    // Background tab starts Sleeping with zero actions.
+    let (t3_opt, a3) = w.create_tab(sid, "https://three.test", "Three", false)
+    let t3 = t3_opt ?? 0
+    assert a3.is_empty()
+    assert w.tabs[2].lifecycle == .Sleeping
+
+    // Close middle active tab t2 -> terminates t2 and wakes neighbor t3 (same index).
+    let close2 = w.close_tab(t2)
+    assert close2.len() == 2
+    assert close2[0] == .TerminateWorker { tab_id: t2 }
+    assert close2[1] == .WakeTab { tab_id: t3, url: "https://three.test", scroll_y: 0.0 }
+    assert w.active_tab_id() == .Some(t3)
+
+    // Close last active tab t3 -> terminates t3 and activates Warm neighbor t1.
+    let close3 = w.close_tab(t3)
+    assert close3.len() == 2
+    assert close3[0] == .TerminateWorker { tab_id: t3 }
+    assert close3[1] == .ActivateTab { tab_id: t1 }
+    assert w.active_tab_id() == .Some(t1)
+
+    // Close final tab t1 -> terminates t1 and leaves active_tab None.
+    let close1 = w.close_tab(t1)
+    assert close1.len() == 1
+    assert close1[0] == .TerminateWorker { tab_id: t1 }
+    assert w.active_tab_id() == .None
+}
+
+test "reorder today tabs and pins" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    let (t1_o, _) = w.create_tab(sid, "https://1.test", "1", false)
+    let (t2_o, _) = w.create_tab(sid, "https://2.test", "2", false)
+    let (t3_o, _) = w.create_tab(sid, "https://3.test", "3", false)
+    let t1 = t1_o ?? 0
+    let t2 = t2_o ?? 0
+    let t3 = t3_o ?? 0
+
+    assert w.reorder_today_tab(sid, t3, 0)
+    assert w.spaces[0].today == [t3, t1, t2]
+
+    assert w.reorder_today_tab(sid, t3, 10)
+    assert w.spaces[0].today == [t1, t2, t3]
+
+    assert w.pin_tab(t1)
+    assert w.pin_tab(t2)
+    assert w.spaces[0].pins == [t1, t2]
+    assert w.reorder_pin(sid, t2, 0)
+    assert w.spaces[0].pins == [t2, t1]
+}
+
+test "pin, canonical_url reset, unpin, and profile-wide favorites" {
+    let w = Workspace.new()
+    let pid = w.profiles[0].id
+    let s1 = w.active_space_id ?? 0
+    let s2 = w.create_space(pid, "Reading", "book", 0x10B981) ?? 0
+
+    let (t1_o, _) = w.create_tab(s1, "https://mail.test/inbox", "Mail", true)
+    let t1 = t1_o ?? 0
+    assert w.pin_tab(t1)
+    assert w.tabs[0].kind == .Pinned
+    assert w.tabs[0].canonical_url == "https://mail.test/inbox"
+
+    // Navigating a pinned tab updates url but preserves canonical_url.
+    assert w.update_tab_page(t1, "https://mail.test/msg/42", "Msg 42", 240.0)
+    assert w.tabs[0].url == "https://mail.test/msg/42"
+    assert w.tabs[0].canonical_url == "https://mail.test/inbox"
+
+    // Reset returns to canonical_url and zeroes scroll_y.
+    assert w.reset_pin_to_canonical(t1) == .Some("https://mail.test/inbox")
+    assert w.tabs[0].url == "https://mail.test/inbox"
+    assert w.tabs[0].scroll_y == 0.0
+
+    // Promote to Favorite -> belongs to Profile, selectable from s2 in same Profile.
+    assert w.favorite_tab(t1)
+    assert w.profiles[0].favorites == [t1]
+    assert w.spaces[0].pins.is_empty()
+
+    let _ = w.switch_space(s2)
+    assert w.active_space_id == .Some(s2)
+    let fav_acts = w.select_tab(t1, 10)
+    assert w.active_space_id == .Some(s2)
+    assert w.spaces[1].active_tab == .Some(t1)
+    assert fav_acts == [.ActivateTab { tab_id: t1 }]
+
+    // Unfavorite returns to Today in original space.
+    assert w.unfavorite_tab(t1)
+    assert w.profiles[0].favorites.is_empty()
+    assert w.spaces[0].today == [t1]
+
+    // Pin then unpin round-trip.
+    assert w.pin_tab(t1)
+    assert w.unpin_tab(t1)
+    assert w.tabs[0].kind == .Today
+    assert w.spaces[0].today == [t1]
+}
+
+test "folders: create, rename, toggle, add/remove pin, delete with archive" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    let fid = w.create_folder(sid, "Docs") ?? 0
+    assert fid != 0
+    assert w.rename_folder(sid, fid, "References")
+    assert w.spaces[0].folders[0].name == "References"
+    assert w.toggle_folder(sid, fid) == .Some(false)
+    assert w.toggle_folder(sid, fid) == .Some(true)
+
+    let (t1_o, _) = w.create_tab(sid, "https://docs.test/a", "Doc A", true)
+    let (t2_o, _) = w.create_tab(sid, "https://docs.test/b", "Doc B", false)
+    let t1 = t1_o ?? 0
+    let t2 = t2_o ?? 0
+
+    assert w.add_pin_to_folder(sid, fid, t1)
+    assert w.add_pin_to_folder(sid, fid, t2)
+    assert w.spaces[0].folders[0].pins == [t1, t2]
+
+    assert w.remove_pin_from_folder(sid, fid, t2)
+    assert w.spaces[0].pins == [t2]
+    assert w.spaces[0].folders[0].pins == [t1]
+
+    // Delete folder with archive_pins=true -> archives t1 and terminates its Active worker.
+    let del_acts = w.delete_folder(sid, fid, true)
+    assert w.spaces[0].folders.is_empty()
+    assert w.archived.len() == 1
+    assert w.archived[0].url == "https://docs.test/a"
+    assert del_acts.len() == 2
+    assert del_acts[0] == .TerminateWorker { tab_id: t1 }
+    assert del_acts[1] == .WakeTab { tab_id: t2, url: "https://docs.test/b", scroll_y: 0.0 }
+}
+
+test "space switch and rename" {
+    let w = Workspace.new()
+    let pid = w.profiles[0].id
+    let s1 = w.active_space_id ?? 0
+    let s2 = w.create_space(pid, "Work", "briefcase", 0xEF4444) ?? 0
+    assert w.rename_space(s2, "Engineering")
+    assert w.spaces[1].name == "Engineering"
+
+    let (t1_o, _) = w.create_tab(s1, "https://s1.test", "S1", true)
+    let t1 = t1_o ?? 0
+    let (t2_o, _) = w.create_tab(s2, "https://s2.test", "S2", false)
+    let t2 = t2_o ?? 0
+    w.spaces[1].active_tab = .Some(t2)
+
+    let sw1 = w.switch_space(s2)
+    assert sw1.len() == 2
+    assert sw1[0] == .DemoteToWarm { tab_id: t1 }
+    assert sw1[1] == .WakeTab { tab_id: t2, url: "https://s2.test", scroll_y: 0.0 }
+
+    let sw2 = w.switch_space(s1)
+    assert sw2.len() == 2
+    assert sw2[0] == .DemoteToWarm { tab_id: t2 }
+    assert sw2[1] == .ActivateTab { tab_id: t1 }
+}
+
+test "cross-profile tab move terminates worker and emits CrossProfileMove" {
+    let w = Workspace.new()
+    let p_personal = w.profiles[0].id
+    let s_personal = w.active_space_id ?? 0
+
+    let p_work = w.create_profile("Work", "briefcase", 0xF59E0B, false) ?? 0
+    let s_work = w.create_space(p_work, "Office", "building", 0xF59E0B) ?? 0
+
+    let (t1_o, _) = w.create_tab(s_personal, "https://app.test/secret", "App", true)
+    let t1 = t1_o ?? 0
+
+    let acts = w.move_tab_to_space(t1, s_work)
+    assert acts.len() == 2
+    assert acts[0] == .TerminateWorker { tab_id: t1 }
+    assert acts[1] == .CrossProfileMove {
+        tab_id: t1,
+        from_profile_id: p_personal,
+        to_profile_id: p_work,
+        to_space_id: s_work,
+        url: "https://app.test/secret",
+    }
+    assert w.tabs[0].space_id == s_work
+    assert w.tabs[0].lifecycle == .Sleeping
+    assert w.spaces[0].today.is_empty()
+    assert w.spaces[1].today == [t1]
+}
+
+test "same-profile tab move demotes active tab without CrossProfileMove and wakes neighbor" {
+    let w = Workspace.new()
+    let pid = w.profiles[0].id
+    let s1 = w.active_space_id ?? 0
+    let s2 = w.create_space(pid, "Reading", "book", 0x10B981) ?? 0
+
+    let (t1_o, _) = w.create_tab(s1, "https://one.test", "One", true)
+    let (t2_o, _) = w.create_tab(s1, "https://two.test", "Two", true)
+    let t1 = t1_o ?? 0
+    let t2 = t2_o ?? 0
+
+    let acts = w.move_tab_to_space(t2, s2)
+    assert acts.len() == 2
+    assert acts[0] == .DemoteToWarm { tab_id: t2 }
+    assert acts[1] == .ActivateTab { tab_id: t1 }
+    assert w.tabs[1].space_id == s2
+    assert w.tabs[1].lifecycle == .Warm
+    assert w.spaces[0].active_tab == .Some(t1)
+    assert w.spaces[1].today == [t2]
+}

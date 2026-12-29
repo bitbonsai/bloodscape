@@ -1,0 +1,184 @@
+/// Unit tests for 3-tier memory-saving lifecycle, browser-open clock clamping, and Auto-Archive.
+namespace workspace
+
+test "dormant-by-default restore wakes only the single active tab" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    let (t1_o, _) = w.create_tab(sid, "https://a.test", "A", true)
+    let (t2_o, _) = w.create_tab(sid, "https://b.test", "B", true)
+    let (t3_o, _) = w.create_tab(sid, "https://c.test", "C", true)
+    let t1 = t1_o ?? 0
+    let t2 = t2_o ?? 0
+    let t3 = t3_o ?? 0
+    assert w.pin_tab(t1)
+    assert w.favorite_tab(t2)
+    assert w.update_tab_page(t3, "https://c.test/page", "C Page", 420.5)
+
+    let restored = Workspace.from_snapshot(w.to_snapshot())
+    for i in 0..restored.tabs.len() {
+        assert restored.tabs[i].lifecycle == .Sleeping
+    }
+
+    let wake = restored.wake_active_tab()
+    assert wake.len() == 1
+    assert wake[0] == .WakeTab { tab_id: t3, url: "https://c.test/page", scroll_y: 420.5 }
+    assert restored.tabs[0].lifecycle == .Sleeping
+    assert restored.tabs[1].lifecycle == .Sleeping
+    assert restored.tabs[2].lifecycle == .Active
+}
+
+test "3-tier lifecycle: Active -> Warm -> Sleeping -> Active and exemptions" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    let (t_normal_o, _) = w.create_tab(sid, "https://normal.test", "Normal", true)
+    let (t_audio_o, _) = w.create_tab(sid, "https://music.test", "Music", true)
+    let (t_cap_o, _) = w.create_tab(sid, "https://meet.test", "Meet", true)
+    let (t_form_o, _) = w.create_tab(sid, "https://form.test", "Form", true)
+    let (t_active_o, _) = w.create_tab(sid, "https://active.test", "Active", true)
+
+    let t_normal = t_normal_o ?? 0
+    let t_audio = t_audio_o ?? 0
+    let t_cap = t_cap_o ?? 0
+    let t_form = t_form_o ?? 0
+    let t_active = t_active_o ?? 0
+
+    assert w.update_tab_page(t_normal, "https://normal.test", "Normal", 150.0)
+    assert w.set_tab_flags(t_audio, TabFlags { playing_audio: true })
+    assert w.set_tab_flags(t_cap, TabFlags { captured: true })
+    assert w.set_tab_flags(t_form, TabFlags { has_beforeunload: true })
+
+    // All background tabs are Warm; t_active is Active.
+    assert w.tabs[0].lifecycle == .Warm
+    assert w.tabs[1].lifecycle == .Warm
+    assert w.tabs[2].lifecycle == .Warm
+    assert w.tabs[3].lifecycle == .Warm
+    assert w.tabs[4].lifecycle == .Active
+
+    // Tick 600s -> only t_normal sleeps; exempt & active tabs stay live.
+    let cfg = LifecycleConfig { sleep_after_secs: 600, archive_after_secs: 43_200 }
+    let sweep = w.tick_lifecycle(600, cfg)
+    assert sweep.len() == 1
+    assert sweep[0] == .TerminateWorker { tab_id: t_normal }
+    assert w.tabs[0].lifecycle == .Sleeping
+    assert w.tabs[1].lifecycle == .Warm
+    assert w.tabs[2].lifecycle == .Warm
+    assert w.tabs[3].lifecycle == .Warm
+    assert w.tabs[4].lifecycle == .Active
+
+    // Selecting sleeping t_normal demotes t_active to Warm and wakes t_normal with scroll_y.
+    let sel = w.select_tab(t_normal, 600)
+    assert sel.len() == 2
+    assert sel[0] == .DemoteToWarm { tab_id: t_active }
+    assert sel[1] == .WakeTab { tab_id: t_normal, url: "https://normal.test", scroll_y: 150.0 }
+}
+
+test "browser-open clock clamps 24h wall sleep to 600s per tick" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    let (t1_o, _) = w.create_tab(sid, "https://one.test", "One", true)
+    let (_, _) = w.create_tab(sid, "https://two.test", "Two", true)
+    let t1 = t1_o ?? 0
+
+    // Simulate Mac sleeping for 24 hours (86_400 wall seconds).
+    let cfg = LifecycleConfig { sleep_after_secs: 600, archive_after_secs: 43_200 }
+    let acts = w.tick_lifecycle(86_400, cfg)
+
+    // Clock advances by MAX_TICK_DELTA_SECS (600), not 86_400.
+    assert w.open_secs == 600
+    // t1 sleeps (600 >= 600), but is NOT auto-archived (600 < 43_200).
+    assert acts == [.TerminateWorker { tab_id: t1 }]
+    assert w.archived.is_empty()
+    assert w.tabs.len() == 2
+}
+
+test "auto-archive skips pins, favorites, exempt, active, and private tabs; restore_archived works" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+
+    let (t_today_o, _) = w.create_tab(sid, "https://old.test", "Old News", true)
+    let (t_pin_o, _) = w.create_tab(sid, "https://pin.test", "Pinned", true)
+    let (t_fav_o, _) = w.create_tab(sid, "https://fav.test", "Fav", true)
+    let (t_audio_o, _) = w.create_tab(sid, "https://radio.test", "Radio", true)
+    let (t_active_o, _) = w.create_tab(sid, "https://active.test", "Active", true)
+
+    let t_today = t_today_o ?? 0
+    let t_pin = t_pin_o ?? 0
+    let t_fav = t_fav_o ?? 0
+    let t_audio = t_audio_o ?? 0
+    let _ = t_active_o
+
+    assert w.pin_tab(t_pin)
+    assert w.favorite_tab(t_fav)
+    assert w.set_tab_flags(t_audio, TabFlags { playing_audio: true })
+
+    // Private profile tab should never auto-archive.
+    let priv_pid = w.create_profile("Private", "eye-off", 0x111827, true) ?? 0
+    let priv_sid = w.create_space(priv_pid, "Private", "eye-off", 0x111827) ?? 0
+    let (t_priv_o, _) = w.create_tab(priv_sid, "https://priv.test", "Priv", false)
+    let _ = t_priv_o
+
+    // Advance 2 ticks of 600s = 1200s with archive_after_secs = 1200, sleep_after_secs = 600.
+    let cfg = LifecycleConfig { sleep_after_secs: 600, archive_after_secs: 1200 }
+    let tick1 = w.tick_lifecycle(600, cfg)
+    // t_today, t_pin, t_fav were Warm -> sleep on tick1.
+    assert tick1.len() == 3
+    assert w.archived.is_empty()
+
+    let tick2 = w.tick_lifecycle(600, cfg)
+    // t_today was already Sleeping, so archiving emits no duplicate TerminateWorker!
+    assert tick2.is_empty()
+    assert w.archived.len() == 1
+    assert w.archived[0].url == "https://old.test"
+    assert w.archived[0].title == "Old News"
+    assert w.archived[0].archived_at_open_secs == 1200
+    // t_pin, t_fav, t_audio, t_active, t_priv all survive.
+    assert w.tabs.len() == 5
+
+    // Restore archived tab with activate=true.
+    let aid = w.archived[0].id
+    let (restored_id_o, rest_acts) = w.restore_archived(aid, true)
+    let restored_id = restored_id_o ?? 0
+    assert restored_id != 0
+    assert w.archived.is_empty()
+    assert w.active_tab_id() == .Some(restored_id)
+    assert rest_acts.len() == 2
+    assert rest_acts[1] == .WakeTab { tab_id: restored_id, url: "https://old.test", scroll_y: 0.0 }
+}
+
+test "auto-archive disabled when archive_after_secs is 0" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    let (_, _) = w.create_tab(sid, "https://stay.test", "Stay", false)
+
+    let cfg = LifecycleConfig { sleep_after_secs: 600, archive_after_secs: 0 }
+    let _ = w.tick_lifecycle(600, cfg)
+    let _ = w.tick_lifecycle(600, cfg)
+    assert w.archived.is_empty()
+    assert w.tabs.len() == 1
+}
+
+test "restore_archived falls back to first Space if original Space is missing and Warm archive terminates once" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    let (t1_o, _) = w.create_tab(sid, "https://warm-arch.test", "Warm", true)
+    let (_, _) = w.create_tab(sid, "https://fg.test", "FG", true)
+    let t1 = t1_o ?? 0
+
+    // Archive a Warm tab directly (sleep disabled) -> emits TerminateWorker exactly once.
+    let acts = w.tick_lifecycle(600, LifecycleConfig { sleep_after_secs: 0, archive_after_secs: 600 })
+    assert acts == [.TerminateWorker { tab_id: t1 }]
+    assert w.archived.len() == 1
+
+    // Point archived entry to a non-existent space_id and restore dormant (activate=false).
+    w.archived[0].space_id = 9999
+    let aid = w.archived[0].id
+    let (rest_o, rest_acts) = w.restore_archived(aid, false)
+    let rest_id = rest_o ?? 0
+    assert rest_id != 0
+    assert rest_acts.is_empty()
+    assert w.archived.is_empty()
+    // Restored into w.spaces[0] in Sleeping state.
+    let found_idx = w.tab_idx(rest_id) ?? 0
+    assert w.tabs[found_idx].space_id == sid
+    assert w.tabs[found_idx].lifecycle == .Sleeping
+}

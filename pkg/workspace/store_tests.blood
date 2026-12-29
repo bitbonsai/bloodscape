@@ -1,0 +1,122 @@
+/// Unit tests for SpacesIndex, versioned JSON snapshot round-trip, and hostile/oversized input rejection.
+namespace workspace
+
+test "SpacesIndex excludes private profiles and round-trips through JSON" {
+    let w = Workspace.new()
+    let p1 = w.profiles[0].id
+    let _ = w.create_space(p1, "Reading", "book", 0x10B981)
+
+    let p2 = w.create_profile("Work", "briefcase", 0xF59E0B, false) ?? 0
+    let _ = w.create_space(p2, "Engineering", "code", 0xEF4444)
+
+    let p_priv = w.create_profile("Incognito", "eye-off", 0x111827, true) ?? 0
+    let _ = w.create_space(p_priv, "Private", "eye-off", 0x111827)
+
+    let idx = w.spaces_index()
+    assert idx.schema_version == SCHEMA_VERSION
+    assert idx.profiles.len() == 2
+    assert idx.profiles[0].name == "Personal"
+    assert idx.profiles[0].spaces.len() == 2
+    assert idx.profiles[1].name == "Work"
+    assert idx.profiles[1].spaces.len() == 1
+
+    let encoded = encode_spaces_index(idx)
+    let decoded = match decode_spaces_index(encoded) {
+        .Ok(v) => v
+        .Err(_) => { assert false; SpacesIndex {} }
+    }
+    assert decoded == idx
+}
+
+test "WorkspaceSnapshot round-trips through JSON, omits private profiles, and restores dormant" {
+    let w = Workspace.new()
+    let sid = w.active_space_id ?? 0
+    let fid = w.create_folder(sid, "Daily") ?? 0
+
+    let (t1_o, _) = w.create_tab(sid, "https://docs.test/guide?q=\"hello\"&a=1", "Guide & \"Notes\"", true)
+    let (t2_o, _) = w.create_tab(sid, "https://news.test", "News", true)
+    let (t3_o, _) = w.create_tab(sid, "https://chat.test", "Chat", true)
+    let t1 = t1_o ?? 0
+    let t2 = t2_o ?? 0
+    let t3 = t3_o ?? 0
+
+    assert w.add_pin_to_folder(sid, fid, t1)
+    assert w.favorite_tab(t2)
+    assert w.update_tab_page(t3, "https://chat.test/room", "Chat Room", 312.25)
+    assert w.set_tab_flags(t3, TabFlags { playing_audio: true, has_beforeunload: true })
+
+    // Add a private profile that must NOT appear in snapshot.
+    let priv_pid = w.create_profile("Private", "eye-off", 0x000000, true) ?? 0
+    let priv_sid = w.create_space(priv_pid, "Secret", "eye-off", 0x000000) ?? 0
+    let (_, _) = w.create_tab(priv_sid, "https://secret.test", "Secret", false)
+
+    // Archive one tab so archived[] round-trip is tested too.
+    let (t_arch_o, _) = w.create_tab(sid, "https://archived.test", "Archived", false)
+    let _ = t_arch_o
+    let _ = w.tick_lifecycle(600, LifecycleConfig { sleep_after_secs: 600, archive_after_secs: 600 })
+
+    let snap = w.to_snapshot()
+    let json = encode_snapshot(snap)
+
+    let restored = match decode_workspace(json) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Workspace.empty() }
+    }
+
+    assert restored.profiles.len() == 1
+    assert restored.spaces.len() == 1
+    assert restored.spaces[0].folders.len() == 1
+    assert restored.spaces[0].folders[0].name == "Daily"
+    assert restored.spaces[0].folders[0].pins == [t1]
+    assert restored.profiles[0].favorites == [t2]
+    assert restored.archived.len() == 1
+    assert restored.archived[0].url == "https://archived.test"
+    assert restored.open_secs == 600
+
+    // Every restored tab starts Sleeping with clean runtime flags.
+    assert restored.tabs.len() == 3
+    for i in 0..restored.tabs.len() {
+        assert restored.tabs[i].lifecycle == .Sleeping
+        assert restored.tabs[i].flags == TabFlags {}
+    }
+    assert restored.tabs[0].title == "Guide & \"Notes\""
+    assert restored.tabs[2].scroll_y == 312.25
+}
+
+test "decoder rejects future schema versions, malformed JSON, and oversized fields" {
+    // Future schema version -> UnsupportedVersion.
+    let future = "{\"schema_version\":2,\"active_space_id\":null,\"open_secs\":0,\"next_id\":1,\"profiles\":[],\"spaces\":[],\"tabs\":[],\"archived\":[]}"
+    assert decode_snapshot(future) is .Err(.UnsupportedVersion)
+    assert decode_spaces_index("{\"schema_version\":99,\"profiles\":[]}") is .Err(.UnsupportedVersion)
+
+    // Version 0 -> InvalidField.
+    let v0 = "{\"schema_version\":0,\"active_space_id\":null,\"open_secs\":0,\"next_id\":1,\"profiles\":[],\"spaces\":[],\"tabs\":[],\"archived\":[]}"
+    assert decode_snapshot(v0) is .Err(.InvalidField)
+
+    // Malformed / truncated JSON -> MalformedJson (never panics).
+    assert decode_snapshot("") is .Err(.MalformedJson)
+    assert decode_snapshot("{truncated") is .Err(.MalformedJson)
+    assert decode_snapshot("[]") is .Err(.MalformedJson)
+    assert decode_spaces_index("not json") is .Err(.MalformedJson)
+
+    // Invalid RGB color (> 0xFFFFFF) -> InvalidField.
+    let bad_color = "{\"schema_version\":1,\"profiles\":[{\"profile_id\":1,\"name\":\"P\",\"icon\":\"\",\"color\":16777216,\"spaces\":[]}]}"
+    assert decode_spaces_index(bad_color) is .Err(.InvalidField)
+
+    // Oversized URL (> 64 KiB) -> LimitExceeded.
+    let big = std.bytes.Bytes.with_capacity(70_000)
+    big.push_str("{\"schema_version\":1,\"active_space_id\":null,\"open_secs\":0,\"next_id\":2,\"profiles\":[],\"spaces\":[],\"tabs\":[{\"id\":1,\"space_id\":1,\"kind\":\"today\",\"url\":\"https://x.test/")
+    for _ in 0..66_000 { big.push_str("a") }
+    big.push_str("\",\"canonical_url\":\"\",\"title\":\"\",\"scroll_y\":0,\"last_viewed_open_secs\":0}],\"archived\":[]}")
+    assert decode_snapshot(big.to_str() ?? "") is .Err(.LimitExceeded)
+
+    // Too many spaces in SpacesIndex (> 64) -> LimitExceeded.
+    let many = std.bytes.Bytes.with_capacity(4096)
+    many.push_str("{\"schema_version\":1,\"profiles\":[{\"profile_id\":1,\"name\":\"P\",\"icon\":\"\",\"color\":0,\"spaces\":[")
+    for i in 0..65 {
+        if i > 0 { many.push_str(",") }
+        many.push_str("{\"id\":${i + 1},\"name\":\"S\",\"icon\":\"\",\"color\":0}")
+    }
+    many.push_str("]}]}")
+    assert decode_spaces_index(many.to_str() ?? "") is .Err(.LimitExceeded)
+}
