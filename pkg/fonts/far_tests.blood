@@ -1,0 +1,178 @@
+namespace fonts
+
+/// `FIX_SBIX` with its pictures moved to the end of the file, `pad` bytes further on, and how much of it is no picture.
+priv fn far_font(pad: u64) -> (Vec<u8>, u64) {
+    let d = std.slice.to_vec(FIX_SBIX)
+    let n = off16(d, 4)
+    let t = far_table(d, 0)
+    let sbix = std.slice.to_vec(d[t.at..t.at + t.len])
+    let at = d.len()
+    // The table's own header and the offsets of its strikes stay in the head.
+    let near = 8 + 4 * off32(sbix, 4)
+    let v = std.bytes.Bytes.new()
+    v.push_bytes(d)
+    v.push_bytes(sbix[..near])
+    for _ in 0..pad { v.push_byte(0) }
+    v.push_bytes(sbix[near..])
+    let out = v.into_vec()
+    for i in 0..n {
+        let r = 12 + i * 16
+        if rd32(out, r) == tag4("sbix") {
+            put32(mut out, r + 8, at.to_u32())
+            put32(mut out, r + 12, (t.len + pad).to_u32())
+        }
+    }
+    for i in 0..off32(sbix, 4) { put32(mut out, at + 8 + 4 * i, (off32(sbix, 8 + 4 * i) + pad).to_u32()) }
+    (move out, at + near)
+}
+
+/// Reads what is asked for until nothing is. The number of rounds and of bytes.
+priv fn feed(mut db: FontDb, file: [u8]) -> (u64, u64) {
+    let read: u64 = 0
+    for round in 0u64..20 {
+        let wants = db.picture_reads()
+        if wants.is_empty() { return (round, read) }
+        for w in wants {
+            let b = std.bytes.Bytes.new()
+            for x in w.parts { b.push_bytes(file[x.at..x.at + x.len]); read += x.len }
+            db.add_parts(w.path, w.parts, .Some(b.into_vec()))
+        }
+    }
+    (20, read)
+}
+
+test "a font without its pictures reads each one from disk, the same bytes as from the whole file" {
+    let (file, head) = far_font(5000)
+    let q = Query { families: ["Fix Bitmap"] }
+    let whole = FontDb.new()
+    whole.add_file("/e.ttf", file.clone())
+    let db = FontDb.new()
+    db.index_file("/e.ttf", file.len(), 0, file)
+    assert db.worth_head("/e.ttf")
+    let id = db.select(q, 'A')
+    assert db.bitmap(id, 2, 12.0) is .None && db.missing() == ["/e.ttf"]
+    assert db.add_head("/e.ttf", file.len(), std.slice.to_vec(file[..head]))
+    let version = db.version
+    for g in 0u32..8 {
+        for size in [9.0f32, 12.0, 40.0] {
+            let want = whole.bitmap(whole.select(q, 'A'), g, size)
+            let first = db.bitmap(id, g, size)
+            assert first is .None || !db.picture_due(id, g, size)
+            let _ = feed(mut db, file)
+            let got = db.bitmap(id, g, size)
+            assert !db.picture_due(id, g, size)
+            assert got.is_some() == want.is_some()
+            if want is .Some(a) && got is .Some(b) { assert a.png == b.png && a.ppem == b.ppem && a.left == b.left && a.top == b.top }
+        }
+    }
+    // Nothing that was laid out has changed.
+    assert db.version == version && db.missing().is_empty()
+    assert db.shape("A", id, ShapeOptions { size: 12.0 }).glyphs[0].advance == whole.shape("A", whole.select(q, 'A'), ShapeOptions { size: 12.0 }).glyphs[0].advance
+}
+
+test "a picture is asked for once and in few rounds" {
+    let (file, head) = far_font(100)
+    let db = FontDb.new()
+    db.index_file("/e.ttf", file.len(), 0, file)
+    let id = db.select(Query { families: ["Fix Bitmap"] }, 'A')
+    let _ = db.bitmap(id, 2, 12.0)
+    let _ = db.missing()
+    assert db.add_head("/e.ttf", file.len(), std.slice.to_vec(file[..head]))
+    let _ = db.bitmap(id, 2, 12.0)
+    let _ = db.bitmap(id, 2, 12.0)
+    assert db.picture_due(id, 2, 12.0)
+    let (rounds, read) = feed(mut db, file)
+    assert rounds == 3 && read < 300
+    assert db.bitmap(id, 2, 12.0).is_some() && feed(mut db, file).0 == 0
+}
+
+test "a file that changed, or that has more than pictures in its tail, is read as a whole" {
+    let (file, head) = far_font(100)
+    let db = FontDb.new()
+    db.index_file("/e.ttf", file.len(), 0, file)
+    let id = db.select(Query { families: ["Fix Bitmap"] }, 'A')
+    // The outlines would be cut off, and a head must be shorter than its file.
+    assert !db.add_head("/e.ttf", file.len(), std.slice.to_vec(file[..600]))
+    assert !db.add_head("/e.ttf", file.len(), file.clone())
+    assert !db.add_head("/other.ttf", file.len(), std.slice.to_vec(file[..head]))
+    assert db.add_head("/e.ttf", file.len(), std.slice.to_vec(file[..head]))
+    let _ = db.bitmap(id, 2, 12.0)
+    let wants = db.picture_reads()
+    assert wants.len() == 1
+    db.add_parts("/e.ttf", wants[0].parts, .None)
+    assert db.picture_reads().is_empty() && db.missing() == ["/e.ttf"] && !db.worth_head("/e.ttf")
+    db.add_file("/e.ttf", file.clone())
+    assert db.bitmap(id, 2, 12.0).is_some()
+    // Asking for whole files drops a head too.
+    let other = FontDb.new()
+    other.index_file("/e.ttf", file.len(), 0, file)
+    assert other.add_head("/e.ttf", file.len(), std.slice.to_vec(file[..head]))
+    assert other.whole_files() && other.missing() == ["/e.ttf"] && !other.whole_files()
+}
+
+test "damaged pictures end the search" {
+    let (file, head) = far_font(64)
+    for k in 0u64..200 {
+        let bad = file.clone()
+        let at = head + 64 + (k * 37) % (file.len() - head - 64)
+        bad[at] = bad[at] ^ 0xFF
+        let db = FontDb.new()
+        db.index_file("/e.ttf", bad.len(), 0, bad)
+        let id = db.select(Query { families: ["Fix Bitmap"] }, 'A')
+        if !db.add_head("/e.ttf", bad.len(), std.slice.to_vec(bad[..head])) { continue }
+        let whole = FontDb.new()
+        whole.add_file("/e.ttf", bad.clone())
+        for g in 0u32..6 {
+            let _ = db.bitmap(id, g, 12.0)
+            assert feed(mut db, bad).0 < 12
+            assert db.bitmap(id, g, 12.0).is_some() == whole.bitmap(whole.select(Query { families: ["Fix Bitmap"] }, 'A'), g, 12.0).is_some()
+        }
+    }
+}
+
+test "files that were let go come back without a new layout, unless they were missed or changed" {
+    let file = fix(FIX_SIMPLE)
+    let q = Query { families: ["Fix Sans"] }
+    let db = FontDb.new()
+    db.index_file("/a.ttf", file.len(), 5, file)
+    let id = db.select(q, 'A')
+    let _ = db.shape("AB", id, ShapeOptions { size: 12.0 })
+    assert db.missing() == ["/a.ttf"]
+    db.add_file("/a.ttf", file.clone())
+    let before = db.shape("AB", id, ShapeOptions { size: 12.0 }).glyphs.len()
+    let wide = db.metrics(id, 12.0).ascent
+    let version = db.version
+    assert db.shed() == file.len() && db.shed() == 0 && db.shed_files() == ["/a.ttf"]
+    db.add_again("/a.ttf", file.clone())
+    assert db.version == version && db.shed_files().is_empty() && db.missing().is_empty()
+    assert db.shape("AB", id, ShapeOptions { size: 12.0 }).glyphs.len() == before && db.metrics(id, 12.0).ascent == wide
+    // Somebody measured without it: that has to be done again.
+    let _ = db.shed()
+    let _ = db.shape("BA", id, ShapeOptions { size: 13.0 })
+    db.add_again("/a.ttf", file.clone())
+    assert db.version > version
+    let now = db.version
+    let _ = db.shed()
+    let other = file.clone()
+    other.push(0)
+    db.add_again("/a.ttf", move other)
+    assert db.version > now
+}
+
+test "letting go of a font without its pictures keeps the start and reads a picture again" {
+    let (file, head) = far_font(100)
+    let db = FontDb.new()
+    db.index_file("/e.ttf", file.len(), 5, file)
+    let id = db.select(Query { families: ["Fix Bitmap"] }, 'A')
+    let _ = db.bitmap(id, 2, 12.0)
+    let _ = db.missing()
+    assert db.add_head("/e.ttf", file.len(), std.slice.to_vec(file[..head]))
+    let _ = db.bitmap(id, 2, 12.0)
+    let _ = feed(mut db, file)
+    let was = db.bitmap(id, 2, 12.0)
+    let version = db.version
+    assert db.shed() > 0 && db.shed_files().is_empty()
+    assert db.bitmap(id, 2, 12.0) is .None && db.picture_due(id, 2, 12.0)
+    let _ = feed(mut db, file)
+    assert was is .Some(a) && db.bitmap(id, 2, 12.0) is .Some(b) && a.png == b.png && db.version == version
+}
