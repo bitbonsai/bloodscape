@@ -175,9 +175,22 @@ priv fn Ctx.ready_with(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.Fon
 /// A sweep at thousandths of a CSS pixel shows two truncations in
 /// Chrome: the font cache key uses hundredths, then the platform face
 /// uses 26.6. Don't quantize the CSS size used for unitless leading.
+/// Core Text takes the size as the key has it.
 priv fn face_size(px: f32) -> f32 {
     let clamped = fmin(fmax(sane(px),0.0),10000.0)
+    if std.os.target() is .MacOs { return (clamped * 100.0).floor() / 100.0 }
     ((clamped * 100.0).floor() * 64.0 / 100.0).floor() / 64.0
+}
+
+/// The vertical metrics of a face. Chrome makes three of the fonts that come with macOS as high as their Microsoft
+/// counterparts, with more room above the baseline.
+priv fn face_metrics(mut db: fonts.FontDb, face: fonts.FaceId, size: f32) -> fonts.Metrics {
+    let m = db.metrics(face,size)
+    if std.os.target() is .MacOs && face != fonts.NO_FACE {
+        let families = db.info(face).families.view_of()
+        if families.len() > 0 && families[0] is "Times" | "Helvetica" | "Courier" { m.ascent += ((m.ascent.round() + m.descent.round()) * 0.15 + 0.5).floor() }
+    }
+    m
 }
 
 /// Fill in the text style `i` with its font's metrics.
@@ -198,10 +211,10 @@ pub fn Ctx.ready_from(mut c:Ctx,mut db:fonts.FontDb,i:u32,t:css.TextStyle) {
     let strut = db.css_instance(primary,if t.optical_sizing { css_size } else { 0.0 },t.variations)
     let face = if db.has_glyph(strut,32) { strut } else { pick_face(mut db,t,32) }
     let size = adjusted_size(mut db,t,strut,strut)
-    let m = db.metrics(strut,size)
+    let m = face_metrics(mut db,strut,size)
     // The heights of the font go by the size before its last truncation: Lato is 14 above the line at 13.68px, not 13.
     if t.adjust_ratio == -1.0 {
-        let tall = db.metrics(strut,(css_size * 100.0).floor() / 100.0)
+        let tall = face_metrics(mut db,strut,(css_size * 100.0).floor() / 100.0)
         m.ascent = tall.ascent
         m.descent = tall.descent
         m.line_gap = tall.line_gap
@@ -795,7 +808,9 @@ priv fn finish(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, b: 
             // An unisolated closing edge follows the last glyph inside
             // the span, not the first character outside (often a space).
             let edge = if it.k is .Close && it.from > 0 { it.from - 1 } else { it.from }
-            let lv: u8 = if it.k is .Br | .Oof { if rtl { 1 } else { 0 } } else if needs_bidi && edge.to_u64() < levels.len() { levels[edge] } else if rtl { 1 } else { 0 }
+            // A box out of flow goes with the text on both sides, or with the paragraph where that differs.
+            let lv: u8 = if it.k is .Oof && needs_bidi && it.from > 0 && it.from.to_u64() < levels.len() { std.num.min(levels[it.from - 1],levels[it.from]) }
+                else if it.k is .Br | .Oof { if rtl { 1 } else { 0 } } else if needs_bidi && edge.to_u64() < levels.len() { levels[edge] } else if rtl { 1 } else { 0 }
             // Later text tuning only changes intra-item opportunities.
             let end = if it.k is .Close { it.from } else if it.k is .Atom { it.to } else { 0 }
             let boundary = end > 0 && p.breaks[end-1] != 0
@@ -857,11 +872,11 @@ priv fn finish(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, b: 
                 if standing { stand(mut run, part, db.metrics(f,run.size), c.ts[it.tx].letter) }
                 let extra: (f32,f32) = (0.0,0.0)
                 let size = if same != NONE { c.runs[same].size } else { run.size }
-                if c.ts[it.tx].normal_lh && f != c.ts[it.tx].face {
+                if c.ts[it.tx].normal_lh && f != c.ts[it.tx].face && c.w[it.box].sign != 2 {
                     let key = (f.ix,std.f32.to_bits(size))
                     if p.fallback.get_view(key) is .Some(pair) { extra = pair.to_owned() }
                     else {
-                        extra = fallback_strut(db.metrics(f,size))
+                        extra = fallback_strut(face_metrics(mut db,f,size))
                         if vertical_mode(text_at(c,s,it.tx).writing_mode) {
                             let half = (extra.0 + extra.1) / 2.0
                             extra = (half,half)
@@ -1017,7 +1032,7 @@ priv fn label_width(mut c:Ctx,mut p:Prep,s:css.Styles,mut db:fonts.FontDb,tx:u32
 /// letters that the first one hasn't got makes the line as high as it needs, so a button in Japanese is higher.
 priv fn label_size(mut c:Ctx,mut p:Prep,s:css.Styles,mut db:fonts.FontDb,tx:u32,label:str) -> (f32,f32) {
     let width:f32 = 0.0
-    let strut = fallback_strut(db.metrics(c.ts[tx].face,c.ts[tx].size))
+    let strut = fallback_strut(face_metrics(mut db,c.ts[tx].face,c.ts[tx].size))
     let at:u64 = 0
     while at < label.len() {
         let start = at
@@ -1038,7 +1053,7 @@ priv fn label_size(mut c:Ctx,mut p:Prep,s:css.Styles,mut db:fonts.FontDb,tx:u32,
         let size = run_size(c,s,mut db,tx,face)
         width += db.shape(part,face,options(text_at(c,s,tx),size,c.ts[tx].rtl)).width
         if face != c.ts[tx].face {
-            let more = fallback_strut(db.metrics(face,size))
+            let more = fallback_strut(face_metrics(mut db,face,size))
             strut = (fmax(strut.0,more.0),fmax(strut.1,more.1))
         }
     }

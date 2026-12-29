@@ -67,6 +67,14 @@ priv fn Ctx.edge_r(c: Ctx, b: u32) -> f32 {
     x.margin.r + x.border.r + x.padding.r
 }
 
+/// Does the inline box start on the right? Only lines that are put in visual order tell.
+@inline
+priv fn backwards(c: Ctx, b: u32, q: Ifc) -> bool { q.bidi && c.tx(b).rtl }
+
+/// The room its edges take where it starts and where it ends.
+priv fn Ctx.edge_start(c: Ctx, b: u32, q: Ifc) -> f32 { if backwards(c,b,q) { c.edge_r(b) } else { c.edge_l(b) } }
+priv fn Ctx.edge_end(c: Ctx, b: u32, q: Ifc) -> f32 { if backwards(c,b,q) { c.edge_l(b) } else { c.edge_r(b) } }
+
 /// Is there anything between `p` and the next block, the next forced break or the end that makes a
 /// line box?
 priv fn Ctx.has_content(c: Ctx, p: Pos, q: Ifc) -> bool {
@@ -328,7 +336,7 @@ priv fn lay_lines(mut c: Ctx, mut f: Bfc, mut k: Cont) {
         q = usual
         if !c.has_content(p, q) {
             // Only floats, out-of-flow boxes and empty inline boxes up to the next block.
-            let any = c.no_line(mut f, mut k, q, mut p, placed, opened)
+            let any = c.no_line(mut f, mut k, q, mut p, placed, opened, if first { indent } else { 0.0 })
             placed = p.i
             if any { first = false }
             continue
@@ -428,14 +436,14 @@ priv fn lay_lines(mut c: Ctx, mut f: Bfc, mut k: Cont) {
 }
 
 /// Go over items that make no line box, up to the end or past the next block.
-priv fn Ctx.no_line(mut c: Ctx, mut f: Bfc, mut k: Cont, q: Ifc, mut p: Pos, placed: u32, opened: u64) -> bool {
+priv fn Ctx.no_line(mut c: Ctx, mut f: Bfc, mut k: Cont, q: Ifc, mut p: Pos, placed: u32, opened: u64, dent: f32) -> bool {
     let i = p.i
     while i < q.to {
         let it = c.items[i]
         match it.k {
             .Open => {
                 c.open.push(it.box)
-                c.empty_frag(k, it.box, f.y + f.sum())
+                c.empty_frag(f, k, it.box, opened, dent)
             }
             .Close => { if c.open.len() > opened { c.open.truncate(c.open.len() - 1) } }
             .Float => { if i >= placed { c.flow_child(mut f, mut k, it.box) } }
@@ -466,11 +474,16 @@ priv fn Ctx.no_line(mut c: Ctx, mut f: Bfc, mut k: Cont, q: Ifc, mut p: Pos, pla
     false
 }
 
-/// An empty inline box on no line still has a position.
-priv fn Ctx.empty_frag(mut c: Ctx, k: Cont, b: u32, y: f32) {
+/// An empty inline box on no line still has a position: where the line would start.
+priv fn Ctx.empty_frag(mut c: Ctx, f: Bfc, k: Cont, b: u32, opened: u64, dent: f32) {
+    let t = c.tx(k.b).to_owned()
+    let y = f.y + f.sum()
+    let line = c.line_room(f, k, y, t.line_height)
+    let x = line.0 + (if t.rtl { 0.0 } else { dent }) + line_shift(t, line.1 - line.0 - dent)
+    for j in opened..c.open.len() { x += c.w[c.open[j]].rx; y += c.w[c.open[j]].ry }
     let from = c.t.frags.len().to_u32()
     c.t.frags.push(Frag {
-        box: b, x: if c.tx(k.b).rtl { k.x + k.w } else { k.x }, y, w: 0.0, h: 0.0, run: NONE, ascent: 0.0
+        box: b, x, y, w: 0.0, h: 0.0, run: NONE, ascent: 0.0
         text_from: 0, text_to: 0, starts: true, ends: true
     })
     c.cuts.push(Cut { run: NONE, g0: 0, g1: 0 })
@@ -584,19 +597,19 @@ priv fn Ctx.fill_line(
         let it = c.items[p.i]
         match it.k {
             .Open => {
-                used += c.edge_l(it.box)
+                used += c.edge_start(it.box,q)
                 if c.st(it.box).clone {
-                    kept += c.edge_r(it.box)
-                    avail -= c.edge_r(it.box)
+                    kept += c.edge_end(it.box,q)
+                    avail -= c.edge_end(it.box,q)
                 }
-                trail = if c.edge_l(it.box) != 0.0 { 0.0 } else { trail }
+                trail = if c.edge_start(it.box,q) != 0.0 { 0.0 } else { trail }
                 p = c.start_of(p.i + 1, q)
             }
             .Close => {
-                used += c.edge_r(it.box)
+                used += c.edge_end(it.box,q)
                 if c.st(it.box).clone {
-                    kept -= c.edge_r(it.box)
-                    avail += c.edge_r(it.box)
+                    kept -= c.edge_end(it.box,q)
+                    avail += c.edge_end(it.box,q)
                 }
                 // A trailing edge can be the only advance on the line
                 // after a block. It still has to clear obstructing floats.
@@ -665,7 +678,7 @@ priv fn Ctx.fill_line(
                         let edges: f32 = 0.0
                         for j in p.i + 1..q.to {
                             if !(c.items[j].k is .Close) { break }
-                            edges += c.edge_r(c.items[j].box)
+                            edges += c.edge_end(c.items[j].box,q)
                         }
                         if edges > 0.0 && used + w + edges > avail + EPS {
                             if !any && (l > xl || r < xr) && moves {
@@ -924,12 +937,14 @@ priv fn Ctx.place_line(mut c: Ctx, k: Cont, q: Ifc, p0: Pos, fill: Fill, l: f32,
         let b = c.open[j]
         let clone = c.st(b).clone
         cur = c.open_ib(b, cur, clone)
-        if clone { x += sides(c,b,c.tx(b).mode).margin.l }
+        let bx = sides(c,b,c.tx(b).mode)
+        let back = backwards(c,b,q)
+        let margin = if back { bx.margin.r } else { bx.margin.l }
+        if clone { x += margin }
         c.t.frags[c.ibs[cur].frag].x = x
         if clone {
-            let bx = sides(c,b,c.tx(b).mode)
-            let inner = bx.border.l + bx.padding.l
-            c.pieces.push(Piece { frag: c.ibs[cur].frag, ib: cur, item: p0.i, kind: .Open, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: c.items[p0.i].level, before: bx.margin.l, after: inner, spaces: 0 })
+            let inner = if back { bx.border.r + bx.padding.r } else { bx.border.l + bx.padding.l }
+            c.pieces.push(Piece { frag: c.ibs[cur].frag, ib: cur, item: p0.i, kind: .Open, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: c.items[p0.i].level, before: margin, after: inner, spaces: 0 })
             x += inner
         }
     }
@@ -949,10 +964,13 @@ priv fn Ctx.place_line(mut c: Ctx, k: Cont, q: Ifc, p0: Pos, fill: Fill, l: f32,
                 let border = along(root.mode,bx.border)
                 let padding = along(root.mode,bx.padding)
                 let fr = c.ibs[cur].frag
-                x += margin.l
-                c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Open, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: margin.l, after: border.l + padding.l, spaces: 0 })
+                let back = backwards(c,it.box,q)
+                let outer = if back { margin.r } else { margin.l }
+                let inner = if back { border.r + padding.r } else { border.l + padding.l }
+                x += outer
+                c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Open, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: outer, after: inner, spaces: 0 })
                 c.t.frags[fr].x = x
-                x += border.l + padding.l
+                x += inner
             }
             .Close => {
                 let bx: view LBox = c.t.boxes[it.box]
@@ -960,12 +978,15 @@ priv fn Ctx.place_line(mut c: Ctx, k: Cont, q: Ifc, p0: Pos, fill: Fill, l: f32,
                 let border = along(root.mode,bx.border)
                 let padding = along(root.mode,bx.padding)
                 if cur != 0 {
-                    x += border.r + padding.r
+                    let back = backwards(c,it.box,q)
+                    let outer = if back { margin.l } else { margin.r }
+                    let inner = if back { border.l + padding.l } else { border.r + padding.r }
+                    x += inner
                     let fr = c.ibs[cur].frag
-                    c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Close, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: border.r + padding.r, after: margin.r, spaces: 0 })
+                    c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Close, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: inner, after: outer, spaces: 0 })
                     c.t.frags[fr].w = x - c.t.frags[fr].x
                     c.t.frags[fr].ends = true
-                    x += margin.r
+                    x += outer
                     cur = c.ibs[cur].up
                     if c.open.len() > opened { c.open.truncate(c.open.len() - 1) }
                 }
@@ -1125,13 +1146,16 @@ priv fn Ctx.place_line(mut c: Ctx, k: Cont, q: Ifc, p0: Pos, fill: Fill, l: f32,
         let fr = c.ibs[o].frag
         let clone = c.st(c.ibs[o].box).clone
         let bx = sides(c,c.ibs[o].box,c.tx(c.ibs[o].box).mode)
-        if clone { x += bx.border.r + bx.padding.r }
+        let back = backwards(c,c.ibs[o].box,q)
+        let outer = if back { bx.margin.l } else { bx.margin.r }
+        let inner = if back { bx.border.l + bx.padding.l } else { bx.border.r + bx.padding.r }
+        if clone { x += inner }
         c.t.frags[fr].w = x - c.t.frags[fr].x
         if clone {
             c.t.frags[fr].ends = true
-            x += bx.margin.r
+            x += outer
             let level = if c.pieces.is_empty() { 0 } else { c.pieces[c.pieces.len() - 1].level }
-            c.pieces.push(Piece { frag: fr, ib: o, item: p0.i, kind: .Close, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level, before: bx.border.r + bx.padding.r, after: bx.margin.r, spaces: 0 })
+            c.pieces.push(Piece { frag: fr, ib: o, item: p0.i, kind: .Close, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level, before: inner, after: outer, spaces: 0 })
         }
         o = c.ibs[o].up
     }
@@ -1246,7 +1270,8 @@ priv fn Ctx.place_line(mut c: Ctx, k: Cont, q: Ifc, p0: Pos, fill: Fill, l: f32,
                 if c.st(bi).was_inline {
                     c.w[bi].sx = dx + pc.asc
                     c.w[bi].sy = y
-                    c.w[bi].ex = if root.rtl { 2 } else { 0 }
+                    // Between words that run left to right it starts on the left, in a right-to-left paragraph too.
+                    c.w[bi].ex = if (if q.bidi { pc.level % 2 == 1 } else { root.rtl }) { 2 } else { 0 }
                 } else {
                     c.w[bi].sx = if root.rtl { k.x + k.w } else { k.x }
                     c.w[bi].sy = if pc.asc > 0.0 { bottom } else { y }
@@ -1355,6 +1380,14 @@ priv fn Ctx.reorder(mut c: Ctx, q: Ifc, width: f32) {
         }
         lv -= 1
     }
+    // Inner boxes first: they move along with the outer ones.
+    let j = c.ibs.len()
+    while j > 1 {
+        j -= 1
+        let back = c.tx(c.ibs[j].box).rtl
+        ord = c.edge_beside(move ord, j.to_u32(), .Open, !back)
+        ord = c.edge_beside(move ord, j.to_u32(), .Close, back)
+    }
     for j in 1..c.ibs.len() {
         c.t.frags[c.ibs[j].frag].x = FAR
         c.t.frags[c.ibs[j].frag].w = 0.0 - FAR
@@ -1362,7 +1395,7 @@ priv fn Ctx.reorder(mut c: Ctx, q: Ifc, width: f32) {
     let x: f32 = 0.0
     for o in ord {
         let pc = c.pieces[o]
-        let odd = pc.level % 2 == 1
+        let back = pc.ib != 0 && c.tx(c.ibs[pc.ib].box).rtl
         let from = x
         let to = x
         match pc.kind {
@@ -1377,8 +1410,8 @@ priv fn Ctx.reorder(mut c: Ctx, q: Ifc, width: f32) {
                 to = x
             }
             .Open => {
-                // The start edge is on the right in right-to-left text.
-                if odd {
+                // The start edge is on the right in a right-to-left box.
+                if back {
                     x += pc.after
                     to = x
                     x += pc.before
@@ -1390,7 +1423,7 @@ priv fn Ctx.reorder(mut c: Ctx, q: Ifc, width: f32) {
                 }
             }
             .Close => {
-                if odd {
+                if back {
                     x += pc.after
                     from = x
                     x += pc.before
@@ -1422,6 +1455,34 @@ priv fn Ctx.reorder(mut c: Ctx, q: Ifc, width: f32) {
             c.t.frags[fr].w -= c.t.frags[fr].x
         }
     }
+}
+
+/// The start edge of an inline box is on the left of all that it has on the line, or on the right in one that runs right
+/// to left: its own direction decides, whichever way its text runs. Put the piece of `kind` of box `ib` there.
+priv fn Ctx.edge_beside(c: Ctx, move ord: Vec<u32>, ib: u32, kind: IK, left: bool) -> Vec<u32> {
+    let at = NONE.to_u64()
+    let lo = NONE.to_u64()
+    let hi: u64 = 0
+    for i in 0..ord.len() {
+        let pc = c.pieces[ord[i]]
+        if pc.ib == ib && pc.kind is .Open | .Close {
+            if pc.kind == kind { at = i }
+            continue
+        }
+        let up = pc.ib
+        while up > ib { up = c.ibs[up].up }
+        if up != ib { continue }
+        if lo == NONE.to_u64() { lo = i }
+        hi = i
+    }
+    if at == NONE.to_u64() || lo == NONE.to_u64() || (if left { at < lo } else { at > hi }) { return ord }
+    let out: Vec<u32> = Vec.with_capacity(ord.len())
+    for i in 0..ord.len() {
+        if left && i == lo { out.push(ord[at]) }
+        if i != at { out.push(ord[i]) }
+        if !left && i == hi { out.push(ord[at]) }
+    }
+    out
 }
 
 /// Baseline of an atomic inline below its border box top, or NaN for its bottom margin edge.
@@ -1496,14 +1557,15 @@ pub fn Ctx.measure_lines(mut c: Ctx, b: u32, q: Ifc, beside: f32) -> (f32, f32) 
         match it.k {
             .Open => {
                 probe_edges(mut c,it.box, 0.0)
-                piece += c.edge_l(it.box)
-                edges += c.edge_l(it.box)
-                line += c.edge_l(it.box)
-                if c.edge_l(it.box) != 0.0 { hang = 0.0; tail = 0.0 }
+                let e = c.edge_start(it.box,q)
+                piece += e
+                edges += e
+                line += e
+                if e != 0.0 { hang = 0.0; tail = 0.0 }
             }
             .Close => {
                 // Its edge stays with what's before it, even after a break opportunity.
-                let e = c.edge_r(it.box)
+                let e = c.edge_end(it.box,q)
                 if closing > 0.0 {
                     closing += e
                     lo = fmax(lo,closing)
