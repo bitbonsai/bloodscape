@@ -1,0 +1,422 @@
+/// `MediaStream`, `MediaStreamTrack`, `getUserMedia` and media elements that show a stream. A track is a number of the
+/// window's (`src`) and what scripts set on it: no sample and no picture comes into this process.
+namespace web
+
+pub struct MediaStream {
+    priv id: str = ""
+    priv tracks: Vec<js.Value> = []
+}
+pub fn MediaStream.trace(s: MediaStream, mut m: Trace) { for t in s.tracks { m.value(t) } }
+
+pub struct MediaStreamTrack {
+    priv id: str = ""
+    priv kind: str = ""
+    priv label: str = ""
+    priv device: str = ""
+    priv src: u64 = 0
+    /// From a device of this machine, not from the other side.
+    priv local: bool = false
+    priv enabled: bool = true
+    priv muted: bool = false
+    priv ended: bool = false
+    priv w: u32 = 0
+    priv h: u32 = 0
+    priv fps: f64 = 0.0
+    priv hint: str = ""
+    priv constraints: js.Value = js.UNDEFINED
+}
+pub fn MediaStreamTrack.trace(t: MediaStreamTrack, mut m: Trace) { m.value(t.constraints) }
+
+// -- Tracks ----------------------------------------------------------------------------------------
+
+priv fn track_ix(rt: js.Runtime, v: js.Value) -> Option<u32> {
+    let r = unwrap(rt, v)
+    if r.cls == CLS_MEDIA_STREAM_TRACK { .Some(r.ix) } else { .None }
+}
+
+priv fn new_track(mut rt: js.Runtime, move t: MediaStreamTrack) -> js.Value {
+    let h = add_media_stream_track(mut rt, move t)
+    wrap_media_stream_track(mut rt, h)
+}
+
+pub fn MediaStreamTrack_kind(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_stream_track.at[this.ix].kind.clone() }
+pub fn MediaStreamTrack_id(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_stream_track.at[this.ix].id.clone() }
+pub fn MediaStreamTrack_label(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_stream_track.at[this.ix].label.clone() }
+pub fn MediaStreamTrack_muted(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.media_stream_track.at[this.ix].muted }
+pub fn MediaStreamTrack_ready_state(rt: js.Runtime, this: Handle) -> str { if rt.host.slots.media_stream_track.at[this.ix].ended { "ended" } else { "live" } }
+pub fn MediaStreamTrack_enabled(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.media_stream_track.at[this.ix].enabled }
+pub fn MediaStreamTrack_set_enabled(mut rt: js.Runtime, this: Handle, value: bool) {
+    if rt.host.slots.media_stream_track.at[this.ix].enabled == value { return }
+    rt.host.slots.media_stream_track.at[this.ix].enabled = value
+    source_used(mut rt, rt.host.slots.media_stream_track.at[this.ix].src)
+}
+pub fn MediaStreamTrack_content_hint(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_stream_track.at[this.ix].hint.clone() }
+pub fn MediaStreamTrack_set_content_hint(mut rt: js.Runtime, this: Handle, value: str) {
+    let sound = MediaStreamTrack_kind(rt, this) == "audio"
+    if value == "" || sound && value is "speech" | "speech-recognition" | "music" || !sound && value is "motion" | "detail" | "text" {
+        rt.host.slots.media_stream_track.at[this.ix].hint = base.own(value)
+    }
+}
+pub fn MediaStreamTrack_clone(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let copy = rt.host.slots.media_stream_track.at[this.ix].clone()
+    copy.id = rtc_name(mut rt)
+    new_track(mut rt, move copy)
+}
+
+/// Whether a track that isn't over uses `src`, and whether one of them is enabled.
+priv fn source_state(rt: js.Runtime, src: u64) -> (bool, bool) {
+    let live = false
+    let on = false
+    for t in rt.host.slots.media_stream_track.at { if t.src == src && !t.ended { live = true; on = on || t.enabled } }
+    (live, on)
+}
+
+/// The tracks of `src` changed: tell the window what follows. A device whose tracks are all disabled gives silence and
+/// black. One that a clone still uses keeps going, so whoever sends the disabled track gets nothing: `line_feed`.
+priv fn source_used(mut rt: js.Runtime, src: u64) {
+    if src == 0 { return }
+    let (live, on) = source_state(rt, src)
+    let local = rt.host.slots.media_stream_track.at.any { t => t.src == src && t.local }
+    if local && live {
+        let was_off = rt.host.platform.realm.rtc.off.contains(src)
+        if on == was_off {
+            if on { rt.host.platform.realm.rtc.off.retain { x => x != src } } else { rt.host.platform.realm.rtc.off.push(src) }
+            rtc_say(mut rt.host, "\"op\":\"enable\",\"src\":$src,\"on\":$on")
+        }
+    }
+    line_feeds(mut rt)
+    streams_shown(mut rt)
+    if local && !live { release_source(mut rt, src, true) }
+}
+
+priv fn release_source(mut rt: js.Runtime, src: u64, tell: bool) {
+    let i = rt.host.platform.realm.rtc.live.find_index({ x => x.0 == src }) ?? return
+    let held = rt.host.platform.realm.rtc.live.remove(i) ?? return
+    rt.unroot(held.1)
+    rt.host.platform.realm.rtc.off.retain { x => x != src }
+    rtc_gone(mut rt.host, RTC_SOURCE, src)
+    if tell { rtc_say(mut rt.host, "\"op\":\"stop\",\"src\":$src") }
+}
+
+pub fn MediaStreamTrack_stop(mut rt: js.Runtime, this: Handle) {
+    if rt.host.slots.media_stream_track.at[this.ix].ended { return }
+    rt.host.slots.media_stream_track.at[this.ix].ended = true
+    source_used(mut rt, rt.host.slots.media_stream_track.at[this.ix].src)
+}
+
+/// The device went away, or the person took it back.
+priv fn source_ended(mut rt: js.Runtime, src: u64) {
+    if src == 0 { return }
+    let over: Vec<u32> = []
+    for i in 0..rt.host.slots.media_stream_track.at.len() {
+        if rt.host.slots.media_stream_track.at[i].src != src || rt.host.slots.media_stream_track.at[i].ended { continue }
+        rt.host.slots.media_stream_track.at[i].ended = true
+        over.push(i.to_u32())
+    }
+    let idle: Vec<u32> = []
+    for i in 0..rt.host.slots.media_stream.at.len() {
+        let has = rt.host.slots.media_stream.at[i].tracks.any { v => track_ix(rt, v) is .Some(t) && over.contains(t) }
+        if has && !MediaStream_active(rt, Handle { ix: i.to_u32() }) { idle.push(i.to_u32()) }
+    }
+    line_feeds(mut rt)
+    streams_shown(mut rt)
+    for t in over { let _ = fire_event(mut rt, Ref { cls: CLS_MEDIA_STREAM_TRACK, ix: t }, "ended", false, false, false) }
+    for s in idle { let _ = fire_event(mut rt, Ref { cls: CLS_MEDIA_STREAM, ix: s }, "inactive", false, false, false) }
+    release_source(mut rt, src, false)
+}
+
+priv fn source_size(mut rt: js.Runtime, src: u64, w: u32, h: u32) {
+    if src == 0 || w == 0 || h == 0 || w > 16384 || h > 16384 { return }
+    for t in mut rt.host.slots.media_stream_track.at { if t.src == src { t.w = w; t.h = h } }
+    streams_shown(mut rt)
+}
+
+pub fn MediaStreamTrack_get_capabilities(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let o = rt.new_object()
+    let device = rt.host.slots.media_stream_track.at[this.ix].device.clone()
+    if device != "" { win_text(mut rt, o, "deviceId", device) }
+    o
+}
+pub fn MediaStreamTrack_get_constraints(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let c = rt.host.slots.media_stream_track.at[this.ix].constraints
+    if c.is_object() { c } else { rt.new_object() }
+}
+pub fn MediaStreamTrack_get_settings(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let t = rt.host.slots.media_stream_track.at[this.ix].clone()
+    let o = rt.new_object()
+    if t.device != "" { win_text(mut rt, o, "deviceId", t.device) }
+    if t.kind == "video" {
+        if t.w != 0 && t.h != 0 {
+            win_put(mut rt, o, "width", js.Value.uint(t.w.to_u64()))
+            win_put(mut rt, o, "height", js.Value.uint(t.h.to_u64()))
+            win_put(mut rt, o, "aspectRatio", js.Value.num(t.w.to_f64() / t.h.to_f64()))
+        }
+        if t.fps > 0.0 { win_put(mut rt, o, "frameRate", js.Value.num(t.fps)) }
+    }
+    o
+}
+/// They are wishes: a device keeps what it was opened with.
+pub fn MediaStreamTrack_apply_constraints(mut rt: js.Runtime, this: Handle, constraints: js.Value) -> js.Value {
+    rt.host.slots.media_stream_track.at[this.ix].constraints = if constraints.is_object() { constraints } else { js.UNDEFINED }
+    js.UNDEFINED
+}
+
+pub fn MediaStreamTrackEvent_new(mut rt: js.Runtime, name: str, init: MediaStreamTrackEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_MEDIA_STREAM_TRACK_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn MediaStreamTrackEvent_track(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "track", js.NULL) }
+
+// -- Streams ---------------------------------------------------------------------------------------
+
+priv fn new_stream(mut rt: js.Runtime, id: str, tracks: Vec<js.Value>) -> js.Value {
+    let h = add_media_stream(mut rt, MediaStream { id: base.own(id), tracks: tracks.clone() })
+    wrap_media_stream(mut rt, h)
+}
+
+pub fn MediaStream_new(mut rt: js.Runtime, source: js.Value) -> Handle fails { js.Throw } {
+    let tracks: Vec<js.Value> = []
+    let r = unwrap(rt, source)
+    if r.cls == CLS_MEDIA_STREAM { tracks = rt.host.slots.media_stream.at[r.ix].tracks.clone() }
+    else if !source.is_undefined() {
+        for v in rt.iterate_to_vec(source)? {
+            if track_ix(rt, v).is_none() { fail rt.type_error("Failed to convert value to 'MediaStreamTrack'.") }
+            if !tracks.contains(v) { tracks.push(v) }
+        }
+    }
+    let id = rtc_name(mut rt)
+    add_media_stream(mut rt, MediaStream { id, tracks: move tracks })
+}
+pub fn MediaStream_id(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_stream.at[this.ix].id.clone() }
+pub fn MediaStream_active(rt: js.Runtime, this: Handle) -> bool {
+    rt.host.slots.media_stream.at[this.ix].tracks.any { v => track_ix(rt, v) is .Some(t) && !rt.host.slots.media_stream_track.at[t].ended }
+}
+priv fn tracks_of(rt: js.Runtime, stream: u32, kind: str) -> Vec<js.Value> {
+    let out: Vec<js.Value> = []
+    for v in rt.host.slots.media_stream.at[stream].tracks {
+        if track_ix(rt, v) is .Some(t) && (kind == "" || rt.host.slots.media_stream_track.at[t].kind == kind) { out.push(v) }
+    }
+    out
+}
+pub fn MediaStream_get_tracks(mut rt: js.Runtime, this: Handle) -> js.Value { rt.new_array(tracks_of(rt, this.ix, "")) }
+pub fn MediaStream_get_audio_tracks(mut rt: js.Runtime, this: Handle) -> js.Value { rt.new_array(tracks_of(rt, this.ix, "audio")) }
+pub fn MediaStream_get_video_tracks(mut rt: js.Runtime, this: Handle) -> js.Value { rt.new_array(tracks_of(rt, this.ix, "video")) }
+pub fn MediaStream_get_track_by_id(rt: js.Runtime, this: Handle, id: str) -> js.Value {
+    for v in rt.host.slots.media_stream.at[this.ix].tracks {
+        if track_ix(rt, v) is .Some(t) && rt.host.slots.media_stream_track.at[t].id == id { return v }
+    }
+    js.NULL
+}
+pub fn MediaStream_add_track(mut rt: js.Runtime, this: Handle, track: Handle) {
+    let v = wrap_media_stream_track(mut rt, track)
+    if rt.host.slots.media_stream.at[this.ix].tracks.contains(v) { return }
+    rt.host.slots.media_stream.at[this.ix].tracks.push(v)
+    streams_shown(mut rt)
+}
+pub fn MediaStream_remove_track(mut rt: js.Runtime, this: Handle, track: Handle) {
+    let v = wrap_media_stream_track(mut rt, track)
+    rt.host.slots.media_stream.at[this.ix].tracks.retain { x => x != v }
+    streams_shown(mut rt)
+}
+pub fn MediaStream_clone(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let tracks: Vec<js.Value> = []
+    for v in rt.host.slots.media_stream.at[this.ix].tracks.clone() {
+        if track_ix(rt, v) is .Some(t) { tracks.push(MediaStreamTrack_clone(mut rt, Handle { ix: t })) }
+    }
+    let id = rtc_name(mut rt)
+    new_stream(mut rt, id, tracks)
+}
+
+/// What the other side does to a stream, which its page is told.
+priv fn stream_changed(mut rt: js.Runtime, stream: js.Value, track: js.Value, added: bool) {
+    let r = unwrap(rt, stream)
+    let .Some(t) = track_ix(rt, track) else { return }
+    if r.cls != CLS_MEDIA_STREAM || rt.host.slots.media_stream.at[r.ix].tracks.contains(track) == added { return }
+    if added { rt.host.slots.media_stream.at[r.ix].tracks.push(track) } else { rt.host.slots.media_stream.at[r.ix].tracks.retain { x => x != track } }
+    streams_shown(mut rt)
+    let e = MediaStreamTrackEvent_new(mut rt, if added { "addtrack" } else { "removetrack" }, MediaStreamTrackEventInit { track: Handle { ix: t } })
+    let _ = dispatch_event(mut rt, r, e, true)
+}
+
+// -- Cameras and microphones -----------------------------------------------------------------------
+
+/// The number a constraint is about: `640`, or in `{ideal: 640}`.
+priv fn wished_number(mut rt: js.Runtime, set: js.Value, name: str, most: f64) -> f64 fails { js.Throw } {
+    if !set.is_object() { return 0.0 }
+    let v = rt.get_str(set, name)?
+    if v.is_object() {
+        let found = js.UNDEFINED
+        for key in ["exact", "ideal", "min", "max"] {
+            if found.is_undefined() { found = rt.get_str(v, key)? }
+        }
+        v = found
+    }
+    if v.is_nullish() { return 0.0 }
+    let n = rt.to_number(v)?
+    if n > 0.0 { std.f64.min(n, most) } else { 0.0 }
+}
+
+/// Text, or the first of a list, or either in `{exact: ...}`.
+priv fn wished_text(mut rt: js.Runtime, set: js.Value, name: str) -> str fails { js.Throw } {
+    if !set.is_object() { return "" }
+    let v = rt.get_str(set, name)?
+    if v.is_object() && rt.class_of(v) != js.CLASS_ARRAY {
+        let exact = rt.get_str(v, "exact")?
+        v = if exact.is_undefined() { rt.get_str(v, "ideal")? } else { exact }
+    }
+    if rt.class_of(v) == js.CLASS_ARRAY { v = rt.get(v, js.Key.index(0))? }
+    if v.is_nullish() { return "" }
+    let s = rt.to_text(v)?
+    if s == "default" { "" } else { s }
+}
+
+/// The window knows the address of the tab and not that of a frame, so a frame of another origin can't ask.
+priv fn may_capture(h: Host) -> bool {
+    let top = frame_top(h, h.at)
+    if top == h.at { return !h.view.opaque_origin }
+    let origin = frame_origin(h, h.at)
+    origin != "null" && origin == frame_origin(h, top)
+}
+
+priv fn capture(mut rt: js.Runtime, constraints: MediaStreamConstraints, done: js.Value, failed: js.Value) -> js.Value fails { js.Throw } {
+    let audio = rt.truthy(constraints.audio)
+    let video = rt.truthy(constraints.video)
+    let refused = !may_capture(rt.host) || audio && page_permission(rt.host, "microphone") is .Denied || video && page_permission(rt.host, "camera") is .Denied
+    if refused { fail win_error(mut rt, "NotAllowedError", "Permission denied") }
+    let w = wished_number(mut rt, constraints.video, "width", 8192.0)?
+    let h = wished_number(mut rt, constraints.video, "height", 8192.0)?
+    let fps = wished_number(mut rt, constraints.video, "frameRate", 120.0)?
+    let mic = wished_text(mut rt, constraints.audio, "deviceId")?
+    let cam = wished_text(mut rt, constraints.video, "deviceId")?
+    rtc_ask(mut rt, .Media, 0, done, failed, "\"op\":\"media\",\"audio\":$audio,\"video\":$video,\"w\":${w.round().to_u32()},\"h\":${h.round().to_u32()},\"fps\":$fps,\"mic\":${quoted(mic)},\"cam\":${quoted(cam)}")
+}
+
+/// The devices the person allowed, as a stream.
+priv fn captured_stream(mut rt: js.Runtime, v: std.json.Value) -> js.Value fails { js.Throw } {
+    let tracks: Vec<js.Value> = []
+    if v.get_view("tracks") is .Some(list) {
+        for i in 0..std.num.min(list.len(), 8) {
+            let .Some(t) = list.at_view(i) else { continue }
+            let src = said_number(t, "src")
+            let kind = said_text(t, "kind")
+            if src == 0 || !(kind is "audio" | "video") || rt.host.platform.realm.rtc.live.any({ x => x.0 == src }) { continue }
+            let id = rtc_name(mut rt)
+            if kind == "audio" { rt.host.platform.realm.rtc.mic = true } else { rt.host.platform.realm.rtc.cam = true }
+            let track = new_track(mut rt, MediaStreamTrack {
+                id, src, local: true, label: said_text(t, "label"), device: said_text(t, "device"), w: said_small(t, "w"), h: said_small(t, "h")
+                fps: said_number(t, "fps").to_f64(), kind: move kind
+            })
+            let root = rt.root(track)
+            rt.host.platform.realm.rtc.live.push((src, root))
+            rtc_home(mut rt.host, RTC_SOURCE, src)
+            tracks.push(track)
+        }
+    }
+    if tracks.is_empty() { fail win_error(mut rt, "NotFoundError", "Requested device not found") }
+    permissions_changed(mut rt)
+    let id = rtc_name(mut rt)
+    new_stream(mut rt, id, tracks)
+}
+
+// -- Media elements --------------------------------------------------------------------------------
+
+/// Look again at every element of this document that shows a stream.
+priv fn streams_shown(mut rt: js.Runtime) {
+    for i in 0..rt.host.html_api.media.len() {
+        if rt.host.html_api.media[i].stream && rt.host.html_api.media[i].doc == rt.host.at { stream_shown(mut rt, i.to_u32()) }
+    }
+}
+
+/// An element begins to show `stream`, or nothing.
+priv fn stream_source(mut rt: js.Runtime, i: u32, on: bool) {
+    let was = rt.host.html_api.media[i].stream
+    if !on && !was { return }
+    let sig = media_signature(rt.host.doc, rt.host.html_api.media[i].node)
+    begin_stream(mut rt.host.html_api.media[i], on, sig)
+    if on { stream_shown(mut rt, i) }
+}
+
+priv fn begin_stream(mut m: HtmlMedia, on: bool, sig: str) {
+    m.stream = on
+    m.generation += 1
+    m.signature = if on { base.own(sig) } else { "" }
+    m.candidates.clear()
+    m.bytes = []
+    m.live = 0
+    m.sounds.clear()
+    m.since = 0.0
+    m.time = 0.0
+    m.width = 0
+    m.height = 0
+    m.ready = 0
+    m.network = if on { 1 } else { 0 }
+    m.url = ""
+    m.duration = std.f64.NAN
+    m.paused = true
+    m.manual = false
+    m.playing = false
+    m.ended = false
+}
+
+priv fn stream_shown(mut rt: js.Runtime, i: u32) {
+    let .Some(root) = rt.host.html_api.media[i].source else { return }
+    let r = unwrap(rt, rt.rooted(root))
+    if r.cls != CLS_MEDIA_STREAM { return }
+    let n = rt.host.html_api.media[i].node
+    let live: u64 = 0
+    let size: (u32, u32) = (0, 0)
+    let pictures = false
+    let sounds: Vec<u64> = []
+    for v in rt.host.slots.media_stream.at[r.ix].tracks {
+        let .Some(k) = track_ix(rt, v) else { continue }
+        let t: view MediaStreamTrack = rt.host.slots.media_stream_track.at[k]
+        if t.ended { continue }
+        if t.kind == "audio" { if t.enabled && t.src != 0 { sounds.push(t.src) } }
+        else if !pictures && html_tag(rt.host.doc, n) == "video" {
+            pictures = true
+            live = if t.enabled { t.src } else { 0 }
+            size = (t.w, t.h)
+        }
+    }
+    let some = MediaStream_active(rt, Handle { ix: r.ix })
+    let ready = some && (!pictures || size.0 != 0)
+    let events: Vec<str> = []
+    if rt.host.html_api.media[i].paused && !rt.host.html_api.media[i].manual && some && has_html(rt.host.doc, n, "autoplay") {
+        rt.host.html_api.media[i].paused = false
+        events.push("play")
+    }
+    if ready && rt.host.html_api.media[i].ready < 4 {
+        rt.host.html_api.media[i].ready = 4
+        rt.host.html_api.media[i].duration = std.f64.INFINITY
+        rt.host.html_api.media[i].since = Performance_now(rt)
+        for name in ["durationchange", "loadedmetadata", "loadeddata", "canplay", "canplaythrough"] { events.push(name.clone()) }
+    } else if ready && size.0 != 0 && (rt.host.html_api.media[i].width, rt.host.html_api.media[i].height) != size { events.push("resize") }
+    show_stream(mut rt.host.html_api.media[i], live, move sounds, size, some, mut events)
+    stream_tells(mut rt.host, i, events)
+}
+
+priv fn show_stream(mut m: HtmlMedia, live: u64, move sounds: Vec<u64>, size: (u32, u32), some: bool, mut events: Vec<str>) {
+    m.live = live
+    m.sounds = move sounds
+    if size.0 != 0 { m.width = size.0; m.height = size.1 }
+    if !some && m.ready == 4 && !m.ended { m.ended = true; m.playing = false; events.push("ended") }
+    if some { m.ended = false }
+    if m.ready == 4 && some && !m.paused && !m.playing { m.playing = true; events.push("playing") }
+}
+
+priv fn stream_tells(mut h: Host, i: u32, events: [str]) {
+    if !h.o.scripts { return }
+    let n = h.html_api.media[i].node
+    let generation = h.html_api.media[i].generation
+    for name in events { h.view.scripts.media_events.push((i, generation, n, name.clone())) }
+}
+
+priv fn stream_play(mut rt: js.Runtime, i: u32) {
+    let was = rt.host.html_api.media[i].paused
+    rt.host.html_api.media[i].paused = false
+    rt.host.html_api.media[i].manual = true
+    if was { stream_tells(mut rt.host, i, ["play"]) }
+    stream_shown(mut rt, i)
+}

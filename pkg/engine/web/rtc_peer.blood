@@ -1,0 +1,477 @@
+/// `RTCPeerConnection`. It keeps the state scripts see. The connection itself is in the window: pkg/webrtc.
+namespace web
+
+pub struct RTCPeerConnection {
+    priv id: u32 = 0
+    priv closed: bool = false
+    priv config: RTCConfiguration = RTCConfiguration {}
+    priv signaling: str = "stable"
+    priv gathering: str = "new"
+    priv ice: str = "new"
+    priv connection: str = "new"
+    priv local: js.Value = js.NULL
+    priv next_local: js.Value = js.NULL
+    priv remote: js.Value = js.NULL
+    priv next_remote: js.Value = js.NULL
+    priv lines: Vec<js.Value> = []
+    /// Streams of the other side by their name in the description.
+    priv streams: Vec<(str, js.Value)> = []
+    priv restart: bool = false
+}
+pub fn RTCPeerConnection.trace(p: RTCPeerConnection, mut m: Trace) {
+    for c in p.config.certificates { m.value(c) }
+    for v in [p.local, p.next_local, p.remote, p.next_remote] { m.value(v) }
+    for v in p.lines { m.value(v) }
+    for s in p.streams { m.value(s.1) }
+}
+
+/// An open connection of this document by its number.
+priv fn peer_of(rt: js.Runtime, id: u32) -> Option<Handle> {
+    let root = rt.host.platform.realm.rtc.peers.lookup(id)?
+    let r = unwrap(rt, rt.rooted(root))
+    if r.cls == CLS_RTC_PEER_CONNECTION { .Some(Handle { ix: r.ix }) } else { .None }
+}
+priv fn open_peer(mut rt: js.Runtime, h: Handle) -> u32 fails { js.Throw } {
+    if rt.host.slots.rtc_peer_connection.at[h.ix].closed { fail dom_error(mut rt, "InvalidStateError", "The RTCPeerConnection's signalingState is 'closed'.") }
+    rt.host.slots.rtc_peer_connection.at[h.ix].id
+}
+
+/// The servers as the window takes them, after the checks of the standard.
+priv fn ice_servers(mut rt: js.Runtime, c: RTCConfiguration) -> str fails { js.Throw } {
+    let out = "["
+    let count: u64 = 0
+    for s in c.ice_servers {
+        let urls: Vec<str> = match s.urls { .Text(u) => [u.clone()], .TextList(l) => l.clone() }
+        if urls.is_empty() { fail dom_error(mut rt, "SyntaxError", "ICE server parsing failed: Empty uri.") }
+        let list = "["
+        for u in urls {
+            let scheme: str = std.text.ascii_lower_str(base.own(u[..u.find(":") ?? 0]))
+            if !(scheme is "stun" | "stuns" | "turn" | "turns") || u.len() == scheme.len() + 1 {
+                fail dom_error(mut rt, "SyntaxError", "'$u' is not a valid stun or turn URL.")
+            }
+            if scheme.starts_with("turn") && (s.username.is_none() || s.credential.is_none()) {
+                fail dom_error(mut rt, "InvalidAccessError", "Both username and credential are required when the URL scheme is \"turn\" or \"turns\".")
+            }
+            count += 1
+            if count > 32 { continue }
+            if list.len() > 1 { list.push(",") }
+            list.push(quoted(u))
+        }
+        if list.len() == 1 { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("{\"urls\":$list],\"username\":${quoted(s.username.clone() ?? "")},\"credential\":${quoted(s.credential.clone() ?? "")}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn RTCPeerConnection_new(mut rt: js.Runtime, configuration: RTCConfiguration) -> js.Value fails { js.Throw } {
+    let servers = ice_servers(mut rt, configuration)?
+    if rt.host.platform.rtc.count(RTC_PEER) >= MAX_PEERS { fail dom_error(mut rt, "UnknownError", "Cannot create so many PeerConnections") }
+    let id = rtc_number(mut rt.host, RTC_PEER)
+    let relay = configuration.ice_transport_policy is .Relay
+    let h = add_rtc_peer_connection(mut rt, RTCPeerConnection { id, config: configuration.clone() })
+    let v = wrap_rtc_peer_connection(mut rt, h)
+    // As in other browsers it lives until it is closed, or its document goes.
+    let root = rt.root(v)
+    rt.host.platform.realm.rtc.peers.insert(id, root)
+    rtc_say(mut rt.host, "\"op\":\"pc\",\"pc\":$id,\"ice\":$servers,\"relay\":$relay")
+    v
+}
+
+pub fn RTCPeerConnection_signaling_state(rt: js.Runtime, this: Handle) -> str { rt.host.slots.rtc_peer_connection.at[this.ix].signaling.clone() }
+pub fn RTCPeerConnection_ice_gathering_state(rt: js.Runtime, this: Handle) -> str { rt.host.slots.rtc_peer_connection.at[this.ix].gathering.clone() }
+pub fn RTCPeerConnection_ice_connection_state(rt: js.Runtime, this: Handle) -> str { rt.host.slots.rtc_peer_connection.at[this.ix].ice.clone() }
+pub fn RTCPeerConnection_connection_state(rt: js.Runtime, this: Handle) -> str { rt.host.slots.rtc_peer_connection.at[this.ix].connection.clone() }
+pub fn RTCPeerConnection_current_local_description(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.rtc_peer_connection.at[this.ix].local }
+pub fn RTCPeerConnection_pending_local_description(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.rtc_peer_connection.at[this.ix].next_local }
+pub fn RTCPeerConnection_local_description(rt: js.Runtime, this: Handle) -> js.Value {
+    let next = rt.host.slots.rtc_peer_connection.at[this.ix].next_local
+    if next.is_object() { next } else { rt.host.slots.rtc_peer_connection.at[this.ix].local }
+}
+pub fn RTCPeerConnection_current_remote_description(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.rtc_peer_connection.at[this.ix].remote }
+pub fn RTCPeerConnection_pending_remote_description(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.rtc_peer_connection.at[this.ix].next_remote }
+pub fn RTCPeerConnection_remote_description(rt: js.Runtime, this: Handle) -> js.Value {
+    let next = rt.host.slots.rtc_peer_connection.at[this.ix].next_remote
+    if next.is_object() { next } else { rt.host.slots.rtc_peer_connection.at[this.ix].remote }
+}
+/// The window trickles, and nearly everybody else does: a description that says so isn't needed.
+pub fn RTCPeerConnection_can_trickle_ice_candidates(rt: js.Runtime, this: Handle) -> Option<bool> {
+    if !RTCPeerConnection_remote_description(rt, this).is_object() { return .None }
+    let d = unwrap(rt, RTCPeerConnection_remote_description(rt, this))
+    .Some(rt.host.slots.rtc_session_description.at[d.ix].sdp.contains("a=ice-options:") && rt.host.slots.rtc_session_description.at[d.ix].sdp.contains("trickle"))
+}
+pub fn RTCPeerConnection_sctp() -> js.Value { js.NULL }
+
+pub fn RTCPeerConnection_get_configuration(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let c = rt.host.slots.rtc_peer_connection.at[this.ix].config.clone()
+    RTCConfiguration.to_js(mut rt, c)
+}
+/// The servers of a connection are given to the window once, when it is made.
+pub fn RTCPeerConnection_set_configuration(mut rt: js.Runtime, this: Handle, configuration: RTCConfiguration) fails { js.Throw } {
+    let _ = open_peer(mut rt, this)?
+    let _ = ice_servers(mut rt, configuration)?
+    if configuration.bundle_policy != rt.host.slots.rtc_peer_connection.at[this.ix].config.bundle_policy {
+        fail dom_error(mut rt, "InvalidModificationError", "Attempted to modify the PeerConnection's configuration in an unsupported way.")
+    }
+    rt.host.slots.rtc_peer_connection.at[this.ix].config = configuration.clone()
+}
+pub fn RTCPeerConnection_restart_ice(mut rt: js.Runtime, this: Handle) { rt.host.slots.rtc_peer_connection.at[this.ix].restart = true }
+
+// -- Descriptions ----------------------------------------------------------------------------------
+
+/// `createOffer(options)`, or the older `createOffer(done, failed, options)`.
+pub fn RTCPeerConnection_create_offer(mut rt: js.Runtime, this: Handle, a: js.Value, b: js.Value, c: js.Value) -> js.Value fails { js.Throw } {
+    let old = rt.is_callable(a)
+    let given = if old { c } else { a }
+    let pc = open_peer(mut rt, this)?
+    let o = RTCOfferOptions.from_js(mut rt, given)?
+    for want in [("audio", o.offer_to_receive_audio), ("video", o.offer_to_receive_video)] {
+        let on = want.1 ?? continue
+        let have = false
+        for v in rt.host.slots.rtc_peer_connection.at[this.ix].lines.clone() {
+            let i = unwrap(rt, v).ix
+            if rt.host.slots.rtc_rtp_transceiver.at[i].stopped || rt.host.slots.rtc_rtp_transceiver.at[i].kind != want.0 { continue }
+            let d = rt.host.slots.rtc_rtp_transceiver.at[i].direction
+            if on { have = have || receives(d) } else { turn_line(mut rt, i, way(sends(d), false)) }
+        }
+        if on && !have {
+            let h = new_line(mut rt, this, want.0, .Recvonly, js.NULL, 0, "")
+            say_line(mut rt, h, "")
+        }
+    }
+    let again = o.ice_restart || rt.host.slots.rtc_peer_connection.at[this.ix].restart
+    rt.host.slots.rtc_peer_connection.at[this.ix].restart = false
+    rtc_ask(mut rt, .Offer, pc, if old { a } else { js.UNDEFINED }, if old { b } else { js.UNDEFINED }, "\"op\":\"offer\",\"pc\":$pc${if again { ",\"restart\":true" } else { "" }}")
+}
+pub fn RTCPeerConnection_create_answer(mut rt: js.Runtime, this: Handle, a: js.Value, b: js.Value) -> js.Value fails { js.Throw } {
+    let old = rt.is_callable(a)
+    let pc = open_peer(mut rt, this)?
+    rtc_ask(mut rt, .Answer, pc, if old { a } else { js.UNDEFINED }, if old { b } else { js.UNDEFINED }, "\"op\":\"answer\",\"pc\":$pc")
+}
+
+/// Without a type it is what the state calls for, and without a text what the window makes of the lines there are.
+pub fn RTCPeerConnection_set_local_description(mut rt: js.Runtime, this: Handle, description: js.Value, done: js.Value, failed: js.Value) -> js.Value fails { js.Throw } {
+    let d = RTCLocalSessionDescriptionInit.from_js(mut rt, description)?
+    let pc = open_peer(mut rt, this)?
+    let answers = rt.host.slots.rtc_peer_connection.at[this.ix].signaling is "have-remote-offer" | "have-local-pranswer"
+    let kind = d.type ?? (if answers { .Answer } else { .Offer })
+    if d.sdp.len() > RTC_LARGEST { fail rt.type_error("The description is too long") }
+    rtc_ask(mut rt, .Local, pc, done, failed, "\"op\":\"local\",\"pc\":$pc,\"type\":\"${kind.text()}\",\"sdp\":${quoted(d.sdp)}", kind)
+}
+pub fn RTCPeerConnection_set_remote_description(mut rt: js.Runtime, this: Handle, description: js.Value, done: js.Value, failed: js.Value) -> js.Value fails { js.Throw } {
+    let d = RTCSessionDescriptionInit.from_js(mut rt, description)?
+    let pc = open_peer(mut rt, this)?
+    if d.sdp.len() > RTC_LARGEST { fail rt.type_error("The description is too long") }
+    rtc_ask(mut rt, .Remote, pc, done, failed, "\"op\":\"remote\",\"pc\":$pc,\"type\":\"${d.type.text()}\",\"sdp\":${quoted(d.sdp)}", d.type)
+}
+
+priv fn peer_said(mut rt: js.Runtime, h: Handle, name: str) { let _ = fire_event(mut rt, Ref { cls: CLS_RTC_PEER_CONNECTION, ix: h.ix }, name, false, false, false) }
+
+/// The window took a description: the state that follows is worked out here, so that it has changed when the promise is
+/// settled. What the window says of the signaling state meanwhile can be older than that.
+priv fn peer_described(mut rt: js.Runtime, id: u32, ours: bool, kind: RTCSdpType, sdp: str) {
+    let h = peer_of(rt, id) ?? return
+    let i = h.ix
+    let v = if kind is .Rollback { js.NULL } else { description_value(mut rt, kind, sdp) }
+    let state: str = match kind {
+        .Offer => {
+            if ours { rt.host.slots.rtc_peer_connection.at[i].next_local = v; "have-local-offer" }
+            else {
+                // An offer that crossed ours takes its place.
+                rt.host.slots.rtc_peer_connection.at[i].next_local = js.NULL
+                rt.host.slots.rtc_peer_connection.at[i].next_remote = v
+                "have-remote-offer"
+            }
+        }
+        .Pranswer => {
+            if ours { rt.host.slots.rtc_peer_connection.at[i].next_local = v; "have-local-pranswer" }
+            else { rt.host.slots.rtc_peer_connection.at[i].next_remote = v; "have-remote-pranswer" }
+        }
+        .Answer => {
+            let other = if ours { rt.host.slots.rtc_peer_connection.at[i].next_remote } else { rt.host.slots.rtc_peer_connection.at[i].next_local }
+            if ours {
+                rt.host.slots.rtc_peer_connection.at[i].local = v
+                if other.is_object() { rt.host.slots.rtc_peer_connection.at[i].remote = other }
+            } else {
+                rt.host.slots.rtc_peer_connection.at[i].remote = v
+                if other.is_object() { rt.host.slots.rtc_peer_connection.at[i].local = other }
+            }
+            rt.host.slots.rtc_peer_connection.at[i].next_local = js.NULL
+            rt.host.slots.rtc_peer_connection.at[i].next_remote = js.NULL
+            "stable"
+        }
+        .Rollback => {
+            if ours { rt.host.slots.rtc_peer_connection.at[i].next_local = js.NULL } else { rt.host.slots.rtc_peer_connection.at[i].next_remote = js.NULL }
+            "stable"
+        }
+    }
+    let was = rt.host.slots.rtc_peer_connection.at[i].signaling.clone()
+    rt.host.slots.rtc_peer_connection.at[i].signaling = state.clone()
+    if kind is .Answer { lines_settled(mut rt, h) }
+    if !ours && !(kind is .Rollback) { lines_heard(mut rt, h, sdp) }
+    if was != state { peer_said(mut rt, h, "signalingstatechange") }
+}
+
+/// Both sides agreed: what each line does from now on.
+priv fn lines_settled(mut rt: js.Runtime, h: Handle) {
+    let a = unwrap(rt, rt.host.slots.rtc_peer_connection.at[h.ix].local)
+    let b = unwrap(rt, rt.host.slots.rtc_peer_connection.at[h.ix].remote)
+    if a.cls != CLS_RTC_SESSION_DESCRIPTION || b.cls != CLS_RTC_SESSION_DESCRIPTION { return }
+    let ours = sdp_sections(rt.host.slots.rtc_session_description.at[a.ix].sdp)
+    let theirs = sdp_sections(rt.host.slots.rtc_session_description.at[b.ix].sdp)
+    for v in rt.host.slots.rtc_peer_connection.at[h.ix].lines.clone() {
+        let i = unwrap(rt, v).ix
+        let mid = rt.host.slots.rtc_rtp_transceiver.at[i].mid.clone() ?? continue
+        let x = ours.find_index({ s => s.0 == mid }) ?? continue
+        let y = theirs.find_index({ s => s.0 == mid }) ?? continue
+        let now = way(ours[x].1 && theirs[y].2, ours[x].2 && theirs[y].1)
+        rt.host.slots.rtc_rtp_transceiver.at[i].current = .Some(now)
+        if sends(now) { rt.host.slots.rtc_rtp_transceiver.at[i].used = true }
+    }
+}
+
+/// Lines on which the other side doesn't send any more.
+priv fn lines_heard(mut rt: js.Runtime, h: Handle, sdp: str) {
+    let theirs = sdp_sections(sdp)
+    for v in rt.host.slots.rtc_peer_connection.at[h.ix].lines.clone() {
+        let i = unwrap(rt, v).ix
+        let mid = rt.host.slots.rtc_rtp_transceiver.at[i].mid.clone() ?? continue
+        let y = theirs.find_index({ s => s.0 == mid }) ?? continue
+        if !theirs[y].1 { line_silent(mut rt, i) }
+    }
+}
+
+// -- Candidates and states -------------------------------------------------------------------------
+
+pub fn RTCPeerConnection_add_ice_candidate(mut rt: js.Runtime, this: Handle, candidate: js.Value, done: js.Value, failed: js.Value) -> js.Value fails { js.Throw } {
+    let c = RTCIceCandidateInit.from_js(mut rt, candidate)?
+    if c.candidate != "" && c.sdp_mid.is_none() && c.sdp_m_line_index.is_none() { fail rt.type_error("Candidate missing values for both sdpMid and sdpMLineIndex") }
+    let pc = open_peer(mut rt, this)?
+    let mid = c.sdp_mid.clone() ?? ""
+    if c.sdp_mid.is_none() && c.sdp_m_line_index is .Some(n) {
+        let d = unwrap(rt, RTCPeerConnection_remote_description(rt, this))
+        if d.cls == CLS_RTC_SESSION_DESCRIPTION {
+            let all = sdp_sections(rt.host.slots.rtc_session_description.at[d.ix].sdp)
+            if n.to_u64() < all.len() { mid = all[n.to_u64()].0.clone() }
+        }
+    }
+    rtc_ask(mut rt, .Candidate, pc, done, failed, "\"op\":\"cand\",\"pc\":$pc,\"cand\":${quoted(c.candidate)},\"mid\":${quoted(mid)}")
+}
+
+priv fn peer_candidate(mut rt: js.Runtime, v: std.json.Value) {
+    let h = peer_of(rt, said_small(v, "pc")) ?? return
+    let sdp = said_text(v, "sdp")
+    let now = unwrap(rt, RTCPeerConnection_local_description(rt, h))
+    if sdp != "" && now.cls == CLS_RTC_SESSION_DESCRIPTION {
+        let kind = rt.host.slots.rtc_session_description.at[now.ix].kind
+        let d = description_value(mut rt, kind, sdp)
+        if rt.host.slots.rtc_peer_connection.at[h.ix].next_local.is_object() { rt.host.slots.rtc_peer_connection.at[h.ix].next_local = d }
+        else { rt.host.slots.rtc_peer_connection.at[h.ix].local = d }
+    }
+    let text = said_text(v, "cand")
+    let candidate = NO_HANDLE
+    if text != "" {
+        let mid = said_text(v, "mid")
+        let line: Option<u16> = if sdp_sections(sdp).find_index({ s => s.0 == mid }) is .Some(k) { .Some(k.to_u16()) } else { .None }
+        let ufrag = sdp_value(sdp, "a=ice-ufrag:")
+        let c = ice_candidate(text, move .Some(mid), line, move (if ufrag == "" { .None } else { .Some(ufrag) }))
+        candidate = add_rtc_ice_candidate(mut rt, move c)
+    }
+    let e = RTCPeerConnectionIceEvent_new(mut rt, "icecandidate", RTCPeerConnectionIceEventInit { candidate })
+    let _ = dispatch_event(mut rt, Ref { cls: CLS_RTC_PEER_CONNECTION, ix: h.ix }, e, true)
+}
+
+priv fn peer_state(mut rt: js.Runtime, v: std.json.Value) {
+    let h = peer_of(rt, said_small(v, "pc")) ?? return
+    let value = said_text(v, "value")
+    match said_text(v, "what") {
+        "connection" => {
+            if !(value is "new" | "connecting" | "connected" | "disconnected" | "failed") || rt.host.slots.rtc_peer_connection.at[h.ix].connection == value { return }
+            rt.host.slots.rtc_peer_connection.at[h.ix].connection = move value
+            peer_said(mut rt, h, "connectionstatechange")
+        }
+        "ice" => {
+            if !(value is "new" | "checking" | "connected" | "completed" | "disconnected" | "failed") || rt.host.slots.rtc_peer_connection.at[h.ix].ice == value { return }
+            rt.host.slots.rtc_peer_connection.at[h.ix].ice = move value
+            peer_said(mut rt, h, "iceconnectionstatechange")
+        }
+        "gathering" => {
+            if !(value is "new" | "gathering" | "complete") || rt.host.slots.rtc_peer_connection.at[h.ix].gathering == value { return }
+            rt.host.slots.rtc_peer_connection.at[h.ix].gathering = move value
+            peer_said(mut rt, h, "icegatheringstatechange")
+        }
+        _ => {}
+    }
+}
+
+priv fn peer_needs(mut rt: js.Runtime, v: std.json.Value) {
+    let h = peer_of(rt, said_small(v, "pc")) ?? return
+    if rt.host.slots.rtc_peer_connection.at[h.ix].signaling == "stable" { peer_said(mut rt, h, "negotiationneeded") }
+}
+
+// -- Lines -----------------------------------------------------------------------------------------
+
+priv fn parts_of(mut rt: js.Runtime, this: Handle, which: u32) -> js.Value {
+    let out: Vec<js.Value> = []
+    for v in rt.host.slots.rtc_peer_connection.at[this.ix].lines {
+        let t: view RTCRtpTransceiver = rt.host.slots.rtc_rtp_transceiver.at[unwrap(rt, v).ix]
+        if t.stopped { continue }
+        out.push(if which == 0 { t.sender } else if which == 1 { t.receiver } else { v })
+    }
+    rt.new_array(out)
+}
+pub fn RTCPeerConnection_get_senders(mut rt: js.Runtime, this: Handle) -> js.Value { parts_of(mut rt, this, 0) }
+pub fn RTCPeerConnection_get_receivers(mut rt: js.Runtime, this: Handle) -> js.Value { parts_of(mut rt, this, 1) }
+pub fn RTCPeerConnection_get_transceivers(mut rt: js.Runtime, this: Handle) -> js.Value { parts_of(mut rt, this, 2) }
+
+priv fn stream_name(rt: js.Runtime, streams: [Handle]) -> str { if streams.is_empty() { "" } else { MediaStream_id(rt, streams[0]) } }
+
+pub fn RTCPeerConnection_add_track(mut rt: js.Runtime, this: Handle, track: Handle, streams: Vec<Handle>) -> js.Value fails { js.Throw } {
+    let _ = open_peer(mut rt, this)?
+    let v = wrap_media_stream_track(mut rt, track)
+    let kind = MediaStreamTrack_kind(rt, track)
+    let free: Option<u32> = .None
+    for line in rt.host.slots.rtc_peer_connection.at[this.ix].lines.clone() {
+        let i = unwrap(rt, line).ix
+        let t: view RTCRtpTransceiver = rt.host.slots.rtc_rtp_transceiver.at[i]
+        if t.stopped { continue }
+        if t.track == v { fail dom_error(mut rt, "InvalidAccessError", "A sender already exists for the track.") }
+        if free.is_none() && t.kind == kind && t.track.is_null() && !t.used { free = .Some(i) }
+    }
+    if free is .Some(i) {
+        rt.host.slots.rtc_rtp_transceiver.at[i].track = v
+        line_feeds(mut rt)
+        turn_line(mut rt, i, way(true, receives(rt.host.slots.rtc_rtp_transceiver.at[i].direction)))
+        return rt.host.slots.rtc_rtp_transceiver.at[i].sender
+    }
+    if rt.host.platform.rtc.count(RTC_LINE) >= MAX_LINES { fail dom_error(mut rt, "OperationError", "Too many tracks") }
+    let h = new_line(mut rt, this, kind, .Sendrecv, v, 0, "")
+    say_line(mut rt, h, stream_name(rt, streams))
+    rt.host.slots.rtc_rtp_transceiver.at[h.ix].sender
+}
+
+pub fn RTCPeerConnection_remove_track(mut rt: js.Runtime, this: Handle, sender: Handle) fails { js.Throw } {
+    let pc = open_peer(mut rt, this)?
+    let i = sender_line(rt, sender)
+    if rt.host.slots.rtc_rtp_transceiver.at[i].peer != pc { fail dom_error(mut rt, "InvalidAccessError", "The sender was not created by this peer connection.") }
+    if rt.host.slots.rtc_rtp_transceiver.at[i].stopped || rt.host.slots.rtc_rtp_transceiver.at[i].track.is_null() { return }
+    rt.host.slots.rtc_rtp_transceiver.at[i].track = js.NULL
+    line_feeds(mut rt)
+    turn_line(mut rt, i, way(false, receives(rt.host.slots.rtc_rtp_transceiver.at[i].direction)))
+}
+
+pub fn RTCPeerConnection_add_transceiver(mut rt: js.Runtime, this: Handle, what: js.Value, init: RTCRtpTransceiverInit) -> js.Value fails { js.Throw } {
+    let track = if track_ix(rt, what).is_some() { what } else { js.NULL }
+    let kind = if track_ix(rt, what) is .Some(k) { rt.host.slots.media_stream_track.at[k].kind.clone() } else { rt.to_text(what)? }
+    if !(kind is "audio" | "video") { fail rt.type_error("The argument provided as parameter 1 is not a valid MediaStreamTrack kind ('audio' or 'video').") }
+    let _ = open_peer(mut rt, this)?
+    if init.direction is .Stopped { fail rt.type_error("The direction can't be 'stopped'.") }
+    if rt.host.platform.rtc.count(RTC_LINE) >= MAX_LINES { fail dom_error(mut rt, "OperationError", "Too many tracks") }
+    let h = new_line(mut rt, this, kind, init.direction, track, 0, "")
+    set_encodings(mut rt, h.ix, init.send_encodings)?
+    say_line(mut rt, h, stream_name(rt, init.streams))
+    wrap_rtc_rtp_transceiver(mut rt, h)
+}
+
+/// The other side sends on a line, a new one or one of ours.
+priv fn peer_track(mut rt: js.Runtime, v: std.json.Value) {
+    let h = peer_of(rt, said_small(v, "pc")) ?? return
+    let id = said_small(v, "tr")
+    let kind = said_text(v, "kind")
+    let src = said_number(v, "src")
+    if id == 0 || src == 0 || !(kind is "audio" | "video") { return }
+    let found: Option<u32> = .None
+    for line in rt.host.slots.rtc_peer_connection.at[h.ix].lines {
+        let i = unwrap(rt, line).ix
+        if rt.host.slots.rtc_rtp_transceiver.at[i].id == id { found = .Some(i) }
+    }
+    if found.is_none() {
+        if id < RTC_THEIRS || rt.host.platform.rtc.count(RTC_LINE) >= MAX_LINES { return }
+        let to = RTCRtpTransceiverDirection.parse(said_text(v, "dir")) ?? .Recvonly
+        found = .Some(new_line(mut rt, h, kind, if to is .Stopped { .Recvonly } else { to }, js.NULL, id, said_text(v, "id")).ix)
+    }
+    let i = found ?? return
+    if rt.host.slots.rtc_rtp_transceiver.at[i].stopped || rt.host.slots.rtc_rtp_transceiver.at[i].kind != kind { return }
+    if said_text(v, "mid") != "" { rt.host.slots.rtc_rtp_transceiver.at[i].mid = .Some(said_text(v, "mid")) }
+    let track = rt.host.slots.rtc_rtp_transceiver.at[i].inbound
+    let k = track_ix(rt, track) ?? return
+    rt.host.slots.media_stream_track.at[k].src = src
+    if said_text(v, "id") != "" { rt.host.slots.media_stream_track.at[k].id = said_text(v, "id") }
+    rtc_home(mut rt.host, RTC_SOURCE, src)
+    rt.host.slots.rtc_rtp_transceiver.at[i].receiving = true
+    let list: Vec<js.Value> = []
+    if v.get_view("streams") is .Some(names) {
+        for j in 0..std.num.min(names.len(), 16) {
+            let name = if names.at_view(j) is .Some(x) { base.own(x.as_str() ?? "") } else { "" }
+            // A dash is a track without a stream.
+            if name is "" | "-" { continue }
+            let known = rt.host.slots.rtc_peer_connection.at[h.ix].streams.find_index { s => s.0 == name }
+            let stream = if known is .Some(at) { rt.host.slots.rtc_peer_connection.at[h.ix].streams[at].1 } else {
+                let made = new_stream(mut rt, name, [])
+                rt.host.slots.rtc_peer_connection.at[h.ix].streams.push((name.clone(), made))
+                made
+            }
+            if known.is_some() { stream_changed(mut rt, stream, track, true) }
+            else { rt.host.slots.media_stream.at[unwrap(rt, stream).ix].tracks.push(track) }
+            list.push(stream)
+        }
+    }
+    rt.host.slots.rtc_rtp_transceiver.at[i].streams = list.clone()
+    streams_shown(mut rt)
+    let all = rt.new_array(list)
+    let line = wrap_rtc_rtp_transceiver(mut rt, Handle { ix: i })
+    let e = RTCTrackEvent_new(mut rt, "track", RTCTrackEventInit { receiver: rt.host.slots.rtc_rtp_transceiver.at[i].receiver, track, streams: all, transceiver: line })
+    let _ = dispatch_event(mut rt, Ref { cls: CLS_RTC_PEER_CONNECTION, ix: h.ix }, e, true)
+    if rt.host.slots.media_stream_track.at[k].muted && !rt.host.slots.media_stream_track.at[k].ended {
+        rt.host.slots.media_stream_track.at[k].muted = false
+        let _ = fire_event(mut rt, Ref { cls: CLS_MEDIA_STREAM_TRACK, ix: k }, "unmute", false, false, false)
+    }
+}
+
+pub fn RTCTrackEvent_new(mut rt: js.Runtime, name: str, init: RTCTrackEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_RTC_TRACK_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn RTCTrackEvent_receiver(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "receiver", js.NULL) }
+pub fn RTCTrackEvent_track(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "track", js.NULL) }
+pub fn RTCTrackEvent_transceiver(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "transceiver", js.NULL) }
+pub fn RTCTrackEvent_streams(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let v = field_or(mut rt, this, "streams", js.NULL)
+    if v.is_object() { return v }
+    let none = rt.new_array([])
+    event_field(mut rt, this, "streams", none)
+    none
+}
+
+// -- The rest --------------------------------------------------------------------------------------
+
+/// All of the connection, whatever the selector: the reports name what they are about.
+pub fn RTCPeerConnection_get_stats(mut rt: js.Runtime, this: Handle, selector: js.Value) -> js.Value fails { js.Throw } {
+    if !selector.is_nullish() && track_ix(rt, selector).is_none() { fail rt.type_error("The selector is not a MediaStreamTrack") }
+    if rt.host.slots.rtc_peer_connection.at[this.ix].closed { return stats_report(mut rt, "[]")? }
+    let pc = rt.host.slots.rtc_peer_connection.at[this.ix].id
+    rtc_ask(mut rt, .Stats, pc, js.UNDEFINED, js.UNDEFINED, "\"op\":\"stats\",\"pc\":$pc")
+}
+
+pub fn RTCPeerConnection_close(mut rt: js.Runtime, this: Handle) {
+    if rt.host.slots.rtc_peer_connection.at[this.ix].closed { return }
+    let id = rt.host.slots.rtc_peer_connection.at[this.ix].id
+    rt.host.slots.rtc_peer_connection.at[this.ix].closed = true
+    rt.host.slots.rtc_peer_connection.at[this.ix].signaling = "closed"
+    rt.host.slots.rtc_peer_connection.at[this.ix].ice = "closed"
+    rt.host.slots.rtc_peer_connection.at[this.ix].connection = "closed"
+    rtc_say(mut rt.host, "\"op\":\"close\",\"pc\":$id")
+    rtc_forget_asks(mut rt, id)
+    for v in rt.host.slots.rtc_peer_connection.at[this.ix].lines.clone() { end_line(mut rt, unwrap(rt, v).ix) }
+    let channels: Vec<Handle> = []
+    for i in 0u32..rt.host.slots.rtc_data_channel.at.len().to_u32() {
+        if rt.host.slots.rtc_data_channel.at[i].peer == id && rt.host.slots.rtc_data_channel.at[i].state != "closed" { channels.push(Handle { ix: i }) }
+    }
+    for c in channels { channel_over(mut rt, c) }
+    streams_shown(mut rt)
+    rtc_gone(mut rt.host, RTC_PEER, id.to_u64())
+    if rt.host.platform.realm.rtc.peers.remove(id) is .Some(root) { rt.unroot(root) }
+}

@@ -1,0 +1,272 @@
+/// `RTCRtpTransceiver` with its sender and receiver: one line of a connection for sound or pictures.
+namespace web
+
+pub struct RTCRtpTransceiver {
+    priv id: u32 = 0
+    priv peer: u32 = 0
+    priv kind: str = ""
+    priv mid: Option<str> = .None
+    priv direction: RTCRtpTransceiverDirection = .Sendrecv
+    priv current: Option<RTCRtpTransceiverDirection> = .None
+    priv stopped: bool = false
+    priv sender: js.Value = js.NULL
+    priv receiver: js.Value = js.NULL
+    /// What is sent, and the source the window was told of.
+    priv track: js.Value = js.NULL
+    priv fed: u64 = 0
+    /// It has sent before, so `addTrack` takes another.
+    priv used: bool = false
+    priv encodings: js.Value = js.UNDEFINED
+    /// `setParameters` turned all of them off.
+    priv idle: bool = false
+    priv inbound: js.Value = js.NULL
+    priv streams: Vec<js.Value> = []
+    priv receiving: bool = false
+}
+pub fn RTCRtpTransceiver.trace(t: RTCRtpTransceiver, mut m: Trace) {
+    m.value(t.sender)
+    m.value(t.receiver)
+    m.value(t.track)
+    m.value(t.encodings)
+    m.value(t.inbound)
+    for s in t.streams { m.value(s) }
+}
+pub struct RTCRtpSender { priv line: js.Value = js.NULL }
+pub fn RTCRtpSender.trace(s: RTCRtpSender, mut m: Trace) { m.value(s.line) }
+pub struct RTCRtpReceiver { priv line: js.Value = js.NULL }
+pub fn RTCRtpReceiver.trace(r: RTCRtpReceiver, mut m: Trace) { m.value(r.line) }
+
+/// `id` is the window's number for a line that the other side opened, 0 for one of ours.
+priv fn new_line(mut rt: js.Runtime, peer: Handle, kind: str, direction: RTCRtpTransceiverDirection, track: js.Value, id: u32, inbound_id: str) -> Handle {
+    let name = if inbound_id == "" { rtc_name(mut rt) } else { base.own(inbound_id) }
+    let inbound = new_track(mut rt, MediaStreamTrack { id: move name, kind: base.own(kind), muted: true })
+    let number = if id == 0 { rtc_number(mut rt.host, RTC_LINE) } else { rtc_home(mut rt.host, RTC_LINE, id.to_u64()); id }
+    let pc = rt.host.slots.rtc_peer_connection.at[peer.ix].id
+    let h = add_rtc_rtp_transceiver(mut rt, RTCRtpTransceiver { id: number, peer: pc, kind: base.own(kind), direction, track, inbound })
+    let line = wrap_rtc_rtp_transceiver(mut rt, h)
+    let s = add_rtc_rtp_sender(mut rt, RTCRtpSender { line })
+    let sender = wrap_rtc_rtp_sender(mut rt, s)
+    let r = add_rtc_rtp_receiver(mut rt, RTCRtpReceiver { line })
+    let receiver = wrap_rtc_rtp_receiver(mut rt, r)
+    rt.host.slots.rtc_rtp_transceiver.at[h.ix].sender = sender
+    rt.host.slots.rtc_rtp_transceiver.at[h.ix].receiver = receiver
+    rt.host.slots.rtc_peer_connection.at[peer.ix].lines.push(line)
+    h
+}
+
+/// Tell the window of a new line of ours.
+priv fn say_line(mut rt: js.Runtime, h: Handle, stream: str) {
+    let t = rt.host.slots.rtc_rtp_transceiver.at[h.ix].clone()
+    let src = line_feed(rt, h.ix)
+    rt.host.slots.rtc_rtp_transceiver.at[h.ix].fed = src
+    let id = if track_ix(rt, t.track) is .Some(k) { rt.host.slots.media_stream_track.at[k].id.clone() } else { "" }
+    rtc_say(mut rt.host, "\"op\":\"track\",\"pc\":${t.peer},\"tr\":${t.id},\"kind\":\"${t.kind}\",\"dir\":\"${t.direction.text()}\",\"src\":$src,\"stream\":${quoted(stream)},\"id\":${quoted(id)}")
+}
+
+/// The source a line should send now. A disabled track sends silence and black, which its device does when nobody else
+/// uses it. When a clone keeps the device on, the line gets nothing instead, or it would send what was turned off.
+priv fn line_feed(rt: js.Runtime, i: u32) -> u64 {
+    let t: view RTCRtpTransceiver = rt.host.slots.rtc_rtp_transceiver.at[i]
+    if t.stopped || t.idle { return 0 }
+    let k = track_ix(rt, t.track) ?? return 0
+    let track: view MediaStreamTrack = rt.host.slots.media_stream_track.at[k]
+    if track.ended || track.src == 0 || !track.enabled && (!track.local || source_state(rt, track.src).1) { return 0 }
+    track.src
+}
+
+priv fn line_feeds(mut rt: js.Runtime) {
+    for i in 0u32..rt.host.slots.rtc_rtp_transceiver.at.len().to_u32() {
+        if rt.host.slots.rtc_rtp_transceiver.at[i].id == 0 { continue }
+        let src = line_feed(rt, i)
+        if src == rt.host.slots.rtc_rtp_transceiver.at[i].fed { continue }
+        rt.host.slots.rtc_rtp_transceiver.at[i].fed = src
+        if !rt.host.slots.rtc_rtp_transceiver.at[i].stopped { rtc_say(mut rt.host, "\"op\":\"feed\",\"tr\":${rt.host.slots.rtc_rtp_transceiver.at[i].id},\"src\":$src") }
+    }
+}
+
+priv fn turn_line(mut rt: js.Runtime, i: u32, to: RTCRtpTransceiverDirection) {
+    if rt.host.slots.rtc_rtp_transceiver.at[i].direction == to { return }
+    rt.host.slots.rtc_rtp_transceiver.at[i].direction = to
+    rtc_say(mut rt.host, "\"op\":\"dir\",\"tr\":${rt.host.slots.rtc_rtp_transceiver.at[i].id},\"dir\":\"${to.text()}\"")
+}
+
+priv fn sends(d: RTCRtpTransceiverDirection) -> bool { d is .Sendrecv | .Sendonly }
+priv fn receives(d: RTCRtpTransceiverDirection) -> bool { d is .Sendrecv | .Recvonly }
+priv fn way(out: bool, back: bool) -> RTCRtpTransceiverDirection { if out && back { .Sendrecv } else if out { .Sendonly } else if back { .Recvonly } else { .Inactive } }
+
+priv fn line_mid(mut rt: js.Runtime, v: std.json.Value) {
+    let id = said_small(v, "tr")
+    for t in mut rt.host.slots.rtc_rtp_transceiver.at { if t.id == id && id != 0 { t.mid = .Some(said_text(v, "mid")) } }
+}
+
+/// Take the received track out of its streams: the other side stopped sending it.
+priv fn line_silent(mut rt: js.Runtime, i: u32) {
+    if !rt.host.slots.rtc_rtp_transceiver.at[i].receiving { return }
+    rt.host.slots.rtc_rtp_transceiver.at[i].receiving = false
+    let inbound = rt.host.slots.rtc_rtp_transceiver.at[i].inbound
+    for s in std.mem.take(mut rt.host.slots.rtc_rtp_transceiver.at[i].streams) { stream_changed(mut rt, s, inbound, false) }
+    let k = track_ix(rt, inbound) ?? return
+    if rt.host.slots.media_stream_track.at[k].muted { return }
+    rt.host.slots.media_stream_track.at[k].muted = true
+    let _ = fire_event(mut rt, Ref { cls: CLS_MEDIA_STREAM_TRACK, ix: k }, "mute", false, false, false)
+}
+
+/// Its connection is over, or `stop()` was called.
+priv fn end_line(mut rt: js.Runtime, i: u32) {
+    if rt.host.slots.rtc_rtp_transceiver.at[i].stopped { return }
+    rt.host.slots.rtc_rtp_transceiver.at[i].stopped = true
+    rt.host.slots.rtc_rtp_transceiver.at[i].direction = .Stopped
+    rt.host.slots.rtc_rtp_transceiver.at[i].current = .Some(.Stopped)
+    rt.host.slots.rtc_rtp_transceiver.at[i].fed = 0
+    if track_ix(rt, rt.host.slots.rtc_rtp_transceiver.at[i].inbound) is .Some(k) {
+        rt.host.slots.media_stream_track.at[k].ended = true
+        rtc_gone(mut rt.host, RTC_SOURCE, rt.host.slots.media_stream_track.at[k].src)
+    }
+    rtc_gone(mut rt.host, RTC_LINE, rt.host.slots.rtc_rtp_transceiver.at[i].id.to_u64())
+}
+
+pub fn RTCRtpTransceiver_mid(rt: js.Runtime, this: Handle) -> Option<str> { rt.host.slots.rtc_rtp_transceiver.at[this.ix].mid.clone() }
+pub fn RTCRtpTransceiver_sender(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.rtc_rtp_transceiver.at[this.ix].sender }
+pub fn RTCRtpTransceiver_receiver(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.rtc_rtp_transceiver.at[this.ix].receiver }
+pub fn RTCRtpTransceiver_direction(rt: js.Runtime, this: Handle) -> RTCRtpTransceiverDirection { rt.host.slots.rtc_rtp_transceiver.at[this.ix].direction }
+pub fn RTCRtpTransceiver_set_direction(mut rt: js.Runtime, this: Handle, value: RTCRtpTransceiverDirection) fails { js.Throw } {
+    if rt.host.slots.rtc_rtp_transceiver.at[this.ix].stopped { fail dom_error(mut rt, "InvalidStateError", "The transceiver is stopped.") }
+    if value is .Stopped { fail rt.type_error("The direction can't be set to 'stopped'.") }
+    turn_line(mut rt, this.ix, value)
+}
+pub fn RTCRtpTransceiver_current_direction(rt: js.Runtime, this: Handle) -> Option<RTCRtpTransceiverDirection> { rt.host.slots.rtc_rtp_transceiver.at[this.ix].current }
+pub fn RTCRtpTransceiver_stop(mut rt: js.Runtime, this: Handle) {
+    if rt.host.slots.rtc_rtp_transceiver.at[this.ix].stopped { return }
+    turn_line(mut rt, this.ix, .Inactive)
+    end_line(mut rt, this.ix)
+    streams_shown(mut rt)
+}
+/// The window has one codec for sound and one for pictures, so there is no order to choose.
+pub fn RTCRtpTransceiver_set_codec_preferences(mut rt: js.Runtime, this: Handle, codecs: Vec<js.Value>) fails { js.Throw } {
+    let sound = rt.host.slots.rtc_rtp_transceiver.at[this.ix].kind == "audio"
+    if codecs.is_empty() { return }
+    let known = false
+    for c in codecs {
+        let v = rt.get_str(c, "mimeType")?
+        let name = std.text.ascii_lower_str(rt.to_text(v)?)
+        known = known || name == (if sound { "audio/opus" } else { "video/h264" })
+    }
+    if !known { fail dom_error(mut rt, "InvalidModificationError", "RTCRtpCodecCapability has no codec of this transceiver") }
+}
+
+// -- Sender and receiver ---------------------------------------------------------------------------
+
+priv fn sender_line(rt: js.Runtime, this: Handle) -> u32 { unwrap(rt, rt.host.slots.rtc_rtp_sender.at[this.ix].line).ix }
+priv fn receiver_line(rt: js.Runtime, this: Handle) -> u32 { unwrap(rt, rt.host.slots.rtc_rtp_receiver.at[this.ix].line).ix }
+
+/// What every window with calls can do: Opus, and H.264 in its constrained baseline.
+priv fn codec_list(mut rt: js.Runtime, kind: str) -> js.Value {
+    let o = rt.new_object()
+    if kind == "audio" {
+        win_text(mut rt, o, "mimeType", "audio/opus")
+        win_put(mut rt, o, "clockRate", js.Value.int(48000))
+        win_put(mut rt, o, "channels", js.Value.int(2))
+        win_text(mut rt, o, "sdpFmtpLine", "minptime=10;useinbandfec=1")
+    } else {
+        win_text(mut rt, o, "mimeType", "video/H264")
+        win_put(mut rt, o, "clockRate", js.Value.int(90000))
+        win_text(mut rt, o, "sdpFmtpLine", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f")
+    }
+    rt.new_array([o])
+}
+priv fn rtp_capabilities(mut rt: js.Runtime, kind: str) -> js.Value {
+    if !(kind is "audio" | "video") { return js.NULL }
+    let codecs = codec_list(mut rt, kind)
+    let none = rt.new_array([])
+    let o = rt.new_object()
+    win_put(mut rt, o, "codecs", codecs)
+    win_put(mut rt, o, "headerExtensions", none)
+    o
+}
+priv fn rtp_parameters(mut rt: js.Runtime, i: u32) -> js.Value {
+    let kind = rt.host.slots.rtc_rtp_transceiver.at[i].kind.clone()
+    let o = rtp_capabilities(mut rt, kind)
+    let rtcp = rt.new_object()
+    win_put(mut rt, rtcp, "reducedSize", js.TRUE)
+    win_put(mut rt, o, "rtcp", rtcp)
+    o
+}
+/// An array of our own with a copy of what the page gave.
+priv fn own_encodings(mut rt: js.Runtime, given: [js.Value]) -> (js.Value, bool) fails { js.Throw } {
+    let out: Vec<js.Value> = []
+    let idle = !given.is_empty()
+    for g in given {
+        if !g.is_object() { fail rt.type_error("An encoding is not an object") }
+        let o = rt.new_object()
+        win_put(mut rt, o, "active", js.TRUE)
+        for name in ["active", "rid", "maxBitrate", "maxFramerate", "scaleResolutionDownBy", "priority", "networkPriority", "scalabilityMode"] {
+            let v = rt.get_str(g, name)?
+            if v.is_undefined() { continue }
+            win_put(mut rt, o, name, if name == "active" { js.Value.bool(rt.truthy(v)) } else { v })
+        }
+        let active = rt.get_str(g, "active")?
+        idle = idle && !active.is_undefined() && !rt.truthy(active)
+        out.push(o)
+    }
+    if out.is_empty() {
+        let o = rt.new_object()
+        win_put(mut rt, o, "active", js.TRUE)
+        out.push(o)
+    }
+    (rt.new_array(out), idle)
+}
+priv fn set_encodings(mut rt: js.Runtime, i: u32, given: [js.Value]) fails { js.Throw } {
+    let (list, idle) = own_encodings(mut rt, given)?
+    rt.host.slots.rtc_rtp_transceiver.at[i].encodings = list
+    rt.host.slots.rtc_rtp_transceiver.at[i].idle = idle
+}
+
+pub fn RTCRtpSender_get_capabilities(mut rt: js.Runtime, kind: str) -> js.Value { rtp_capabilities(mut rt, kind) }
+pub fn RTCRtpReceiver_get_capabilities(mut rt: js.Runtime, kind: str) -> js.Value { rtp_capabilities(mut rt, kind) }
+pub fn RTCRtpSender_track(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.rtc_rtp_transceiver.at[sender_line(rt, this)].track }
+pub fn RTCRtpSender_transport() -> js.Value { js.NULL }
+pub fn RTCRtpSender_dtmf() -> js.Value { js.NULL }
+pub fn RTCRtpReceiver_track(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.rtc_rtp_transceiver.at[receiver_line(rt, this)].inbound }
+pub fn RTCRtpReceiver_transport() -> js.Value { js.NULL }
+pub fn RTCRtpReceiver_get_parameters(mut rt: js.Runtime, this: Handle) -> js.Value { rtp_parameters(mut rt, receiver_line(rt, this)) }
+pub fn RTCRtpReceiver_get_contributing_sources(mut rt: js.Runtime) -> js.Value { rt.new_array([]) }
+pub fn RTCRtpReceiver_get_synchronization_sources(mut rt: js.Runtime) -> js.Value { rt.new_array([]) }
+
+pub fn RTCRtpSender_get_parameters(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let i = sender_line(rt, this)
+    let o = rtp_parameters(mut rt, i)
+    let id = rtc_name(mut rt)
+    win_text(mut rt, o, "transactionId", id)
+    let given: Vec<js.Value> = []
+    if rt.host.slots.rtc_rtp_transceiver.at[i].encodings.is_object() { given = rt.iterate_to_vec(rt.host.slots.rtc_rtp_transceiver.at[i].encodings)? }
+    let list = own_encodings(mut rt, given)?.0
+    win_put(mut rt, o, "encodings", list)
+    o
+}
+/// Only whether anything is sent has an effect. The window chooses the bitrate.
+pub fn RTCRtpSender_set_parameters(mut rt: js.Runtime, this: Handle, parameters: js.Value) -> js.Value fails { js.Throw } {
+    let i = sender_line(rt, this)
+    if rt.host.slots.rtc_rtp_transceiver.at[i].stopped { fail dom_error(mut rt, "InvalidStateError", "The transceiver is stopped.") }
+    let v = rt.get_str(parameters, "encodings")?
+    if !v.is_object() { fail rt.type_error("Required member encodings is undefined.") }
+    let given = rt.iterate_to_vec(v)?
+    set_encodings(mut rt, i, given)?
+    line_feeds(mut rt)
+    js.UNDEFINED
+}
+pub fn RTCRtpSender_replace_track(mut rt: js.Runtime, this: Handle, track: Handle) -> js.Value fails { js.Throw } {
+    let i = sender_line(rt, this)
+    if rt.host.slots.rtc_rtp_transceiver.at[i].stopped { fail dom_error(mut rt, "InvalidStateError", "The transceiver is stopped.") }
+    if !track.is_none() && rt.host.slots.media_stream_track.at[track.ix].kind != rt.host.slots.rtc_rtp_transceiver.at[i].kind { fail rt.type_error("The track is of another kind.") }
+    rt.host.slots.rtc_rtp_transceiver.at[i].track = wrap_media_stream_track(mut rt, track)
+    line_feeds(mut rt)
+    js.UNDEFINED
+}
+/// The other side was told the stream with the line. Another one would need a word of its own on the wire.
+pub fn RTCRtpSender_set_streams(streams: Vec<Handle>) { let _ = streams }
+pub fn RTCRtpSender_get_stats(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { line_stats(mut rt, sender_line(rt, this))? }
+pub fn RTCRtpReceiver_get_stats(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { line_stats(mut rt, receiver_line(rt, this))? }
+priv fn line_stats(mut rt: js.Runtime, i: u32) -> js.Value fails { js.Throw } {
+    let h = peer_of(rt, rt.host.slots.rtc_rtp_transceiver.at[i].peer) ?? return stats_report(mut rt, "[]")?
+    RTCPeerConnection_get_stats(mut rt, h, js.UNDEFINED)?
+}

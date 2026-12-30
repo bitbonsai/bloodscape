@@ -45,12 +45,14 @@ pub fn HTMLMediaElement_duration(mut rt: js.Runtime, this: base.NodeId) -> f64 {
 }
 pub fn HTMLMediaElement_pause(mut rt: js.Runtime, this: base.NodeId) {
     let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].stream && !rt.host.html_api.media[i].paused { stream_tells(mut rt.host, i, ["pause"]) }
     rt.host.html_api.media[i].paused = true
     rt.host.html_api.media[i].manual = true
     rt.host.html_api.media[i].playing = false
 }
 pub fn HTMLMediaElement_play(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } {
     let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].stream { stream_play(mut rt, i); return js.UNDEFINED }
     if !rt.host.o.playback {
         if !rt.host.html_api.media[i].muted && !has_html(rt.host.doc, this, "muted") {
             fail win_error(mut rt, "NotAllowedError", "play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD")
@@ -65,6 +67,8 @@ pub fn HTMLMediaElement_play(mut rt: js.Runtime, this: base.NodeId) -> js.Value 
     js.UNDEFINED
 }
 pub fn HTMLMediaElement_load(mut rt: js.Runtime, this: base.NodeId) {
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].stream { stream_source(mut rt, i, true); return }
     HTMLMediaElement_set_current_time(mut rt, this, 0.0)
     media_request(mut rt.host, this)
 }
@@ -114,6 +118,11 @@ pub struct HtmlMedia {
     pub network: u16 = 0
     pub url: str = ""
     pub duration: f64 = std.f64.NAN
+    /// `srcObject` is a `MediaStream`: the source of its pictures now, those of its sound, and since when it plays.
+    pub stream: bool = false
+    pub live: u64 = 0
+    pub sounds: Vec<u64> = []
+    pub since: f64 = 0.0
 }
 priv fn media_ix(mut h: Host, n: base.NodeId) -> u32 {
     let key = html_key(h, n)
@@ -149,10 +158,15 @@ pub fn HTMLMediaElement_set_muted(mut rt: js.Runtime, this: base.NodeId, v: bool
 pub fn HTMLMediaElement_fast_seek(mut rt: js.Runtime, this: base.NodeId, time: f64) { HTMLMediaElement_set_current_time(mut rt, this, time) }
 pub fn HTMLMediaElement_current_time(mut rt: js.Runtime, this: base.NodeId) -> f64 {
     let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].stream {
+        let since = rt.host.html_api.media[i].since
+        return if since == 0.0 { 0.0 } else { (Performance_now(rt) - since) / 1000.0 }
+    }
     rt.host.html_api.media[i].time
 }
 pub fn HTMLMediaElement_set_current_time(mut rt: js.Runtime, this: base.NodeId, value: f64) {
     let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].stream { return }
     rt.host.html_api.media[i].seek += 1
     rt.host.html_api.media[i].ended = false
     rt.host.html_api.media[i].time = std.f64.max(0.0, value)
@@ -188,11 +202,12 @@ pub fn HTMLMediaElement_src_object(mut rt: js.Runtime, this: base.NodeId) -> js.
 }
 pub fn HTMLMediaElement_set_src_object(mut rt: js.Runtime, this: base.NodeId, value: js.Value) fails { js.Throw } {
     let r = unwrap(rt, value)
-    if !value.is_nullish() && r.cls != CLS_BLOB && r.cls != CLS_FILE { fail rt.type_error("Unsupported media provider") }
+    if !value.is_nullish() && r.cls != CLS_BLOB && r.cls != CLS_FILE && r.cls != CLS_MEDIA_STREAM { fail rt.type_error("Unsupported media provider") }
     let i = media_ix(mut rt.host, this)
     if rt.host.html_api.media[i].source is .Some(root) { rt.unroot(root) }
     let source: Option<js.Root> = if value.is_nullish() { .None } else { .Some(rt.root(value)) }
     rt.host.html_api.media[i].source = source
+    stream_source(mut rt, i, r.cls == CLS_MEDIA_STREAM)
 }
 pub fn HTMLMediaElement_get_start_date(mut rt: js.Runtime) -> js.Value {
     let v = rt.new_object_with(rt.proto(js.P_DATE), js.CLASS_DATE, 1)
@@ -344,6 +359,7 @@ pub fn pcm_wav_metadata(bytes: [u8]) -> Option<WavMetadata> {
 
 priv fn media_request(mut h: Host, n: base.NodeId) {
     let i = media_ix(mut h, n)
+    if h.html_api.media[i].stream { return }
     h.html_api.media[i].generation += 1
     let generation = h.html_api.media[i].generation
     h.html_api.media[i].signature = media_signature(h.doc, n)
