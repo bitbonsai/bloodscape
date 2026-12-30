@@ -69,17 +69,20 @@ pub struct Site {
     pub shapes: [u32; 4] = [0; 4]
     pub slots: [u32; 4] = [0; 4]
     pub next: u8 = 0
+    /// `o.x += 1` has one site for both. One that is only read may remember constants, and more than one prototype.
+    pub written: bool = false
     /// INVOKE's scratch window and optional argument are fixed per site.
     pub scratch: u8 = 0
     pub parameter: u8 = 0
-    /// INVOKE can use the four slots for a mixture of own offsets and
-    /// watched prototype addresses. One bit per prototype address.
+    /// A site that is only read can use the four slots for a mixture of own
+    /// offsets and watched prototype addresses. One bit per prototype address.
     pub watched: u8 = 0
     pub inherited: u32 = 0
     pub holder: u32 = 0
     pub slot: u32 = 0
     pub epoch: u32 = 0
-    pub inline_offset: u32 = 0
+    /// `slots[0]` when `shapes[0]` has a data property there, writable if `written`, else 0: what is tried first.
+    pub own_offset: u32 = 0
 }
 
 // An accessor hit returns NIL rather than a data address. Its pair is
@@ -105,8 +108,11 @@ priv fn cached_slot(mut rt: Runtime, site: u32, v: Value, read: bool) -> u32 {
         if o != 0 && rt.sites[site].slot >= ACCESS_SLOT { return NIL }
         if read && o != 0 { return o }
         if !read && o == 0 && rt.heap[v.ix()] & (HF_WATCHED | HF_LAZY) == 0 {
-            rt.set_shape(v.ix(), rt.sites[site].slot)
-            return v.ix() + 2 + rt.shapes[shape].count
+            let slot = rt.shapes[shape].count
+            let inline = rt.shapes[shape].inline_slots.to_u32()
+            if slot >= inline { slot_room(mut rt, v.ix(), shape, slot) }
+            rt.heap[v.ix()] = (rt.heap[v.ix()] & 0xFFFF_FFFF_0000_0000) | rt.sites[site].slot.to_u64()
+            return if slot < inline { v.ix() + 2 + slot } else { (rt.heap[v.ix() + 1] >> 32).to_u32() + 1 + slot - inline }
         }
     }
     for i in 0u32..4 {
@@ -155,7 +161,7 @@ priv fn fill_site(mut rt: Runtime, site: u32, o: Value) {
         else { OVERFLOW_OFFSET | (prop.slot - s.inline_slots.to_u32() + 1) }
     if prop.flags & ACCESSOR != 0 {
         if key == js.sym.CALLER || key == js.sym.ARGUMENTS { return }
-        if rt.sites[site].scratch != 0 { remember_method(mut rt.sites[site], rt.epoch) }
+        if !rt.sites[site].written { remember_method(mut rt.sites[site], rt.epoch) }
         rt.sites[site].inherited = shape
         rt.sites[site].holder = offset
         rt.sites[site].slot = OWN_ACCESS
@@ -163,13 +169,21 @@ priv fn fill_site(mut rt: Runtime, site: u32, o: Value) {
         if s.flags & SF_DICT != 0 { rt.shapes[shape].flags |= SF_CACHED }
         return
     }
-    // Reads don't mind a constant, and writes never get here with one.
-    if prop.flags & WRITABLE == 0 { return }
+    // Reads don't mind a constant: names of functions, exports of modules, anything frozen.
+    if prop.flags & WRITABLE == 0 && rt.sites[site].written { return }
+    // The newest goes first, where a hit costs least: the first objects of a constructor have another shape
+    // than all later ones (`learn_slots`).
     let i = rt.sites[site].next
-    rt.sites[site].watched &= ~(1u8 << i)
-    rt.sites[site].shapes[i] = shape
-    rt.sites[site].slots[i] = offset
-    if i == 0 { rt.sites[site].inline_offset = if prop.slot < s.inline_slots { offset } else { 0 } }
+    if i == 0 && rt.sites[site].shapes[0] != 0 { i = 1 }
+    if i != 0 {
+        rt.sites[site].shapes[i] = rt.sites[site].shapes[0]
+        rt.sites[site].slots[i] = rt.sites[site].slots[0]
+        rt.sites[site].watched = (rt.sites[site].watched & ~(1u8 << i)) | ((rt.sites[site].watched & 1) << i)
+    }
+    rt.sites[site].watched &= ~1u8
+    rt.sites[site].shapes[0] = shape
+    rt.sites[site].slots[0] = offset
+    rt.sites[site].own_offset = offset
     rt.sites[site].next = (i + 1) & 3
     if rt.shapes[shape].flags & SF_DICT != 0 { rt.shapes[shape].flags |= SF_CACHED }
 }
@@ -183,7 +197,7 @@ priv const FINALLY: u32 = 79
 priv const RESUME: u32 = 80
 priv const EXIT: u32 = 81
 
-// Keep the displaced monomorphic hit for calls through several classes.
+// Keep the displaced monomorphic hit for reads through several classes.
 // Epoch invalidation must discard ALL old addresses before the primary
 // hit updates the shared stamp. Own offsets don't depend on prototypes.
 priv fn remember_method(mut site: Site, epoch: u32) {
@@ -199,7 +213,7 @@ priv fn remember_method(mut site: Site, epoch: u32) {
     site.shapes[i] = site.inherited
     site.slots[i] = site.holder
     site.watched |= 1u8 << i
-    if i == 0 { site.inline_offset = 0 }
+    if i == 0 { site.own_offset = 0 }
     site.next = (i + 1) & 3
 }
 
@@ -220,7 +234,7 @@ priv fn cache_string_method(mut rt: Runtime, site: u32, key: Key) {
         if pos != NIL {
             let p = rt.prop_at(s, pos)
             if p.flags & ACCESSOR != 0 { return }
-            if rt.sites[site].scratch != 0 { remember_method(mut rt.sites[site], rt.epoch) }
+            if !rt.sites[site].written { remember_method(mut rt.sites[site], rt.epoch) }
             rt.sites[site].inherited = OF_STRING
             rt.sites[site].holder = rt.slot_at(at, s, p.slot)
             rt.sites[site].slot = DATA_SLOT
@@ -242,7 +256,7 @@ priv fn cache_inherited(mut rt: Runtime, site: u32, shape: u32, key: Key) {
         if at == 0 {
             // No object of the chain has it. Reads find the cell that is always undefined.
             if rt.shapes[shape].flags & SF_DICT != 0 { rt.shapes[shape].flags |= SF_CACHED_MISS }
-            if rt.sites[site].scratch != 0 { remember_method(mut rt.sites[site], rt.epoch) }
+            if !rt.sites[site].written { remember_method(mut rt.sites[site], rt.epoch) }
             rt.sites[site].inherited = shape
             rt.sites[site].holder = rt.absent
             rt.sites[site].slot = DATA_SLOT
@@ -259,7 +273,7 @@ priv fn cache_inherited(mut rt: Runtime, site: u32, shape: u32, key: Key) {
         if pos != NIL {
             let p = rt.prop_at(s, pos)
             if rt.shapes[shape].flags & SF_DICT != 0 { rt.shapes[shape].flags |= SF_CACHED_MISS }
-            if rt.sites[site].scratch != 0 { remember_method(mut rt.sites[site], rt.epoch) }
+            if !rt.sites[site].written { remember_method(mut rt.sites[site], rt.epoch) }
             rt.sites[site].inherited = shape
             let address = rt.slot_at(at, s, p.slot)
             rt.sites[site].holder = address
@@ -325,6 +339,7 @@ fn Builder.emit(mut b: Builder, op: u32, x: u32, y: u32, z: u32) {
 }
 
 priv fn Builder.emit_raw(mut b: Builder, op: u32, x: u32, y: u32, z: u32) {
+    if op == PUT { b.sites[z].written = true }
     if op < 128 && (x | y | z) < 256 {
         b.code.push(op | (x << 8) | (y << 16) | (z << 24))
     } else {
@@ -918,7 +933,7 @@ priv fn expr(mut b: Builder, u: Unit, id: u32, dst: u32) {
             // `a + b + c + …` leans to the left, and pages glue thousands of pieces together: from the innermost
             // outwards, without going deeper for each.
             let outer = left_spine(u, id, false)
-            let first = if outer.is_empty() { n } else { u.tree.nodes[u.tree.nodes[outer[outer.len() - 1]].a] }
+            let first = constant_last(u, if outer.is_empty() { n } else { u.tree.nodes[u.tree.nodes[outer[outer.len() - 1]].a] })
             let lhs = binary_left(mut b, u, first, dst)
             let rhs = binary_rhs(mut b, u, first.b)
             b.emit_raw(BIN + (first.flags.to_u32() & 31), dst, lhs, rhs)
@@ -1856,6 +1871,24 @@ priv fn binary_rhs(mut b: Builder, u: Unit, id: u32) -> u32 {
     rhs_reg(r)
 }
 
+/// Minifiers write `33 * x`, `null === x` and `0 < x`. An instruction has room for a constant on the right only.
+/// It has no effects, so the other side may as well go first where that means the same.
+priv fn constant_last(u: Unit, n: js.ast.Node) -> js.ast.Node {
+    let op = n.flags & 31
+    let turned: u16 = match op {
+        2 | 9 | 10 | 11 | 12 | 13 | 14 | 15 => op
+        16 | 17 => op + 2
+        18 | 19 => op - 2
+        _ => { return n }
+    }
+    if constant_value(u, n.a).is_empty() || !constant_value(u, n.b).is_empty() { return n }
+    let m = n
+    m.a = n.b
+    m.b = n.a
+    m.flags = (n.flags & ~31) | turned
+    m
+}
+
 priv fn binary_left(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) -> u32 {
     if simple_rhs(u, n.b) {
         let r = local_read(b, u, u.tree.nodes[n.a])
@@ -1897,6 +1930,8 @@ priv fn branch(mut b: Builder, u: Unit, id: u32, tmp: u32, when: bool, mut to: V
             return
         }
         .Binary if op >= 12 && op < (if when { 16 } else { 20 }) => {
+            n = constant_last(u, n)
+            op = n.flags.to_u32() & 31
             // Only equality has an opposite: with NaN neither `<` nor `>=` holds.
             let relation = if when { op ^ 1 } else { op }
             let saved = b.next
@@ -1925,6 +1960,7 @@ priv fn into_local(mut b: Builder, u: Unit, id: u32, local: u32) -> bool {
         .Num | .Str | .True | .False | .Null | .Ident | .Function | .Arrow | .Regex | .Call | .New => expr(mut b, u, id, local)
         .Member | .Index if n.flags & js.ast.F_OPTIONAL == 0 && !(u.tree.nodes[n.a].op is .Super) => expr(mut b, u, id, local)
         .Binary => {
+            n = constant_last(u, n)
             let left = b.reg()
             let lhs = binary_left(mut b, u, n, left)
             let rhs = binary_rhs(mut b, u, n.b)
