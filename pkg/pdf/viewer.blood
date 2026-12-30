@@ -1,0 +1,268 @@
+/// The pages of a PDF below each other, scrolled and zoomed: what a viewport shows of them, as one picture.
+/// Pages are drawn in tiles. Only those in sight are kept, and half a viewport above and below.
+namespace pdf
+
+/// Around the pages and between them, in points of the window.
+const EDGE: f64 = 12.0
+/// Most of a page's width fits one tile. A row is short, so that little is drawn that nobody sees.
+const TILE_W: i64 = 2_048
+const TILE_H: i64 = 512
+/// Tiles that are drawn or wait for it at one time. The rest are chosen again after each scroll.
+const AHEAD: u64 = 3
+/// After a zoom the picture before stays this long for the new tiles, so that pages don't flash white.
+const HOLD: u64 = 200_000_000
+
+/// The viewport: its size in pixels, how many of them make a point of the window, and the zoom in percent.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub w: i64
+    pub h: i64
+    pub scale: f64
+    pub zoom: u32 = 100
+    pub dark: bool = false
+}
+
+/// A page's place among all pages, in pixels.
+@derive(Copy, Eq, Show)
+struct Sheet { x: i64, y: i64, w: i64, h: i64 }
+
+/// A tile's place among all pages.
+@derive(Copy, Eq)
+struct Cell { key: u64, page: u64, x: i64, y: i64, w: i64, h: i64 }
+
+struct Tile { cell: Cell, pixels: Vec<u8> }
+
+struct Layout {
+    sheets: Vec<Sheet> = []
+    /// Pixels to a point of the PDF.
+    k: f64 = 0.0
+    w: i64 = 0
+    h: i64 = 0
+}
+
+/// Pages at 100% have the size they have on paper, as in Chrome, unless the widest is wider than the viewport. Then
+/// that one fits.
+fn arrange(sizes: [Size], f: Frame) -> Layout {
+    let widest: f64 = 1.0
+    for s in sizes { widest = std.f64.max(widest, s.w) }
+    let edge = std.num.max((EDGE * f.scale).round().to_i64(), 1)
+    let room = std.f64.max((f.w - 2 * edge).to_f64(), 16.0)
+    let k = std.f64.min(f.scale * 96.0 / 72.0, room / widest) * f.zoom.to_f64() / 100.0
+    let out = Layout { k, w: std.num.max((widest * k).round().to_i64() + 2 * edge, f.w), h: edge }
+    for s in sizes {
+        let w = std.num.max((s.w * k).round().to_i64(), 1)
+        let h = std.num.max((s.h * k).round().to_i64(), 1)
+        out.sheets.push(Sheet { x: (out.w - w) / 2, y: out.h, w, h })
+        out.h += h + edge
+    }
+    out
+}
+
+/// The first page that ends below `y`.
+fn Layout.page_below(l: Layout, y: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = l.sheets.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.sheets[mid].y + l.sheets[mid].h > y { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// The page the reader is at, from 1: the one in the middle, but the first and last at the ends.
+fn Layout.page_at(l: Layout, y: i64, h: i64) -> u64 {
+    let n = l.sheets.len()
+    if n == 0 { return 0 }
+    if y <= 0 { return 1 }
+    if y + h >= l.h { return n }
+    std.num.min(l.page_below(y + h / 2), n - 1) + 1
+}
+
+/// The tiles that touch the rectangle, from top to bottom.
+fn Layout.cells(l: Layout, x: i64, y: i64, w: i64, h: i64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let p = l.page_below(y)
+    while p < l.sheets.len() && l.sheets[p].y < y + h {
+        let s = l.sheets[p]
+        let row = std.num.max(y - s.y, 0) / TILE_H
+        while row * TILE_H < s.h && s.y + row * TILE_H < y + h {
+            let col = std.num.max(x - s.x, 0) / TILE_W
+            while col * TILE_W < s.w && s.x + col * TILE_W < x + w {
+                out.push(Cell {
+                    key: ((p + 1) << 32) | (row.to_u64() << 12) | col.to_u64(), page: p
+                    x: s.x + col * TILE_W, y: s.y + row * TILE_H
+                    w: std.num.min(TILE_W, s.w - col * TILE_W), h: std.num.min(TILE_H, s.h - row * TILE_H)
+                })
+                col += 1
+            }
+            row += 1
+        }
+        p += 1
+    }
+    out
+}
+
+pub struct Viewer {
+    doc: Document
+    pub phase: Phase = .Opening
+    sizes: Vec<Size> = []
+    layout: Layout = Layout {}
+    frame: Frame = Frame { w: 0, h: 0, scale: 1.0 }
+    x: i64 = 0
+    y: i64 = 0
+    tiles: Vec<Tile> = []
+    asked: Vec<u64> = []
+    /// The picture, B, G, R, A, and its size in pixels.
+    pub pixels: Vec<u8> = []
+    pub w: u64 = 0
+    pub h: u64 = 0
+    stale: bool = false
+    /// Since when it waits for tiles of a new zoom, 0 when it doesn't.
+    held: u64 = 0
+}
+
+pub fn Viewer.open(bytes: [u8]) -> Viewer needs { Native } { Viewer { doc: Document.open(bytes) } }
+
+pub fn Viewer.close(mut v: Viewer) needs { Native } {
+    v.doc.close()
+    v.tiles = []
+    v.pixels = []
+}
+
+pub fn Viewer.file(v: Viewer) -> Vec<u8> needs { Native } { v.doc.bytes() }
+
+pub fn Viewer.pages(v: Viewer) -> u64 { v.sizes.len() }
+
+/// The page the reader is at, from 1.
+pub fn Viewer.page(v: Viewer) -> u64 { v.layout.page_at(v.y, v.frame.h) }
+
+/// Where page `n`, from 1, begins, in points of the window.
+pub fn Viewer.top_of(v: Viewer, n: u64) -> f64 {
+    if n <= 1 || n > v.layout.sheets.len() { return 0.0 }
+    v.layout.sheets[n - 1].y.to_f64() / v.frame.scale - EDGE
+}
+
+/// The window lost the picture and needs it again.
+pub fn Viewer.repaint(mut v: Viewer) { v.stale = true }
+
+/// Whether something is under way, so that it's worth looking again soon.
+pub fn Viewer.busy(v: Viewer) -> bool { v.phase is .Opening || !v.asked.is_empty() || v.held != 0 }
+
+/// Bytes of pixels it holds.
+pub fn Viewer.memory(v: Viewer) -> u64 {
+    let n = v.pixels.len()
+    for t in v.tiles { n += t.pixels.len() }
+    n
+}
+
+fn limit(at: i64, whole: i64, seen: i64) -> i64 { std.num.clamp(at, 0, std.num.max(whole - seen, 0)) }
+
+/// Brings the picture up to date for a viewport `f` that is scrolled to `x`, `y`, in points. Both are put in
+/// range, and keep what is in the middle there when the zoom changes. True when `pixels` is a new picture.
+pub fn Viewer.turn(mut v: Viewer, mut x: f64, mut y: f64, f: Frame, now: u64) -> bool needs { Native } {
+    if v.phase is .Opening {
+        v.phase = v.doc.phase()
+        if v.phase is .Ready { v.sizes = v.doc.sizes(); v.stale = true }
+    }
+    if !(v.phase is .Ready) || f.w < 1 || f.h < 1 || !(f.scale > 0.0) { return false }
+    if !x.is_finite() { x = 0.0 }
+    if !y.is_finite() { y = 0.0 }
+    let px = (x * f.scale).round().to_i64()
+    let py = (y * f.scale).round().to_i64()
+    if f != v.frame {
+        let next = arrange(v.sizes, f)
+        let old = v.layout.k
+        if next.k != old {
+            if old > 0.0 {
+                let grown = next.k / old
+                if py > 0 { py = ((py + v.frame.h / 2).to_f64() * grown).to_i64() - f.h / 2 }
+                px = (next.w - f.w) / 2
+            }
+            v.doc.forget()
+            v.asked.clear()
+            v.tiles.clear()
+            v.held = std.num.max(now, 1)
+        } else if next.w != v.layout.w {
+            // The pages have moved sideways, and their tiles with them.
+            v.doc.forget()
+            v.asked.clear()
+            for t in mut v.tiles { t.cell.x += next.sheets[t.cell.page].x - v.layout.sheets[t.cell.page].x }
+        }
+        v.layout = move next
+        v.frame = f
+        v.stale = true
+    }
+    px = limit(px, v.layout.w, f.w)
+    py = limit(py, v.layout.h, f.h)
+    // What is off by less than a pixel stays, or slow turns of the wheel would get nowhere.
+    if (x * f.scale - px.to_f64()).abs() > 0.5 { x = px.to_f64() / f.scale }
+    if (y * f.scale - py.to_f64()).abs() > 0.5 { y = py.to_f64() / f.scale }
+    if px != v.x || py != v.y { v.x = px; v.y = py; v.stale = true }
+
+    let seen = v.layout.cells(v.x, v.y, f.w, f.h)
+    let near = v.layout.cells(v.x, v.y - f.h / 2, f.w, f.h * 2)
+    v.tiles.retain { t => near.any({ c => c.key == t.cell.key }) }
+    loop {
+        let key = v.doc.finished()
+        if key == 0 { break }
+        v.asked.retain { a => a != key }
+        let .Some(i) = near.find_index({ c => c.key == key }) else { let _ = v.doc.take(0); continue }
+        let c = near[i]
+        if v.doc.take((c.w * c.h * 4).to_u64()) is .Some(pixels) {
+            v.tiles.push(Tile { cell: c, pixels: move pixels })
+            if seen.any({ s => s.key == key }) { v.stale = true }
+        }
+    }
+    let missing = false
+    for c in seen { if !v.has(c.key) { missing = true; v.ask(c) } }
+    for c in near { if !v.has(c.key) { v.ask(c) } }
+    if missing && v.held != 0 && now < v.held + HOLD { return false }
+    v.held = 0
+    if !v.stale { return false }
+    v.stale = false
+    v.compose(seen)
+    true
+}
+
+priv fn Viewer.has(v: Viewer, key: u64) -> bool { v.tiles.any({ t => t.cell.key == key }) }
+
+priv fn Viewer.ask(mut v: Viewer, c: Cell) needs { Native } {
+    if v.asked.len() >= AHEAD || v.asked.contains(c.key) { return }
+    let s = v.layout.sheets[c.page]
+    let size = v.sizes[c.page]
+    v.asked.push(c.key)
+    v.doc.draw(Ask {
+        key: c.key, kx: s.w.to_f64() / size.w, ky: s.h.to_f64() / size.h, high: s.h
+        x: c.x - s.x, y: c.y - s.y, page: c.page.to_u32(), w: c.w.to_u32(), h: c.h.to_u32()
+    })
+}
+
+/// Puts the tiles in sight together. Where one isn't there yet the page is white.
+fn Viewer.compose(mut v: Viewer, seen: [Cell]) {
+    let f = v.frame
+    let row = (f.w * 4).to_u64()
+    v.w = f.w.to_u64()
+    v.h = f.h.to_u64()
+    if v.pixels.len() != row * v.h { v.pixels = std.Vec.filled(row * v.h, 255) }
+    let around: [u8; 4] = if f.dark { [0x26, 0x24, 0x23, 0xFF] } else { [0xE8, 0xE5, 0xE3, 0xFF] }
+    let blank: Vec<u8> = Vec.with_capacity(row)
+    for _ in 0..v.w { for b in around { blank.push(b) } }
+    let paper: Vec<u8> = std.Vec.filled(row, 255)
+    for i in 0..v.h { v.pixels.copy_from_slice(i * row, blank, 0, row) }
+    for c in seen {
+        let left = std.num.max(c.x, v.x)
+        let right = std.num.min(c.x + c.w, v.x + f.w)
+        let top = std.num.max(c.y, v.y)
+        let bottom = std.num.min(c.y + c.h, v.y + f.h)
+        if left >= right || top >= bottom { continue }
+        let n = ((right - left) * 4).to_u64()
+        let tile = v.tiles.find_index({ t => t.cell.key == c.key })
+        for y in top..bottom {
+            let to = (y - v.y).to_u64() * row + ((left - v.x) * 4).to_u64()
+            match tile {
+                .Some(i) => v.pixels.copy_from_slice(to, v.tiles[i].pixels, (((y - c.y) * c.w + left - c.x) * 4).to_u64(), n)
+                .None => v.pixels.copy_from_slice(to, paper, 0, n)
+            }
+        }
+    }
+}

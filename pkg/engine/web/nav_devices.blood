@@ -181,13 +181,100 @@ pub fn DeprecatedStorageQuota_request_quota(mut rt: js.Runtime, bytes: u64, done
     if rt.is_callable(done) { win_job(mut rt, 5, [done, js.Value.uint(std.num.min(bytes, STORAGE_BYTES))], 0) }
 }
 
-// -- No plugins and no PDF viewer: the lists are there and empty ------------------------------------
-// `pdfViewerEnabled` false and empty lists go together (the HTML standard, "PDF viewing support").
-// We show no built-in PDF viewer, so pages offer a download link instead.
+// -- The PDF viewer --------------------------------------------------------------------------------
+// `pdfViewerEnabled`, the plugins and their types go together (the HTML standard, "PDF viewing support"). Only a
+// window shows PDFs: `PageOptions.pdf_viewer`. Everywhere else a PDF is a download, the lists are empty and pages
+// offer a link instead. What the bindings call below has no runtime to ask, so it answers for a page without a
+// viewer, and a page with one gets properties of its own over that.
 pub struct Plugin {}
 pub struct MimeType {}
-pub fn NavigatorPlugins_plugins(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_PLUGIN_ARRAY) }
-pub fn NavigatorPlugins_mime_types(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_MIME_TYPE_ARRAY) }
+pub fn NavigatorPlugins_plugins(mut rt: js.Runtime) -> js.Value {
+    pdf_entries(mut rt)
+    win_object(mut rt, CLS_PLUGIN_ARRAY)
+}
+pub fn NavigatorPlugins_mime_types(mut rt: js.Runtime) -> js.Value {
+    pdf_entries(mut rt)
+    win_object(mut rt, CLS_MIME_TYPE_ARRAY)
+}
+pub fn NavigatorPlugins_pdf_viewer_enabled() -> bool { false }
+
+/// The names are the standard's, the same in every browser with a viewer.
+priv const PDF_PLUGINS: [str; 5] = ["PDF Viewer", "Chrome PDF Viewer", "Chromium PDF Viewer", "Microsoft Edge PDF Viewer", "WebKit built-in PDF"]
+priv const PDF_TYPES: [str; 2] = ["application/pdf", "text/pdf"]
+/// Marks in `Bindings.singletons`, above all class numbers: what this world has already.
+priv const PDF_FLAG: u16 = 64_990
+priv const PDF_LISTS: u16 = 64_991
+
+/// 0 is `pdfViewerEnabled`, 1 `item` and 2 `namedItem` of a list.
+priv fn pdf_native(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    rt.ret = js.TRUE
+    if id == 0 { return true }
+    try {
+        web.bind.need(mut rt, a, 1, if id == 1 { "PluginArray.item" } else { "PluginArray.namedItem" })?
+        let v = rt.arg(a, 0)
+        let key = if id == 1 { js.Key.index(rt.to_uint32(v)?) } else { rt.to_key(rt.to_string(v)?)? }
+        let list = rt.this(a)
+        let found: Option<js.Desc> = if list.is_object() { rt.get_own(list.ix(), key)? } else { .None }
+        // `length` and the methods are properties of the list, not things in it.
+        rt.ret = if found is .Some(d) && d.value.is_object() && !rt.is_callable(d.value) { d.value } else { js.NULL }
+        true
+    } catch { js.Throw { v } => rt.threw(v) }
+}
+
+/// Called whenever a script reaches for `navigator`.
+priv fn pdf_flag(mut rt: js.Runtime) {
+    if !rt.host.o.pdf_viewer || rt.host.bindings.singletons.contains(PDF_FLAG) { return }
+    rt.host.bindings.singletons.insert(PDF_FLAG, js.TRUE)
+    let m = rt.add_mod(js.NativeMod { f: pdf_native })
+    let p = prototype(mut rt, CLS_NAVIGATOR)
+    let get = rt.new_native(m, 0, "get pdfViewerEnabled", 0)
+    let key = rt.key("pdfViewerEnabled")
+    let _ = rt.ordinary_define(p.ix(), key, js.Desc.accessor(get, js.UNDEFINED, js.CONFIGURABLE | js.ENUMERABLE))
+}
+
+priv fn pdf_list(mut rt: js.Runtime, m: u32, list: js.Value, names: [str], items: [js.Value]) {
+    for i in 0..items.len() {
+        rt.define_flags(list, js.Key.index(i.to_u32()), items[i], js.CONFIGURABLE | js.ENUMERABLE)
+        let name = rt.key(names[i])
+        rt.define_flags(list, name, items[i], js.CONFIGURABLE)
+    }
+    rt.define_flags(list, js.sym.LENGTH, js.Value.uint(items.len()), js.CONFIGURABLE)
+    for f in [(1u32, "item"), (2u32, "namedItem")] {
+        let call = rt.new_native(m, f.0, f.1, 1)
+        let name = rt.key(f.1)
+        rt.define_flags(list, name, call, js.HIDDEN)
+    }
+}
+
+/// Fills the two lists. They are rooted for as long as the page lives, and hold their entries as properties, so
+/// no collection can take a wrapper away and leave its slot to something else.
+priv fn pdf_entries(mut rt: js.Runtime) {
+    sync_world(mut rt)
+    if !rt.host.o.pdf_viewer || rt.host.bindings.singletons.contains(PDF_LISTS) { return }
+    rt.host.bindings.singletons.insert(PDF_LISTS, js.TRUE)
+    let m = rt.add_mod(js.NativeMod { f: pdf_native })
+    let types: Vec<js.Value> = []
+    let plugins: Vec<js.Value> = []
+    for _ in PDF_TYPES { let h = add_mime_type(mut rt, MimeType {}); types.push(wrap_mime_type(mut rt, h)) }
+    let type_list = win_object(mut rt, CLS_MIME_TYPE_ARRAY)
+    pdf_list(mut rt, m, type_list, PDF_TYPES, types)
+    for _ in PDF_PLUGINS { let h = add_plugin(mut rt, Plugin {}); plugins.push(wrap_plugin(mut rt, h)) }
+    let plugin_list = win_object(mut rt, CLS_PLUGIN_ARRAY)
+    pdf_list(mut rt, m, plugin_list, PDF_PLUGINS, plugins)
+    for i in 0..plugins.len() {
+        win_text(mut rt, plugins[i], "name", PDF_PLUGINS[i])
+        win_text(mut rt, plugins[i], "description", "Portable Document Format")
+        win_text(mut rt, plugins[i], "filename", "internal-pdf-viewer")
+        pdf_list(mut rt, m, plugins[i], PDF_TYPES, types)
+    }
+    for i in 0..types.len() {
+        win_text(mut rt, types[i], "type", PDF_TYPES[i])
+        win_text(mut rt, types[i], "suffixes", "pdf")
+        win_text(mut rt, types[i], "description", "Portable Document Format")
+        win_put(mut rt, types[i], "enabledPlugin", plugins[0])
+    }
+}
 pub fn PluginArray_refresh() {}
 pub fn PluginArray_length() -> u32 { 0 }
 pub fn PluginArray_item(index: u32) -> Handle { NO_HANDLE }

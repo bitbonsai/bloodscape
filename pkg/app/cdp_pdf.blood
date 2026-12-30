@@ -1,0 +1,90 @@
+/// A PDF in the page's place, for a client that said it shows them (`--pdf-viewer`, which the macOS window passes).
+/// This process neither parses nor draws one. The document is an empty one with the PDF's address, so history,
+/// reload and a tab's sleep work as for any page, and the file waits in `Cdp.streams` for the client to fetch
+/// with `IO.read`. Nobody else's PDFs change: without the switch they are downloads.
+///
+/// `Page.navitaPdf` tells how far it is: `{state: "loading", name, received, total}`, then
+/// `{state: "ready", name, stream, size}` or `{state: "failed", name}`. The command of that name asks for it again.
+namespace app
+
+/// More than this is saved instead of shown: the window needs the whole file in memory.
+priv const MAX_PDF: u64 = 268_435_456
+
+priv struct PdfFile {
+    req: u64
+    name: str
+    stream: str
+    received: u64 = 0
+    total: u64 = 0
+    done: bool = false
+    failed: bool = false
+}
+
+/// Whether the client shows this answer to a navigation of the whole page.
+priv fn shows_pdf(p: web.Page, head: net.Head) -> bool {
+    if !p.host.o.pdf_viewer || !(web.essence(web.header(head, "content-type")) is "application/pdf" | "text/pdf") { return false }
+    (std.num.parse_u64(web.header(head, "content-length")) ?? 0) <= MAX_PDF
+}
+
+priv fn pdf_said(f: PdfFile) -> str {
+    let more = if f.failed { "\"state\":\"failed\"" }
+        else if f.done { "\"state\":\"ready\",\"stream\":\"${f.stream}\",\"size\":${f.received}" }
+        else { "\"state\":\"loading\",\"received\":${f.received},\"total\":${f.total}" }
+    "{$more,\"name\":${q(f.name)}}"
+}
+
+priv fn tell_pdf(mut c: Cdp) {
+    if c.pdf is .Some(f) { let text = pdf_said(f); c.emit(.Page, "Page.navitaPdf", text) }
+}
+
+/// The document goes, and the file with it, also one that is still on its way.
+priv fn drop_pdf(mut c: Cdp, mut p: web.Page) {
+    let .Some(f) = std.mem.replace(mut c.pdf, .None) else { return }
+    let _ = c.streams.remove(f.stream)
+    if c.downloads.find_index({ d => d.req == f.req }) is .Some(i) {
+        let id = net.ReqId { raw: f.req }
+        p.host.io.drop_response(id)
+        p.host.io.send(.Cancel(id))
+        let _ = try c.downloads.remove(i)
+        net_modes(mut c, mut p)
+    }
+}
+
+/// The answer to navigation `nav` is a PDF: show an empty document for it and keep its body.
+priv fn show_pdf(mut c: Cdp, mut p: web.Page, head: net.Head, nav: Nav) {
+    let name = suggested_name(head, nav.url, "")
+    c.nav = .None
+    if nav.session != 0 { c.answer(nav.session, nav.cmd, .Ok("{\"frameId\":\"${c.frames[0].id}\",\"loaderId\":\"${nav.loader}\"}")) }
+    replace_document(mut c, mut p, nav.url, nav.loader)
+    c.parkable = false
+    p.host.view.referrer = nav.referrer.clone()
+    let title = name.replace("&", "&amp;").replace("<", "&lt;")
+    let _ = p.host.set_content("<!DOCTYPE html><title>$title</title>", nav.url)
+    c.frames[0].url = p.host.doc.url.clone()
+    c.committed(p, 0)
+    let guid = c.fresh_id()
+    let total = std.num.parse_u64(web.header(head, "content-length")) ?? 0
+    c.pdf = .Some(PdfFile { req: nav.req, name, stream: "pdf-$guid", total })
+    p.host.io.tap.bodies = true
+    c.downloads.push(Download { req: nav.req, guid, view: true, announced: true, total, body: std.bytes.Bytes.new() })
+    tell_pdf(mut c)
+}
+
+/// More of the file is here. Clients hear of it every quarter of a megabyte.
+priv fn pdf_grew(mut c: Cdp, received: u64) {
+    let .Some(f) = c.pdf.clone() else { return }
+    if received < f.received + 262_144 { return }
+    f.received = received
+    c.pdf = .Some(move f)
+    tell_pdf(mut c)
+}
+
+priv fn pdf_ended(mut c: Cdp, move body: std.bytes.Bytes, failed: bool) {
+    let .Some(f) = c.pdf.clone() else { return }
+    f.received = body.len()
+    f.done = true
+    f.failed = failed || body.len() > MAX_PDF
+    if !f.failed { c.streams.insert(f.stream.clone(), std.bytes.Bytes.into_vec(move body)) }
+    c.pdf = .Some(move f)
+    tell_pdf(mut c)
+}

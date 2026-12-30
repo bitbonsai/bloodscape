@@ -57,6 +57,8 @@ pub struct Page {
     pub zoom_pct: u32 = ZOOM_DEFAULT
     /// Whether CDP `Runtime`/`Network`/`DOM` subscriptions are enabled for this tab's DevTools.
     pub devtools_enabled: bool = false
+    /// The PDF that shows in the document's place.
+    pub pdf: Option<PdfPage> = .None
     /// Where a crashed page was, or was going to.
     lost: str = ""
 }
@@ -103,6 +105,8 @@ priv enum Ask {
     DevToolsPreview { entry_id: u64 }
     /// DevTools Elements `DOM.getDocument` reply.
     DevToolsDom
+    /// A piece of the PDF on show.
+    PdfPart { fetch: u64 }
 }
 
 /// An address the person asked for that didn't open.
@@ -198,6 +202,7 @@ pub struct Browser {
     trip: u64 = 0
     history_gen: u64 = 0
     history_move_gen: u64 = 0
+    pdf_fetches: u64 = 0
     view: View
     next_id: u64 = 1
     waits: Vec<Wait> = []
@@ -627,6 +632,12 @@ priv fn Browser.scroll_back(mut b: Browser) {
 pub fn Browser.act(mut b: Browser, a: Act) {
     if b.gone != "" || !(b.page.state is .Live) { return }
     if !(a is .Blur) && (b.failure.is_some() || b.page.url == "") { return }
+    if b.page.pdf is .Some(_) && !(a is .Blur) {
+        if a is .Press { .. } | .Key { .. } { b.hint = "" }
+        let high = b.view.h.to_f64()
+        if std.mem.replace(mut b.page.pdf, .None) is .Some(p) { p.act(a, high); b.page.pdf = .Some(move p) }
+        return
+    }
     let scaled = scale_act_for_zoom(a.clone(), b.page.zoom_pct)
     if scaled is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = ""; b.gesture = true }
     // The person has gone elsewhere on the page by now.
@@ -677,7 +688,7 @@ pub fn Browser.hear(mut b: Browser, move note: Note) {
             // It has no epoch, so it may be of the site before.
             if b.layer_cast { return }
             if b.gone != "" || session != b.page.session { return }
-            if b.hiding_blank_startup() {
+            if b.hiding_blank_startup() || b.page.pdf.is_some() {
                 if picture.ack != 0 { b.shown(picture.ack) }
                 return
             }
@@ -732,7 +743,11 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             // It got to the background while its page was made.
             if b.aside { b.tell("Page.navitaTrimMemory", "{}", .Nothing) }
             b.start_cast()
-            if b.page.adopted { b.tell("Page.getFrameTree", "{}", .Frames) }
+            if b.page.adopted {
+                b.tell("Page.getFrameTree", "{}", .Frames)
+                // It may have become a PDF before we listened.
+                b.tell("Page.navitaPdf", "{}", .Nothing)
+            }
             b.request_history()
             if !b.aside && b.devtools.open { b.devtools_sync_tab() }
         }
@@ -828,6 +843,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
                 b.devtools.on_dom_document(body)
             }
         }
+        .PdfPart { fetch } => b.pdf_part_came(fetch, failed, body)
         .Nothing | .Create | .Context { .. } | .SeedCookies { .. } | .SeedStorage { .. } | .SaveCookiesChunk { .. } | .SaveStorageChunk { .. } => {}
     }
 }
@@ -922,6 +938,7 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
         return
     }
     if method == "Page.navitaPorts" { b.hear_ports(params); return }
+    if method == "Page.navitaPdf" { b.hear_pdf(params); return }
     if !b.aside && b.devtools.open {
         if method == "DOM.documentUpdated" {
             b.devtools.dom_root = .None
@@ -933,7 +950,15 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
     }
     if method == "Page.frameNavigated" {
         let .Some(frame) = params.get_view("frame") else { return }
-        if text_of(frame, "id") == b.page.target { b.arrived(frame_address(frame)) }
+        if text_of(frame, "id") == b.page.target {
+            // The pages that show go, also for another document of the same site. A reload comes back to its place.
+            let url = frame_address(frame)
+            if std.mem.replace(mut b.page.pdf, .None) is .Some(p) {
+                b.clear_surface()
+                if url == b.page.url && p.y > 0.0 { b.page.back_to = .Some(p.y) }
+            }
+            b.arrived(url)
+        }
         return
     }
     // The browser names a page's main frame after the page.

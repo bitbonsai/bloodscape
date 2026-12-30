@@ -1,0 +1,190 @@
+namespace shell
+
+/// The page process has `url`, a PDF of `size` bytes, ready.
+priv fn offers(mut s: Scene, url: str, size: u64) {
+    commit(mut s, url)
+    event(mut s, "Page.navitaPdf", "{\"state\":\"loading\",\"name\":\"a.pdf\",\"received\":0,\"total\":$size}")
+    event(mut s, "Page.navitaPdf", "{\"state\":\"ready\",\"name\":\"a.pdf\",\"stream\":\"pdf-1\",\"size\":$size}")
+}
+
+/// Answers the last request for a piece of the file.
+priv fn gives(mut s: Scene, out: str, data: str) {
+    let id = id_of(out, "IO.read")
+    assert id != 0
+    heard(mut s, "{\"id\":$id,\"sessionId\":\"S\",\"result\":{\"data\":\"${std.enc.base64_str(std.bytes.of_str(data), .Standard)}\",\"eof\":false}}")
+}
+
+priv fn pdf_of(s: Scene) -> PdfPage { if s.browser.page.pdf is .Some(p) { p.clone() } else { assert false; PdfPage {} } }
+
+/// The window has opened the file, and it has `pages` pages.
+priv fn opened(mut s: Scene, pages: u64) {
+    let p = pdf_of(s)
+    p.step = .Open
+    p.phase = .Ready
+    p.pages = pages
+    p.page = 1
+    s.browser.page.pdf = .Some(move p)
+}
+
+test "the window tells the browser that it shows PDFs only where it can" {
+    assert child_args("x", 1, 2).contains("--pdf-viewer") == pdf.supported()
+}
+
+test "a PDF is fetched piece by piece, and the page beneath stops sending pictures" {
+    let s = at("https://a.example/")
+    offers(mut s, "https://a.example/a.pdf", 10)
+    let out = sent(mut s)
+    assert out.contains("Page.stopScreencast") && out.contains("{\"handle\":\"pdf-1\",\"offset\":0,\"size\":2097152}")
+    assert s.browser.stale && s.browser.layer_begin
+    assert pdf_of(s).words() == "Loading PDF…"
+    gives(mut s, out, "%PDF-")
+    assert pdf_of(s).words() == "Loading PDF… 50%"
+    let next = sent(mut s)
+    assert next.contains("\"offset\":5")
+    gives(mut s, next, "1.4\n!")
+    let p = pdf_of(s)
+    assert p.step is .Here && p.body == std.bytes.of_str("%PDF-1.4\n!")
+    assert sent(mut s) == "" && s.trouble() == "" && s.bar.value == "https://a.example/a.pdf"
+    opened(mut s, 12)
+    assert pdf_of(s).words() == "" && pdf_of(s).counter() == "Page 1 / 12"
+}
+
+test "a file that breaks off, grows or is too large isn't shown" {
+    for data in ["", "more than ten bytes"] {
+        let s = at("https://a.example/")
+        offers(mut s, "https://a.example/a.pdf", 10)
+        gives(mut s, sent(mut s), data)
+        assert pdf_of(s).step is .Lost && pdf_of(s).body.is_empty() && pdf_of(s).words().contains("didn't arrive")
+        assert !sent(mut s).contains("IO.read")
+    }
+    let s = at("https://a.example/")
+    offers(mut s, "https://a.example/a.pdf", MAX_PDF + 1)
+    assert pdf_of(s).step is .Lost && !sent(mut s).contains("IO.read")
+    let t = at("https://a.example/")
+    commit(mut t, "https://a.example/a.pdf")
+    event(mut t, "Page.navitaPdf", "{\"state\":\"failed\",\"name\":\"a.pdf\"}")
+    assert pdf_of(t).step is .Lost
+    // What a page makes up means nothing.
+    let u = at("https://a.example/")
+    event(mut u, "Page.navitaPdf", "{\"state\":\"?\"}")
+    assert u.browser.page.pdf.is_none()
+}
+
+test "the next document takes the PDF's place, also on the same site, and late pieces are dropped" {
+    let s = at("https://a.example/")
+    offers(mut s, "https://a.example/a.pdf", 10)
+    let out = sent(mut s)
+    s.browser.stale = false
+    commit(mut s, "https://a.example/next")
+    assert s.browser.page.pdf.is_none() && s.browser.stale
+    gives(mut s, out, "%PDF-")
+    assert s.browser.page.pdf.is_none()
+    // A reload of the same file begins again, at the same place.
+    offers(mut s, "https://a.example/a.pdf", 10)
+    does(mut s, .Did(.Wheel { x: 1.0, y: 1.0, mods: 0, dx: 0.0, dy: 70.0 }))
+    let _ = sent(mut s)
+    offers(mut s, "https://a.example/a.pdf", 10)
+    assert pdf_of(s).y == 70.0
+    let again = sent(mut s)
+    gives(mut s, out, "%PDF-")
+    assert pdf_of(s).body.is_empty()
+    gives(mut s, again, "%PDF-")
+    assert pdf_of(s).body.len() == 5
+}
+
+test "the bar takes its height from the page" {
+    let s = at("https://a.example/")
+    s.wide = 1200.0
+    s.high = 864.0
+    let before = s.page_view()
+    offers(mut s, "https://a.example/a.pdf", 10)
+    assert s.page_view().h + PDF_BAR.to_u32() == before.h && s.page_view().w == before.w
+}
+
+test "the wheel and keys scroll the PDF, and the empty page beneath hears nothing" {
+    let s = at("https://a.example/")
+    offers(mut s, "https://a.example/a.pdf", 10)
+    opened(mut s, 3)
+    let _ = sent(mut s)
+    does(mut s, .Did(.Wheel { x: 1.0, y: 1.0, mods: 0, dx: 5.0, dy: 70.0 }))
+    assert pdf_of(s).x == 5.0 && pdf_of(s).y == 70.0
+    does(mut s, .Did(.Key { key: .Down, mods: 0, repeat: false }))
+    assert pdf_of(s).y == 110.0
+    does(mut s, .Did(.Key { key: .PageDown, mods: 0, repeat: false }))
+    assert pdf_of(s).y == 110.0 + 560.0
+    does(mut s, .Did(.Key { key: .Space, mods: SHIFT, repeat: false }))
+    assert pdf_of(s).y == 110.0
+    does(mut s, .Did(.Key { key: .Down, mods: META, repeat: false }))
+    does(mut s, .Did(.Press { x: 1.0, y: 1.0, mods: 0, button: .Left, clicks: 1 }))
+    does(mut s, .Did(.Text { text: "x", mods: 0 }))
+    assert pdf_of(s).y == 110.0 && sent(mut s) == ""
+    does(mut s, .Did(.Key { key: .Home, mods: 0, repeat: false }))
+    assert pdf_of(s).y == 0.0
+}
+
+test "the buttons go from page to page and stop at both ends" {
+    let p = PdfPage { page: 2, pages: 3 }
+    p.step_page(true)
+    assert p.go == 3
+    p.page = 3
+    p.step_page(true)
+    assert p.go == 3
+    p.step_page(false)
+    assert p.go == 2
+    p.page = 1
+    p.step_page(false)
+    assert p.go == 1
+    let none = PdfPage {}
+    none.step_page(true)
+    assert none.go == 0 && none.counter() == ""
+}
+
+test "a tab in the background keeps its place in the PDF but not the file" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    page_event(mut s, 1, "Page.navitaPdf", "{\"state\":\"ready\",\"name\":\"a.pdf\",\"stream\":\"pdf-1\",\"size\":4}")
+    assert s.browser.out.contains("IO.read")
+    let id = id_of(s.browser.out.replace("\0", "\n"), "IO.read")
+    s.browser.out = ""
+    hears(mut s, "{\"id\":$id,\"sessionId\":\"S1\",\"result\":{\"data\":\"JVBERg==\"}}")
+    assert pdf_of(s).step is .Here
+    opened(mut s, 5)
+    if std.mem.replace(mut s.browser.page.pdf, .None) is .Some(p) { p.y = 900.0; s.browser.page.pdf = .Some(move p) }
+    let first = pdf_of(s).fetch
+    act_on(mut s, .PickNth { n: 1 })
+    assert s.browser.page.pdf.is_none()
+    let away = sent(mut s)
+    assert away.contains("startScreencast") && !away.contains("IO.read")
+    if s.browser.held[0].page.pdf is .Some(p) { assert p.body.is_empty() && p.fetch == 0 && p.y == 900.0 && p.step is .Loading } else { assert false }
+    act_on(mut s, .PickNth { n: 2 })
+    let back = s.browser.out.clone()
+    assert back.contains("IO.read") && !back.contains("startScreencast")
+    assert pdf_of(s).fetch > first && pdf_of(s).y == 900.0
+}
+
+test "a PDF that becomes ready in the background waits for its tab" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let epoch = s.browser.epoch
+    page_event(mut s, 0, "Page.navitaPdf", "{\"state\":\"ready\",\"name\":\"a.pdf\",\"stream\":\"pdf-1\",\"size\":4}")
+    assert s.browser.out == "" && s.browser.epoch == epoch && s.browser.page.pdf.is_none()
+    act_on(mut s, .PickNth { n: 1 })
+    assert s.browser.out.contains("IO.read") && !s.browser.out.contains("startScreencast")
+}
+
+test "a crash takes the PDF along" {
+    let s = at("https://a.example/")
+    offers(mut s, "https://a.example/a.pdf", 10)
+    heard(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T\"}}")
+    assert s.browser.page.pdf.is_none() && s.trouble().contains("crashed")
+}
+
+test "saving never writes over a file, and the name can't leave the folder" {
+    provide { std.sys.MemFs } {
+        let a = save_pdf("/d", "../x.pdf", b"one")
+        assert a == "/d/_x.pdf" && std.sys.Fs.read(a)? == b"one"
+        assert save_pdf("/d", "../x.pdf", b"two") == "/d/_x (1).pdf"
+        assert std.sys.Fs.read(a)? == b"one"
+        assert save_pdf("/d", "report", b"") == "/d/report.pdf" && save_pdf("/d", "R.PDF", b"") == "/d/R.PDF"
+    }
+}
