@@ -128,6 +128,10 @@ pub enum Msg {
     DevToolsAnim
     /// The sidebar is on its way.
     SidebarAnim
+    /// macOS trackpad horizontal swipe gestures (page Back/Forward + Space/Profile swipe).
+    PageWheel { right: bool, x: f32, y: f32, mods: ui.Mods, dx: f32, dy: f32, precise: bool }
+    SidebarSwipe { profile: bool, dx: f32, dy: f32, precise: bool }
+    GestureAnim
     /// DevTools Mobile & Responsive Device Mode (`Cmd+Shift+M`, DevTools `📱`, Command Palette).
     DeviceToggle
     Device(DeviceMsg)
@@ -201,6 +205,9 @@ pub struct Scene {
     pub setup: Setup = Setup {}
     /// Same-window Profile and Space switch horizontal slide + fade spring animation.
     pub transition: ProfileTransition = ProfileTransition {}
+    /// Trackpad two-finger horizontal swipe state for page Back/Forward and Space/Profile switching.
+    pub nav_swipe: NavSwipeState = NavSwipeState {}
+    pub space_swipe: SpaceSwipeState = SpaceSwipeState {}
     /// Which half of `PAGE_SLOTS` and of `LAYER_SLOTS` is for the page on show, and which slot there it has.
     pane: u64 = 0
     pub face: u64 = 0
@@ -771,6 +778,7 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
         }
         }
         draw_pane_mark(s, k, trouble != "" || page.reader.is_some(), mut v)
+        draw_nav_swipe_indicator(s, k, mut v)
         let over = s.drawer_over(k.area)
         if k.focus { draw_toast(s, over, mut v) }
         if k.focus && s.browser.active_download is .Some(dl) {
@@ -807,10 +815,20 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
             return match e.kind {
                 .Key { key: .Escape, .. } => .Send(.ReaderClose)
                 .Key { key, .. } => if reader_scroll(key, e.mods, s.browser.view.h.to_f32()) is .Some(dy) { .Send(.ReaderScroll { dy }) } else { .Pass }
+                .Wheel { dx, dy, precise } => {
+                    if precise && (is_horizontal_swipe(dx, dy) || s.nav_swipe.active() || s.nav_swipe.cooldown || modifier_swipe_target(e.mods).is_some()) {
+                        .Send(.PageWheel { right, x: e.x, y: e.y, mods: e.mods, dx, dy, precise })
+                    } else {
+                        .Pass
+                    }
+                }
                 .Focus => .Send(if split { .FocusPane { right } } else { .PageFocus })
                 .Blur => .Send(if split { .InPane { right, act: .Blur } } else { .Did(.Blur) })
                 _ => .Pass
             }
+        }
+        if e.kind is .Wheel { dx, dy, precise } && precise {
+            return .Send(.PageWheel { right, x: e.x, y: e.y, mods: e.mods, dx, dy, precise })
         }
         if e.kind is .Key { key, .. } {
             if route_clipboard_key(key, e.mods, .Page) is .Some(ca) {
@@ -903,6 +921,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.transition.active { sh.every("profile_anim", std.time.millis(8), .ProfileAnim) }
     if s.browser.devtools.slide.active { sh.every("devtools_anim", std.time.millis(8), .DevToolsAnim) }
     if s.side.active { sh.every("sidebar_anim", std.time.millis(8), .SidebarAnim) }
+    if s.nav_swipe.needs_tick() || s.space_swipe.needs_tick() { sh.every("gesture_anim", std.time.millis(8), .GestureAnim) }
     if s.browser.beside is .Some(p) { declare_beside(p.show, mut sh) }
     if !s.closing && s.browser.gone == "" { sh.every("tick", std.time.seconds(s.setup.tick_secs.to_i64()), .Tick) }
     if s.follow_system && !s.closing { sh.every("theme", std.time.millis(1000), .CheckTheme) }
@@ -944,7 +963,9 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Close => { s.closing = true; cmds.quit() }
         // `Shown.turn` does what is due.
-        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim => {}
+        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim | .GestureAnim => {}
+        .PageWheel { right, x, y, mods, dx, dy, precise } => s.handle_page_wheel(right, x, y, mods, dx, dy, precise, mut cmds)
+        .SidebarSwipe { profile, dx, dy, precise } => s.handle_space_swipe(if profile { .Profile } else { .Space }, dx, dy, precise, mut cmds)
         .CheckTheme => if s.follow_system { s.check_theme = true }
         .Locate => locate(mut s, mut cmds)
         .Edit(change) => {
@@ -1262,7 +1283,7 @@ priv fn Scene.begin_slide(mut s: Scene, out: Option<HeldPage>, from_ix: u64, to_
 }
 
 /// The Spaces of the Profile on show, in the order the sidebar has them.
-priv fn Scene.space_order(s: Scene) -> Vec<u64> {
+fn Scene.space_order(s: Scene) -> Vec<u64> {
     let pid = s.browser.active_profile_id()
     let out: Vec<u64> = []
     for x in s.browser.workspace.spaces { if x.profile_id == pid { out.push(x.id) } }
@@ -1598,6 +1619,17 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if w.scene.side.active {
         w.scene.step_sidebar(std.perf.now_ns())
         w.runner.invalidate(.Main)
+    }
+    if w.scene.nav_swipe.needs_tick() || w.scene.space_swipe.needs_tick() {
+        let now_ns = std.perf.now_ns()
+        let nav_act = w.scene.nav_swipe.step(now_ns)
+        let sp_changed = w.scene.space_swipe.step(now_ns)
+        if nav_act is .Trigger { forward } {
+            let _ = w.runner.send(mut w.scene, .Main, if forward { .Forward } else { .Back }, update_scene)
+            w.runner.invalidate(.Main)
+        } else if nav_act is .Consumed || sp_changed {
+            w.runner.invalidate(.Main)
+        }
     }
     if std.mem.replace(mut w.scene.check_theme, false) && w.scene.follow_system {
         if w.scene.set_theme(system_appearance()) { w.runner.invalidate(.Main) }
