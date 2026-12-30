@@ -23,6 +23,44 @@ SOURCES = {
     "libdatachannel": ("https://github.com/paullouisageneau/libdatachannel", "v0.25.0", "af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc"),
     "mbedtls": ("https://github.com/Mbed-TLS/mbedtls", "v3.6.5", "e185d7fd85499c8ce5ca2a54f5cf8fe7dbe3f8df"),
 }
+# The only changes to the sources, both for data that is added to a call that had none.
+# - The library starts SCTP at the other side's offer, finds no answer of ours to go by, and ends the connection. It has to
+#   wait for the answer.
+# - What the other side sent before that is replayed as soon as we listen, and waits there for our own first packet, which
+#   is only sent after that, by the same thread: that thread, the window's, would stand still forever. We send first. What
+#   comes in between is kept for us.
+PATCHES = {
+    "src/impl/sctptransport.cpp": [
+        ("""	registerIncoming();
+	connect();
+}""", """	connect();
+	registerIncoming();
+}"""),
+    ],
+    "src/impl/peerconnection.cpp": [
+        ("""		if (!sctpTransport && dtlsTransport &&
+		    dtlsTransport->state() == Transport::State::Connected)
+			initSctpTransport();
+	} else {""", """		auto ours = localDescription();
+		if (!sctpTransport && dtlsTransport && ours && ours->hasApplication() &&
+		    dtlsTransport->state() == Transport::State::Connected)
+			initSctpTransport();
+	} else {"""),
+        ("""	mProcessor.enqueue(&PeerConnection::trigger<Description>, shared_from_this(),
+	                   &localDescriptionCallback, std::move(description));
+}""", """	if (description.type() != Description::Type::Offer && description.hasApplication()) {
+		auto theirs = remoteDescription();
+		auto dtlsTransport = std::atomic_load(&mDtlsTransport);
+		if (theirs && theirs->hasApplication() && !std::atomic_load(&mSctpTransport) && dtlsTransport &&
+		    dtlsTransport->state() == Transport::State::Connected)
+			initSctpTransport();
+	}
+
+	mProcessor.enqueue(&PeerConnection::trigger<Description>, shared_from_this(),
+	                   &localDescriptionCallback, std::move(description));
+}"""),
+    ],
+}
 # Mbed TLS leaves both out by default: DTLS-SRTP carries the media keys, and calls use several threads.
 MBEDTLS_CONFIG = """#define MBEDTLS_SSL_DTLS_SRTP
 #define MBEDTLS_THREADING_C
@@ -47,6 +85,20 @@ def fetch(name):
     return where
 
 
+def patch(where):
+    for name, changes in PATCHES.items():
+        path = where / name
+        text = path.read_text()
+        for old, new in changes:
+            if new in text:
+                continue
+            if text.count(old) != 1:
+                sys.exit(f"{path} isn't what the patch was made for")
+            text = text.replace(old, new)
+        if text != path.read_text():
+            path.write_text(text)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=pathlib.Path, default=ROOT / "out")
@@ -56,6 +108,7 @@ def main():
     cmake = [shutil.which("cmake")] if shutil.which("cmake") else ["uvx", "--from", "cmake", "cmake"]
     jobs = str(max(1, (os.cpu_count() or 4) // 2))
     rtc, tls = fetch("libdatachannel"), fetch("mbedtls")
+    patch(rtc)
     WORK.mkdir(parents=True, exist_ok=True)
     config = WORK / "mbedtls_user_config.h"
     config.write_text(MBEDTLS_CONFIG)

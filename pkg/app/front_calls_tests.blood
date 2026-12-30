@@ -1,0 +1,122 @@
+namespace app
+
+priv const CALL_KEY: str = "0123456789abcdef0123456789abcdef"
+
+/// A browser process with a window at `out` as client 0, and two targets of it: 0 has a process, 1 is a popup in it.
+priv fn call_front(out: str) -> Front needs { std.sys.Host } fails { std.sys.IoError, std.os.Errno } {
+    let f = Front {
+        cfg: CdpConfig { page: CdpPageConfig { webrtc: true } }, poller: std.sys.Poll.open()?, port: 0, browser_id: "test", by_sid: Map.new(), env: []
+        scratch: std.bytes.Bytes.zeroed(1024)
+    }
+    f.contexts.push(Context { id: "C", storage: Map.new(), names: Map.new() })
+    let fd = std.os.into_raw(std.sys.Fs.open(out, .ReadWriteCreate)?)
+    let p = new_peer(fd, 16)
+    p.pipe = true
+    let _ = add_peer(mut f, move p)
+    f.sessions.push(Sess { live: false, sid: "", kind: .Browser, peer: std.u64.MAX })
+    for i in 0u32..2 {
+        f.targets.push(Target { id: "T$i", tab: "", ctx: "C", rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), link_id: if i == 0 { 7 } else { 0 }, host: if i == 0 { .None } else { .Some(0) }, win: i })
+        f.sessions.push(Sess { sid: "S$i", kind: .Page, peer: 0, target: i })
+    }
+    f
+}
+
+priv fn call_end(move f: Front) needs { std.sys.Host, std.os.Libc } {
+    std.os.close_quiet(std.os.from_raw(f.peers[0].fd))
+    std.sys.Poll.close(mut f.poller) ?? ()
+}
+
+/// What the window got since the last look.
+priv fn call_heard(mut f: Front, out: str, mut seen: u64) -> Vec<std.json.Value> needs { std.sys.Host, std.os.Libc, Sys } fails { std.sys.IoError } {
+    flush_owed(mut f)
+    let all: Vec<std.json.Value> = []
+    let bytes = std.sys.Fs.read(out)?
+    let part = std.text.from_utf8_lossy(bytes[seen..])
+    seen = bytes.len()
+    for line in part.split("\0") { if line != "" { all.push(std.json.Value.parse(line) ?? .Null) } }
+    all
+}
+
+test "only an origin that was served to the page process is stamped, and what the page says can't change the stamp" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("calls")?
+        defer std.r#test.TempDir.close(move dir)?
+        let out = dir.join("out")?
+        let f = call_front(out)?
+        let seen: u64 = 0
+        let ask = "{\"op\":\"rtc\",\"text\":${q("{\"page\":1,\"ops\":[]}\",\"origin\":\"https://meet.example\",\"key\":\"x")}}"
+        // Nobody makes calls yet.
+        page_control(mut f, 0, std.bytes.of_str(ask))
+        assert call_heard(mut f, out, mut seen)?.is_empty()
+        assert (try take_calls(mut f, 1, "short")).is_err()
+        take_calls(mut f, 1, CALL_KEY)?
+        assert (try take_calls(mut f, 1, "ffffffffffffffffffffffffffffffff")).is_err()
+
+        // The page process says where it is. No document came from there.
+        page_control(mut f, 0, b"{\"op\":\"info\",\"url\":\"https://meet.example/a\",\"title\":\"\"}")
+        page_control(mut f, 0, std.bytes.of_str(ask))
+        let a = call_heard(mut f, out, mut seen)?
+        assert a.len() == 1 && j_str(a[0], "method") == "Page.bloodscapeRtc" && j_str(a[0], "sessionId") == "S0"
+        let p = j_at(a[0], "params")
+        assert j_str(p, "key") == CALL_KEY && j_str(p, "origin") == "" && !j_bool(p, "alone", true) && j_num(p, "doc", -1.0) == 0.0
+        assert j_str(p, "text") == "{\"page\":1,\"ops\":[]}\",\"origin\":\"https://meet.example\",\"key\":\"x"
+
+        // The network process saw one, and of another page process's link nothing counts here.
+        document_came(mut f, 0, 8, "https://other.example", true)
+        assert call_heard(mut f, out, mut seen)?.is_empty()
+        document_came(mut f, 0, 7, "https://meet.example", true)
+        let b = call_heard(mut f, out, mut seen)?
+        assert b.len() == 1 && !j_has(j_at(b[0], "params"), "text")
+        assert j_str(j_at(b[0], "params"), "origin") == "https://meet.example" && j_bool(j_at(b[0], "params"), "alone", false) && j_num(j_at(b[0], "params"), "doc", 0.0) == 1.0
+
+        // A popup in the same process gets a document from elsewhere: nobody in it is alone any more.
+        document_came(mut f, 0, 7, "https://evil.example", false)
+        let c = call_heard(mut f, out, mut seen)?
+        assert c.len() == 1 && !j_bool(j_at(c[0], "params"), "alone", true) && j_num(j_at(c[0], "params"), "doc", 0.0) == 2.0
+        page_control(mut f, 1, b"{\"op\":\"info\",\"url\":\"https://evil.example/\",\"title\":\"\"}")
+        page_control(mut f, 1, std.bytes.of_str(ask))
+        let d = call_heard(mut f, out, mut seen)?
+        assert d.len() == 1 && j_str(d[0], "sessionId") == "S1" && j_str(j_at(d[0], "params"), "origin") == "https://evil.example"
+
+        // Another process begins with nothing.
+        forget_shown(mut f.targets[0].shown)
+        assert j_str(std.json.Value.parse("{${call_stamp(CALL_KEY, f.targets[0].shown, false, f.targets[0].url)}}")?, "origin") == ""
+        call_end(move f)
+    }
+}
+
+test "a page that says too much ends its own call, and is heard again with its next document" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("calls")?
+        defer std.r#test.TempDir.close(move dir)?
+        let out = dir.join("out")?
+        let f = call_front(out)?
+        let seen: u64 = 0
+        take_calls(mut f, 1, CALL_KEY)?
+        let text = std.text.from_utf8(Vec.filled(MAX_CALL_FRAME, 'a'))?
+        front_call(mut f, 0, text, text.len())
+        front_call(mut f, 0, text, text.len() + 1)
+        front_call(mut f, 0, "more", 4)
+        // One window's excess is not another's.
+        front_call(mut f, 1, "mine", 4)
+        let a = call_heard(mut f, out, mut seen)?
+        assert a.len() == 3
+        assert j_str(j_at(a[0], "params"), "text").len() == MAX_CALL_FRAME
+        assert j_bool(j_at(a[1], "params"), "over", false) && !j_has(j_at(a[1], "params"), "text")
+        assert j_str(a[2], "sessionId") == "S1" && j_str(j_at(a[2], "params"), "text") == "mine"
+        document_came(mut f, 0, 7, "https://meet.example", true)
+        front_call(mut f, 0, "again", 5)
+        // Short, but six times as long once it is quoted.
+        front_call(mut f, 0, std.text.from_utf8(Vec.filled(2_000_000, 1))?, 2_000_000)
+        let b = call_heard(mut f, out, mut seen)?
+        assert b.len() == 4 && j_str(j_at(b[2], "params"), "text") == "again" && j_bool(j_at(b[3], "params"), "over", false)
+        call_end(move f)
+    }
+}
+
+test "a page process that began with a file of the user was never at one site alone" {
+    let s = Shown { origins: ["https://meet.example"], alone: true, count: 1 }
+    assert call_stamp(CALL_KEY, s, false, "https://meet.example/a").contains("\"alone\":true")
+    let filed = call_stamp(CALL_KEY, s, true, "https://meet.example/a")
+    assert filed.contains("\"origin\":\"https://meet.example\"") && filed.contains("\"alone\":false")
+}

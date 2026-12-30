@@ -14,6 +14,10 @@ pub struct RTCDataChannel {
     /// "connecting", "open", "closing" or "closed".
     priv state: str = "connecting"
     priv queued: u64 = 0
+    /// Sizes of the messages the window hasn't answered for, from `landed` on, and their sum. The rest of `queued` waits in the window.
+    priv flight: Vec<u32> = []
+    priv landed: u64 = 0
+    priv flying: u64 = 0
     priv low: u32 = 0
     priv binary: BinaryType = .Arraybuffer
 }
@@ -40,6 +44,9 @@ pub fn RTCPeerConnection_create_data_channel(mut rt: js.Runtime, this: Handle, l
     let stream: Option<u16> = if init.negotiated { init.id } else { .None }
     if stream == .Some(65535) { fail rt.type_error("The id is out of range") }
     if rt.host.platform.rtc.count(RTC_CHANNEL) >= MAX_CHANNELS { fail win_error(mut rt, "OperationError", "Too many data channels") }
+    rtc_room(mut rt)?
+    let names = "\"label\":${quoted(label)},\"protocol\":${quoted(init.protocol)}"
+    if names.len() > RTC_LONGEST_OP - 512 { fail rt.type_error("The label or protocol is too long") }
     let id = rtc_number(mut rt.host, RTC_CHANNEL)
     let v = new_channel(mut rt, RTCDataChannel {
         id, peer, label: base.own(label), protocol: init.protocol.clone(), ordered: init.ordered, life: init.max_packet_life_time
@@ -48,7 +55,7 @@ pub fn RTCPeerConnection_create_data_channel(mut rt: js.Runtime, this: Handle, l
     let life: i32 = if init.max_packet_life_time is .Some(n) { n.to_i32() } else { -1 }
     let retries: i32 = if init.max_retransmits is .Some(n) { n.to_i32() } else { -1 }
     let number: i32 = if stream is .Some(n) { n.to_i32() } else { -1 }
-    rtc_say(mut rt.host, "\"op\":\"dc\",\"pc\":$peer,\"dc\":$id,\"label\":${quoted(label)},\"protocol\":${quoted(init.protocol)},\"ordered\":${init.ordered},\"life\":$life,\"retx\":$retries,\"id\":$number,\"negotiated\":${init.negotiated}")
+    rtc_say(mut rt.host, "\"op\":\"dc\",\"pc\":$peer,\"dc\":$id,$names,\"ordered\":${init.ordered},\"life\":$life,\"retx\":$retries,\"id\":$number,\"negotiated\":${init.negotiated}")
     v
 }
 
@@ -83,10 +90,31 @@ pub fn RTCDataChannel_send(mut rt: js.Runtime, this: Handle, data: js.Value) fai
         else { text = true; std.bytes.of_str(rt.to_text(data)?) }
     if rt.host.slots.rtc_data_channel.at[this.ix].state != "open" { fail dom_error(mut rt, "InvalidStateError", "RTCDataChannel.readyState is not 'open'") }
     if bytes.len() > RTC_LARGEST { fail rt.type_error("The message is larger than maxMessageSize") }
-    // What the window hasn't taken yet is memory of this process.
-    if rt.host.slots.rtc_data_channel.at[this.ix].queued.saturating_add(bytes.len()) > 16_777_216 { fail dom_error(mut rt, "OperationError", "RTCDataChannel send queue is full") }
+    // What hasn't left is memory of this process, of the window, or on its way between them. All channels share it.
+    let here = rt.host.at
+    let (unsent, messages) = rtc_unsent(mut rt.host, here)
+    if unsent + bytes.len() > RTC_UNSENT || messages >= RTC_IN_FLIGHT || rt.host.platform.rtc.full() { fail dom_error(mut rt, "OperationError", "RTCDataChannel send queue is full") }
     rt.host.slots.rtc_data_channel.at[this.ix].queued += bytes.len()
+    rt.host.slots.rtc_data_channel.at[this.ix].flying += bytes.len()
+    rt.host.slots.rtc_data_channel.at[this.ix].flight.push(bytes.len().to_u32())
+    channel_unsent(mut rt, this)
     rtc_say(mut rt.host, "\"op\":\"send\",\"dc\":${rt.host.slots.rtc_data_channel.at[this.ix].id},\"bin\":${!text},\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"")
+}
+
+priv fn channel_unsent(mut rt: js.Runtime, h: Handle) {
+    let c: view RTCDataChannel = rt.host.slots.rtc_data_channel.at[h.ix]
+    let (id, bytes, messages) = (c.id, c.queued, c.flight.len() - c.landed)
+    rtc_note_unsent(mut rt.host, id, bytes, messages)
+}
+
+/// The window answered for the oldest message that it hadn't: taken, or refused.
+priv fn channel_landed(mut c: RTCDataChannel) {
+    if c.landed >= c.flight.len() { return }
+    let n = c.flight[c.landed].to_u64()
+    c.landed += 1
+    c.flying -= n
+    if c.landed == c.flight.len() { c.flight.clear(); c.landed = 0 }
+    else if c.landed >= 4096 { c.flight = c.flight.slice(c.landed, c.flight.len()); c.landed = 0 }
 }
 
 priv fn channel_event(mut rt: js.Runtime, ev: str, v: std.json.Value) {
@@ -114,9 +142,12 @@ priv fn channel_event(mut rt: js.Runtime, ev: str, v: std.json.Value) {
         }
         "dcsent" => {
             let before = rt.host.slots.rtc_data_channel.at[h.ix].queued
-            let after = said_number(v, "buffered")
+            // `low` says that nothing was sent just now: the window's own queue got shorter.
+            if !said_true(v, "low") { channel_landed(mut rt.host.slots.rtc_data_channel.at[h.ix]) }
+            let after = said_number(v, "buffered").saturating_add(rt.host.slots.rtc_data_channel.at[h.ix].flying)
             let low = rt.host.slots.rtc_data_channel.at[h.ix].low.to_u64()
             rt.host.slots.rtc_data_channel.at[h.ix].queued = after
+            channel_unsent(mut rt, h)
             if before > low && after <= low { let _ = fire_event(mut rt, r, "bufferedamountlow", false, false, false) }
         }
         "dcclosed" => {
@@ -124,6 +155,11 @@ priv fn channel_event(mut rt: js.Runtime, ev: str, v: std.json.Value) {
             let _ = fire_event(mut rt, r, "close", false, false, false)
         }
         _ => {
+            let c: view RTCDataChannel = rt.host.slots.rtc_data_channel.at[h.ix]
+            let left = c.queued - c.flying
+            channel_landed(mut rt.host.slots.rtc_data_channel.at[h.ix])
+            rt.host.slots.rtc_data_channel.at[h.ix].queued = left + rt.host.slots.rtc_data_channel.at[h.ix].flying
+            channel_unsent(mut rt, h)
             let message = said_text(v, "message")
             let error = win_error(mut rt, "OperationError", message).v
             let e = ErrorEvent_new(mut rt, "error", ErrorEventInit { message: move message, error })

@@ -1,0 +1,117 @@
+/// Calls of pages, between their processes and the window: pkg/webrtc/WIRE.md.
+///
+/// A page process says what its scripts want in a control frame. It can't write to the window about that itself: the
+/// event is made here, and carries a secret that the window gave this process and no page process ever gets. So
+/// whatever a page process that has been taken over writes into its own messages, the window doesn't take it for this.
+/// The event also says where the page is as far as somebody other than the page knows it: a document of that origin has
+/// to have come over the network to this very page process (`net.HostSay.Document`).
+namespace app
+
+/// What one page process may say in one go. More ends the call that said it.
+priv const MAX_CALL_FRAME: u64 = 4_194_304
+/// The same as the event has it, quoted. The window reads messages of up to four times this (`shell.MAX_MESSAGE` is twice).
+priv const MAX_CALL_EVENT: u64 = 8_388_608
+priv const MAX_ORIGINS: u64 = 64
+
+/// The client that makes the calls.
+priv struct CallClient { peer: u64, key: str }
+
+/// The documents that a page process got for its windows.
+priv struct Shown {
+    origins: Vec<str> = []
+    /// All of them came from one origin.
+    alone: bool = false
+    /// It only grows, also when another process takes over.
+    count: u64 = 0
+}
+
+/// What the client was told about the calls of one window.
+priv struct CallTold {
+    stamp: str = ""
+    /// The `Shown.count` at which its page said too much: until another document comes nothing of it is passed on.
+    over: Option<u64> = .None
+}
+
+priv fn Shown.add(mut s: Shown, origin: str, alone: bool) {
+    s.count += 1
+    s.alone = alone
+    if !s.origins.contains(origin) && s.origins.len() < MAX_ORIGINS { s.origins.push(origin.clone()) }
+}
+
+/// Another process takes over.
+priv fn forget_shown(mut s: Shown) {
+    s.origins.clear()
+    s.alone = false
+}
+
+/// Who the window at `url` is. The page process says what `url` is, so it counts only for an origin that was served to it.
+/// `filed`: it was given a file of the user, maybe as a page, which no server had a part in. So it wasn't always there alone.
+priv fn call_stamp(key: str, s: Shown, filed: bool, url: str) -> str {
+    let claimed = if (try std.url.parse(url)).ok() is .Some(u) { u.origin() } else { "" }
+    let origin = if s.origins.contains(claimed) { claimed } else { "" }
+    "\"key\":${q(key)},\"origin\":${q(origin)},\"alone\":${s.alone && !filed && origin != ""},\"doc\":${s.count}"
+}
+
+/// The parameters of the event for `text`, which goes as one string: nothing in it can pass for a field beside it. None when
+/// it is too long.
+priv fn call_event(stamp: str, text: str) -> Option<str> {
+    if text.len() > MAX_CALL_FRAME { return .None }
+    let quoted = q(text)
+    if quoted.len() > MAX_CALL_EVENT { return .None }
+    .Some("{$stamp,\"text\":$quoted}")
+}
+
+/// `Browser.bloodscapeCalls`: this client makes the calls. It has to be at the other end of our pipe, and the first to ask.
+priv fn take_calls(mut f: Front, s: u32, key: str) fails { CdpError } {
+    let peer = f.sessions[s].peer
+    if !f.cfg.page.webrtc || peer >= f.peers.len() || !f.peers[peer].pipe || f.cfg.private_clients { fail cdp_fail("Calls need the local browser pipe and --webrtc") }
+    if f.calls_for.is_some() { fail cdp_fail("Another client makes the calls") }
+    if key.len() < 32 || key.len() > 128 || !is_hex(key) { fail cdp_params("Invalid key") }
+    f.calls_for = .Some(CallClient { peer, key: key.clone() })
+}
+
+priv fn tell_call(mut f: Front, t: u64, params: str) needs { std.sys.Poll, Sys } {
+    let .Some(c) = f.calls_for else { return }
+    let peer = c.peer
+    let texts: Vec<str> = []
+    for s in f.sessions { if s.live && s.peer == peer && s.kind is .Page && s.target.to_u64() == t { texts.push(cdp_event(s.sid, "Page.bloodscapeRtc", params)) } }
+    for x in texts { say(mut f, peer, x) }
+}
+
+/// A control frame `rtc` of target `t`, which was `size` bytes.
+priv fn front_call(mut f: Front, t: u64, text: str, size: u64) needs { std.sys.Poll, Sys } {
+    let .Some(c) = f.calls_for else { return }
+    let host = host_of(f, t)
+    let count = f.targets[host].shown.count
+    if f.targets[t].call.over == .Some(count) { return }
+    let stamp = call_stamp(c.key, f.targets[host].shown, f.targets[host].filed, f.targets[t].url)
+    f.targets[t].call.stamp = stamp.clone()
+    let event = if size > MAX_CALL_FRAME { Option<str>.None } else { call_event(stamp, text) }
+    if event is .Some(params) { tell_call(mut f, t, params); return }
+    f.targets[t].call.over = .Some(count)
+    tell_call(mut f, t, "{$stamp,\"over\":true}")
+}
+
+/// Where the windows of page process `host` are, or what it got, may have changed: whoever makes their calls hears of it.
+priv fn restamp_calls(mut f: Front, host: u64) needs { std.sys.Poll, Sys } {
+    let .Some(c) = f.calls_for else { return }
+    let key = c.key.clone()
+    for t in 0..f.targets.len() {
+        if !f.targets[t].live || f.targets[t].call.stamp == "" || host_of(f, t) != host { continue }
+        let stamp = call_stamp(key, f.targets[host].shown, f.targets[host].filed, f.targets[t].url)
+        if stamp == f.targets[t].call.stamp { continue }
+        f.targets[t].call.stamp = stamp.clone()
+        tell_call(mut f, t, "{$stamp}")
+    }
+}
+
+/// The network process of context `c` says that a page process gets a document for a window.
+priv fn document_came(mut f: Front, c: u64, link: u32, origin: str, alone: bool) needs { std.sys.Poll, Sys } {
+    if link == 0 { return }
+    for t in 0..f.targets.len() {
+        if f.targets[t].link_id != link || f.targets[t].host.is_some() || (find_context(f, f.targets[t].ctx) ?? 0) != c { continue }
+        f.targets[t].shown.add(origin, alone)
+        restamp_calls(mut f, t)
+        return
+    }
+}

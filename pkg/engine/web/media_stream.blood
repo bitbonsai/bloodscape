@@ -81,7 +81,7 @@ priv fn source_used(mut rt: js.Runtime, src: u64) {
         let was_off = rt.host.platform.realm.rtc.off.contains(src)
         if on == was_off {
             if on { rt.host.platform.realm.rtc.off.retain { x => x != src } } else { rt.host.platform.realm.rtc.off.push(src) }
-            rtc_say(mut rt.host, "\"op\":\"enable\",\"src\":$src,\"on\":$on")
+            rtc_set(mut rt.host, "enable $src", "\"op\":\"enable\",\"src\":$src,\"on\":$on")
         }
     }
     line_feeds(mut rt)
@@ -155,10 +155,37 @@ pub fn MediaStreamTrack_get_settings(mut rt: js.Runtime, this: Handle) -> js.Val
     }
     o
 }
-/// They are wishes: a device keeps what it was opened with.
-pub fn MediaStreamTrack_apply_constraints(mut rt: js.Runtime, this: Handle, constraints: js.Value) -> js.Value {
+/// A device keeps what it was opened with. Bare values and `ideal` are wishes, which the standard lets go unheard. What
+/// `exact`, `min` and `max` demand has to be so already, or it fails and the track keeps the constraints it had.
+pub fn MediaStreamTrack_apply_constraints(mut rt: js.Runtime, this: Handle, constraints: js.Value) -> js.Value fails { js.Throw } {
+    if constraints.is_object() {
+        let now = MediaStreamTrack_get_settings(mut rt, this)
+        for name in KNOWN_CONSTRAINTS {
+            let c = rt.get_str(constraints, name)?
+            if !c.is_object() || rt.class_of(c) == js.CLASS_ARRAY { continue }
+            let is = rt.get_str(now, name)?
+            for how in ["exact", "min", "max"] {
+                let want = rt.get_str(c, how)?
+                if want.is_undefined() { continue }
+                let met = !is.is_undefined() && if how == "exact" { exactly(mut rt, is, want)? } else {
+                    let (a, b) = (rt.to_number(is)?, rt.to_number(want)?)
+                    if how == "min" { a >= b } else { a <= b }
+                }
+                if !met { fail win_error(mut rt, "OverconstrainedError", "The device can't meet the constraint $name") }
+            }
+        }
+    }
     rt.host.slots.media_stream_track.at[this.ix].constraints = if constraints.is_object() { constraints } else { js.UNDEFINED }
     js.UNDEFINED
+}
+
+/// Whether `is` is `want`, or one of them.
+priv fn exactly(mut rt: js.Runtime, is: js.Value, want: js.Value) -> bool fails { js.Throw } {
+    if rt.class_of(want) == js.CLASS_ARRAY {
+        for v in rt.iterate_to_vec(want)? { if rt.to_text(v)? == rt.to_text(is)? { return true } }
+        return false
+    }
+    rt.to_text(want)? == rt.to_text(is)?
 }
 
 pub fn MediaStreamTrackEvent_new(mut rt: js.Runtime, name: str, init: MediaStreamTrackEventInit) -> Handle {
@@ -272,12 +299,29 @@ priv fn wished_text(mut rt: js.Runtime, set: js.Value, name: str) -> str fails {
     if s == "default" { "" } else { s }
 }
 
-/// The window knows the address of the tab and not that of a frame, so a frame of another origin can't ask.
+/// The window knows the address of the tab and not that of a frame. So a frame may have devices, or hear of them, only when
+/// it and all around it are of the tab's origin: between two pages of one site another one could be holding the inner.
 priv fn may_capture(h: Host) -> bool {
-    let top = frame_top(h, h.at)
-    if top == h.at { return !h.view.opaque_origin }
     let origin = frame_origin(h, h.at)
-    origin != "null" && origin == frame_origin(h, top)
+    if origin == "null" || h.view.opaque_origin { return false }
+    let at = h.at
+    for _ in 0..MAX_FRAME_DEPTH {
+        let up = frame_view(h, at).parent
+        if up == NO_SLOT { return true }
+        if frame_origin(h, up) != origin { return false }
+        at = up
+    }
+    false
+}
+
+/// The `exact` of a constraint, "" without one: nothing else will do.
+priv fn exact_text(mut rt: js.Runtime, set: js.Value, name: str) -> str fails { js.Throw } {
+    if !set.is_object() { return "" }
+    let v = rt.get_str(set, name)?
+    if !v.is_object() || rt.class_of(v) == js.CLASS_ARRAY { return "" }
+    let exact = rt.get_str(v, "exact")?
+    if rt.class_of(exact) == js.CLASS_ARRAY { exact = rt.get(exact, js.Key.index(0))? }
+    if exact.is_nullish() { "" } else { rt.to_text(exact)? }
 }
 
 priv fn capture(mut rt: js.Runtime, constraints: MediaStreamConstraints, done: js.Value, failed: js.Value) -> js.Value fails { js.Throw } {
@@ -290,13 +334,27 @@ priv fn capture(mut rt: js.Runtime, constraints: MediaStreamConstraints, done: j
     let fps = wished_number(mut rt, constraints.video, "frameRate", 120.0)?
     let mic = wished_text(mut rt, constraints.audio, "deviceId")?
     let cam = wished_text(mut rt, constraints.video, "deviceId")?
-    rtc_ask(mut rt, .Media, 0, done, failed, "\"op\":\"media\",\"audio\":$audio,\"video\":$video,\"w\":${w.round().to_u32()},\"h\":${h.round().to_u32()},\"fps\":$fps,\"mic\":${quoted(mic)},\"cam\":${quoted(cam)}")
+    // Cameras of a Mac look at the person.
+    if !(exact_text(mut rt, constraints.video, "facingMode")? is "" | "user") { fail win_error(mut rt, "OverconstrainedError", "No camera faces that way") }
+    let only_mic = exact_text(mut rt, constraints.audio, "deviceId")?
+    let only_cam = exact_text(mut rt, constraints.video, "deviceId")?
+    let promise = rtc_ask(mut rt, .Media, 0, done, failed, "\"op\":\"media\",\"audio\":$audio,\"video\":$video,\"w\":${w.round().to_u32()},\"h\":${h.round().to_u32()},\"fps\":$fps,\"mic\":${quoted(mic)},\"cam\":${quoted(cam)}")?
+    let last = rt.host.platform.realm.rtc.asks.len() - 1
+    rt.host.platform.realm.rtc.asks[last].mic = move only_mic
+    rt.host.platform.realm.rtc.asks[last].cam = move only_cam
+    promise
 }
 
 /// The devices the person allowed, as a stream.
-priv fn captured_stream(mut rt: js.Runtime, v: std.json.Value) -> js.Value fails { js.Throw } {
+priv fn captured_stream(mut rt: js.Runtime, mic: str, cam: str, v: std.json.Value) -> js.Value fails { js.Throw } {
     let tracks: Vec<js.Value> = []
     if v.get_view("tracks") is .Some(list) {
+        // The window takes another device when the one that was named is gone. Whoever insisted gets none.
+        for i in 0..std.num.min(list.len(), 8) {
+            let .Some(t) = list.at_view(i) else { continue }
+            let want = if said_text(t, "kind") == "audio" { mic.clone() } else { cam.clone() }
+            if !(want is "" | "default") && said_text(t, "device") != want { fail win_error(mut rt, "OverconstrainedError", "The device with that deviceId isn't there") }
+        }
         for i in 0..std.num.min(list.len(), 8) {
             let .Some(t) = list.at_view(i) else { continue }
             let src = said_number(t, "src")

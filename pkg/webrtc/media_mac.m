@@ -9,6 +9,7 @@
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <unistd.h>
 
 static const double RATE = 48000;
 static const uint32_t OPUS_FRAMES = 960; // 20 ms
@@ -33,6 +34,62 @@ static CVPixelBufferRef black(size_t w, size_t h) {
 }
 
 // ---- devices ----
+
+// Opening can take a second, and the window must not wait for it. One queue for all of it: a device that is told to stop
+// while it starts is stopped after that, never halfway.
+static dispatch_queue_t owner(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("bloodscape.devices", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+void rtc_own(void (^work)(void)) { dispatch_async(owner(), ^{ @autoreleasepool { work(); } }); }
+void rtc_own_wait(void) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(owner(), ^{ dispatch_semaphore_signal(done); });
+    // A device that hangs must not hang the window. It is stopped all the same once it answers.
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+}
+
+// Stands in for a device in tests: it only takes its time.
+static _Atomic int pretended;
+int rtc_pretended(void) { return atomic_load(&pretended); }
+@interface RtcPretended : NSObject
+@property BOOL on;
+@property(weak) RtcSource *source;
+@property(strong) dispatch_source_t timer;
+@end
+@implementation RtcPretended
+- (void)startAfter:(uint32_t)ms {
+    usleep(ms * 1000);
+    self.on = YES;
+    atomic_fetch_add(&pretended, 1);
+    // From a thread of its own and faster than any device, to get in the way of whatever else goes on.
+    self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("bloodscape.pretended", DISPATCH_QUEUE_SERIAL));
+    dispatch_source_set_timer(self.timer, DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC, 0);
+    __weak RtcSource *to = self.source;
+    dispatch_source_set_event_handler(self.timer, ^{
+        RtcSource *s = to;
+        if (!s.video) {
+            float quiet[480] = { 0 };
+            [s hearMono:quiet count:480];
+            return;
+        }
+        CVPixelBufferRef p = black(64, 64);
+        if (p) [s showPixels:p];
+        if (p) CVPixelBufferRelease(p);
+    });
+    dispatch_resume(self.timer);
+}
+- (void)stop {
+    if (!self.on) return;
+    self.on = NO;
+    dispatch_source_cancel(self.timer);
+    self.timer = nil;
+    usleep(2000);
+    atomic_fetch_sub(&pretended, 1);
+}
+@end
 
 @interface RtcCamera : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property(weak) RtcSource *source;
@@ -71,6 +128,7 @@ static CVPixelBufferRef black(size_t w, size_t h) {
     __weak RtcCamera *me = self;
     self.gone = [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureDeviceWasDisconnectedNotification object:device queue:nil usingBlock:^(NSNotification *n) {
         RtcSource *of = me.source;
+        of.ended = YES;
         [of.context say:ENDED pc:0 id:of.number a:0 data:nil];
     }];
     [s startRunning];
@@ -79,6 +137,8 @@ static CVPixelBufferRef black(size_t w, size_t h) {
 - (void)stop {
     if (self.gone) [NSNotificationCenter.defaultCenter removeObserver:self.gone];
     self.gone = nil;
+    for (AVCaptureOutput *o in self.session.outputs)
+        if ([o isKindOfClass:AVCaptureVideoDataOutput.class]) [(AVCaptureVideoDataOutput *)o setSampleBufferDelegate:nil queue:NULL];
     [self.session stopRunning];
     for (AVCaptureInput *i in self.session.inputs) [self.session removeInput:i];
     self.session = nil;
@@ -95,6 +155,17 @@ static AudioDeviceID audio_device(NSString *uid) {
 }
 
 #define HEARD 65536
+// One writer, the audio thread, and one reader, the timer. The audio thread's block holds it, so it is there for as long as
+// a callback can still run, whatever became of the microphone.
+@interface RtcRing : NSObject {
+@public
+    float samples[HEARD];
+    _Atomic uint64_t written;
+}
+@end
+@implementation RtcRing
+@end
+
 @interface RtcMicrophone : NSObject
 @property(weak) RtcSource *source;
 @end
@@ -106,9 +177,7 @@ static AudioDeviceID audio_device(NSString *uid) {
     AudioConverterRef _to48;
     double _rate;
     id _changed;
-    // One writer, the audio thread, and one reader, the timer.
-    float _ring[HEARD];
-    _Atomic uint64_t _written;
+    RtcRing *_ring;
     uint64_t _read;
 }
 - (BOOL)startWith:(AVCaptureDevice *)device {
@@ -130,14 +199,13 @@ static AudioDeviceID audio_device(NSString *uid) {
     _rate = format.sampleRate;
     AVAudioFormat *mono = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:_rate channels:format.channelCount interleaved:NO];
     if (!mono) mono = format;
-    float *ring = _ring;
-    _Atomic uint64_t *written = &_written;
+    RtcRing *ring = _ring = [RtcRing new];
     _sink = [[AVAudioSinkNode alloc] initWithReceiverBlock:^OSStatus(const AudioTimeStamp *time, AVAudioFrameCount frames, const AudioBufferList *data) {
         const float *from = data->mBuffers[0].mData;
         uint32_t step = data->mBuffers[0].mNumberChannels ?: 1;
-        uint64_t at = atomic_load_explicit(written, memory_order_relaxed);
-        for (uint32_t i = 0; from && i < frames; i++) ring[(at + i) % HEARD] = from[i * step];
-        atomic_store_explicit(written, at + frames, memory_order_release);
+        uint64_t at = atomic_load_explicit(&ring->written, memory_order_relaxed);
+        for (uint32_t i = 0; from && i < frames; i++) ring->samples[(at + i) % HEARD] = from[i * step];
+        atomic_store_explicit(&ring->written, at + frames, memory_order_release);
         return noErr;
     }];
     [_engine attachNode:_sink];
@@ -156,13 +224,12 @@ static AudioDeviceID audio_device(NSString *uid) {
     dispatch_resume(_timer);
     // Headphones came or went. The engine stops then and has to be started again.
     _changed = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:_engine queue:nil usingBlock:^(NSNotification *n) {
-        RtcMicrophone *self = me;
-        if (!self) return;
-        dispatch_async(self->_queue, ^{
-            if (self->_engine && ![self->_engine startAndReturnError:NULL]) {
-                RtcSource *of = self.source;
-                [of.context say:ENDED pc:0 id:of.number a:0 data:nil];
-            }
+        rtc_own(^{
+            RtcMicrophone *self = me;
+            if (!self || !self->_engine || [self->_engine startAndReturnError:NULL]) return;
+            RtcSource *of = self.source;
+            of.ended = YES;
+            [of.context say:ENDED pc:0 id:of.number a:0 data:nil];
         });
     }];
     return YES;
@@ -181,12 +248,12 @@ static OSStatus piece_feed(AudioConverterRef c, UInt32 *packets, AudioBufferList
     return noErr;
 }
 - (void)drain {
-    uint64_t end = atomic_load_explicit(&_written, memory_order_acquire);
+    uint64_t end = atomic_load_explicit(&_ring->written, memory_order_acquire);
     if (end - _read > HEARD / 2) _read = end - HEARD / 2;
     while (_read < end) {
         float in[1024], out[8192];
         UInt32 n = (UInt32)MIN(end - _read, 1024);
-        for (UInt32 i = 0; i < n; i++) in[i] = _ring[(_read + i) % HEARD];
+        for (UInt32 i = 0; i < n; i++) in[i] = _ring->samples[(_read + i) % HEARD];
         _read += n;
         RtcSource *s = self.source;
         if (!_to48) { [s hearMono:in count:n]; continue; }
@@ -214,12 +281,15 @@ static OSStatus piece_feed(AudioConverterRef c, UInt32 *packets, AudioBufferList
 @interface RtcSource ()
 @property(strong) RtcCamera *camera;
 @property(strong) RtcMicrophone *microphone;
+@property(strong) RtcPretended *pretended;
+// Where its device is counted, until that is off.
+@property(strong) RtcContext *counted;
 @end
 
 @implementation RtcSource {
     os_unfair_lock _lock;
     CVPixelBufferRef _latest, _shown;
-    BOOL _off;
+    BOOL _off, _over;
     size_t _w, _h;
     NSHashTable<RtcTrack *> *_to;
     float *_ring;
@@ -243,6 +313,12 @@ static OSStatus piece_feed(AudioConverterRef c, UInt32 *packets, AudioBufferList
     _off = !on;
     os_unfair_lock_unlock(&_lock);
 }
+- (void)silence {
+    os_unfair_lock_lock(&_lock);
+    _over = YES;
+    [_to removeAllObjects];
+    os_unfair_lock_unlock(&_lock);
+}
 - (void)feed:(RtcTrack *)track {
     os_unfair_lock_lock(&_lock);
     [_to addObject:track];
@@ -256,6 +332,7 @@ static OSStatus piece_feed(AudioConverterRef c, UInt32 *packets, AudioBufferList
 - (void)showPixels:(CVPixelBufferRef)given {
     size_t w = CVPixelBufferGetWidth(given), h = CVPixelBufferGetHeight(given);
     os_unfair_lock_lock(&_lock);
+    if (_over) { os_unfair_lock_unlock(&_lock); return; }
     BOOL off = _off, grown = w != _w || h != _h;
     _w = w;
     _h = h;
@@ -282,6 +359,7 @@ static OSStatus piece_feed(AudioConverterRef c, UInt32 *packets, AudioBufferList
 }
 - (void)hearMono:(const float *)samples count:(size_t)count {
     os_unfair_lock_lock(&_lock);
+    if (_over) { os_unfair_lock_unlock(&_lock); return; }
     BOOL off = _off;
     NSArray<RtcTrack *> *to = _to.allObjects;
     os_unfair_lock_unlock(&_lock);
@@ -332,10 +410,15 @@ static OSStatus piece_feed(AudioConverterRef c, UInt32 *packets, AudioBufferList
     return n;
 }
 - (void)stop {
+    [self silence];
     [self.camera stop];
     [self.microphone stop];
+    [self.pretended stop];
     self.camera = nil;
     self.microphone = nil;
+    self.pretended = nil;
+    if (self.counted) atomic_fetch_sub(self.video ? self.counted.cameras : self.counted.mics, 1);
+    self.counted = nil;
 }
 @end
 
@@ -390,60 +473,75 @@ static void allowed(AVMediaType type, BOOL wanted, void (^then)(BOOL)) {
     [AVCaptureDevice requestAccessForMediaType:type completionHandler:then];
 }
 
-// The devices open one after the other on this queue, because it can take a second and the window must not wait.
-static dispatch_queue_t opening(void) {
-    static dispatch_queue_t q;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("bloodscape.devices", DISPATCH_QUEUE_SERIAL); });
-    return q;
+// Starts one device for `s`. It counts as open from before this, so the window's marks can't be late.
+static BOOL start(RtcSource *s, RtcContext *c, AVCaptureDevice *d, uint32_t w, uint32_t h, uint32_t fps, BOOL chosen) {
+    s.counted = c;
+    atomic_fetch_add(s.video ? c.cameras : c.mics, 1);
+    if (c.pretends) {
+        s.label = s.device = @"pretended";
+        s.pretended = [RtcPretended new];
+        s.pretended.source = s;
+        [s.pretended startAfter:c.pretends];
+        return YES;
+    }
+    s.label = d.localizedName;
+    s.device = alias(c, d.uniqueID);
+    if (s.video) {
+        s.camera = [RtcCamera new];
+        s.camera.source = s;
+        return [s.camera startWith:d w:w h:h fps:fps];
+    }
+    s.microphone = [RtcMicrophone new];
+    s.microphone.source = s;
+    return [s.microphone startWith:chosen ? d : nil];
 }
-
-extern void bloodscape_rtc_stop(int32_t source);
-extern BOOL rtc_alive(RtcContext *c);
 
 void rtc_capture(RtcContext *c, uint64_t request, uint32_t want, uint32_t w, uint32_t h, uint32_t fps, NSString *mic, NSString *camera) {
     BOOL sound = want & 1, sight = want & 2;
-    void (^fail)(NSString *) = ^(NSString *why) { [c say:CAPTURED pc:0 id:0 a:(int64_t)request data:[why dataUsingEncoding:NSUTF8StringEncoding]]; };
+    [c expect:request];
+    void (^fail)(NSString *) = ^(NSString *why) {
+        if ([c take:request]) [c say:CAPTURED pc:0 id:0 a:(int64_t)request data:[why dataUsingEncoding:NSUTF8StringEncoding]];
+    };
+    // The person can take it back at any point of this. Each step looks, and the last one closes what is open by then.
+    void (^open)(void) = ^{
+        if (![c wants:request]) return;
+        AVCaptureDevice *hears = sound && !c.pretends ? pick(c, AVMediaTypeAudio, mic) : nil, *sees = sight && !c.pretends ? pick(c, AVMediaTypeVideo, camera) : nil;
+        if (!c.pretends && ((sound && !hears) || (sight && !sees))) { fail(@"NotFoundError\nRequested device not found"); return; }
+        NSMutableArray<RtcSource *> *opened = [NSMutableArray new];
+        NSMutableArray *tracks = [NSMutableArray new];
+        BOOL runs = YES;
+        for (int video = 0; video < 2 && runs; video++) {
+            if (!(video ? sight : sound)) continue;
+            if (![c wants:request]) break;
+            RtcSource *s = rtc_source_new(c, video, YES);
+            [opened addObject:s];
+            runs = start(s, c, video ? sees : hears, w, h, fps, mic.length > 0) && !s.ended;
+            [tracks addObject:@{ @"src": @(s.number), @"kind": video ? @"video" : @"audio", @"label": s.label ?: @"", @"device": s.device ?: @"" }];
+        }
+        if (!runs) {
+            for (RtcSource *s in opened) [s stop];
+            fail(@"NotReadableError\nCould not start the device");
+            return;
+        }
+        // Published first: once the window hears of a source it must be able to stop it.
+        for (RtcSource *s in opened) rtc_publish(s);
+        if ([c take:request]) {
+            [c say:CAPTURED pc:0 id:1 a:(int64_t)request data:[NSJSONSerialization dataWithJSONObject:tracks options:0 error:NULL]];
+            return;
+        }
+        // Here and now: whoever waits for this queue counts on it.
+        for (RtcSource *s in opened) { rtc_unpublish(s); [s stop]; }
+    };
+    if (c.pretends) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, c.pretends * (int64_t)NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ rtc_own(open); });
+        return;
+    }
     allowed(AVMediaTypeVideo, sight, ^(BOOL yes) {
         if (!yes) { fail(@"NotAllowedError\nmacOS doesn't let the browser use the camera"); return; }
+        if (![c wants:request]) return;
         allowed(AVMediaTypeAudio, sound, ^(BOOL also) {
             if (!also) { fail(@"NotAllowedError\nmacOS doesn't let the browser use the microphone"); return; }
-            dispatch_async(opening(), ^{
-                if (!rtc_alive(c)) return;
-                AVCaptureDevice *hears = sound ? pick(c, AVMediaTypeAudio, mic) : nil, *sees = sight ? pick(c, AVMediaTypeVideo, camera) : nil;
-                if ((sound && !hears) || (sight && !sees)) { fail(@"NotFoundError\nRequested device not found"); return; }
-                NSMutableArray *tracks = [NSMutableArray new];
-                NSMutableArray<RtcSource *> *opened = [NSMutableArray new];
-                for (AVCaptureDevice *d in @[hears ?: (id)NSNull.null, sees ?: (id)NSNull.null]) {
-                    if ((id)d == NSNull.null) continue;
-                    RtcSource *s = rtc_source_new(c, d == sees, YES);
-                    [opened addObject:s];
-                    s.label = d.localizedName;
-                    s.device = alias(c, d.uniqueID);
-                    BOOL runs;
-                    if (d == sees) {
-                        s.camera = [RtcCamera new];
-                        s.camera.source = s;
-                        runs = [s.camera startWith:d w:w h:h fps:fps];
-                    } else {
-                        s.microphone = [RtcMicrophone new];
-                        s.microphone.source = s;
-                        runs = [s.microphone startWith:mic.length ? d : nil];
-                    }
-                    if (!runs) {
-                        for (RtcSource *x in opened) bloodscape_rtc_stop(x.number);
-                        fail(@"NotReadableError\nCould not start the device");
-                        return;
-                    }
-                    [tracks addObject:@{ @"src": @(s.number), @"kind": s.video ? @"video" : @"audio", @"label": s.label ?: @"", @"device": s.device }];
-                }
-                // The page may have gone while they opened.
-                if (!rtc_alive(c)) {
-                    for (RtcSource *x in opened) bloodscape_rtc_stop(x.number);
-                    return;
-                }
-                [c say:CAPTURED pc:0 id:1 a:(int64_t)request data:[NSJSONSerialization dataWithJSONObject:tracks options:0 error:NULL]];
-            });
+            rtc_own(open);
         });
     });
 }

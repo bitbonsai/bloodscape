@@ -34,8 +34,9 @@ struct Media {
     int pc;
     bool video;
     shared_ptr<rtc::Track> track;
+    // Codec threads send while the window negotiates: `out` and what it counts belong to whoever holds `turn`.
+    std::mutex turn;
     shared_ptr<rtc::RtpPacketizationConfig> out;
-    uint64_t sent = 0, frames = 0;
 };
 std::map<int, shared_ptr<Media>> tracks;
 thread_local string why;
@@ -65,11 +66,16 @@ int copy(const string &s, char *into, size_t room) {
     return int(s.size());
 }
 
+// Whether something new may still belong to connection `pc`. Under `lock`, together with putting it in the table:
+// what comes in while the connection closes would be left there for good.
+bool lives(int pc) { return peers.find(pc) != peers.end(); }
+
 // `first` hears of the number before anything about the channel is told.
 template <typename F> int keep(int pc, shared_ptr<rtc::DataChannel> dc, F first) {
     int id = ++last;
     {
         std::lock_guard<std::mutex> hold(lock);
+        if (!lives(pc)) throw std::logic_error("The connection is closed");
         channels[id] = dc;
         channel_peer[id] = pc;
     }
@@ -92,6 +98,7 @@ int keep(int pc, shared_ptr<rtc::Track> track) {
     m->video = track->description().type() == "video";
     m->track = std::move(track);
     std::lock_guard<std::mutex> hold(lock);
+    if (!lives(pc)) throw std::logic_error("The connection is closed");
     tracks[id] = m;
     return id;
 }
@@ -150,13 +157,18 @@ API int bsrtc_peer(const char *servers, size_t len, int how) {
         pc->onDataChannel([id](shared_ptr<rtc::DataChannel> dc) {
             auto r = dc->reliability();
             string s = dc->label() + "\n" + dc->protocol();
+            guard([&] {
             int64_t about = int64_t(dc->id().value_or(0)) | (r.unordered ? 0 : 65536) | int64_t(dc->label().size()) << 32;
-            keep(id, dc, [&](int number) { tell(id, CHANNEL, number, about, s.data(), s.size()); });
+            return keep(id, dc, [&](int number) { tell(id, CHANNEL, number, about, s.data(), s.size()); });
+            });
         });
         pc->onTrack([id](shared_ptr<rtc::Track> t) {
-            string mid = t->mid();
-            int number = keep(id, t);
-            tell(id, TRACK, number, 0, mid.data(), mid.size());
+            guard([&] {
+                string mid = t->mid();
+                int number = keep(id, t);
+                tell(id, TRACK, number, 0, mid.data(), mid.size());
+                return number;
+            });
         });
         std::lock_guard<std::mutex> hold(lock);
         peers[id] = pc;
@@ -168,24 +180,28 @@ API int bsrtc_peer(const char *servers, size_t len, int how) {
 API int bsrtc_peer_close(int id) {
     return guard([&] {
         auto pc = find(peers, id);
-        std::vector<shared_ptr<Media>> gone;
-        std::vector<shared_ptr<rtc::DataChannel>> quiet;
+        std::map<int, shared_ptr<Media>> gone;
+        std::map<int, shared_ptr<rtc::DataChannel>> quiet;
+        // Waits for a callback that runs now. What that one still brought is in the tables after this, and none follows.
+        pc->resetCallbacks();
         {
             std::lock_guard<std::mutex> hold(lock);
             peers.erase(id);
-            for (auto it = tracks.begin(); it != tracks.end();) {
-                if (it->second->pc == id) { gone.push_back(it->second); it = tracks.erase(it); } else ++it;
-            }
-            for (auto it = channel_peer.begin(); it != channel_peer.end();) {
-                if (it->second != id) { ++it; continue; }
-                auto dc = channels.find(it->first);
-                if (dc != channels.end()) { quiet.push_back(dc->second); channels.erase(dc); }
-                it = channel_peer.erase(it);
-            }
+            for (auto &t : tracks) if (t.second->pc == id) gone.insert(t);
+            for (auto &c : channel_peer) if (c.second == id) quiet[c.first] = channels[c.first];
         }
-        pc->resetCallbacks();
-        for (auto &dc : quiet) dc->resetCallbacks();
-        for (auto &m : gone) { m->track->resetCallbacks(); m->track->close(); }
+        for (auto &dc : quiet) dc.second->resetCallbacks();
+        for (auto &m : gone) m.second->track->resetCallbacks();
+        {
+            std::lock_guard<std::mutex> hold(lock);
+            for (auto &t : gone) tracks.erase(t.first);
+            for (auto &c : quiet) { channels.erase(c.first); channel_peer.erase(c.first); }
+        }
+        for (auto &m : gone) {
+            std::lock_guard<std::mutex> hold(m.second->turn);
+            m.second->out = nullptr;
+            m.second->track->close();
+        }
         pc->close();
         return 0;
     });
@@ -211,6 +227,26 @@ API int bsrtc_local(int id, const char *type) {
 
 API int bsrtc_remote(int id, const char *sdp, size_t len, const char *type) {
     return guard([&] { find(peers, id)->setRemoteDescription(rtc::Description(string(sdp, len), string(type))); return 0; });
+}
+
+// Whether `bsrtc_remote` would take this, without changing anything.
+API int bsrtc_check(int id, const char *sdp, size_t len, const char *type) {
+    return guard([&] {
+        using Signaling = rtc::PeerConnection::SignalingState;
+        auto state = find(peers, id)->signalingState();
+        rtc::Description d(string(sdp, len), string(type));
+        bool offer = d.type() == rtc::Description::Type::Offer;
+        if (offer ? state != Signaling::Stable && state != Signaling::HaveLocalOffer : state != Signaling::HaveLocalOffer && state != Signaling::HaveRemotePranswer)
+            throw std::logic_error("Such a description doesn't fit the signaling state");
+        if (!d.iceUfrag() || !d.icePwd()) throw std::invalid_argument("The description has no ICE user name or password");
+        if (!d.fingerprint()) throw std::invalid_argument("The description has no fingerprint");
+        for (int i = 0; i < d.mediaCount(); i++) {
+            auto part = d.media(i);
+            auto app = std::get_if<rtc::Description::Application *>(&part);
+            if (app ? !(*app)->isRemoved() : !std::get<rtc::Description::Media *>(part)->isRemoved()) return 0;
+        }
+        throw std::invalid_argument("The description has no m-line that is in use");
+    });
 }
 
 API int bsrtc_candidate(int id, const char *text, const char *mid) {
@@ -253,11 +289,11 @@ API int bsrtc_channel_close(int id, int drop) {
     return guard([&] {
         auto dc = find(channels, id);
         if (drop) {
+            dc->resetCallbacks();
             std::lock_guard<std::mutex> hold(lock);
             channels.erase(id);
             channel_peer.erase(id);
         }
-        if (drop) dc->resetCallbacks();
         dc->close();
         return 0;
     });
@@ -279,6 +315,7 @@ API int bsrtc_track_describe(int id, const char *media, size_t len) {
 API int bsrtc_track_codec(int id, uint32_t ssrc, int payload, const char *cname) {
     return guard([&] {
         auto m = find(tracks, id);
+        std::lock_guard<std::mutex> hold(m->turn);
         shared_ptr<rtc::MediaHandler> chain;
         if (m->video) chain = make_shared<rtc::H264RtpDepacketizer>(rtc::NalUnit::Separator::LongStartSequence);
         else chain = make_shared<rtc::OpusRtpDepacketizer>();
@@ -307,10 +344,9 @@ API int bsrtc_track_codec(int id, uint32_t ssrc, int payload, const char *cname)
 API int bsrtc_track_send(int id, const void *data, size_t len, uint32_t timestamp) {
     return guard([&] {
         auto m = find(tracks, id);
+        std::lock_guard<std::mutex> hold(m->turn);
         if (!m->out || !m->track->isOpen()) return 0;
         m->track->sendFrame(static_cast<const rtc::byte *>(data), len, rtc::FrameInfo(timestamp));
-        m->sent += len;
-        m->frames++;
         return 1;
     });
 }
@@ -322,11 +358,13 @@ API int bsrtc_track_bitrate(int id, uint32_t most) { return guard([&] { auto t =
 API int bsrtc_track_close(int id) {
     return guard([&] {
         auto m = find(tracks, id);
+        m->track->resetCallbacks();
         {
             std::lock_guard<std::mutex> hold(lock);
             tracks.erase(id);
         }
-        m->track->resetCallbacks();
+        std::lock_guard<std::mutex> hold(m->turn);
+        m->out = nullptr;
         m->track->close();
         return 0;
     });

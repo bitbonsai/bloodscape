@@ -3,6 +3,7 @@
 #import "rtc_mac.h"
 #include <dlfcn.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <time.h>
 
 typedef void (*Callback)(int pc, int kind, int number, int64_t a, const void *data, size_t len);
@@ -14,6 +15,7 @@ typedef void (*Callback)(int pc, int kind, int number, int64_t a, const void *da
     X(int, describe, (int, int, char *, size_t)) \
     X(int, local, (int, const char *)) \
     X(int, remote, (int, const char *, size_t, const char *)) \
+    X(int, check, (int, const char *, size_t, const char *)) \
     X(int, candidate, (int, const char *, const char *)) \
     X(int, wants_offer, (int)) \
     X(int, channel, (int, const char *, size_t, const char *, size_t, int, int, int, int, int)) \
@@ -34,8 +36,9 @@ typedef void (*Callback)(int pc, int kind, int number, int64_t a, const void *da
 static struct { CALLS(FIELD) } lib;
 static BOOL ready;
 
-// More than this waits for the window only when the window is stuck, or a page is flooded on purpose.
-static const size_t MOST_WAITING = 64 << 20;
+// Messages wait for the window up to here. More means that the other side sends faster than the page can hear, and ends
+// that connection. What tells of devices and states is few and never dropped: a camera would stay on unseen.
+static const size_t MOST_WAITING = 32 << 20, MOST_EVENTS = 65536;
 
 @interface RtcEvent : NSObject {
 @public
@@ -56,6 +59,8 @@ static NSMutableDictionary<NSNumber *, RtcTrack *> *tracks;
 static NSMutableDictionary<NSNumber *, NSNumber *> *track_peer;
 static NSMutableDictionary<NSNumber *, RtcSource *> *sources;
 static NSMutableDictionary<NSString *, NSString *> *names, *addresses;
+// Tracks for m-lines that the window had no use for: it places all it wants before a description goes in.
+static NSMutableArray<NSNumber *> *refused;
 
 static void make_tables(void) {
     static dispatch_once_t once;
@@ -65,6 +70,7 @@ static void make_tables(void) {
         tracks = [NSMutableDictionary new];
         track_peer = [NSMutableDictionary new];
         sources = [NSMutableDictionary new];
+        refused = [NSMutableArray new];
         names = [NSMutableDictionary new];
         addresses = [NSMutableDictionary new];
     });
@@ -88,12 +94,18 @@ static void put(NSMutableDictionary *all, uint64_t number, id value) {
 @implementation RtcContext {
     os_unfair_lock _lock;
     NSMutableArray<RtcEvent *> *_waiting;
+    NSMutableSet<NSNumber *> *_requests, *_flooded;
     size_t _bytes;
+    _Atomic int _mics, _cameras;
 }
+- (_Atomic int *)mics { return &_mics; }
+- (_Atomic int *)cameras { return &_cameras; }
 - (instancetype)init {
     if ((self = [super init])) {
         _lock = OS_UNFAIR_LOCK_INIT;
         _waiting = [NSMutableArray new];
+        _requests = [NSMutableSet new];
+        _flooded = [NSMutableSet new];
         uint8_t salt[16];
         arc4random_buf(salt, sizeof salt);
         _salt = [NSData dataWithBytes:salt length:sizeof salt];
@@ -107,11 +119,42 @@ static void put(NSMutableDictionary *all, uint64_t number, id value) {
     e->number = number;
     e->a = a;
     e->data = data;
+    BOOL message = kind == MESSAGE || kind == SENT;
     os_unfair_lock_lock(&_lock);
-    if (_bytes + data.length <= MOST_WAITING && _waiting.count < 65536) {
-        [_waiting addObject:e];
-        _bytes += data.length;
+    if (message && [_flooded containsObject:@(pc)]) {
+        os_unfair_lock_unlock(&_lock);
+        return;
     }
+    if (message && (_bytes + data.length > MOST_WAITING || _waiting.count >= MOST_EVENTS)) {
+        [_flooded addObject:@(pc)];
+        e->kind = FLOODED;
+        e->data = nil;
+    }
+    [_waiting addObject:e];
+    _bytes += e->data.length;
+    os_unfair_lock_unlock(&_lock);
+}
+- (void)expect:(uint64_t)request {
+    os_unfair_lock_lock(&_lock);
+    [_requests addObject:@(request)];
+    os_unfair_lock_unlock(&_lock);
+}
+- (BOOL)wants:(uint64_t)request {
+    os_unfair_lock_lock(&_lock);
+    BOOL yes = [_requests containsObject:@(request)];
+    os_unfair_lock_unlock(&_lock);
+    return yes;
+}
+- (BOOL)take:(uint64_t)request {
+    os_unfair_lock_lock(&_lock);
+    BOOL yes = [_requests containsObject:@(request)];
+    [_requests removeObject:@(request)];
+    os_unfair_lock_unlock(&_lock);
+    return yes;
+}
+- (void)forget {
+    os_unfair_lock_lock(&_lock);
+    [_requests removeAllObjects];
     os_unfair_lock_unlock(&_lock);
 }
 - (RtcEvent *)next {
@@ -133,6 +176,12 @@ static void told(int pc, int kind, int number, int64_t a, const void *data, size
             if (kind == FRAME) [t receive:data length:len timestamp:(uint32_t)a];
             else if (kind == KEYFRAME) [t needKeyframe];
             else t.bitrate = (uint32_t)a;
+            return;
+        }
+        if (kind == TRACK) {
+            os_unfair_lock_lock(&table);
+            [refused addObject:@(number)];
+            os_unfair_lock_unlock(&table);
             return;
         }
         RtcContext *c = look(peers, (uint64_t)pc);
@@ -196,11 +245,21 @@ void bloodscape_rtc_stop(int32_t source) {
     @autoreleasepool {
         RtcSource *s = look(sources, (uint64_t)source);
         put(sources, (uint64_t)source, nil);
-        [s stop];
+        [s silence];
+        if (s.local) rtc_own(^{ [s stop]; });
     }
 }
 
-BOOL rtc_alive(RtcContext *c) { return look(contexts, c.number) == c; }
+// Requests for devices that nobody has answered: they open nothing any more, and what is open already closes.
+void bloodscape_rtc_cancel(uint64_t context) { @autoreleasepool { [(RtcContext *)look(contexts, context) forget]; } }
+
+// 1 while a microphone is open, 2 while a camera is, from before it starts until it is off.
+uint32_t bloodscape_rtc_using(uint64_t context) {
+    @autoreleasepool {
+        RtcContext *c = look(contexts, context);
+        return c ? (atomic_load(c.mics) > 0) | (uint32_t)(atomic_load(c.cameras) > 0) << 1 : 0;
+    }
+}
 
 // Devices, sockets and codecs of a page end before this returns.
 void bloodscape_rtc_close(uint64_t context) {
@@ -208,6 +267,7 @@ void bloodscape_rtc_close(uint64_t context) {
         RtcContext *c = look(contexts, context);
         if (!c) return;
         NSMutableArray<NSNumber *> *ended = [NSMutableArray new], *off = [NSMutableArray new];
+        [c forget];
         os_unfair_lock_lock(&table);
         [contexts removeObjectForKey:@(context)];
         [sources enumerateKeysAndObjectsUsingBlock:^(NSNumber *n, RtcSource *s, BOOL *stop) { if (s.context == c && s.local) [off addObject:n]; }];
@@ -215,6 +275,7 @@ void bloodscape_rtc_close(uint64_t context) {
         os_unfair_lock_unlock(&table);
         for (NSNumber *n in off) bloodscape_rtc_stop(n.intValue);
         for (NSNumber *n in ended) bloodscape_rtc_peer_close(n.intValue);
+        if (atomic_load(c.mics) || atomic_load(c.cameras)) rtc_own_wait();
     }
 }
 
@@ -232,7 +293,23 @@ int32_t bloodscape_rtc_peer(uint64_t context, const uint8_t *servers, size_t len
 
 int32_t bloodscape_rtc_describe(int32_t pc, uint32_t what, uint8_t *into, size_t room) { return ready ? lib.describe(pc, (int)what, (char *)into, room) : -1; }
 int32_t bloodscape_rtc_local(int32_t pc, const char *type) { return ready ? lib.local(pc, type) : -1; }
-int32_t bloodscape_rtc_remote(int32_t pc, const uint8_t *sdp, size_t len, const char *type) { return ready ? lib.remote(pc, (const char *)sdp, len, type) : -1; }
+static void refuse_tracks(void) {
+    os_unfair_lock_lock(&table);
+    NSArray<NSNumber *> *all = refused.count ? refused.copy : nil;
+    if (all) [refused removeAllObjects];
+    os_unfair_lock_unlock(&table);
+    for (NSNumber *n in all) lib.track_close(n.intValue);
+}
+int32_t bloodscape_rtc_remote(int32_t pc, const uint8_t *sdp, size_t len, const char *type) {
+    @autoreleasepool {
+        if (!ready) return -1;
+        int done = lib.remote(pc, (const char *)sdp, len, type);
+        // Before anybody answers, or the answer would take part in them.
+        refuse_tracks();
+        return done;
+    }
+}
+int32_t bloodscape_rtc_check(int32_t pc, const uint8_t *sdp, size_t len, const char *type) { return ready ? lib.check(pc, (const char *)sdp, len, type) : -1; }
 int32_t bloodscape_rtc_candidate(int32_t pc, const char *text, const char *mid) { return ready ? lib.candidate(pc, text, mid) : -1; }
 
 int32_t bloodscape_rtc_channel(int32_t pc, const uint8_t *label, size_t label_len, const uint8_t *protocol, size_t protocol_len, uint32_t ordered,
@@ -251,10 +328,11 @@ RtcSource *rtc_source_new(RtcContext *c, BOOL video, BOOL local) {
     s.context = c;
     os_unfair_lock_lock(&table);
     s.number = ++last_source;
-    sources[@((uint64_t)s.number)] = s;
     os_unfair_lock_unlock(&table);
     return s;
 }
+void rtc_publish(RtcSource *s) { put(sources, (uint64_t)s.number, s); }
+void rtc_unpublish(RtcSource *s) { put(sources, (uint64_t)s.number, nil); }
 
 static int32_t adopt(int32_t pc, int32_t number, BOOL video) {
     RtcContext *c = look(peers, (uint64_t)pc);
@@ -263,6 +341,7 @@ static int32_t adopt(int32_t pc, int32_t number, BOOL video) {
     t.number = number;
     t.video = video;
     t.remote = rtc_source_new(c, video, NO);
+    rtc_publish(t.remote);
     put(tracks, (uint64_t)number, t);
     put(track_peer, (uint64_t)number, @(pc));
     return number;
@@ -379,7 +458,22 @@ uint32_t bloodscape_rtc_sound(int32_t source, float *into, size_t len) {
 int32_t bloodscape_rtc_drawn(uint64_t context, uint32_t video) {
     @autoreleasepool {
         RtcContext *c = look(contexts, context);
-        return c ? rtc_source_new(c, video != 0, YES).number : 0;
+        if (!c) return 0;
+        RtcSource *s = rtc_source_new(c, video != 0, YES);
+        rtc_publish(s);
+        return s.number;
+    }
+}
+// Devices of this page are made up from now on, and take `ms` to be allowed and to start. For tests.
+void bloodscape_rtc_pretend(uint64_t context, uint32_t ms) { @autoreleasepool { ((RtcContext *)look(contexts, context)).pretends = ms; } }
+// How many made-up devices are on in all of this process.
+int32_t bloodscape_rtc_pretended(void) { return rtc_pretended(); }
+// As many messages as wait at most, and one more. For tests.
+void bloodscape_rtc_flood(uint64_t context, int32_t pc) {
+    @autoreleasepool {
+        RtcContext *c = look(contexts, context);
+        NSData *d = [NSMutableData dataWithLength:1 << 18];
+        for (int i = 0; i < 160; i++) [c say:MESSAGE pc:pc id:0 a:1 data:d];
     }
 }
 void bloodscape_rtc_draw(int32_t source, const uint8_t *bgra, size_t len, uint32_t w, uint32_t h) {

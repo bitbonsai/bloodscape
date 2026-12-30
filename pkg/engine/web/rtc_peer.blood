@@ -5,6 +5,8 @@ pub struct RTCPeerConnection {
     priv id: u32 = 0
     priv closed: bool = false
     priv config: RTCConfiguration = RTCConfiguration {}
+    /// The servers as the window got them.
+    priv servers: str = ""
     priv signaling: str = "stable"
     priv gathering: str = "new"
     priv ice: str = "new"
@@ -16,7 +18,6 @@ pub struct RTCPeerConnection {
     priv lines: Vec<js.Value> = []
     /// Streams of the other side by their name in the description.
     priv streams: Vec<(str, js.Value)> = []
-    priv restart: bool = false
 }
 pub fn RTCPeerConnection.trace(p: RTCPeerConnection, mut m: Trace) {
     for c in p.config.certificates { m.value(c) }
@@ -53,7 +54,7 @@ priv fn ice_servers(mut rt: js.Runtime, c: RTCConfiguration) -> str fails { js.T
                 fail dom_error(mut rt, "InvalidAccessError", "Both username and credential are required when the URL scheme is \"turn\" or \"turns\".")
             }
             count += 1
-            if count > 32 { continue }
+            if count > 32 { fail dom_error(mut rt, "NotSupportedError", "There can be 32 ICE server addresses") }
             if list.len() > 1 { list.push(",") }
             list.push(quoted(u))
         }
@@ -62,15 +63,24 @@ priv fn ice_servers(mut rt: js.Runtime, c: RTCConfiguration) -> str fails { js.T
         out.push("{\"urls\":$list],\"username\":${quoted(s.username.clone() ?? "")},\"credential\":${quoted(s.credential.clone() ?? "")}}")
     }
     out.push("]")
+    if out.len() > 65536 { fail dom_error(mut rt, "NotSupportedError", "The ICE server addresses are too long") }
     out
+}
+
+/// All media and data of a connection go over one transport, with a certificate that the window makes for it.
+priv fn check_policies(mut rt: js.Runtime, c: RTCConfiguration) fails { js.Throw } {
+    if c.bundle_policy is .MaxCompat { fail dom_error(mut rt, "NotSupportedError", "The bundlePolicy 'max-compat' isn't supported") }
+    if !c.certificates.is_empty() { fail dom_error(mut rt, "NotSupportedError", "Certificates can't be chosen") }
 }
 
 pub fn RTCPeerConnection_new(mut rt: js.Runtime, configuration: RTCConfiguration) -> js.Value fails { js.Throw } {
     let servers = ice_servers(mut rt, configuration)?
+    check_policies(mut rt, configuration)?
+    rtc_room(mut rt)?
     if rt.host.platform.rtc.count(RTC_PEER) >= MAX_PEERS { fail dom_error(mut rt, "UnknownError", "Cannot create so many PeerConnections") }
     let id = rtc_number(mut rt.host, RTC_PEER)
     let relay = configuration.ice_transport_policy is .Relay
-    let h = add_rtc_peer_connection(mut rt, RTCPeerConnection { id, config: configuration.clone() })
+    let h = add_rtc_peer_connection(mut rt, RTCPeerConnection { id, config: configuration.clone(), servers: servers.clone() })
     let v = wrap_rtc_peer_connection(mut rt, h)
     // As in other browsers it lives until it is closed, or its document goes.
     let root = rt.root(v)
@@ -107,16 +117,26 @@ pub fn RTCPeerConnection_get_configuration(mut rt: js.Runtime, this: Handle) -> 
     let c = rt.host.slots.rtc_peer_connection.at[this.ix].config.clone()
     RTCConfiguration.to_js(mut rt, c)
 }
-/// The servers of a connection are given to the window once, when it is made.
+/// The window gets the configuration once, when it makes the connection, and can't change it after that. So only the one
+/// that is in force is taken: a page that asked for relays alone must not go on believing that it has them.
 pub fn RTCPeerConnection_set_configuration(mut rt: js.Runtime, this: Handle, configuration: RTCConfiguration) fails { js.Throw } {
     let _ = open_peer(mut rt, this)?
-    let _ = ice_servers(mut rt, configuration)?
-    if configuration.bundle_policy != rt.host.slots.rtc_peer_connection.at[this.ix].config.bundle_policy {
+    let servers = ice_servers(mut rt, configuration)?
+    let now = rt.host.slots.rtc_peer_connection.at[this.ix].config.clone()
+    let described = RTCPeerConnection_local_description(rt, this).is_object()
+    if configuration.bundle_policy != now.bundle_policy || configuration.rtcp_mux_policy != now.rtcp_mux_policy || configuration.certificates != now.certificates
+        || described && configuration.ice_candidate_pool_size != now.ice_candidate_pool_size {
         fail dom_error(mut rt, "InvalidModificationError", "Attempted to modify the PeerConnection's configuration in an unsupported way.")
     }
-    rt.host.slots.rtc_peer_connection.at[this.ix].config = configuration.clone()
+    if servers != rt.host.slots.rtc_peer_connection.at[this.ix].servers || configuration.ice_transport_policy != now.ice_transport_policy
+        || configuration.ice_candidate_pool_size != now.ice_candidate_pool_size {
+        fail dom_error(mut rt, "NotSupportedError", "The ICE configuration of a connection can't be changed. Make another connection.")
+    }
 }
-pub fn RTCPeerConnection_restart_ice(mut rt: js.Runtime, this: Handle) { rt.host.slots.rtc_peer_connection.at[this.ix].restart = true }
+priv fn no_restart(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "NotSupportedError", "ICE can't be restarted. Make another connection.") }
+pub fn RTCPeerConnection_restart_ice(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    if !rt.host.slots.rtc_peer_connection.at[this.ix].closed { fail no_restart(mut rt) }
+}
 
 // -- Descriptions ----------------------------------------------------------------------------------
 
@@ -126,6 +146,7 @@ pub fn RTCPeerConnection_create_offer(mut rt: js.Runtime, this: Handle, a: js.Va
     let given = if old { c } else { a }
     let pc = open_peer(mut rt, this)?
     let o = RTCOfferOptions.from_js(mut rt, given)?
+    if o.ice_restart { fail no_restart(mut rt) }
     for want in [("audio", o.offer_to_receive_audio), ("video", o.offer_to_receive_video)] {
         let on = want.1 ?? continue
         let have = false
@@ -136,34 +157,34 @@ pub fn RTCPeerConnection_create_offer(mut rt: js.Runtime, this: Handle, a: js.Va
             if on { have = have || receives(d) } else { turn_line(mut rt, i, way(sends(d), false)) }
         }
         if on && !have {
+            line_room(mut rt)?
             let h = new_line(mut rt, this, want.0, .Recvonly, js.NULL, 0, "")
             say_line(mut rt, h, "")
         }
     }
-    let again = o.ice_restart || rt.host.slots.rtc_peer_connection.at[this.ix].restart
-    rt.host.slots.rtc_peer_connection.at[this.ix].restart = false
-    rtc_ask(mut rt, .Offer, pc, if old { a } else { js.UNDEFINED }, if old { b } else { js.UNDEFINED }, "\"op\":\"offer\",\"pc\":$pc${if again { ",\"restart\":true" } else { "" }}")
+    rtc_ask(mut rt, .Offer, pc, if old { a } else { js.UNDEFINED }, if old { b } else { js.UNDEFINED }, "\"op\":\"offer\",\"pc\":$pc")?
 }
 pub fn RTCPeerConnection_create_answer(mut rt: js.Runtime, this: Handle, a: js.Value, b: js.Value) -> js.Value fails { js.Throw } {
     let old = rt.is_callable(a)
     let pc = open_peer(mut rt, this)?
-    rtc_ask(mut rt, .Answer, pc, if old { a } else { js.UNDEFINED }, if old { b } else { js.UNDEFINED }, "\"op\":\"answer\",\"pc\":$pc")
+    rtc_ask(mut rt, .Answer, pc, if old { a } else { js.UNDEFINED }, if old { b } else { js.UNDEFINED }, "\"op\":\"answer\",\"pc\":$pc")?
 }
 
-/// Without a type it is what the state calls for, and without a text what the window makes of the lines there are.
+/// Without a type it is what the state calls for, and without a text what the window makes of the lines there are. A text
+/// that a script changed goes there as it is. The window can't act on it and says so, and nothing has changed here then.
 pub fn RTCPeerConnection_set_local_description(mut rt: js.Runtime, this: Handle, description: js.Value, done: js.Value, failed: js.Value) -> js.Value fails { js.Throw } {
     let d = RTCLocalSessionDescriptionInit.from_js(mut rt, description)?
     let pc = open_peer(mut rt, this)?
     let answers = rt.host.slots.rtc_peer_connection.at[this.ix].signaling is "have-remote-offer" | "have-local-pranswer"
     let kind = d.type ?? (if answers { .Answer } else { .Offer })
     if d.sdp.len() > RTC_LARGEST { fail rt.type_error("The description is too long") }
-    rtc_ask(mut rt, .Local, pc, done, failed, "\"op\":\"local\",\"pc\":$pc,\"type\":\"${kind.text()}\",\"sdp\":${quoted(d.sdp)}", kind)
+    rtc_ask(mut rt, .Local, pc, done, failed, "\"op\":\"local\",\"pc\":$pc,\"type\":\"${kind.text()}\",\"sdp\":${quoted(d.sdp)}", kind)?
 }
 pub fn RTCPeerConnection_set_remote_description(mut rt: js.Runtime, this: Handle, description: js.Value, done: js.Value, failed: js.Value) -> js.Value fails { js.Throw } {
     let d = RTCSessionDescriptionInit.from_js(mut rt, description)?
     let pc = open_peer(mut rt, this)?
     if d.sdp.len() > RTC_LARGEST { fail rt.type_error("The description is too long") }
-    rtc_ask(mut rt, .Remote, pc, done, failed, "\"op\":\"remote\",\"pc\":$pc,\"type\":\"${d.type.text()}\",\"sdp\":${quoted(d.sdp)}", d.type)
+    rtc_ask(mut rt, .Remote, pc, done, failed, "\"op\":\"remote\",\"pc\":$pc,\"type\":\"${d.type.text()}\",\"sdp\":${quoted(d.sdp)}", d.type)?
 }
 
 priv fn peer_said(mut rt: js.Runtime, h: Handle, name: str) { let _ = fire_event(mut rt, Ref { cls: CLS_RTC_PEER_CONNECTION, ix: h.ix }, name, false, false, false) }
@@ -222,6 +243,7 @@ priv fn lines_settled(mut rt: js.Runtime, h: Handle) {
     let theirs = sdp_sections(rt.host.slots.rtc_session_description.at[b.ix].sdp)
     for v in rt.host.slots.rtc_peer_connection.at[h.ix].lines.clone() {
         let i = unwrap(rt, v).ix
+        if rt.host.slots.rtc_rtp_transceiver.at[i].stopped { line_over(mut rt, i); continue }
         let mid = rt.host.slots.rtc_rtp_transceiver.at[i].mid.clone() ?? continue
         let x = ours.find_index({ s => s.0 == mid }) ?? continue
         let y = theirs.find_index({ s => s.0 == mid }) ?? continue
@@ -256,7 +278,7 @@ pub fn RTCPeerConnection_add_ice_candidate(mut rt: js.Runtime, this: Handle, can
             if n.to_u64() < all.len() { mid = all[n.to_u64()].0.clone() }
         }
     }
-    rtc_ask(mut rt, .Candidate, pc, done, failed, "\"op\":\"cand\",\"pc\":$pc,\"cand\":${quoted(c.candidate)},\"mid\":${quoted(mid)}")
+    rtc_ask(mut rt, .Candidate, pc, done, failed, "\"op\":\"cand\",\"pc\":$pc,\"cand\":${quoted(c.candidate)},\"mid\":${quoted(mid)}")?
 }
 
 priv fn peer_candidate(mut rt: js.Runtime, v: std.json.Value) {
@@ -316,7 +338,7 @@ priv fn parts_of(mut rt: js.Runtime, this: Handle, which: u32) -> js.Value {
     let out: Vec<js.Value> = []
     for v in rt.host.slots.rtc_peer_connection.at[this.ix].lines {
         let t: view RTCRtpTransceiver = rt.host.slots.rtc_rtp_transceiver.at[unwrap(rt, v).ix]
-        if t.stopped { continue }
+        if t.over { continue }
         out.push(if which == 0 { t.sender } else if which == 1 { t.receiver } else { v })
     }
     rt.new_array(out)
@@ -329,6 +351,9 @@ priv fn stream_name(rt: js.Runtime, streams: [Handle]) -> str { if streams.is_em
 
 pub fn RTCPeerConnection_add_track(mut rt: js.Runtime, this: Handle, track: Handle, streams: Vec<Handle>) -> js.Value fails { js.Throw } {
     let _ = open_peer(mut rt, this)?
+    // The other side is told one name with a track.
+    if streams.len() > 1 { fail dom_error(mut rt, "NotSupportedError", "A track can be sent in one stream only") }
+    rtc_room(mut rt)?
     let v = wrap_media_stream_track(mut rt, track)
     let kind = MediaStreamTrack_kind(rt, track)
     let free: Option<u32> = .None
@@ -341,11 +366,11 @@ pub fn RTCPeerConnection_add_track(mut rt: js.Runtime, this: Handle, track: Hand
     }
     if free is .Some(i) {
         rt.host.slots.rtc_rtp_transceiver.at[i].track = v
-        line_feeds(mut rt)
+        name_line(mut rt, i, stream_name(rt, streams))
         turn_line(mut rt, i, way(true, receives(rt.host.slots.rtc_rtp_transceiver.at[i].direction)))
         return rt.host.slots.rtc_rtp_transceiver.at[i].sender
     }
-    if rt.host.platform.rtc.count(RTC_LINE) >= MAX_LINES { fail dom_error(mut rt, "OperationError", "Too many tracks") }
+    line_room(mut rt)?
     let h = new_line(mut rt, this, kind, .Sendrecv, v, 0, "")
     say_line(mut rt, h, stream_name(rt, streams))
     rt.host.slots.rtc_rtp_transceiver.at[h.ix].sender
@@ -367,9 +392,12 @@ pub fn RTCPeerConnection_add_transceiver(mut rt: js.Runtime, this: Handle, what:
     if !(kind is "audio" | "video") { fail rt.type_error("The argument provided as parameter 1 is not a valid MediaStreamTrack kind ('audio' or 'video').") }
     let _ = open_peer(mut rt, this)?
     if init.direction is .Stopped { fail rt.type_error("The direction can't be 'stopped'.") }
-    if rt.host.platform.rtc.count(RTC_LINE) >= MAX_LINES { fail dom_error(mut rt, "OperationError", "Too many tracks") }
+    if init.streams.len() > 1 { fail dom_error(mut rt, "NotSupportedError", "A track can be sent in one stream only") }
+    let encodings = own_encodings(mut rt, init.send_encodings, kind)?
+    line_room(mut rt)?
     let h = new_line(mut rt, this, kind, init.direction, track, 0, "")
-    set_encodings(mut rt, h.ix, init.send_encodings)?
+    rt.host.slots.rtc_rtp_transceiver.at[h.ix].encodings = encodings.0
+    rt.host.slots.rtc_rtp_transceiver.at[h.ix].idle = encodings.1
     say_line(mut rt, h, stream_name(rt, init.streams))
     wrap_rtc_rtp_transceiver(mut rt, h)
 }
@@ -453,7 +481,7 @@ pub fn RTCPeerConnection_get_stats(mut rt: js.Runtime, this: Handle, selector: j
     if !selector.is_nullish() && track_ix(rt, selector).is_none() { fail rt.type_error("The selector is not a MediaStreamTrack") }
     if rt.host.slots.rtc_peer_connection.at[this.ix].closed { return stats_report(mut rt, "[]")? }
     let pc = rt.host.slots.rtc_peer_connection.at[this.ix].id
-    rtc_ask(mut rt, .Stats, pc, js.UNDEFINED, js.UNDEFINED, "\"op\":\"stats\",\"pc\":$pc")
+    rtc_ask(mut rt, .Stats, pc, js.UNDEFINED, js.UNDEFINED, "\"op\":\"stats\",\"pc\":$pc")?
 }
 
 pub fn RTCPeerConnection_close(mut rt: js.Runtime, this: Handle) {
@@ -465,7 +493,7 @@ pub fn RTCPeerConnection_close(mut rt: js.Runtime, this: Handle) {
     rt.host.slots.rtc_peer_connection.at[this.ix].connection = "closed"
     rtc_say(mut rt.host, "\"op\":\"close\",\"pc\":$id")
     rtc_forget_asks(mut rt, id)
-    for v in rt.host.slots.rtc_peer_connection.at[this.ix].lines.clone() { end_line(mut rt, unwrap(rt, v).ix) }
+    for v in rt.host.slots.rtc_peer_connection.at[this.ix].lines.clone() { let i = unwrap(rt, v).ix; end_line(mut rt, i); line_over(mut rt, i) }
     let channels: Vec<Handle> = []
     for i in 0u32..rt.host.slots.rtc_data_channel.at.len().to_u32() {
         if rt.host.slots.rtc_data_channel.at[i].peer == id && rt.host.slots.rtc_data_channel.at[i].state != "closed" { channels.push(Handle { ix: i }) }
