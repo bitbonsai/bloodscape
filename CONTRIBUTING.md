@@ -5,25 +5,27 @@ are all welcome.
 
 ## Reporting a bug
 
-Open an issue with the version (`blood-browser --version`), the command or
-script you ran, what you expected and what happened. A small HTML file that
+Open an issue with the version (`blood-browser --version`), whether it happened
+in the window or on the command line, what you did, what you expected and what
+happened. A small HTML file that
 shows the problem is the most useful thing you can send. For anything
 security-related, follow [SECURITY.md](SECURITY.md) instead.
 
 ## Building and testing
 
-Build from source as in the [README](README.md#build-from-source):
-
-```sh
-./install.sh doctor
-./install.sh build
-```
+Build the engine and the window as in the [README](README.md#build-it).
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the code is laid
 out. Before sending a change, run the smoke test against your build:
 
 ```sh
 node tests/smoke/smoke.mjs out/blood-browser --js
+```
+
+For a change to the window, run its unit tests:
+
+```sh
+blood test pkg/shell
 ```
 
 and the tests next to the code you changed (most directories under `tests/`

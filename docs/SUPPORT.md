@@ -1,6 +1,8 @@
 # What works and what doesn't yet
 
-The website's landing page is built from the two lists below, so keep each item to one short sentence with a bold name first. Move an item up only once a test proves it. Pass rates are in [CONFORMANCE.md](CONFORMANCE.md), every DevTools gap is in [CDP.md](CDP.md).
+The first two lists are about `blood-browser`, the engine and command line. [The macOS window](#the-macos-window) can do more, and has its own list.
+
+The upstream website in `apps/web` is built from those two lists, so keep each item to one short sentence with a bold name first. Move an item up only once a test proves it. Pass rates are in [CONFORMANCE.md](CONFORMANCE.md), every DevTools gap is in [CDP.md](CDP.md).
 
 ## Works
 
@@ -23,11 +25,34 @@ The website's landing page is built from the two lists below, so keep each item 
 - **All of WebDriver.** Some of the standard's own tests that Chrome passes still fail here.
 - **Live service tests.** Hosted model providers and paid search APIs were tested with local responses only.
 - **All of DevTools.** Traces contain fewer events than Chrome’s, and JavaScript coverage works by function, not by block.
-- **Audio and video.** Media is neither fetched nor decoded; pages show their player and its cover.
+- **Audio and video outside the window.** Media plays only in the macOS window; elsewhere pages show their player and its cover.
 - **Stealth.** Pages that block automated browsers will block this one.
 - **An audit.** Blood is pre-alpha and its TLS code hasn't been audited, so don't rely on it for secrets.
 - **Long WebGL draws.** In the macOS window, and in screenshots and PDFs made with `--gpu` on macOS, the GPU draws most canvases. Elsewhere, and for what it can't draw, the software renderer limits each draw to **1.2 seconds** while a context has used less than **2.4 seconds** drawing time, then to **350 ms**, plus an instruction budget, to prevent a page from monopolizing the process. A time-truncated draw reports `OUT_OF_MEMORY` and emits one console warning per context because its framebuffer may contain partial geometry; instruction-budget exhaustion also reports `OUT_OF_MEMORY` but does not claim that a time limit caused it.
 
+## The macOS window
+
+Works:
+
+- **Tabs, Spaces and Profiles.** Tabs come back after a restart. Each Profile has its own cookies, storage and history.
+- **Sleeping tabs.** A tab gives up its page process after 10 minutes in the background, and loads again when you open it.
+- **Video and audio.** macOS decodes them. Web Audio plays too.
+- **WebGL2.** The GPU draws it through Metal.
+- **PDFs.** They open in the tab.
+- **Reader Mode.** It shows an article as plain text, with a choice of typeface, size and theme.
+- **DevTools.** Console, Network and Elements, docked at any edge. Text and CSS can be edited in place.
+- **Everyday tools.** Find in page, zoom, downloads, copy and paste, and a context menu.
+- **Sandbox.** Page processes can't open network connections or read your files.
+
+Not yet:
+
+- **Passkeys on real sites.** Touch ID passkeys have unit tests only.
+- **Composed text.** Japanese, Chinese and Korean input doesn't work inside pages.
+- **VoiceOver.** Screen readers don't get the page's content.
+- **Calls.** There's no WebRTC.
+- **Updates.** The app doesn't update itself.
+- **Linux and Windows.** The window runs on macOS only.
+
 ## Details
 
-- **Audio and video.** `canPlayType` answers as Chrome does, so that pages show their player and its cover instead of an "unsupported" message. The element then stays without data, and `play()` is rejected.
+- **Audio and video outside the window.** `canPlayType` answers as Chrome does, so that pages show their player and its cover instead of an "unsupported" message. The element then stays without data, and `play()` is rejected.

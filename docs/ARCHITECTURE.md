@@ -1,6 +1,7 @@
 # Architecture
 
-`blood-browser` is one native program: a command line, an HTTP service and a browser engine, all in Blood. This page says what the parts are, what each may touch, and the interfaces that let them be built at the same time.
+Bloodscape is two programs. `blood-browser` is a command line, an HTTP service and a browser engine, all in Blood. The window is a second program that starts `blood-browser` and shows its pages; [The window](#the-window) describes it, and the rest of this page is about the engine.
+ This page says what the parts are, what each may touch, and the interfaces that let them be built at the same time.
 
 ## Ideas that shape everything
 
@@ -258,6 +259,35 @@ A package may offer more. Changing one of these signatures needs every caller fi
 - `serve` listens on `127.0.0.1` unless told otherwise. Any other address needs a token, and then private networks are blocked unless allowed.
 - Each request goes to a worker process over a pipe. The service enforces the time limit by killing, watches memory, replaces workers after a number of pages, and queues above the concurrency limit.
 - `GET /health`, `GET /metrics`, `POST /v1/screenshot`, `/v1/markdown`, `/v1/html`, `/v1/text`, `/v1/links`, `/v1/metadata`, `/v1/extract`, `/v1/evaluate`, `/v1/pdf`, and a DevTools endpoint.
+
+## The window
+
+`pkg/shell` is the macOS app. It holds no engine code and opens no port. It starts `blood-browser` as a child process and speaks the DevTools protocol to it over a pair of pipes.
+
+```
+window (pkg/shell)            tabs, sidebar, DevTools, Metal
+  │ DevTools over pipes
+blood-browser                 one browser context for each Profile
+  ├─ page processes           sandboxed, no network
+  └─ network process          one for each Profile
+```
+
+- **Drawing.** A page process sends layers, not finished pictures. `compositor` keeps the layer tree and draws it with Metal, so scrolling and animation don't wait for the page. It also turns the checked WebGL shaders of a page into Metal's language, outside the page process.
+- **Tabs.** `workspace` decides which tab shows, which keep a page process and which sleep. The shell carries that out.
+- **Profiles.** Each has a SQLite file for cookies, `localStorage`, history and permissions. Cookie values are sealed with AES-256-GCM, with a key from the macOS Keychain.
+- **Media, sound and PDFs.** `media`, `audio` and `pdf` hand decoding, sound output and PDF drawing to macOS. They run in the window's process, because page processes can't reach those services.
+- **DevTools.** The drawer uses the same pipes as the rest of the window, and subscribes to nothing while it's closed.
+
+| Package | Job |
+|---|---|
+| `shell` | The window, its input, tabs, DevTools and Reader Mode |
+| `compositor` | The layer tree and its Metal drawing |
+| `workspace` | Profiles, Spaces, tabs and what is saved of them |
+| `media`, `audio`, `pdf` | Video, sound and PDF pages, through macOS |
+| `webauthn` | Passkeys, with keys in the macOS Keychain |
+| `sandbox` | The Seatbelt profile around page and network processes |
+
+`shell.probe` runs the same window code without showing it. The benchmarks and screenshots use it.
 
 ## Tests
 
