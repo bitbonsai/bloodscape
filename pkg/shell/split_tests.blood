@@ -1,0 +1,591 @@
+namespace shell
+
+priv fn no_gpu() -> Option<compositor.Screen> { .Some(compositor.Screen { state: compositor.Compositor.new(), gpu: compositor.Gpu.none() }) }
+
+/// What `Shown.free_panes` does: a compositor for each pane that waits for one. Gives how many panes had gone.
+priv fn serve_panes(mut s: Scene) -> u64 {
+    s.each_pane({ mut s => if std.mem.replace(mut s.browser.wants_screen, false) { s.browser.screen = no_gpu() } })
+    let gone = s.browser.retired.len()
+    s.browser.retired.clear()
+    gone
+}
+
+/// Both pages have answered and have their picture in the window.
+priv fn both_shown(mut f: Fake, mut s: Scene) {
+    let _ = f.serve(mut s)
+    s.each_pane({ mut s =>
+        s.browser.layer_begin = false
+        s.browser.stale = false
+        s.layers_live = true
+        s.shown = .Some((s.browser.view.w.to_f32(), s.browser.view.h.to_f32()))
+    })
+}
+
+/// One pane with https://t0.test/ in a window of 1200 by 864.
+priv fn one_pane(mut f: Fake) -> Scene {
+    let s = with_tabs(mut f, 1)
+    act_on(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 1.0, focused: true }))
+    act_on(mut s, .PageFocus)
+    both_shown(mut f, mut s)
+    move s
+}
+
+/// https://t0.test/ at the left, and https://t1.test/ at the right with the focus.
+priv fn two_panes(mut f: Fake) -> Scene {
+    let s = one_pane(mut f)
+    act_on(mut s, .SplitToggle)
+    let _ = serve_panes(mut s)
+    s.browser.go("https://t1.test/")
+    act_on(mut s, .FocusPane { right: true })
+    let _ = f.serve(mut s)
+    lands(mut s, 1, "https://t1.test/", "Tab 1")
+    both_shown(mut f, mut s)
+    move s
+}
+
+/// Lines of `out` that hold `what`, by the session they are for.
+priv fn told(out: str, session: str, what: str) -> u64 {
+    let n: u64 = 0
+    for line in out.split("\n") { if line.contains(what) && line.contains("\"$session\"") { n += 1 } }
+    n
+}
+
+priv fn view_beside(s: Scene) -> View { if s.browser.beside is .Some(p) { p.view } else { View { w: 0, h: 0, scale: 0.0 } } }
+priv fn show_beside(s: Scene) -> PaneShow { if s.browser.beside is .Some(p) { p.show } else { PaneShow { pane: 9 } } }
+priv fn epoch_beside(s: Scene) -> u32 { if s.browser.beside is .Some(p) { p.epoch } else { 0 } }
+
+/// The two panes as they should be: `focus` shows page `n`, and nothing is left over of anything else.
+priv fn alone(s: Scene, n: u64) -> bool {
+    s.browser.beside.is_none() && !s.browser.on_right && s.browser.page.target == "T$n" && s.browser.view == s.page_view() && s.browser.view.w == 980
+}
+
+test "two halves with a point between them, whatever the width" {
+    let (l, r) = pane_split(ui.Rect { x: 220.0, y: 64.0, w: 980.0, h: 800.0 })
+    assert l == ui.Rect { x: 220.0, y: 64.0, w: 489.0, h: 800.0 } && r == ui.Rect { x: 710.0, y: 64.0, w: 490.0, h: 800.0 }
+    for w in [0.0f32, 0.5, 1.0, 2.0, 481.0, 980.5, 1200.0, 4001.0] {
+        let (a, b) = pane_split(ui.Rect { x: 10.0, y: 0.0, w, h: 5.0 })
+        assert a.w >= 0.0 && b.w >= 0.0 && a.w == a.w.floor() && b.x + b.w == 10.0 + w && b.w - a.w < 2.5
+        if w > 1.0 { assert b.x - (a.x + a.w) == SPLIT_LINE }
+    }
+}
+
+test "Cmd+Shift+D puts an empty page at the right, with the bar ready, and the left one goes on" {
+    assert window_key(.Char { ch: 'd' }, CMD_SHIFT) is .Some(.SplitToggle) && window_key(.Char { ch: 'D' }, CMD_SHIFT) is .Some(.SplitToggle)
+    assert window_key(.Char { ch: 'd' }, CMD) is .Some(.PinThis)
+    let f = Fake {}
+    let s = one_pane(mut f)
+    let first = s.browser.tab
+    let epoch = s.browser.epoch
+    assert focus_after(mut s, .SplitToggle) == .Some(field_id())
+    assert s.editing && s.bar.value == "" && s.browser.on_right && s.browser.is_empty()
+    assert s.browser.beside_tab() == first && s.browser.tab != first && s.browser.held.is_empty()
+    // The new pane is to get a compositor, and its own slots. The other keeps all it had.
+    assert s.browser.wants_screen && s.browser.screen.is_none() && s.pane == 1 && s.picture().is_none()
+    assert serve_panes(mut s) == 0 && s.browser.screen.is_some()
+    let left = show_beside(s)
+    assert left.pane == 0 && left.layers_live && epoch_beside(s) == epoch
+    if left.picture() is .Some(p) { assert p.slot == LAYER_SLOTS[0] } else { assert false }
+    assert s.browser.view == View { w: 490, h: 800, scale: 1.0 } && view_beside(s) == View { w: 489, h: 800, scale: 1.0 }
+    let out = f.serve(mut s)
+    assert told(out, "S0", "\"width\":489,\"height\":800") == 1 && told(out, "S1", "\"width\":490,\"height\":800") == 1
+    assert told(out, "S1", "\"navitaLayers\":true") == 1
+    // Both are visible to their scripts, and neither is told to rest.
+    assert out.contains("\"newWindow\":true") && !out.contains("navitaTrimMemory")
+}
+
+test "each pane has slots of its own" {
+    for a in 0u64..4 { for b in 0u64..4 {
+        assert LAYER_SLOTS[a] != PAGE_SLOTS[b] && ui.ExternalSlot.new(LAYER_SLOTS[a]).is_some() && ui.ExternalSlot.new(PAGE_SLOTS[b]).is_some()
+        if a != b { assert LAYER_SLOTS[a] != LAYER_SLOTS[b] && PAGE_SLOTS[a] != PAGE_SLOTS[b] }
+    } }
+}
+
+test "there is never a third pane" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    let tabs = s.browser.order().len()
+    assert !s.browser.split(PaneShow { pane: 1 }) && s.browser.order().len() == tabs
+    let cmds = ui.Cmds.new<Msg>()
+    s.open_split(mut cmds)
+    assert s.browser.order().len() == tabs && s.browser.on_right && f.serve(mut s) == ""
+    // The shortcut takes one away instead.
+    act_on(mut s, .SplitToggle)
+    assert s.browser.beside.is_none() && s.browser.order().len() == tabs
+}
+
+test "layers, pictures and events reach the pane of their page, under its own number" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    let (left, right) = (epoch_beside(s), s.browser.epoch)
+    s.browser.hear(layer_note("S0", left))
+    assert s.browser.layer_notes.is_empty()
+    if s.browser.beside is .Some(p) { assert p.layer_notes.len() == 1 && p.layer_notes[0].session == "S0" }
+    s.browser.hear(layer_note("S0", left + 7))
+    s.browser.hear(layer_note("S1", right))
+    assert s.browser.layer_notes.len() == 1 && s.browser.on_right
+    if s.browser.beside is .Some(p) { assert p.layer_notes.len() == 1 }
+    page_event(mut s, 0, "Page.navitaPorts", "{\"epoch\":$left,\"rects\":[[0,0,40,40,0]]}")
+    assert s.browser.layer_ports.is_empty()
+    if s.browser.beside is .Some(p) { assert p.layer_ports.len() == 1 }
+    // The left page goes to another site: its picture goes, the right one's stays, and so does the bar.
+    lands(mut s, 0, "https://else.test/", "Else")
+    assert epoch_beside(s) == left + 1 && s.browser.epoch == right && !s.browser.stale && s.bar.value == "https://t1.test/" && s.title() == "Tab 1"
+    let out = f.serve(mut s)
+    assert told(out, "S0", "\"navitaEpoch\":${left + 1}") == 1 && told(out, "S1", "startScreencast") == 0
+    if s.browser.tab_item(s.browser.beside_tab()) is .Some(t) { assert t.title == "Else" && t.url == "https://else.test/" }
+}
+
+test "the bars and shortcuts are about the pane in focus" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    assert s.bar.value == "https://t1.test/" && s.title() == "Tab 1" && s.place() == "t1.test"
+    for right in [false, true] {
+        act_on(mut s, .FocusPane { right })
+        let _ = f.serve(mut s)
+        let n: u64 = if right { 1 } else { 0 }
+        let (mine, other) = (if right { "S1" } else { "S0" }, if right { "S0" } else { "S1" })
+        assert s.browser.on_right == right && s.bar.value == "https://t$n.test/" && s.title() == "Tab $n" && s.at_tab == s.browser.tab
+        assert tier(s, s.browser.tab) is .Active && tier(s, s.browser.beside_tab()) is .Warm
+        assert s.page_id() == s.pane_id(right) && s.pane_id(true) != s.pane_id(false)
+        act_on(mut s, .Reload { hard: false })
+        act_on(mut s, .ReaderToggle)
+        act_on(mut s, .ZoomIn)
+        act_on(mut s, .SelectAll)
+        act_on(mut s, .FindOpen)
+        act_on(mut s, .FindEdit(typed(s.find.field, "word")))
+        act_on(mut s, .FindClose)
+        act_on(mut s, .DevToolsToggle)
+        act_on(mut s, .DevToolsReplEdit(typed(s.devtools_repl, "1+1")))
+        act_on(mut s, .DevToolsReplSubmit)
+        act_on(mut s, .Locate)
+        let _ = s.bar.paste("https://n$n.test/")
+        act_on(mut s, .Open)
+        let out = f.serve(mut s)
+        for what in ["Page.reload", "closest('article')", "})(\\\"word\\\"", "Runtime.enable", "1+1", "\"url\":\"https://n$n.test/\""] {
+            assert told(out, mine, what) == 1 && told(out, other, what) == 0
+        }
+        assert s.browser.zoom_pct() == 110
+        s.browser.stop()
+        act_on(mut s, .DevToolsClose)
+        s.browser.devtools_close_drawer()
+        let _ = f.serve(mut s)
+    }
+}
+
+test "DevTools goes along with the focus, and leaves the page it was about" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    act_on(mut s, .DevToolsToggle)
+    let _ = f.serve(mut s)
+    let _ = s.browser.devtools.push_console(.Log, "of the right one", "")
+    // What the other page logs isn't for this drawer.
+    page_event(mut s, 0, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"x\"}]}")
+    assert s.browser.devtools.console.len() == 1
+    act_on(mut s, .FocusPane { right: false })
+    assert s.browser.devtools.open && s.browser.devtools.console.is_empty()
+    let out = f.serve(mut s)
+    assert told(out, "S1", "Runtime.disable") == 1 && told(out, "S0", "Runtime.enable") == 1 && told(out, "S1", "Runtime.enable") == 0
+}
+
+test "Find leaves its marks behind for no one, and doesn't move the pages" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    act_on(mut s, .FindOpen)
+    act_on(mut s, .FindEdit(typed(s.find.field, "word")))
+    let _ = f.serve(mut s)
+    assert s.browser.view.h == 766 && view_beside(s).h == 766
+    act_on(mut s, .FocusPane { right: false })
+    let out = f.serve(mut s)
+    assert told(out, "S1", "__bloodscapeFind=null") == 1 && !out.contains("setDeviceMetricsOverride")
+    assert s.find.open && s.find.field.value == "word" && s.find.status_text() == "" && s.browser.view.h == 766
+    act_on(mut s, .FindStep { forward: true })
+    assert told(f.serve(mut s), "S0", "\\\"word\\\"") == 1
+}
+
+test "swapping changes the sides and nothing else" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    let (tab, other, pane, epoch) = (s.browser.tab, s.browser.beside_tab(), s.pane, s.browser.epoch)
+    let before = s.page_rect()
+    act_on(mut s, .SplitSwap)
+    assert !s.browser.on_right && s.browser.tab == tab && s.browser.beside_tab() == other && s.pane == pane && s.browser.epoch == epoch
+    assert s.page_rect().x == 220.0 && before.x == 710.0 && s.layers_live && show_beside(s).layers_live
+    assert s.browser.view.w == 489 && view_beside(s).w == 490
+    let out = f.serve(mut s)
+    assert !out.contains("startScreencast") && !out.contains("Page.navigate") && !out.contains("navitaTrimMemory")
+    assert focus_after(mut s, .SplitSwap) == .Some(s.pane_id(true)) && s.page_rect() == before
+    // Without a split there is nothing to swap.
+    let one = one_pane(mut Fake {})
+    act_on(mut one, .SplitSwap)
+    assert !one.browser.on_right && one.browser.out == ""
+}
+
+test "Cmd+W closes the pane in focus, and the other one takes its room as it is" {
+    for right in [false, true] {
+        let f = Fake {}
+        let s = two_panes(mut f)
+        act_on(mut s, .FocusPane { right })
+        let _ = f.serve(mut s)
+        let (stays, epoch, pane) = (s.browser.beside_tab(), epoch_beside(s), show_beside(s).pane)
+        let n: u64 = if right { 0 } else { 1 }
+        assert focus_after(mut s, .CloseThis) == .Some(page_id())
+        assert alone(s, n) && s.browser.tab == stays && s.browser.order() == [stays] && s.browser.held.is_empty()
+        // The same picture under the same number: nothing starts over.
+        assert s.browser.epoch == epoch && !s.browser.layer_begin && !s.browser.stale && s.layers_live && s.pane == pane && s.bar.value == "https://t$n.test/"
+        // The slots of the one that went are free, and its compositor has to go.
+        assert s.browser.retired.len() == 1 && s.browser.retired[0].show.pane == 1 - pane && s.browser.retired[0].screen.is_some() && s.browser.retired[0].held.tab == 0
+        let out = f.serve(mut s)
+        assert told(out, "T${1 - n}", "Target.closeTarget") == 1 && told(out, "T$n", "Target.closeTarget") == 0
+        assert told(out, "S$n", "\"width\":980") == 1 && told(out, "S$n", "startScreencast") == 0
+        // The next Cmd+W is about the last tab, as ever.
+        let _ = serve_panes(mut s)
+        act_on(mut s, .CloseThis)
+        assert s.browser.order().len() == 1 && s.browser.is_empty()
+    }
+}
+
+test "after a pane was closed the next split has the free slots" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    act_on(mut s, .FocusPane { right: false })
+    act_on(mut s, .CloseThis)
+    assert s.pane == 1 && serve_panes(mut s) == 1
+    act_on(mut s, .SplitToggle)
+    assert s.pane == 0 && show_beside(s).pane == 1 && s.browser.on_right && !s.layers_live && show_beside(s).layers_live
+}
+
+test "closing the other tab from the sidebar leaves the pane in focus" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    let (tab, epoch) = (s.browser.tab, s.browser.epoch)
+    act_on(mut s, .CloseTab { id: s.browser.beside_tab() })
+    assert alone(s, 1) && s.browser.tab == tab && s.browser.epoch == epoch && serve_panes(mut s) == 1
+    assert told(f.serve(mut s), "T0", "Target.closeTarget") == 1 && s.browser.held.is_empty()
+}
+
+test "closing the split keeps the other tab in the background, but not an empty one" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    let (tab, other) = (s.browser.tab, s.browser.beside_tab())
+    act_on(mut s, .SplitToggle)
+    assert alone(s, 1) && s.browser.tab == tab && s.browser.order() == [other, tab] && tier(s, other) is .Warm
+    assert s.browser.held.len() == 1 && s.browser.held[0].tab == other && serve_panes(mut s) == 1
+    let out = f.serve(mut s)
+    assert told(out, "S0", "navitaTrimMemory") == 1 && !out.contains("closeTarget") && told(out, "S1", "\"width\":980") == 1
+    // It comes back like any other tab.
+    act_on(mut s, .PickTab { id: other })
+    assert s.browser.page.target == "T0" && s.browser.view.w == 980 && told(f.serve(mut s), "S0", "startScreencast") == 1
+
+    let g = Fake {}
+    let e = one_pane(mut g)
+    let first = e.browser.tab
+    act_on(mut e, .SplitToggle)
+    let _ = serve_panes(mut e)
+    let _ = g.serve(mut e)
+    act_on(mut e, .FocusPane { right: false })
+    act_on(mut e, .SplitToggle)
+    assert alone(e, 0) && e.browser.order() == [first] && e.browser.held.is_empty() && told(g.serve(mut e), "T1", "Target.closeTarget") == 1
+}
+
+test "the shortcut pressed twice leaves the page and the tabs as they were" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    let (tab, epoch) = (s.browser.tab, s.browser.epoch)
+    act_on(mut s, .SplitToggle)
+    let _ = serve_panes(mut s)
+    let _ = f.serve(mut s)
+    assert focus_after(mut s, .SplitToggle) == .Some(page_id())
+    assert alone(s, 0) && s.browser.order() == [tab] && s.browser.epoch == epoch && s.layers_live && !s.editing && s.bar.value == "https://t0.test/"
+    assert told(f.serve(mut s), "T1", "Target.closeTarget") == 1 && serve_panes(mut s) == 1
+}
+
+test "a tab that is in a pane gets the focus there when it is picked" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    let (left, right) = (s.browser.beside_tab(), s.browser.tab)
+    act_on(mut s, .PickTab { id: left })
+    assert s.browser.beside_tab() == right && s.browser.tab == left && !s.browser.on_right
+    act_on(mut s, .PickNth { n: 2 })
+    assert s.browser.tab == right && s.browser.on_right
+    assert focus_after(mut s, .Step { forward: true }) == .Some(s.pane_id(false))
+    assert s.browser.tab == left && s.browser.retired.is_empty() && !f.serve(mut s).contains("startScreencast")
+}
+
+test "another tab, Space or Profile ends the split without anything left behind" {
+    for way in 0u64..5 {
+        let f = Fake {}
+        let s = two_panes(mut f)
+        let third: u64 = 0
+        if way == 1 {
+            // A tab from before the split.
+            let (made, _) = s.browser.workspace.create_tab(s.browser.workspace.active_space_id ?? 0, "https://t9.test/", "", false)
+            third = made ?? 0
+        }
+        let pair = [s.browser.beside_tab(), s.browser.tab]
+        match way {
+            0 => act_on(mut s, .NewTab)
+            1 => act_on(mut s, .PickTab { id: third })
+            2 => act_on(mut s, .NewSpace)
+            3 => act_on(mut s, .NewProfile)
+            _ => act_on(mut s, .MoveTab { id: s.browser.tab, space: s.browser.workspace.create_space(s.browser.active_profile_id(), "Two", "circle", 1) ?? 0 })
+        }
+        let out = f.serve(mut s)
+        assert s.browser.beside.is_none() && !s.browser.on_right && !s.at_split && s.browser.view.w == 980 && s.held.is_none()
+        assert s.browser.retired.len() == 1 && serve_panes(mut s) == 1
+        // Each page rests in the background or shows. None is forgotten, and none has been made that nobody knows.
+        assert told(out, "S0", "navitaTrimMemory") == 1 && told(out, "S1", "navitaTrimMemory") == 1 && !out.contains("closeTarget")
+        for tab in pair { assert s.browser.held_ix(tab).is_some() != (s.browser.tab == tab) }
+        assert s.browser.held.len() + 1 == f.made + 1 && s.browser.epoch > 1
+        // Neither can put anything on the screen from there.
+        if way != 4 {
+            for n in ["S0", "S1"] { for e in 0u32..12 { s.browser.hear(layer_note(n, e)) } }
+            assert s.browser.layer_notes.is_empty()
+        }
+    }
+}
+
+test "coming back to the Space shows the tab that had the focus, in one pane" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    let home = s.browser.workspace.active_space_id ?? 0
+    let tab = s.browser.tab
+    act_on(mut s, .NewSpace)
+    let _ = f.serve(mut s)
+    act_on(mut s, .PickSpace { id: home })
+    assert s.browser.tab == tab && s.browser.beside.is_none() && s.browser.view.w == 980 && told(f.serve(mut s), "S1", "startScreencast") == 1
+}
+
+test "the other pane doesn't fall asleep while it is in sight" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    let left = s.browser.beside_tab()
+    let life = workspace.LifecycleConfig { sleep_after_secs: 60, archive_after_secs: 90 }
+    for _ in 0u64..5 { s.browser.tick(600, life) }
+    assert s.browser.beside_tab() == left && tier(s, left) is .Warm && !f.serve(mut s).contains("closeTarget")
+    act_on(mut s, .SplitToggle)
+    s.browser.tick(600, workspace.LifecycleConfig { sleep_after_secs: 60, archive_after_secs: 0 })
+    s.browser.tick(600, workspace.LifecycleConfig { sleep_after_secs: 60, archive_after_secs: 0 })
+    assert tier(s, left) is .Sleeping && told(f.serve(mut s), "T0", "Target.closeTarget") == 1
+}
+
+test "a page beside that crashes or closes itself does so alone" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    page_event(mut s, 0, "Inspector.targetCrashed", "{}")
+    assert s.trouble() == "" && s.browser.page.state is .Live && s.browser.beside.is_some()
+    if s.browser.beside is .Some(p) { assert s.sight_beside(p).trouble == "This tab crashed" }
+    act_on(mut s, .FocusPane { right: false })
+    assert s.trouble() == "This tab crashed"
+    act_on(mut s, .Reload { hard: false })
+    let out = f.serve(mut s)
+    assert out.contains("\"newWindow\":true") && s.browser.page.target == "T2" && s.browser.beside.is_some() && s.trouble() == ""
+    // Nobody can say who sent this one.
+    s.browser.hear(.Layers(LayerNote { bad: true }))
+    assert s.trouble() == ""
+    s.browser.hear(.Layers(LayerNote { bad: true, session: "S1" }))
+    assert s.trouble() == "" && s.browser.beside is .Some(p) && p.held.page.state is .Crashed
+
+    // The one in focus closes itself. The window hears of it in `Shown.turn`.
+    let g = Fake {}
+    let t = two_panes(mut g)
+    let left = t.browser.beside_tab()
+    t.browser.page.adopted = true
+    hears(mut t, "{\"method\":\"Target.targetDestroyed\",\"params\":{\"targetId\":\"T1\"}}")
+    assert t.browser.beside.is_none() && t.browser.tab == left && t.browser.order() == [left] && t.browser.page.target == "T0" && t.at_split
+    assert focus_after(mut t, .SplitEnded) == .Some(page_id())
+    assert !t.at_split && alone(t, 0) && t.browser.held.is_empty() && serve_panes(mut t) == 1
+}
+
+test "a new size is for both pages: the sidebar, DevTools and the window itself" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    act_on(mut s, .Sidebar)
+    let bare = f.serve(mut s)
+    assert told(bare, "S0", "\"width\":599,\"height\":800") == 1 && told(bare, "S1", "\"width\":600,\"height\":800") == 1
+    // Both keep their pictures until they are laid out anew, and then both fade.
+    assert s.reflow.was.is_some() && show_beside(s).reflow.was.is_some() && s.reflow_waits()
+    s.each_pane({ mut s =>
+        assert s.frame_view(s.browser.view.w.to_f32(), 800.0) == .Some(s.browser.view)
+        s.layers_live = true
+        s.shown = .Some((s.browser.view.w.to_f32(), 800.0))
+        s.fade_in()
+    })
+    if show_beside(s).picture() is .Some(p) { assert p.slot == LAYER_SLOTS[1] } else { assert false }
+    if s.picture() is .Some(p) { assert p.slot == LAYER_SLOTS[3] } else { assert false }
+    let t: u64 = 1_000_000_000
+    for _ in 0u64..120 { t += LAYER_FRAME; s.step_sidebar(t) }
+    assert !s.sidebar_moves() && !s.reflow_waits() && s.reflow.held.is_none() && show_beside(s).reflow.held.is_none() && s.spare_slot && show_beside(s).spare_slot
+    act_on(mut s, .DevToolsDock(.Right))
+    act_on(mut s, .DevToolsToggle)
+    let drawer = f.serve(mut s)
+    assert told(drawer, "S0", "setDeviceMetricsOverride") == 1 && told(drawer, "S1", "setDeviceMetricsOverride") == 1
+    assert s.browser.view.h == view_beside(s).h && s.browser.view.h < 800
+    act_on(mut s, .Changed(ui.WindowInfo { w: 1000.0, h: 700.0, scale: 2.0, focused: true }))
+    let small = f.serve(mut s)
+    assert told(small, "S0", "\"width\":499") == 1 && told(small, "S1", "\"width\":500") == 1 && told(small, "S1", "\"deviceScaleFactor\":2.0") == 1
+    act_on(mut s, .SplitToggle)
+    assert told(f.serve(mut s), "S1", "\"width\":1000") == 1
+}
+
+test "in the window: each pane is where it should be, and has the pointer and the wheel at its own points" {
+    for sidebar in [true, false] { for way in 0u64..5 {
+        let f = Fake {}
+        let s = two_panes(mut f)
+        s.sidebar = sidebar
+        if way > 0 {
+            s.browser.devtools.open = true
+            s.browser.devtools.dock = [DockSide.Bottom, DockSide.Right, DockSide.Left, DockSide.Top][way - 1]
+        }
+        s.fit_pages()
+        both_shown(mut f, mut s)
+        let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+        defer w.close()
+        step(mut w, s)
+        let (left, right) = pane_split(s.page_area())
+        let .Some(l) = w.rect_of(s.pane_id(false)) else { assert false; return }
+        let .Some(r) = w.rect_of(s.pane_id(true)) else { assert false; return }
+        let .Some(line) = w.rect_of(body_id().child("panes").child("split_line")) else { assert false; return }
+        assert same_rect(l, left) && same_rect(r, right) && line.w == SPLIT_LINE && line.x == l.x + l.w && line.h == l.h
+        assert l.x == (if sidebar { SIDEBAR } else { 0.0 }) + (if way == 3 { DEVTOOLS_WIDTH } else { 0.0 })
+        assert view_beside(s) == View { w: l.w.to_u32(), h: l.h.to_u32(), scale: 1.0 } && s.browser.view == View { w: r.w.to_u32(), h: r.h.to_u32(), scale: 1.0 }
+        // The pictures are in their panes, and the mark over the one in focus.
+        let inside = ["in_clip", "page_anim", "layers", "pixels"]
+        for (id, at) in [(s.pane_id(false), l), (s.pane_id(true), r)] {
+            let pic = id
+            for name in inside { pic = pic.child(name) }
+            if w.rect_of(pic) is .Some(p) { assert p.x == at.x && p.y == at.y && p.w == at.w } else { assert false }
+        }
+        assert w.rect_of(s.pane_id(true).child("pane_mark")) is .Some(m) && m.w == r.w && m.y == r.y && m.h == 2.0
+        assert w.rect_of(s.pane_id(false).child("pane_mark")).is_none()
+
+        // A move and the wheel are for the page beneath, and turn to nobody.
+        for (at, mine, other) in [(l, "S0", "S1"), (r, "S1", "S0")] {
+            put_in(mut w, mut s, .Move { x: at.x + 31.0, y: at.y + 17.0 })
+            let moved = f.serve(mut s)
+            assert told(moved, mine, "\"mouseMoved\",\"x\":31.0,\"y\":17.0") == 1 && told(moved, other, "\"x\":31.0") == 0
+            put_in(mut w, mut s, .Wheel { x: at.x + at.w - 1.0, y: at.y + at.h - 2.0, dy: 30.0 })
+            let rolled = f.serve(mut s)
+            assert told(rolled, mine, "\"mouseWheel\",\"x\":${number((at.w - 1.0).to_f64())},\"y\":${number((at.h - 2.0).to_f64())}") == 1 && told(rolled, other, "mouseWheel") == 0
+            assert s.browser.on_right
+        }
+        // A press turns to the pane and is for its page too, and so is the rest of the drag, wherever it goes.
+        for (right, at, mine, other) in [(false, l, "S0", "S1"), (true, r, "S1", "S0")] {
+            put_in(mut w, mut s, .Down { x: at.x + 40.0, y: at.y + 50.0 })
+            assert s.browser.on_right == right
+            step(mut w, s)
+            put_in(mut w, mut s, .Move { x: at.x - 5.0, y: at.y + 60.0 })
+            put_in(mut w, mut s, .Up { x: at.x - 5.0, y: at.y + 60.0 })
+            step(mut w, s)
+            assert w.focused() == s.pane_id(right)
+            put_in(mut w, mut s, .Key { key: .Char { ch: 'x' } })
+            let out = f.serve(mut s)
+            assert told(out, mine, "\"mousePressed\",\"x\":40.0,\"y\":50.0") == 1 && told(out, mine, "\"mouseReleased\",\"x\":${number(-5.0)},\"y\":60.0") == 1
+            assert told(out, mine, "rawKeyDown") == 1 && told(out, other, "rawKeyDown") == 0 && told(out, other, "mousePressed") == 0
+        }
+        // The menu is about the page under the pointer.
+        act_on(mut s, .PaneContext { right: false, x: 12.0, y: 13.0 })
+        let menu = f.serve(mut s)
+        assert !s.browser.on_right && told(menu, "S0", "Runtime.evaluate") == 1 && told(menu, "S1", "Runtime.evaluate") == 0
+    } }
+}
+
+test "each pane scrolls its own compositor" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    s.each_pane({ mut s => commit_to(mut s, long_tree()) })
+    act_on(mut s, .InPane { right: false, act: .Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: 30.0 } })
+    assert offset_y(s) == 0.0 && s.browser.on_right
+    act_on(mut s, .InPane { right: true, act: .Wheel { x: 50.0, y: 50.0, mods: 0, dx: 0.0, dy: 12.0 } })
+    assert offset_y(s) == 12.0
+    let out = f.serve(mut s)
+    assert told(out, "S0", "\"navitaScroll\":{\"x\":0.0,\"y\":30.0") == 1 && told(out, "S1", "\"navitaScroll\":{\"x\":0.0,\"y\":12.0") == 1
+    act_on(mut s, .FocusPane { right: false })
+    assert offset_y(s) == 30.0
+    // One that is late is for the left pane or for nobody once there is only one.
+    act_on(mut s, .SplitToggle)
+    let _ = f.serve(mut s)
+    act_on(mut s, .InPane { right: true, act: .Press { x: 5.0, y: 5.0, mods: 0, button: .Left, clicks: 1 } })
+    assert f.serve(mut s) == ""
+    act_on(mut s, .InPane { right: false, act: .Press { x: 5.0, y: 5.0, mods: 0, button: .Left, clicks: 1 } })
+    assert f.serve(mut s).contains("mousePressed")
+}
+
+test "a click on what the window draws in the other pane only turns to it" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    s.browser.at_beside({ mut b => b.page.reader = .Some(Article { id: 7, title: "Left", blocks: [ReaderBlock { kind: .Text, text: "Words" }] }) })
+    s.browser.page.reader = .Some(Article { id: 8, title: "Right", blocks: [ReaderBlock { kind: .Text, text: "Words" }] })
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    step(mut w, s)
+    let bar = s.pane_id(false).child("in_clip").child("page_anim").child("reader").child("reader_bar")
+    let .Some(exit) = w.rect_of(bar.child("exit")) else { assert false; return }
+    let (x, y) = (exit.x + 10.0, exit.y + 10.0)
+    put_in(mut w, mut s, .Down { x, y })
+    put_in(mut w, mut s, .Up { x, y })
+    // Both articles are still there.
+    assert !s.browser.on_right && s.browser.reading() == 7 && s.browser.beside is .Some(p) && p.held.page.reader.is_some()
+    step(mut w, s)
+    put_in(mut w, mut s, .Down { x, y })
+    put_in(mut w, mut s, .Up { x, y })
+    assert s.browser.reading() == 0 && s.browser.beside is .Some(p) && p.held.page.reader.is_some()
+}
+
+test "the room for a PDF's bar stays when the other pane has the focus" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    s.browser.page.pdf = .Some(PdfPage { name: "a.pdf" })
+    s.fit_pages()
+    let high = s.browser.view.h
+    assert high == 800 - PDF_BAR.to_u32() && view_beside(s).h == high
+    let _ = f.serve(mut s)
+    act_on(mut s, .FocusPane { right: false })
+    assert s.page_view().h == high && !f.serve(mut s).contains("setDeviceMetricsOverride")
+}
+
+test "the palette opens, swaps and closes the panes" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    assert palette_find(s.palette_items(), "swap split").is_empty()
+    picks(mut s, "split view")
+    assert s.browser.beside.is_some() && s.browser.on_right && s.editing
+    let _ = serve_panes(mut s)
+    s.browser.go("https://t1.test/")
+    let _ = f.serve(mut s)
+    lands(mut s, 1, "https://t1.test/", "Tab 1")
+    assert labels(palette_find(s.palette_items(), "split view")).contains("Close Split Pane") && !labels(s.palette_items()).contains("Open Right Pane")
+    picks(mut s, "swap split panes")
+    assert !s.browser.on_right && s.browser.page.target == "T1"
+    // The other actions are about the pane in focus.
+    act_on(mut s, .FocusPane { right: true })
+    let _ = f.serve(mut s)
+    picks(mut s, "copy page url")
+    assert s.browser.pending_clipboard_write == .Some("https://t0.test/")
+    picks(mut s, "screenshot viewport")
+    assert told(f.serve(mut s), "S0", "Page.captureScreenshot") == 1
+    picks(mut s, "close split pane")
+    assert alone(s, 0) && s.browser.order().len() == 2
+}
+
+test "two compositors draw side by side, and one goes without the other" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { compositor.Metal } {
+        let a = compositor.Screen.open()
+        defer a.close()
+        let b = compositor.Screen.open()
+        let (ka, kb) = (LayerClock {}, LayerClock {})
+        let t: u64 = 1_000_000_000
+        let _ = feed_layers(mut a, mut ka, .None, [pixels(1), note_of(compositor.encode_commit(layer_head(1), long_tree()))], t)
+        let _ = feed_layers(mut b, mut kb, .None, [pixels(1), note_of(compositor.encode_commit(layer_head(1), long_tree()))], t)
+        let _ = draw_layers(mut a, mut ka, 100, 100, 1.0, t)
+        let _ = draw_layers(mut b, mut kb, 60, 100, 1.0, t)
+        assert ka.sent > 0 && kb.sent > 0 && a.gpu.wait() == ka.sent && b.gpu.wait() == kb.sent
+        let none = compositor.Surface { object: 0, turn: 0 }
+        let (fa, fb) = (a.gpu.surface() ?? none, b.gpu.surface() ?? none)
+        assert fa.object != 0 && fb.object != 0 && fa.object != fb.object
+        b.close()
+        a.state.dirty = true
+        let _ = draw_layers(mut a, mut ka, 100, 100, 1.0, t + 50_000_000)
+        assert ka.sent > fa.turn && a.gpu.wait() == ka.sent
+    }
+}

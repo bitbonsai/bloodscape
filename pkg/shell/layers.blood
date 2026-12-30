@@ -6,8 +6,9 @@
 /// one is dropped here, before the compositor sees it, so no page can speak for the next.
 namespace shell
 
-/// The texture slots of the compositor's frames: one for the page on show, one for the outgoing page of a Profile or Space switch.
-const LAYER_SLOTS: [u32; 2] = [14, 15]
+/// The texture slots of the compositor's frames, two for each pane: one for the page on show, one for the outgoing page of a Profile or
+/// Space switch.
+const LAYER_SLOTS: [u32; 4] = [14, 15, 16, 17]
 /// A frame of a 120 Hz screen.
 const LAYER_FRAME: u64 = 8_333_333
 /// Uploads come before the tree that uses them. The window waits for that this long before it draws anyway.
@@ -106,7 +107,7 @@ fn Browser.hear_layers(mut b: Browser, move n: LayerNote) {
     if b.screen.is_none() { return }
     if n.bad {
         // Nobody else is there to blame when it doesn't say who it is.
-        let tab = if n.session == "" && b.held.is_empty() { b.tab } else { b.tab_of_session(n.session) }
+        let tab = if n.session == "" && b.held.is_empty() && b.beside.is_none() { b.tab } else { b.tab_of_session(n.session) }
         let _ = b.at_tab(tab, { mut b => if b.page.state is .Live { b.crash_page() } })
         return
     }
@@ -217,11 +218,17 @@ pub struct Reflow {
 fn HeldPage.fits(p: HeldPage, v: View) -> bool { (p.w - v.w.to_f32()).abs() < 1.5 && (p.h - v.h.to_f32()).abs() < 1.5 }
 
 /// The picture of the page on show, wherever it came from.
-fn Scene.picture(s: Scene) -> Option<HeldPage> {
-    let (w, h) = s.shown?
-    if s.layers_live { return .Some(HeldPage { slot: LAYER_SLOTS[s.face], w, h, below: s.below }) }
-    if s.page_slot_live { .Some(HeldPage { slot: PAGE_SLOTS[s.face], w, h }) } else { .None }
+fn Scene.picture(s: Scene) -> Option<HeldPage> { s.show_of().picture() }
+
+fn PaneShow.picture(p: PaneShow) -> Option<HeldPage> {
+    let (w, h) = p.shown?
+    if p.layers_live { return .Some(HeldPage { slot: LAYER_SLOTS[p.pane * 2 + p.face], w, h, below: p.below }) }
+    if p.page_slot_live { .Some(HeldPage { slot: PAGE_SLOTS[p.pane * 2 + p.face], w, h }) } else { .None }
 }
+
+/// The slots of the page on show.
+fn Scene.layer_slot(s: Scene) -> u32 { LAYER_SLOTS[s.pane * 2 + s.face] }
+fn Scene.page_slot(s: Scene) -> u32 { PAGE_SLOTS[s.pane * 2 + s.face] }
 
 /// Whether a layout of `w` by `h` CSS pixels is the page's for `v`.
 fn Scene.laid_out_for(s: Scene, w: f32, h: f32, v: View) -> bool {
@@ -277,7 +284,7 @@ fn Scene.turn_over(mut s: Scene) {
     s.spare_slot = false
     if back && held is .Some(h) {
         // The other slot has this size already. The two change places in the fade, not on the screen.
-        s.layers_live = h.slot == LAYER_SLOTS[s.face]
+        s.layers_live = h.slot == s.layer_slot()
         s.page_slot_live = !s.layers_live
         s.shown = .Some((h.w, h.h))
         s.below = h.below
@@ -373,17 +380,17 @@ fn LayerClock.waits_below(mut k: LayerClock, there: bool, now: u64) -> bool {
 }
 
 /// Whether the page area and the pictures of the page may differ in size, as something slides or fades.
-fn Scene.reflows(s: Scene) -> bool { s.side.active || s.browser.devtools.slide.active || s.reflow.was.is_some() || s.reflow.held.is_some() }
+fn Scene.reflows(s: Scene) -> bool { s.moves(s.reflow) }
+fn Scene.moves(s: Scene, r: Reflow) -> bool { s.side.active || s.browser.devtools.slide.active || r.was.is_some() || r.held.is_some() }
 
 /// How far right of the page area's left edge a picture `w` wide begins: in the middle while the page changes its size.
-fn Scene.picture_x(s: Scene, w: f32) -> f32 {
-    if !s.reflows() { return 0.0 }
-    s.on_pixel((s.page_rect().w - w) / 2.0)
-}
+fn Scene.picture_x(s: Scene, w: f32) -> f32 { s.middle(s.page_rect().w, s.reflow, w) }
+fn Scene.middle(s: Scene, area_w: f32, r: Reflow, w: f32) -> f32 { if s.moves(r) { s.on_pixel((area_w - w) / 2.0) } else { 0.0 } }
 
-/// The same for the picture the person points at.
-fn Scene.pointer_x(s: Scene) -> f32 {
-    if s.picture() is .Some(p) { s.picture_x(p.w) } else if s.reflow.held is .Some(h) { s.picture_x(h.w) } else { 0.0 }
+/// The same for the picture the person points at in a pane.
+fn Scene.pointer_x(s: Scene, k: Sight) -> f32 {
+    let r = k.show.reflow
+    if k.show.picture() is .Some(p) { s.middle(k.area.w, r, p.w) } else if r.held is .Some(h) { s.middle(k.area.w, r, h.w) } else { 0.0 }
 }
 
 /// The time a frame drawn at `now` counts for. Timers wake a little late, so one that follows the last counts from
@@ -520,7 +527,7 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
     let sent = k.sent
     let again = !fed.broken && next.is_some() && draw_layers(mut s, mut k, pw, ph, v.scale * z, now)
     if k.sent != sent { k.sizes[k.sent % 4] = FrameSize { w: v.w.to_f32(), h: v.h.to_f32(), below } }
-    let layer_slot = LAYER_SLOTS[w.scene.face]
+    let layer_slot = w.scene.layer_slot()
     if s.gpu.surface() is .Some(f) && k.takes(f.turn) {
         let ok = false
         let _ = w.runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(layer_slot) is .Some(slot) { ok = sh.bind_external(slot, .Surface, f.object, true) } })

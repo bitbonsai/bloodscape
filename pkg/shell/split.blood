@@ -1,0 +1,416 @@
+/// Split View: two live pages side by side, never more.
+///
+/// The page in focus is the one the rest of the window knows: `Browser.page` and the fields of `Scene`, so the bars, Find, Reader
+/// Mode, DevTools and the palette need not know of a second one. The other is a `Beside`, with a compositor and texture slots of its
+/// own. `trade_panes` lets the two change roles: for good when the person turns to the other pane, and for a moment when something
+/// is due there. Nothing moves on the screen for that.
+///
+/// The tab beside is a warm tab of the Space for `workspace`, which knows of one active tab. Whatever brings a third tab to the front
+/// ends the split first, in `Browser.execute`.
+namespace shell
+
+/// The line between the panes, in points.
+pub const SPLIT_LINE: f32 = 1.0
+/// What marks the pane in focus, over the top of its page.
+priv const SPLIT_MARK: f32 = 2.0
+
+/// What the window keeps of a pane's pictures. That of the pane in focus is in the fields of `Scene` with the same names.
+@derive(Copy)
+pub struct PaneShow {
+    /// Which half of `LAYER_SLOTS` and `PAGE_SLOTS` is its own.
+    pub pane: u64 = 0
+    pub shown: Option<(f32, f32)> = .None
+    pub page_slot_live: bool = false
+    scroll_y: f64 = 0.0
+    pub layers_live: bool = false
+    below: f32 = 0.0
+    pub layer_at: u64 = 0
+    pub layer_clock: LayerClock = LayerClock {}
+    pub pdf_at: u64 = 0
+    pub audio_at: u64 = 0
+    face: u64 = 0
+    pub reflow: Reflow = Reflow {}
+    spare_slot: bool = false
+}
+
+/// The pane that isn't in focus: its tab, and all that `Browser` has once for the page on show.
+pub struct Beside {
+    pub held: Held
+    pub show: PaneShow = PaneShow {}
+    pub view: View
+    pub screen: Option<compositor.Screen> = .None
+    wants_screen: bool = false
+    picture: Option<Picture> = .None
+    layer_cast: bool = false
+    pub layer_notes: Vec<LayerNote> = []
+    media_notes: Vec<std.json.Value> = []
+    players: Vec<Playback> = []
+    audio: AudioDeck = AudioDeck {}
+    pub epoch: u32 = 1
+    layer_begin: bool = false
+    pub layer_ports: Vec<LayerPort> = []
+    stale: bool = false
+}
+
+// ---- Where the panes are
+
+/// The left and the right pane of `area`. The left one is in whole points, as pages are.
+pub fn pane_split(area: ui.Rect) -> (ui.Rect, ui.Rect) {
+    let left = std.f32.max(0.0, ((area.w - SPLIT_LINE) / 2.0).floor())
+    let x = std.f32.min(area.w, left + SPLIT_LINE)
+    (ui.Rect { w: left, ..area }, ui.Rect { x: area.x + x, w: area.w - x, ..area })
+}
+
+/// The part of `area` that the page in focus has.
+fn Scene.pane_part(s: Scene, area: ui.Rect) -> ui.Rect {
+    if s.browser.beside.is_none() { return area }
+    let (left, right) = pane_split(area)
+    if s.browser.on_right { right } else { left }
+}
+
+/// Tells each page its size.
+fn Scene.fit_pages(mut s: Scene) { s.each_pane({ mut s => s.browser.resize(s.page_view()) }) }
+
+// ---- The two change roles
+
+/// Does `run` for the pane in focus, and then for the other as if it was that.
+fn Scene.each_pane(mut s: Scene, run: (mut Scene) -> ()) {
+    run(mut s)
+    if s.browser.beside.is_none() { return }
+    s.trade_panes()
+    run(mut s)
+    s.trade_panes()
+}
+
+fn Scene.trade_panes(mut s: Scene) {
+    s.trade_show()
+    s.browser.trade_panes()
+}
+
+priv fn Scene.trade_show(mut s: Scene) {
+    let .Some(p) = std.mem.replace(mut s.browser.beside, .None) else { return }
+    std.mem.swap(mut s.pane, mut p.show.pane)
+    std.mem.swap(mut s.shown, mut p.show.shown)
+    std.mem.swap(mut s.page_slot_live, mut p.show.page_slot_live)
+    std.mem.swap(mut s.scroll_y, mut p.show.scroll_y)
+    std.mem.swap(mut s.layers_live, mut p.show.layers_live)
+    std.mem.swap(mut s.below, mut p.show.below)
+    std.mem.swap(mut s.layer_at, mut p.show.layer_at)
+    std.mem.swap(mut s.layer_clock, mut p.show.layer_clock)
+    std.mem.swap(mut s.pdf_at, mut p.show.pdf_at)
+    std.mem.swap(mut s.audio_at, mut p.show.audio_at)
+    std.mem.swap(mut s.face, mut p.show.face)
+    std.mem.swap(mut s.reflow, mut p.show.reflow)
+    std.mem.swap(mut s.spare_slot, mut p.show.spare_slot)
+    s.browser.beside = .Some(move p)
+}
+
+fn Browser.trade_panes(mut b: Browser) {
+    let .Some(p) = std.mem.replace(mut b.beside, .None) else { return }
+    b.trade(mut p.held)
+    std.mem.swap(mut b.view, mut p.view)
+    std.mem.swap(mut b.screen, mut p.screen)
+    std.mem.swap(mut b.wants_screen, mut p.wants_screen)
+    std.mem.swap(mut b.picture, mut p.picture)
+    std.mem.swap(mut b.layer_cast, mut p.layer_cast)
+    std.mem.swap(mut b.layer_notes, mut p.layer_notes)
+    std.mem.swap(mut b.media_notes, mut p.media_notes)
+    std.mem.swap(mut b.players, mut p.players)
+    std.mem.swap(mut b.audio, mut p.audio)
+    std.mem.swap(mut b.epoch, mut p.epoch)
+    std.mem.swap(mut b.layer_begin, mut p.layer_begin)
+    std.mem.swap(mut b.layer_ports, mut p.layer_ports)
+    std.mem.swap(mut b.stale, mut p.stale)
+    b.on_right = !b.on_right
+    b.beside = .Some(move p)
+}
+
+/// Does `run` for the page beside. DevTools, the menu and Find are about the page in focus, so it finds none of them.
+fn Browser.at_beside(mut b: Browser, run: (mut Browser) -> ()) {
+    if b.beside.is_none() { return }
+    let tools = std.mem.replace(mut b.devtools, DevToolsState {})
+    let menu = std.mem.replace(mut b.pending_context_menu, .None)
+    let found = std.mem.replace(mut b.pending_find_result, .None)
+    b.trade_panes()
+    run(mut b)
+    b.trade_panes()
+    b.devtools = move tools
+    b.pending_context_menu = move menu
+    b.pending_find_result = found
+}
+
+/// The tab beside, 0 without one.
+pub fn Browser.beside_tab(b: Browser) -> u64 { if b.beside is .Some(p) { p.held.tab } else { 0 } }
+
+fn Browser.is_beside(b: Browser, tab: u64) -> bool { tab != 0 && b.beside_tab() == tab }
+
+/// Whether what comes under `session` is of the page beside.
+fn Browser.beside_says(b: Browser, session: str) -> bool { session != "" && b.beside is .Some(p) && p.held.page.session == session }
+
+// ---- Opening, turning to the other, closing
+
+/// The page in focus stays on the screen, but the keyboard and DevTools leave it.
+priv fn Browser.leave_pane(mut b: Browser) {
+    b.devtools_disable_domains()
+    b.devtools.reset_tab_data()
+    b.act(.Blur)
+    b.note_tab()
+    b.gesture = false
+}
+
+/// Puts an empty tab in a second pane at the right, in focus. `show` is for its pictures. False when there are two panes already, or
+/// no room for a tab.
+fn Browser.split(mut b: Browser, show: PaneShow) -> bool {
+    if b.gone != "" || b.beside.is_some() { return false }
+    let .Some(space) = b.workspace.active_space_id else { return false }
+    // The page before doesn't go to the background as these actions say.
+    let (made, _) = b.workspace.create_tab(space, BLANK, "", true)
+    let .Some(tab) = made else { b.hint = "This Space is full. Close a tab first."; return false }
+    b.leave_pane()
+    let held = empty_held()
+    held.tab = tab
+    b.beside = .Some(Beside { held: move held, show, view: b.view, wants_screen: b.screen.is_some() })
+    b.trade_panes()
+    b.new_target(tab)
+    true
+}
+
+/// Turns to the page beside.
+priv fn Browser.turn_to_beside(mut b: Browser) {
+    b.leave_pane()
+    b.trade_panes()
+    // Both are on the screen, so there is nothing to wake or to put away.
+    let _ = b.workspace.select_tab(b.tab, b.workspace.open_secs)
+    if b.devtools.open { b.devtools_sync_tab() }
+}
+
+/// One pane again. The tab beside goes to the background like any other, and what showed it waits for `Shown.free_panes`.
+/// `settle_view` tells the page that stays of its new size.
+fn Browser.unsplit(mut b: Browser) {
+    if b.beside.is_none() { return }
+    b.at_beside({ mut b => b.demote(b.tab) })
+    let .Some(p) = std.mem.replace(mut b.beside, .None) else { return }
+    b.view = View { w: b.view.w + SPLIT_LINE.to_u32() + p.view.w, ..b.view }
+    b.on_right = false
+    b.retired.push(move p)
+}
+
+/// Whether `acts` take one of the two panes away or bring another tab to the front.
+fn Browser.ends_split(b: Browser, acts: Vec<workspace.TabAction>) -> bool {
+    b.beside.is_some() && acts.any({ a => match a {
+        .DemoteToWarm { .. } | .WakeTab { .. } | .ActivateTab { .. } => true
+        .TerminateWorker { tab_id } => tab_id == b.tab || b.is_beside(tab_id)
+        .CrossProfileMove { tab_id, .. } => tab_id == b.tab || b.is_beside(tab_id)
+    } })
+}
+
+/// The person looks at the tab beside too, so in the next `secs` it neither falls asleep nor is archived.
+fn Browser.keep_beside_awake(mut b: Browser, secs: u64) {
+    let tab = b.beside_tab()
+    if tab == 0 { return }
+    if b.workspace.tabs.find_index({ t => t.id == tab }) is .Some(i) {
+        b.workspace.tabs[i].last_viewed_open_secs = b.workspace.open_secs.saturating_add(secs)
+    }
+}
+
+/// Opens the second pane, with the address bar ready for it.
+fn Scene.open_split(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if s.browser.gone != "" || s.browser.beside.is_some() { return }
+    s.leave_find()
+    s.end_reflow()
+    if s.transition.active {
+        s.transition = ProfileTransition {}
+        s.held = .None
+        s.spare_slot = true
+    }
+    if !s.browser.split(PaneShow { pane: 1 - s.pane }) { return }
+    s.trade_show()
+    s.at_tab = s.browser.tab
+    s.at_split = true
+    s.menu = .None
+    s.save_due = true
+    s.fit_pages()
+    s.leave_bar()
+    locate(mut s, mut cmds)
+}
+
+/// The pane in focus takes the whole page area, and the other tab stays in the sidebar. An empty one closes instead, whichever it is:
+/// pressed twice, the shortcut leaves the page where it was.
+fn Scene.close_split(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    let other = s.browser.beside_tab()
+    if other == 0 { return }
+    let empty = false
+    s.browser.at_beside({ mut b => empty = b.is_empty() })
+    if !empty && s.browser.is_empty() { s.drop_tab(s.browser.tab, mut cmds); return }
+    if empty { let _ = s.browser.close_tab(other) } else { s.browser.unsplit() }
+    s.settled(mut cmds)
+}
+
+fn Scene.swap_panes(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if s.browser.beside.is_none() { return }
+    s.browser.on_right = !s.browser.on_right
+    // One may be a point wider than the other.
+    s.fit_pages()
+    s.focus_page(mut cmds)
+}
+
+/// The pane at that side has the focus from here on. The keyboard is the caller's business.
+fn Scene.turn_to(mut s: Scene, right: bool) {
+    if s.browser.beside.is_none() || s.browser.on_right == right { return }
+    s.leave_find()
+    s.trade_show()
+    s.browser.turn_to_beside()
+    s.at_tab = s.browser.tab
+    s.menu = .None
+    s.finding = false
+    s.leave_bar()
+}
+
+/// Shows `tab`: in its pane when it has one, in the whole page area otherwise.
+fn Scene.show_tab(mut s: Scene, tab: u64, mut cmds: ui.Cmds<Msg>) {
+    if s.browser.is_beside(tab) {
+        s.turn_to(!s.browser.on_right)
+        s.focus_page(mut cmds)
+        return
+    }
+    s.browser.pick_tab(tab)
+    s.settled(mut cmds)
+}
+
+/// Closes `tab`. The other pane stays as it is when `tab` is in one of two.
+fn Scene.drop_tab(mut s: Scene, tab: u64, mut cmds: ui.Cmds<Msg>) {
+    if tab == s.browser.tab { s.turn_to(!s.browser.on_right) }
+    let _ = s.browser.close_tab(tab)
+    s.settled(mut cmds)
+}
+
+/// The marks of a search are in the text of the page it was for. The bar stays, or the pages would move under the pointer.
+priv fn Scene.leave_find(mut s: Scene) {
+    if !s.find.open { return }
+    s.browser.clear_find()
+    s.find.leave_page()
+}
+
+// ---- Input
+
+/// What the person did in the pane at that side. A press turns to it, and everything else is for the page the pointer is over.
+fn Scene.did_in(mut s: Scene, right: bool, a: Act) {
+    if a is .Press { .. } { s.turn_to(right) }
+    if s.browser.on_right == right { s.did(a); return }
+    s.browser.at_beside({ mut b => if b.reading() == 0 || a is .Blur { b.act(a) } })
+}
+
+// ---- Drawing
+
+/// A pane as `draw_page` needs it.
+struct Sight {
+    right: bool = false
+    /// It has the keyboard and the bars.
+    focus: bool = true
+    area: ui.Rect
+    show: PaneShow
+    trouble: str
+    waits: bool
+}
+
+fn Scene.show_of(s: Scene) -> PaneShow {
+    PaneShow {
+        pane: s.pane, shown: s.shown, page_slot_live: s.page_slot_live, scroll_y: s.scroll_y, layers_live: s.layers_live, below: s.below
+        layer_at: s.layer_at, layer_clock: s.layer_clock, pdf_at: s.pdf_at, audio_at: s.audio_at, face: s.face, reflow: s.reflow, spare_slot: s.spare_slot
+    }
+}
+
+fn Scene.sight(s: Scene) -> Sight {
+    Sight { right: s.browser.on_right, area: s.page_rect(), show: s.show_of(), trouble: s.trouble(), waits: s.waits_for_page() }
+}
+
+fn Scene.sight_beside(s: Scene, p: Beside) -> Sight {
+    let (left, right) = pane_split(s.page_area())
+    Sight {
+        right: !s.browser.on_right, focus: false, area: if s.browser.on_right { left } else { right }, show: p.show
+        trouble: trouble_of(s.browser.gone, p.held.page, p.held.failure), waits: waits_of(p.held.page, p.held.going)
+    }
+}
+
+/// The node of the pane at that side.
+fn Scene.pane_id(s: Scene, right: bool) -> ui.Id {
+    if s.browser.beside.is_none() { page_id() } else { body_id().child("panes").child(pane_key(right)) }
+}
+
+/// The node of the page in focus.
+fn Scene.page_id(s: Scene) -> ui.Id { s.pane_id(s.browser.on_right) }
+
+fn pane_key(right: bool) -> str { if right { "page_right" } else { "page" } }
+
+/// The page area: one page, or two with a line between them.
+fn draw_panes(s: Scene, mut v: ui.View<Msg>) {
+    let .Some(p) = s.browser.beside else { draw_page(s, s.browser.page, s.sight(), mut v); return }
+    let line = v.style(ui.Style { bg: .Some(palette_of(s.theme).border) })
+    v.row("panes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.browser.on_right { draw_page(s, p.held.page, s.sight_beside(p), mut v) } else { draw_page(s, s.browser.page, s.sight(), mut v) }
+        v.rect("split_line", ui.Box { w: .Fixed(SPLIT_LINE), h: .Fill, style: line })
+        if s.browser.on_right { draw_page(s, s.browser.page, s.sight(), mut v) } else { draw_page(s, p.held.page, s.sight_beside(p), mut v) }
+    }
+}
+
+/// What only one of two panes has: the mark of the one in focus. The other, while the window draws its content itself, has a cover,
+/// or a click on a button there would be for the page in focus. The first click turns to the pane.
+fn draw_pane_mark(s: Scene, k: Sight, own: bool, mut v: ui.View<Msg>) {
+    if s.browser.beside.is_none() { return }
+    if k.focus {
+        let mark = v.style(ui.Style { bg: .Some(palette_of(s.theme).accent) })
+        v.rect("pane_mark", ui.Box { h: .Fixed(SPLIT_MARK), style: mark })
+    } else if own {
+        let right = k.right
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("pane_cover", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_input { move e => if e.kind is .Down { .. } { .Send(.FocusPane { right }) } else { .Pass } }
+    }
+}
+
+/// The timers of the pane beside. Those of the one in focus are in `declare_window`.
+fn declare_beside(p: PaneShow, mut sh: ui.app.Shell<WindowId, Msg>) {
+    if p.layer_at != 0 { sh.at("layers_beside", p.layer_at, .Frame) }
+    if p.pdf_at != 0 { sh.at("pdf_beside", p.pdf_at, .Frame) }
+    if p.audio_at != 0 { sh.at("audio_beside", p.audio_at, .Frame) }
+    if p.reflow.due != 0 { sh.at("reflow_beside", p.reflow.due, .Frame) }
+}
+
+// ---- What needs the window and the GPU
+
+/// Frees all that showed a pane which is gone, and opens a compositor for one that has just come.
+fn Shown.free_panes(mut w: Shown) needs { compositor.Metal, media.AV, Speakers, pdf.Native, ui.WindowHost } {
+    for p in move std.mem.take(mut w.scene.browser.retired) {
+        let pane = p.show.pane
+        p.audio.close()
+        for x in mut p.players { x.player.close() }
+        w.reader_of(pane)
+        w.close_pdf()
+        // The window lets go of the last frame before the GPU does.
+        let _ = w.runner.with_window(.Main, { mut sh =>
+            for i in pane * 2..pane * 2 + 2 {
+                if ui.ExternalSlot.new(LAYER_SLOTS[i]) is .Some(slot) { sh.clear_external(slot) }
+                if ui.ExternalSlot.new(PAGE_SLOTS[i]) is .Some(slot) { sh.clear_external(slot) }
+            }
+        })
+        if std.mem.replace(mut p.screen, .None) is .Some(s) { s.close() }
+    }
+    w.open_screen()
+    if w.scene.browser.beside.is_none() { return }
+    w.scene.trade_panes()
+    w.open_screen()
+    w.scene.trade_panes()
+}
+
+priv fn Shown.open_screen(mut w: Shown) needs { compositor.Metal } {
+    if !std.mem.replace(mut w.scene.browser.wants_screen, false) { return }
+    let s = compositor.Screen.open()
+    if s.gpu.is_open() { w.scene.browser.screen = .Some(move s); w.scene.browser.layer_begin = true } else { s.close() }
+}
+
+/// Has the PDF of `pane` in `Shown.reader`, and that of the other out of the way.
+fn Shown.reader_of(mut w: Shown, pane: u64) {
+    if w.reader_pane == pane { return }
+    std.mem.swap(mut w.reader, mut w.other_reader)
+    w.reader_pane = pane
+}

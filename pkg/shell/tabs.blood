@@ -52,17 +52,19 @@ fn Browser.held_ix(b: Browser, tab: u64) -> Option<u64> { b.held.find_index({ h 
 fn Browser.tab_of_target(b: Browser, target: str) -> u64 {
     if target == "" { return 0 }
     if b.page.target == target { return b.tab }
+    if b.beside is .Some(p) && p.held.page.target == target { return p.held.tab }
     if b.held.find_index({ h => h.page.target == target }) is .Some(i) { b.held[i].tab } else { 0 }
 }
 
 fn Browser.tab_of_session(b: Browser, session: str) -> u64 {
     if session == "" { return 0 }
     if b.page.session == session { return b.tab }
+    if b.beside_says(session) { return b.beside_tab() }
     if b.held.find_index({ h => h.page.session == session }) is .Some(i) { b.held[i].tab } else { 0 }
 }
 
 /// Swaps the page on show with `h`.
-priv fn Browser.trade(mut b: Browser, mut h: Held) {
+fn Browser.trade(mut b: Browser, mut h: Held) {
     std.mem.swap(mut b.tab, mut h.tab)
     std.mem.swap(mut b.page, mut h.page)
     std.mem.swap(mut b.hint, mut h.hint)
@@ -74,7 +76,7 @@ priv fn Browser.trade(mut b: Browser, mut h: Held) {
     std.mem.swap(mut b.history_move_gen, mut h.history_move_gen)
 }
 
-priv fn empty_held() -> Held {
+fn empty_held() -> Held {
     Held { tab: 0, page: Page {}, hint: "", asked: "", going: false, failure: .None, trip: 0, history_gen: 0, history_move_gen: 0 }
 }
 
@@ -82,6 +84,7 @@ priv fn empty_held() -> Held {
 fn Browser.at_tab(mut b: Browser, tab: u64, run: (mut Browser) -> ()) -> bool {
     if tab == 0 { return false }
     if tab == b.tab { run(mut b); return true }
+    if b.is_beside(tab) { b.at_beside(run); return true }
     let .Some(i) = b.held_ix(tab) else { return false }
     let h = b.held.remove(i) catch { std.NotFound { .. } => return false }
     b.trade(mut h)
@@ -118,7 +121,9 @@ pub fn Browser.tab_item(b: Browser, tab: u64) -> Option<workspace.TabItem> {
 /// Asks for a page process for `tab`. It begins empty, and the page goes on from there once it is attached.
 fn Browser.new_target(mut b: Browser, tab: u64) {
     let profile = b.profile_of(tab)
-    let params = "{\"url\":\"about:blank\"}"
+    // Of the tabs in one browser window only one is visible to scripts, so a page beside another gets a window of its own.
+    let own = if b.beside.is_some() { ",\"newWindow\":true" } else { "" }
+    let params = "{\"url\":\"about:blank\"$own}"
     if profile != 0 && profile != b.home_profile {
         let .Some(j) = b.jars.find_index({ j => j.profile == profile }) else {
             // Its cookies, logins, and passkeys are its own.
@@ -127,7 +132,7 @@ fn Browser.new_target(mut b: Browser, tab: u64) {
             b.ask_for(tab, "", "Target.createBrowserContext", ctx_params, .Context { profile })
             return
         }
-        params = "{\"url\":\"about:blank\",\"browserContextId\":${quoted(b.jars[j].context)}}"
+        params = "{\"url\":\"about:blank\",\"browserContextId\":${quoted(b.jars[j].context)}$own}"
     }
     b.creating += 1
     b.ask_for(tab, "", "Target.createTarget", params, .Create)
@@ -151,7 +156,7 @@ fn Browser.context_came(mut b: Browser, tab: u64, profile: u64, failed: bool, bo
     }
     // Apply any queued cookie/localStorage seed for this Profile BEFORE creating its page target.
     b.flush_pending_seed(profile, context)
-    if tab == b.tab || b.held_ix(tab).is_some() { b.new_target(tab) }
+    if tab == b.tab || b.is_beside(tab) || b.held_ix(tab).is_some() { b.new_target(tab) }
 }
 
 priv fn Browser.flush_pending_seed(mut b: Browser, profile: u64, context: str) {
@@ -454,6 +459,7 @@ fn Browser.target_gone(mut b: Browser, target: str) {
 
 /// Carries out `acts` in their order.
 fn Browser.execute(mut b: Browser, acts: Vec<workspace.TabAction>) {
+    if b.ends_split(acts) { b.unsplit() }
     for a in acts {
         match a {
             .DemoteToWarm { tab_id } => b.demote(tab_id)
@@ -464,10 +470,13 @@ fn Browser.execute(mut b: Browser, acts: Vec<workspace.TabAction>) {
             .CrossProfileMove { tab_id, .. } => b.terminate(tab_id)
         }
     }
+    // It may have gone to another Space of the Profile, which is no reason for it to sleep.
+    if b.beside.is_some() && !b.order().contains(b.beside_tab()) { b.unsplit() }
+    b.settle_view()
 }
 
 /// From the front to the background: its textures go at once, and then the page lets go of what it can make again.
-priv fn Browser.demote(mut b: Browser, tab: u64) {
+fn Browser.demote(mut b: Browser, tab: u64) {
     if tab != b.tab || tab == 0 { return }
     b.devtools_disable_domains()
     b.act(.Blur)
@@ -581,6 +590,11 @@ pub fn Browser.is_empty(b: Browser) -> bool {
 /// Closes `tab`. The workspace picks the neighbour that shows next. True when an empty tab had to take its place.
 pub fn Browser.close_tab(mut b: Browser, tab: u64) -> bool {
     if b.gone != "" || (tab == b.tab && b.only_blank()) { return false }
+    if tab == b.tab && b.beside.is_some() {
+        // The other pane goes on, whichever tab is next in the list.
+        let turn = b.workspace.select_tab(b.beside_tab(), b.workspace.open_secs)
+        b.execute(turn)
+    }
     let acts = b.workspace.close_tab(tab)
     b.execute(acts)
     if b.workspace.active_tab_id().is_some() { return false }
@@ -610,19 +624,19 @@ pub fn Browser.favorites(b: Browser) -> Vec<u64> {
     b.workspace.profiles[p].favorites.clone()
 }
 
-/// Tab `n` from the top, counted from 1. 9 is the last, as in other browsers.
-pub fn Browser.pick_nth(mut b: Browser, n: u64) {
+/// Tab `n` from the top, counted from 1. 9 is the last, as in other browsers. The one on show when there is none.
+pub fn Browser.nth_tab(b: Browser, n: u64) -> u64 {
     let all = b.order()
-    if all.is_empty() || n == 0 { return }
-    if n == 9 { b.pick_tab(all[all.len() - 1]) } else if n <= all.len() { b.pick_tab(all[n - 1]) }
+    if all.is_empty() || n == 0 { return b.tab }
+    if n == 9 { all[all.len() - 1] } else if n <= all.len() { all[n - 1] } else { b.tab }
 }
 
 /// The tab after or before the one on show, round the ends.
-pub fn Browser.step_tab(mut b: Browser, forward: bool) {
+pub fn Browser.next_tab(b: Browser, forward: bool) -> u64 {
     let all = b.order()
-    let .Some(i) = all.find_index({ t => t == b.tab }) else { return }
+    let .Some(i) = all.find_index({ t => t == b.tab }) else { return b.tab }
     let n = all.len()
-    b.pick_tab(all[(i + if forward { 1 } else { n - 1 }) % n])
+    all[(i + if forward { 1 } else { n - 1 }) % n]
 }
 
 priv fn Browser.remember_space(mut b: Browser, profile_id: u64, space_id: u64) {
@@ -820,6 +834,7 @@ pub fn Browser.restore_tab(mut b: Browser, archived: u64) {
 /// `secs` more have passed with the browser open: tabs nobody looks at fall asleep, and old ones are archived.
 pub fn Browser.tick(mut b: Browser, secs: u64, life: workspace.LifecycleConfig) {
     if b.gone != "" { return }
+    b.keep_beside_awake(secs)
     let acts = b.workspace.tick_lifecycle(secs, life)
     b.execute(acts)
 }
