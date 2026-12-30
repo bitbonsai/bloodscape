@@ -1,0 +1,187 @@
+/// Sandbox-safe macOS platform authenticator FFI bridge + pure-Blood software authenticator.
+/// Native FFI requires `webauthn.Native` capability (only granted to unsandboxed parent process, never to pkg/engine).
+namespace webauthn
+
+pub shareable extern service Native {
+    @target(os: "macos")
+    fn is_uvpaa() -> u32 = "bloodscape_webauthn_is_uvpaa"
+    @target(os: "macos")
+    fn create_key(rp_id: [u8], cred_id: [u8], require_uv: u32, mut out_pubkey: [u8]) -> i32 = "bloodscape_webauthn_create_key"
+    @target(os: "macos")
+    fn sign(rp_id: [u8], cred_id: [u8], data: [u8], require_uv: u32, mut out_sig: [u8]) -> i32 = "bloodscape_webauthn_sign"
+    @target(os: "macos")
+    fn delete_key(rp_id: [u8], cred_id: [u8]) -> i32 = "bloodscape_webauthn_delete_key"
+}
+
+/// Check if a user-verifying platform authenticator is available on this OS.
+/// Returns `false` cleanly on Linux and non-macOS targets.
+pub fn is_platform_uv_available() -> bool needs { Native } {
+    if std.os.target() is .MacOs {
+        return Native.is_uvpaa() != 0
+    }
+    false
+}
+
+/// Create a platform-backed P-256 credential on macOS Keychain / Secure Enclave.
+/// `cred_id` must be freshly generated random bytes (e.g. 32 bytes).
+pub fn platform_create(req: CreateRequest, cred_id: [u8]) -> CreateResult needs { Native } fails { AuthError } {
+    if !(std.os.target() is .MacOs) {
+        fail AuthError { name: "NotAllowedError", message: "Platform authenticator is not available on this OS." }
+    }
+    let cred_b64 = base64url_encode(cred_id)
+    for ex in req.exclude_ids_b64 {
+        if ex == cred_b64 {
+            fail AuthError { name: "InvalidStateError", message: "Credential already exists." }
+        }
+    }
+    let pubkey: Vec<u8> = []
+    for _ in 0..65 { pubkey.push(0) }
+    let uv_flag: u32 = if req.require_uv { 1 } else { 0 }
+    let rp_bytes = std.bytes.of_str(req.rp_id)
+    let cred_b64_bytes = std.bytes.of_str(cred_b64)
+    let rc = Native.create_key(rp_bytes, cred_b64_bytes, uv_flag, mut pubkey)
+    if rc != 65 {
+        fail AuthError { name: "NotAllowedError", message: "Platform authenticator refused or failed key creation." }
+    }
+    let spki = p256_spki_der(pubkey) ?? fail AuthError { name: "OperationError", message: "Invalid P-256 public key." }
+    let auth_data = build_auth_data(req.rp_id, true, req.require_uv, true, false, 1, cred_id, pubkey)
+    let attestation = cbor_encode_attestation_none(auth_data)
+    CreateResult {
+        cred_id_b64: move cred_b64
+        attestation_object_b64: base64url_encode(attestation)
+        auth_data_b64: base64url_encode(auth_data)
+        spki_b64: base64url_encode(spki)
+        alg: COSE_ALG_ES256
+        transports: ["internal"]
+        attachment: "platform"
+    }
+}
+
+/// Sign an assertion using a stored macOS Keychain / Secure Enclave P-256 key.
+pub fn platform_get(req: GetRequest) -> GetResult needs { Native } fails { AuthError } {
+    if !(std.os.target() is .MacOs) {
+        fail AuthError { name: "NotAllowedError", message: "Platform authenticator is not available on this OS." }
+    }
+    if req.allow_ids_b64.is_empty() {
+        fail AuthError { name: "NotAllowedError", message: "No matching platform credential." }
+    }
+    let client_hash = std.crypto.sha256(req.client_data_json)
+    let uv_flag: u32 = if req.require_uv { 1 } else { 0 }
+    for cred_b64 in req.allow_ids_b64 {
+        let auth_data = build_auth_data(req.rp_id, true, req.require_uv, true, false, 1, [], [])
+        let msg = std.bytes.Bytes.with_capacity(auth_data.len() + 32)
+        msg.push_bytes(auth_data)
+        msg.push_bytes(client_hash)
+        let sig_buf: Vec<u8> = []
+        for _ in 0..80 { sig_buf.push(0) }
+        let rp_bytes = std.bytes.of_str(req.rp_id)
+        let cred_b64_bytes = std.bytes.of_str(cred_b64)
+        let n = Native.sign(rp_bytes, cred_b64_bytes, msg.view_of(), uv_flag, mut sig_buf)
+        if n > 0 && n <= 80 {
+            let sig = std.slice.to_vec(sig_buf[0..n.to_u64()])
+            return GetResult {
+                cred_id_b64: cred_b64.clone()
+                auth_data_b64: base64url_encode(auth_data)
+                signature_b64: base64url_encode(sig)
+                user_handle_b64: ""
+                attachment: "platform"
+            }
+        }
+    }
+    fail AuthError { name: "NotAllowedError", message: "No matching platform credential or user verification failed." }
+}
+
+/// Pure-Blood in-memory software authenticator (P-256 via pkg/webcrypto) for deterministic tests
+/// and cross-platform verification without touching OS Keychain.
+pub struct SoftCredential {
+    pub rp_id: str = ""
+    pub cred_id: Vec<u8> = []
+    pub cred_id_b64: str = ""
+    pub user_id: Vec<u8> = []
+    pub secret: [u8; 32] = [0; 32]
+    pub point: Vec<u8> = []
+    pub sign_count: u32 = 0
+}
+
+pub struct SoftAuthenticator {
+    pub creds: Vec<SoftCredential> = []
+    pub next_seed: u64 = 1
+}
+
+pub fn SoftAuthenticator.new() -> SoftAuthenticator {
+    SoftAuthenticator { creds: [], next_seed: 1 }
+}
+
+priv fn soft_bytes(mut a: SoftAuthenticator, tag: str) -> [u8; 32] {
+    let n = a.next_seed
+    a.next_seed += 1
+    std.crypto.sha256("bloodscape-soft-webauthn:${tag}:${n}")
+}
+
+pub fn SoftAuthenticator.create(mut a: SoftAuthenticator, req: CreateRequest) -> CreateResult fails { AuthError } {
+    for ex in req.exclude_ids_b64 {
+        for c in a.creds {
+            if c.rp_id == req.rp_id && c.cred_id_b64 == ex {
+                fail AuthError { name: "InvalidStateError", message: "Excluded credential already registered." }
+            }
+        }
+    }
+    let cred_arr = soft_bytes(mut a, "cred")
+    let cred_id = std.slice.to_vec(cred_arr)
+    let cred_b64 = base64url_encode(cred_id)
+    let secret = soft_bytes(mut a, "key")
+    let key = webcrypto.Key { curve: "P-256", secret: std.slice.to_vec(secret) }
+    if !webcrypto.validate(mut key) || key.point.len() != 65 {
+        fail AuthError { name: "OperationError", message: "Failed to derive P-256 key." }
+    }
+    let spki = p256_spki_der(key.point) ?? fail AuthError { name: "OperationError", message: "Failed to encode SPKI." }
+    let auth_data = build_auth_data(req.rp_id, true, req.require_uv, true, false, 1, cred_id, key.point)
+    let attestation = cbor_encode_attestation_none(auth_data)
+    let user_id = base64url_decode(req.user_id_b64) ?? []
+    a.creds.push(SoftCredential {
+        rp_id: req.rp_id.clone()
+        cred_id: move cred_id
+        cred_id_b64: cred_b64.clone()
+        user_id: move user_id
+        secret
+        point: key.point.clone()
+        sign_count: 1
+    })
+    CreateResult {
+        cred_id_b64: move cred_b64
+        attestation_object_b64: base64url_encode(attestation)
+        auth_data_b64: base64url_encode(auth_data)
+        spki_b64: base64url_encode(spki)
+        alg: COSE_ALG_ES256
+        transports: ["internal"]
+        attachment: "platform"
+    }
+}
+
+pub fn SoftAuthenticator.get(mut a: SoftAuthenticator, req: GetRequest) -> GetResult fails { AuthError } {
+    let idx: Option<u64> = .None
+    for i in 0..a.creds.len() {
+        if a.creds[i].rp_id != req.rp_id { continue }
+        if req.allow_ids_b64.is_empty() || req.allow_ids_b64.contains(a.creds[i].cred_id_b64) {
+            idx = .Some(i)
+            break
+        }
+    }
+    let i = idx ?? fail AuthError { name: "NotAllowedError", message: "No matching credential found." }
+    a.creds[i].sign_count += 1
+    let count = a.creds[i].sign_count
+    let auth_data = build_auth_data(req.rp_id, true, req.require_uv, true, false, count, [], [])
+    let client_hash = std.crypto.sha256(req.client_data_json)
+    let msg = std.bytes.Bytes.with_capacity(auth_data.len() + 32)
+    msg.push_bytes(auth_data)
+    msg.push_bytes(client_hash)
+    let digest = std.crypto.sha256(msg.view_of())
+    let sig = webcrypto.ecdsa_p256_sign(a.creds[i].secret, digest)
+    GetResult {
+        cred_id_b64: a.creds[i].cred_id_b64.clone()
+        auth_data_b64: base64url_encode(auth_data)
+        signature_b64: base64url_encode(sig)
+        user_handle_b64: base64url_encode(a.creds[i].user_id)
+        attachment: "platform"
+    }
+}

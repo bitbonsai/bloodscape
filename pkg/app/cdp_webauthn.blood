@@ -1,0 +1,121 @@
+/// Sandbox-safe WebAuthn IPC bridge between sandboxed page processes and the unsandboxed parent process.
+/// Page processes never call `webauthn.Native`; they send `FRAME_CTL` `webauthn_req` JSON messages,
+/// and the parent process executes `webauthn.platform_create` / `webauthn.platform_get` and replies
+/// with `FRAME_CTL` `webauthn_res`.
+namespace app
+
+/// Parent-side helper: drain queued WebAuthn requests in `front_loop`.
+priv fn drain_webauthn_queue(mut f: Front) needs { std.sys.Host, std.sys.Poll, Sys, webauthn.Native } {
+    if f.webauthn_queue.is_empty() { return }
+    let queued = std.mem.take(mut f.webauthn_queue)
+    for item in queued {
+        let t = item.0
+        if t >= f.targets.len() || !f.targets[t].live { continue }
+        let v = std.json.decode_value_bytes(std.bytes.of_str(item.1), 32) catch { std.json.Bad { .. } => continue }
+        front_webauthn_request(mut f, t, v)
+    }
+    flush_owed(mut f)
+}
+
+/// Parent-side helper: query OS platform UV authenticator availability.
+priv fn webauthn_uvpaa_available() -> bool needs { webauthn.Native } {
+    webauthn.is_platform_uv_available()
+}
+
+/// Page-side: flush outbound WebAuthn requests from the sandboxed page to the front process.
+priv fn flush_webauthn(mut c: Cdp, mut p: web.Page) {
+    let reqs = p.host.take_webauthn_requests()
+    for msg in reqs {
+        c.tell_front(msg)
+    }
+}
+
+priv fn wa_str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn wa_json_str_list(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(q(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Parent-side (unsandboxed): handle a WebAuthn request from target `t` using the OS platform authenticator.
+priv fn front_webauthn_request(mut f: Front, t: u64, v: std.json.Value) needs { std.sys.Host, std.sys.Poll, Sys, webauthn.Native } {
+    let req_id = if v.get_view("id") is .Some(x) { (x.as_i64() ?? 0).to_u64() } else { 0u64 }
+    let kind = j_str(v, "kind")
+    let rp_id = j_str(v, "rpId")
+    let client_data_json = j_str(v, "clientDataJSON")
+    let require_uv = j_bool(v, "requireUv", false)
+    let target_host = host_of(f, t)
+    let win = f.targets[t].win
+
+    // Defense-in-depth: verify the page's known URL in the parent process is a secure origin
+    // and matches the requested RP ID before touching Keychain/biometrics.
+    let page_url = f.targets[t].url
+    let origin_ok = webauthn.is_secure_origin(page_url) && match (try std.url.parse(page_url)).ok() {
+        .Some(u) => webauthn.validate_rp_id(u.host, rp_id)
+        .None => false
+    }
+    if !origin_ok {
+        let err = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":false,\"errorName\":\"SecurityError\",\"errorMessage\":\"Origin or RP ID verification failed in parent process.\"}"
+        to_page(mut f, target_host, FRAME_CTL, win, err)
+        return
+    }
+
+    if kind == "create" {
+        let cred_id = std.sys.Random.bytes(32) ?? []
+        if cred_id.len() != 32 {
+            let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":false,\"errorName\":\"OperationError\",\"errorMessage\":\"Failed to generate random credential ID.\"}"
+            to_page(mut f, target_host, FRAME_CTL, win, reply)
+            return
+        }
+        let req = webauthn.CreateRequest {
+            id: req_id
+            rp_id
+            user_id_b64: j_str(v, "userId")
+            user_name: j_str(v, "userName")
+            client_data_json
+            require_uv
+            exclude_ids_b64: wa_str_list(j_at(v, "excludeIds"))
+        }
+        match try webauthn.platform_create(req, cred_id) {
+            .Ok(res) => {
+                let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"attestationObject\":${q(res.attestation_object_b64)},\"authData\":${q(res.auth_data_b64)},\"spki\":${q(res.spki_b64)},\"alg\":${res.alg},\"transports\":${wa_json_str_list(res.transports)},\"attachment\":${q(res.attachment)}}"
+                to_page(mut f, target_host, FRAME_CTL, win, reply)
+            }
+            .Err(e) => {
+                let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":false,\"errorName\":${q(e.name)},\"errorMessage\":${q(e.message)}}"
+                to_page(mut f, target_host, FRAME_CTL, win, reply)
+            }
+        }
+    } else {
+        let req = webauthn.GetRequest {
+            id: req_id
+            rp_id
+            client_data_json
+            require_uv
+            allow_ids_b64: wa_str_list(j_at(v, "allowIds"))
+        }
+        match try webauthn.platform_get(req) {
+            .Ok(res) => {
+                let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"authData\":${q(res.auth_data_b64)},\"signature\":${q(res.signature_b64)},\"userHandle\":${q(res.user_handle_b64)},\"attachment\":${q(res.attachment)}}"
+                to_page(mut f, target_host, FRAME_CTL, win, reply)
+            }
+            .Err(e) => {
+                let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":false,\"errorName\":${q(e.name)},\"errorMessage\":${q(e.message)}}"
+                to_page(mut f, target_host, FRAME_CTL, win, reply)
+            }
+        }
+    }
+}

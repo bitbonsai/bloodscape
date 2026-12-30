@@ -1,0 +1,225 @@
+/// Canonical CTAP2 CBOR encoder and decoder for WebAuthn COSE keys and attestation objects.
+namespace webauthn
+
+pub struct CborError {
+    pub msg: str = ""
+}
+
+pub enum CborValue {
+    Uint(u64)
+    NegInt(i64)
+    Bytes(Vec<u8>)
+    Text(str)
+    Array(Vec<CborValue>)
+    Map(Vec<(CborValue, CborValue)>)
+    Bool(bool)
+    Null
+}
+
+/// Encode a CBOR major type + unsigned argument using minimal definite-length encoding.
+pub fn cbor_push_head(mut out: std.bytes.Bytes, major: u8, n: u64) {
+    let hi = (major & 0x07) << 5
+    if n < 24 {
+        out.push_byte(hi | n.to_u8())
+    } else if n <= 0xFF {
+        out.push_byte(hi | 24)
+        out.push_byte(n.to_u8())
+    } else if n <= 0xFFFF {
+        out.push_byte(hi | 25)
+        out.push_u16_be(n.to_u16())
+    } else if n <= 0xFFFF_FFFF {
+        out.push_byte(hi | 26)
+        out.push_u32_be(n.to_u32())
+    } else {
+        out.push_byte(hi | 27)
+        out.push_u64_be(n)
+    }
+}
+
+pub fn cbor_push_int(mut out: std.bytes.Bytes, n: i64) {
+    if n >= 0 {
+        cbor_push_head(mut out, 0, n.to_u64())
+    } else {
+        // CBOR major type 1 encodes -1 - arg.
+        let arg = (-1 - n).to_u64()
+        cbor_push_head(mut out, 1, arg)
+    }
+}
+
+pub fn cbor_push_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    cbor_push_head(mut out, 2, data.len())
+    out.push_bytes(data)
+}
+
+pub fn cbor_push_text(mut out: std.bytes.Bytes, text: str) {
+    cbor_push_head(mut out, 3, text.len())
+    out.push_str(text)
+}
+
+pub fn cbor_encode(v: CborValue) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    cbor_encode_into(v, mut out)
+    out.into_vec()
+}
+
+pub fn cbor_encode_into(v: CborValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Uint(n) => cbor_push_head(mut out, 0, n)
+        .NegInt(n) => cbor_push_int(mut out, n)
+        .Bytes(b) => cbor_push_bytes(mut out, b)
+        .Text(s) => cbor_push_text(mut out, s)
+        .Array(items) => {
+            cbor_push_head(mut out, 4, items.len())
+            for item in items { cbor_encode_into(item, mut out) }
+        }
+        .Map(entries) => {
+            cbor_push_head(mut out, 5, entries.len())
+            for e in entries {
+                cbor_encode_into(e.0, mut out)
+                cbor_encode_into(e.1, mut out)
+            }
+        }
+        .Bool(b) => out.push_byte(if b { 0xF5 } else { 0xF4 })
+        .Null => out.push_byte(0xF6)
+    }
+}
+
+/// Canonical CTAP2 COSE_Key encoding for ES256 (EC2, P-256).
+/// Map keys ordered per CTAP2 canonical CBOR: 1 (kty=2), 3 (alg=-7), -1 (crv=1), -2 (x), -3 (y).
+pub fn cbor_encode_cose_p256(x: [u8], y: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(80)
+    cbor_push_head(mut out, 5, 5)
+    cbor_push_int(mut out, 1); cbor_push_int(mut out, 2)     // kty: EC2
+    cbor_push_int(mut out, 3); cbor_push_int(mut out, -7)    // alg: ES256
+    cbor_push_int(mut out, -1); cbor_push_int(mut out, 1)    // crv: P-256
+    cbor_push_int(mut out, -2); cbor_push_bytes(mut out, x)  // x coordinate (32 bytes)
+    cbor_push_int(mut out, -3); cbor_push_bytes(mut out, y)  // y coordinate (32 bytes)
+    out.into_vec()
+}
+
+/// Encode a WebAuthn "none" attestationObject CBOR map:
+/// { "fmt": "none", "attStmt": {}, "authData": <bytes> }.
+pub fn cbor_encode_attestation_none(auth_data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(auth_data.len() + 36)
+    cbor_push_head(mut out, 5, 3)
+    cbor_push_text(mut out, "fmt")
+    cbor_push_text(mut out, "none")
+    cbor_push_text(mut out, "attStmt")
+    cbor_push_head(mut out, 5, 0)
+    cbor_push_text(mut out, "authData")
+    cbor_push_bytes(mut out, auth_data)
+    out.into_vec()
+}
+
+priv struct CborReader {
+    at: u64 = 0
+}
+
+priv fn cbor_read_arg(data: [u8], mut r: CborReader, info: u8) -> u64 fails { CborError } {
+    if info < 24 { return info.to_u64() }
+    if info == 24 {
+        if r.at >= data.len() { fail CborError { msg: "truncated 1-byte arg" } }
+        let v = data[r.at].to_u64()
+        r.at += 1
+        return v
+    }
+    if info == 25 {
+        if r.at + 2 > data.len() { fail CborError { msg: "truncated 2-byte arg" } }
+        let v = (data[r.at].to_u64() << 8) | data[r.at + 1].to_u64()
+        r.at += 2
+        return v
+    }
+    if info == 26 {
+        if r.at + 4 > data.len() { fail CborError { msg: "truncated 4-byte arg" } }
+        let v = (data[r.at].to_u64() << 24)
+            | (data[r.at + 1].to_u64() << 16)
+            | (data[r.at + 2].to_u64() << 8)
+            | data[r.at + 3].to_u64()
+        r.at += 4
+        return v
+    }
+    if info == 27 {
+        if r.at + 8 > data.len() { fail CborError { msg: "truncated 8-byte arg" } }
+        let v: u64 = 0
+        for i in 0u64..8 { v = (v << 8) | data[r.at + i].to_u64() }
+        r.at += 8
+        return v
+    }
+    fail CborError { msg: "unsupported indefinite or reserved CBOR additional info" }
+}
+
+priv fn cbor_decode_item(data: [u8], mut r: CborReader, depth: u32) -> CborValue fails { CborError } {
+    if depth > 32 { fail CborError { msg: "CBOR nesting too deep" } }
+    if r.at >= data.len() { fail CborError { msg: "unexpected end of CBOR input" } }
+    let head = data[r.at]
+    r.at += 1
+    let major = head >> 5
+    let info = head & 0x1F
+    match major {
+        0 => .Uint(cbor_read_arg(data, mut r, info)?)
+        1 => {
+            let n = cbor_read_arg(data, mut r, info)?
+            if n > 0x7FFF_FFFF_FFFF_FFFF { fail CborError { msg: "negative integer overflow" } }
+            .NegInt(-1 - n.to_i64())
+        }
+        2 => {
+            let n = cbor_read_arg(data, mut r, info)?
+            if r.at + n > data.len() { fail CborError { msg: "truncated CBOR byte string" } }
+            let slice = std.slice.to_vec(data[r.at..r.at + n])
+            r.at += n
+            .Bytes(move slice)
+        }
+        3 => {
+            let n = cbor_read_arg(data, mut r, info)?
+            if r.at + n > data.len() { fail CborError { msg: "truncated CBOR text string" } }
+            let s = std.text.from_utf8_slice(data[r.at..r.at + n]) ?? fail CborError { msg: "invalid UTF-8 in CBOR text" }
+            r.at += n
+            .Text(move s)
+        }
+        4 => {
+            let n = cbor_read_arg(data, mut r, info)?
+            if n > 4096 { fail CborError { msg: "CBOR array too large" } }
+            let items: Vec<CborValue> = []
+            for _ in 0u64..n { items.push(cbor_decode_item(data, mut r, depth + 1)?) }
+            .Array(move items)
+        }
+        5 => {
+            let n = cbor_read_arg(data, mut r, info)?
+            if n > 4096 { fail CborError { msg: "CBOR map too large" } }
+            let entries: Vec<(CborValue, CborValue)> = []
+            for _ in 0u64..n {
+                let k = cbor_decode_item(data, mut r, depth + 1)?
+                let v = cbor_decode_item(data, mut r, depth + 1)?
+                entries.push((move k, move v))
+            }
+            .Map(move entries)
+        }
+        7 => {
+            if info == 20 { return .Bool(false) }
+            if info == 21 { return .Bool(true) }
+            if info == 22 { return .Null }
+            fail CborError { msg: "unsupported CBOR simple value" }
+        }
+        _ => fail CborError { msg: "unsupported CBOR major type" }
+    }
+}
+
+pub fn cbor_decode(data: [u8]) -> CborValue fails { CborError } {
+    let r = CborReader {}
+    let val = cbor_decode_item(data, mut r, 0)?
+    if r.at != data.len() { fail CborError { msg: "trailing bytes after CBOR value" } }
+    val
+}
+
+/// Extract `authData` byte string from a CBOR-encoded WebAuthn attestationObject.
+pub fn extract_auth_data(attestation_object: [u8]) -> Option<Vec<u8>> {
+    let val = (try cbor_decode(attestation_object)).ok() ?? return .None
+    if val is .Map(entries) {
+        for e in entries {
+            if e.0 is .Text(k) && k == "authData" {
+                if e.1 is .Bytes(b) { return .Some(b.clone()) }
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,717 @@
+/// WebAuthn Level 2/3 (`PublicKeyCredential`, `AuthenticatorResponse`,
+/// `AuthenticatorAttestationResponse`, `AuthenticatorAssertionResponse`,
+/// `navigator.credentials.create/get({publicKey, signal})`, `AbortSignal`,
+/// and sandbox-safe IPC bridge to the unsandboxed parent authenticator).
+namespace web
+
+pub struct AuthenticatorResponse {
+    priv is_attestation: bool = false
+    priv client_data_bytes: Vec<u8> = []
+    priv client_data_js: js.Value = js.UNDEFINED
+    // Attestation fields
+    priv attestation_bytes: Vec<u8> = []
+    priv attestation_js: js.Value = js.UNDEFINED
+    priv transports: Vec<str> = []
+    priv spki_bytes: Vec<u8> = []
+    priv alg: i32 = webauthn.COSE_ALG_ES256
+    // Shared authData (used by both Attestation.getAuthenticatorData() and Assertion.authenticatorData)
+    priv auth_data_bytes: Vec<u8> = []
+    priv auth_data_js: js.Value = js.UNDEFINED
+    // Assertion fields
+    priv signature_bytes: Vec<u8> = []
+    priv signature_js: js.Value = js.UNDEFINED
+    priv user_handle_bytes: Option<Vec<u8>> = .None
+    priv user_handle_js: js.Value = js.UNDEFINED
+}
+
+pub fn AuthenticatorResponse.trace(r: AuthenticatorResponse, mut m: Trace) {
+    m.value(r.client_data_js)
+    m.value(r.attestation_js)
+    m.value(r.auth_data_js)
+    m.value(r.signature_js)
+    m.value(r.user_handle_js)
+}
+
+pub struct PublicKeyCredExtra {
+    priv raw_id: Vec<u8> = []
+    priv raw_id_js: js.Value = js.UNDEFINED
+    priv response: Handle = NO_HANDLE
+    priv attachment: Option<str> = .None
+}
+
+pub struct PendingWebAuthn {
+    priv id: u64 = 0
+    priv kind: str = ""
+    priv promise: js.Root = js.Root { ix: 0 }
+    priv signal_root: Option<js.Root> = .None
+    priv client_data_json: str = ""
+    priv rp_id: str = ""
+}
+
+pub struct WebAuthnState {
+    priv next_id: u64 = 1
+    priv extras: Map<u32, PublicKeyCredExtra> = Map.new()
+    priv pending: Vec<PendingWebAuthn> = []
+}
+
+priv fn wa_buffer_source(mut rt: js.Runtime, v: js.Value, max_len: u64, label: str) -> Vec<u8> fails { js.Throw } {
+    let span = js.platform_span(rt, v) ?? fail rt.type_error("Expected BufferSource for ${label}")
+    if span.2 == 0 || span.2 > max_len { fail rt.type_error("Invalid BufferSource length for ${label}") }
+    rt.buffers[span.0].slice(span.1, span.1 + span.2)
+}
+
+priv fn wa_set_prop(mut rt: js.Runtime, obj: js.Value, name: str, val: js.Value) {
+    let k = rt.key(name)
+    rt.define(obj, k, val)
+}
+
+priv fn wa_cached_ab(mut rt: js.Runtime, mut cached: js.Value, bytes: [u8]) -> js.Value fails { js.Throw } {
+    if cached != js.UNDEFINED { return cached }
+    let ab = js.platform_buffer(mut rt, bytes)?
+    cached = ab
+    ab
+}
+
+// -- AuthenticatorResponse / Attestation / Assertion getters --------------------------------------
+
+pub fn AuthenticatorResponse_client_data_json(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if rt.host.slots.authenticator_response.at[this.ix].client_data_js != js.UNDEFINED {
+        return rt.host.slots.authenticator_response.at[this.ix].client_data_js
+    }
+    let bytes = rt.host.slots.authenticator_response.at[this.ix].client_data_bytes.clone()
+    let ab = js.platform_buffer(mut rt, bytes)?
+    rt.host.slots.authenticator_response.at[this.ix].client_data_js = ab
+    ab
+}
+
+pub fn AuthenticatorAttestationResponse_attestation_object(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if rt.host.slots.authenticator_response.at[this.ix].attestation_js != js.UNDEFINED {
+        return rt.host.slots.authenticator_response.at[this.ix].attestation_js
+    }
+    let bytes = rt.host.slots.authenticator_response.at[this.ix].attestation_bytes.clone()
+    let ab = js.platform_buffer(mut rt, bytes)?
+    rt.host.slots.authenticator_response.at[this.ix].attestation_js = ab
+    ab
+}
+
+pub fn AuthenticatorAttestationResponse_get_transports(rt: js.Runtime, this: Handle) -> Vec<str> {
+    rt.host.slots.authenticator_response.at[this.ix].transports.clone()
+}
+
+pub fn AuthenticatorAttestationResponse_get_authenticator_data(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let bytes = rt.host.slots.authenticator_response.at[this.ix].auth_data_bytes.clone()
+    js.platform_buffer(mut rt, bytes)?
+}
+
+pub fn AuthenticatorAttestationResponse_get_public_key(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let spki = rt.host.slots.authenticator_response.at[this.ix].spki_bytes.clone()
+    if spki.is_empty() { return js.NULL }
+    js.platform_buffer(mut rt, spki)?
+}
+
+pub fn AuthenticatorAttestationResponse_get_public_key_algorithm(rt: js.Runtime, this: Handle) -> i32 {
+    rt.host.slots.authenticator_response.at[this.ix].alg
+}
+
+pub fn AuthenticatorAssertionResponse_authenticator_data(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if rt.host.slots.authenticator_response.at[this.ix].auth_data_js != js.UNDEFINED {
+        return rt.host.slots.authenticator_response.at[this.ix].auth_data_js
+    }
+    let bytes = rt.host.slots.authenticator_response.at[this.ix].auth_data_bytes.clone()
+    let ab = js.platform_buffer(mut rt, bytes)?
+    rt.host.slots.authenticator_response.at[this.ix].auth_data_js = ab
+    ab
+}
+
+pub fn AuthenticatorAssertionResponse_signature(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if rt.host.slots.authenticator_response.at[this.ix].signature_js != js.UNDEFINED {
+        return rt.host.slots.authenticator_response.at[this.ix].signature_js
+    }
+    let bytes = rt.host.slots.authenticator_response.at[this.ix].signature_bytes.clone()
+    let ab = js.platform_buffer(mut rt, bytes)?
+    rt.host.slots.authenticator_response.at[this.ix].signature_js = ab
+    ab
+}
+
+pub fn AuthenticatorAssertionResponse_user_handle(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if rt.host.slots.authenticator_response.at[this.ix].user_handle_js != js.UNDEFINED {
+        return rt.host.slots.authenticator_response.at[this.ix].user_handle_js
+    }
+    let .Some(bytes) = rt.host.slots.authenticator_response.at[this.ix].user_handle_bytes.clone() else {
+        return js.NULL
+    }
+    if bytes.is_empty() { return js.NULL }
+    let ab = js.platform_buffer(mut rt, bytes)?
+    rt.host.slots.authenticator_response.at[this.ix].user_handle_js = ab
+    ab
+}
+
+// -- PublicKeyCredential members & statics --------------------------------------------------------
+
+pub fn PublicKeyCredential_raw_id(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let extra = rt.host.platform.realm.webauthn.extras.get(this.ix) ?? return js.platform_buffer(mut rt, [])?
+    if extra.raw_id_js != js.UNDEFINED { return extra.raw_id_js }
+    let raw = extra.raw_id.clone()
+    let updated = extra.clone()
+    let ab = js.platform_buffer(mut rt, raw)?
+    updated.raw_id_js = ab
+    rt.host.platform.realm.webauthn.extras.insert(this.ix, move updated)
+    ab
+}
+
+pub fn PublicKeyCredential_response(rt: js.Runtime, this: Handle) -> Handle {
+    let extra = rt.host.platform.realm.webauthn.extras.get(this.ix) ?? return NO_HANDLE
+    extra.response
+}
+
+pub fn PublicKeyCredential_authenticator_attachment(rt: js.Runtime, this: Handle) -> Option<str> {
+    let extra = rt.host.platform.realm.webauthn.extras.get(this.ix) ?? return .None
+    extra.attachment.clone()
+}
+
+pub fn PublicKeyCredential_get_client_extension_results(mut rt: js.Runtime) -> js.Value {
+    rt.new_object()
+}
+
+pub fn PublicKeyCredential_to_json(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let obj = rt.new_object()
+    let id_str = rt.host.slots.credential.at[this.ix].id.clone()
+    let kind_str = rt.host.slots.credential.at[this.ix].kind.clone()
+    let id_v = rt.str(id_str)
+    let kind_v = rt.str(kind_str)
+    wa_set_prop(mut rt, obj, "id", id_v)
+    wa_set_prop(mut rt, obj, "rawId", id_v)
+    wa_set_prop(mut rt, obj, "type", kind_v)
+    let ext = rt.new_object()
+    wa_set_prop(mut rt, obj, "clientExtensionResults", ext)
+    if (try rt.host.platform.realm.webauthn.extras.get(this.ix)) is .Ok(extra) {
+        if extra.attachment is .Some(att) {
+            let av = rt.str(att.clone())
+            wa_set_prop(mut rt, obj, "authenticatorAttachment", av)
+        }
+        let rh = extra.response
+        if rh != NO_HANDLE {
+            let resp = rt.new_object()
+            let r = rt.host.slots.authenticator_response.at[rh.ix]
+            let cd = rt.str(webauthn.base64url_encode(r.client_data_bytes))
+            wa_set_prop(mut rt, resp, "clientDataJSON", cd)
+            if r.is_attestation {
+                let ao = rt.str(webauthn.base64url_encode(r.attestation_bytes))
+                let ad = rt.str(webauthn.base64url_encode(r.auth_data_bytes))
+                wa_set_prop(mut rt, resp, "attestationObject", ao)
+                wa_set_prop(mut rt, resp, "authenticatorData", ad)
+                let pk_v = if r.spki_bytes.is_empty() { js.NULL } else { rt.str(webauthn.base64url_encode(r.spki_bytes)) }
+                wa_set_prop(mut rt, resp, "publicKey", pk_v)
+                wa_set_prop(mut rt, resp, "publicKeyAlgorithm", web.bind.int(r.alg))
+                let tvals: Vec<js.Value> = []
+                for t in r.transports { tvals.push(rt.str(t)) }
+                let tarr = rt.new_array(tvals)
+                wa_set_prop(mut rt, resp, "transports", tarr)
+            } else {
+                let ad = rt.str(webauthn.base64url_encode(r.auth_data_bytes))
+                let sg = rt.str(webauthn.base64url_encode(r.signature_bytes))
+                wa_set_prop(mut rt, resp, "authenticatorData", ad)
+                wa_set_prop(mut rt, resp, "signature", sg)
+                if r.user_handle_bytes is .Some(uh) && !uh.is_empty() {
+                    let uv = rt.str(webauthn.base64url_encode(uh))
+                    wa_set_prop(mut rt, resp, "userHandle", uv)
+                }
+            }
+            wa_set_prop(mut rt, obj, "response", resp)
+        }
+    }
+    obj
+}
+
+pub fn PublicKeyCredential_is_user_verifying_platform_authenticator_available(rt: js.Runtime) -> bool {
+    rt.host.platform.webauthn_uvpaa
+}
+
+pub fn PublicKeyCredential_is_conditional_mediation_available() -> bool {
+    false
+}
+
+priv fn decode_b64url_to_ab(mut rt: js.Runtime, v: js.Value, field: str) -> js.Value fails { js.Throw } {
+    if !v.is_string() { fail rt.type_error("Expected base64url string for ${field}") }
+    let s = rt.to_utf8(v)
+    let bytes = webauthn.base64url_decode(s) ?? fail win_error(mut rt, "EncodingError", "Invalid base64url string for ${field}")
+    js.platform_buffer(mut rt, bytes)?
+}
+
+priv fn decode_descriptor_list_json(mut rt: js.Runtime, list: js.Value) -> js.Value fails { js.Throw } {
+    if rt.class_of(list) != js.CLASS_ARRAY { fail rt.type_error("Expected array of credential descriptors") }
+    let n = rt.array_len(list.ix())
+    if n > 256 { fail rt.type_error("Credential descriptor list too long") }
+    let out: Vec<js.Value> = []
+    for i in 0..n {
+        let item = rt.get(list, js.Key.index(i))?
+        if !item.is_object() { fail rt.type_error("Expected credential descriptor object") }
+        let d = rt.new_object()
+        let id_v = rt.get_str(item, "id")?
+        let ab = decode_b64url_to_ab(mut rt, id_v, "descriptor.id")?
+        wa_set_prop(mut rt, d, "id", ab)
+        let kind_v = rt.get_str(item, "type")?
+        if !kind_v.is_undefined() { wa_set_prop(mut rt, d, "type", kind_v) }
+        let tr_v = rt.get_str(item, "transports")?
+        if !tr_v.is_undefined() { wa_set_prop(mut rt, d, "transports", tr_v) }
+        out.push(d)
+    }
+    rt.new_array(out)
+}
+
+/// WebAuthn Level 3 `PublicKeyCredential.parseCreationOptionsFromJSON(options)`.
+pub fn PublicKeyCredential_parse_creation_options_from_json(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } {
+    if !options.is_object() { fail rt.type_error("Expected options object") }
+    let out = rt.new_object()
+    let rp = rt.get_str(options, "rp")?
+    if !rp.is_object() { fail rt.type_error("Missing required field 'rp'") }
+    wa_set_prop(mut rt, out, "rp", rp)
+
+    let user = rt.get_str(options, "user")?
+    if !user.is_object() { fail rt.type_error("Missing required field 'user'") }
+    let user_out = rt.new_object()
+    let uid = decode_b64url_to_ab(mut rt, rt.get_str(user, "id")?, "user.id")?
+    wa_set_prop(mut rt, user_out, "id", uid)
+    let uname = rt.get_str(user, "name")?
+    if !uname.is_undefined() { wa_set_prop(mut rt, user_out, "name", uname) }
+    let udn = rt.get_str(user, "displayName")?
+    if !udn.is_undefined() { wa_set_prop(mut rt, user_out, "displayName", udn) }
+    wa_set_prop(mut rt, out, "user", user_out)
+
+    let ch = decode_b64url_to_ab(mut rt, rt.get_str(options, "challenge")?, "challenge")?
+    wa_set_prop(mut rt, out, "challenge", ch)
+
+    let params = rt.get_str(options, "pubKeyCredParams")?
+    if !params.is_undefined() { wa_set_prop(mut rt, out, "pubKeyCredParams", params) }
+    let timeout = rt.get_str(options, "timeout")?
+    if !timeout.is_undefined() { wa_set_prop(mut rt, out, "timeout", timeout) }
+    let ex = rt.get_str(options, "excludeCredentials")?
+    if !ex.is_undefined() {
+        let arr = decode_descriptor_list_json(mut rt, ex)?
+        wa_set_prop(mut rt, out, "excludeCredentials", arr)
+    }
+    let sel = rt.get_str(options, "authenticatorSelection")?
+    if !sel.is_undefined() { wa_set_prop(mut rt, out, "authenticatorSelection", sel) }
+    let att = rt.get_str(options, "attestation")?
+    if !att.is_undefined() { wa_set_prop(mut rt, out, "attestation", att) }
+    let ext = rt.get_str(options, "extensions")?
+    if !ext.is_undefined() { wa_set_prop(mut rt, out, "extensions", ext) }
+    out
+}
+
+/// WebAuthn Level 3 `PublicKeyCredential.parseRequestOptionsFromJSON(options)`.
+pub fn PublicKeyCredential_parse_request_options_from_json(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } {
+    if !options.is_object() { fail rt.type_error("Expected options object") }
+    let out = rt.new_object()
+    let ch = decode_b64url_to_ab(mut rt, rt.get_str(options, "challenge")?, "challenge")?
+    wa_set_prop(mut rt, out, "challenge", ch)
+
+    let rp_id = rt.get_str(options, "rpId")?
+    if !rp_id.is_undefined() { wa_set_prop(mut rt, out, "rpId", rp_id) }
+    let timeout = rt.get_str(options, "timeout")?
+    if !timeout.is_undefined() { wa_set_prop(mut rt, out, "timeout", timeout) }
+    let allow = rt.get_str(options, "allowCredentials")?
+    if !allow.is_undefined() {
+        let arr = decode_descriptor_list_json(mut rt, allow)?
+        wa_set_prop(mut rt, out, "allowCredentials", arr)
+    }
+    let uv = rt.get_str(options, "userVerification")?
+    if !uv.is_undefined() { wa_set_prop(mut rt, out, "userVerification", uv) }
+    let ext = rt.get_str(options, "extensions")?
+    if !ext.is_undefined() { wa_set_prop(mut rt, out, "extensions", ext) }
+    out
+}
+
+// -- Credential object construction from WebAuthn results -----------------------------------------
+
+priv fn build_attestation_credential(mut rt: js.Runtime, client_data_json: str, res: webauthn.CreateResult) -> js.Value fails { js.Throw } {
+    let raw_id = webauthn.base64url_decode(res.cred_id_b64) ?? fail win_error(mut rt, "OperationError", "Invalid credential ID")
+    let att_bytes = webauthn.base64url_decode(res.attestation_object_b64) ?? fail win_error(mut rt, "OperationError", "Invalid attestationObject")
+    let auth_data = webauthn.base64url_decode(res.auth_data_b64) ?? fail win_error(mut rt, "OperationError", "Invalid authData")
+    let spki = webauthn.base64url_decode(res.spki_b64) ?? []
+    let resp_h = rt.host.slots.authenticator_response.add(AuthenticatorResponse {
+        is_attestation: true
+        client_data_bytes: std.bytes.of_str(client_data_json)
+        attestation_bytes: move att_bytes
+        transports: res.transports.clone()
+        spki_bytes: move spki
+        alg: res.alg
+        auth_data_bytes: move auth_data
+    }, CLS_AUTHENTICATOR_ATTESTATION_RESPONSE)
+    let cred_h = rt.host.slots.credential.add(Credential {
+        id: res.cred_id_b64.clone()
+        kind: "public-key"
+    }, CLS_PUBLIC_KEY_CREDENTIAL)
+    let att: Option<str> = if res.attachment.is_empty() { .None } else { .Some(res.attachment.clone()) }
+    rt.host.platform.realm.webauthn.extras.insert(cred_h.ix, PublicKeyCredExtra {
+        raw_id: move raw_id
+        response: resp_h
+        attachment: move att
+    })
+    wrap_credential(mut rt, cred_h)
+}
+
+priv fn build_assertion_credential(mut rt: js.Runtime, client_data_json: str, res: webauthn.GetResult) -> js.Value fails { js.Throw } {
+    let raw_id = webauthn.base64url_decode(res.cred_id_b64) ?? fail win_error(mut rt, "OperationError", "Invalid credential ID")
+    let auth_data = webauthn.base64url_decode(res.auth_data_b64) ?? fail win_error(mut rt, "OperationError", "Invalid authData")
+    let sig = webauthn.base64url_decode(res.signature_b64) ?? fail win_error(mut rt, "OperationError", "Invalid signature")
+    let uh: Option<Vec<u8>> = if res.user_handle_b64.is_empty() { .None } else { webauthn.base64url_decode(res.user_handle_b64) }
+    let resp_h = rt.host.slots.authenticator_response.add(AuthenticatorResponse {
+        is_attestation: false
+        client_data_bytes: std.bytes.of_str(client_data_json)
+        auth_data_bytes: move auth_data
+        signature_bytes: move sig
+        user_handle_bytes: move uh
+    }, CLS_AUTHENTICATOR_ASSERTION_RESPONSE)
+    let cred_h = rt.host.slots.credential.add(Credential {
+        id: res.cred_id_b64.clone()
+        kind: "public-key"
+    }, CLS_PUBLIC_KEY_CREDENTIAL)
+    let att: Option<str> = if res.attachment.is_empty() { .None } else { .Some(res.attachment.clone()) }
+    rt.host.platform.realm.webauthn.extras.insert(cred_h.ix, PublicKeyCredExtra {
+        raw_id: move raw_id
+        response: resp_h
+        attachment: move att
+    })
+    wrap_credential(mut rt, cred_h)
+}
+
+// -- Common validation for navigator.credentials.create/get({publicKey, signal}) ------------------
+
+priv fn wa_check_origin_and_rp(mut rt: js.Runtime, requested_rp: Option<str>) -> (str, str) fails { js.Throw } {
+    if !WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) || !webauthn.is_secure_origin(rt.host.doc.url) || rt.host.view.opaque_origin {
+        fail win_error(mut rt, "SecurityError", "WebAuthn is only supported in secure contexts with a valid origin.")
+    }
+    let u = std.url.parse(rt.host.doc.url) ?? fail win_error(mut rt, "SecurityError", "Invalid document origin for WebAuthn.")
+    let origin = u.origin()
+    let origin_host = u.host.ascii_lower_str()
+    let rp_id = match requested_rp {
+        .Some(r) => {
+            if !webauthn.validate_rp_id(origin_host, r) {
+                fail win_error(mut rt, "SecurityError", "The relying party ID is not a registrable domain suffix of, nor equal to the current domain.")
+            }
+            r.ascii_lower_str()
+        }
+        .None => origin_host
+    }
+    (origin, rp_id)
+}
+
+priv fn wa_extract_signal(mut rt: js.Runtime, options: js.Value) -> Option<Handle> fails { js.Throw } {
+    if !options.is_object() { return .None }
+    let sig = rt.get_str(options, "signal")?
+    if sig.is_undefined() { return .None }
+    let h = web.bind.to_slot(mut rt, sig, CLS_ABORT_SIGNAL, CLS_ABORT_SIGNAL)?
+    AbortSignal_throw_if_aborted(rt, h)?
+    .Some(h)
+}
+
+priv fn wa_read_descriptor_ids(mut rt: js.Runtime, pk: js.Value, field: str) -> Vec<str> fails { js.Throw } {
+    let out: Vec<str> = []
+    let list = rt.get_str(pk, field)?
+    if list.is_undefined() { return out }
+    if rt.class_of(list) != js.CLASS_ARRAY { fail rt.type_error("Expected array for ${field}") }
+    let n = rt.array_len(list.ix())
+    if n > 256 { fail rt.type_error("${field} list too large") }
+    for i in 0..n {
+        let item = rt.get(list, js.Key.index(i))?
+        if !item.is_object() { fail rt.type_error("Expected credential descriptor in ${field}") }
+        let id_v = rt.get_str(item, "id")?
+        let raw = wa_buffer_source(mut rt, id_v, 1023, "${field}[].id")?
+        out.push(webauthn.base64url_encode(raw))
+    }
+    out
+}
+
+priv fn wa_encode_str_array(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Called by `abort_signal` in `event_abort.blood` whenever an AbortSignal fires.
+pub fn webauthn_aborted(mut rt: js.Runtime, signal: js.Value) {
+    let r = unwrap(rt, signal)
+    let reason = AbortSignal_reason(rt, Handle { ix: r.ix })
+    let i: u64 = 0
+    while i < rt.host.platform.realm.webauthn.pending.len() {
+        let matched = match rt.host.platform.realm.webauthn.pending[i].signal_root {
+            .Some(sr) => rt.rooted(sr) == signal
+            .None => false
+        }
+        if matched {
+            let item = rt.host.platform.realm.webauthn.pending.remove(i) ?? break
+            let p = rt.rooted(item.promise)
+            rt.unroot(item.promise)
+            if item.signal_root is .Some(sr) { rt.unroot(sr) }
+            rt.reject(p, reason)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// `navigator.credentials.create(options)` entry point (bound via `[Fn="webauthn_create"]`).
+/// Delegates non-`publicKey` requests to `CredentialsContainer_create` in `nav_devices.blood`.
+pub fn CredentialsContainer_webauthn_create(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } {
+    if !options.is_object() { return CredentialsContainer_create(mut rt, options)? }
+    let pk = rt.get_str(options, "publicKey")?
+    if pk.is_undefined() { return CredentialsContainer_create(mut rt, options)? }
+
+    let sig_h = wa_extract_signal(mut rt, options)?
+    if !pk.is_object() { fail rt.type_error("publicKey must be an object") }
+
+    // RP validation
+    let rp_obj = rt.get_str(pk, "rp")?
+    if !rp_obj.is_object() { fail rt.type_error("Missing required field 'rp'") }
+    let rp_id_v = rt.get_str(rp_obj, "id")?
+    let req_rp: Option<str> = if rp_id_v.is_undefined() { .None } else {
+        if !rp_id_v.is_string() { fail rt.type_error("rp.id must be a string") }
+        .Some(rt.to_utf8(rp_id_v))
+    }
+    let (origin, rp_id) = wa_check_origin_and_rp(mut rt, req_rp)?
+
+    // Challenge
+    let ch_v = rt.get_str(pk, "challenge")?
+    let challenge = wa_buffer_source(mut rt, ch_v, 65536, "challenge")?
+
+    // User
+    let user_obj = rt.get_str(pk, "user")?
+    if !user_obj.is_object() { fail rt.type_error("Missing required field 'user'") }
+    let uid_v = rt.get_str(user_obj, "id")?
+    let user_id = wa_buffer_source(mut rt, uid_v, 64, "user.id")?
+    let uname_v = rt.get_str(user_obj, "name")?
+    let user_name = if uname_v.is_string() { rt.to_utf8(uname_v) } else { "" }
+
+    // pubKeyCredParams: must include ES256 (-7) or be empty (spec defaults to ES256 + RS256)
+    let params_v = rt.get_str(pk, "pubKeyCredParams")?
+    if !params_v.is_undefined() {
+        if rt.class_of(params_v) != js.CLASS_ARRAY { fail rt.type_error("pubKeyCredParams must be an array") }
+        let n = rt.array_len(params_v.ix())
+        if n > 0 {
+            let has_es256 = false
+            for i in 0..n {
+                let entry = rt.get(params_v, js.Key.index(i))?
+                if !entry.is_object() { continue }
+                let alg_v = rt.get_str(entry, "alg")?
+                let kind_v = rt.get_str(entry, "type")?
+                if alg_v.is_number() && alg_v.as_num() == -7.0 && kind_v.is_string() && rt.to_utf8(kind_v) == "public-key" {
+                    has_es256 = true
+                }
+            }
+            if !has_es256 {
+                fail win_error(mut rt, "NotSupportedError", "None of the algorithms specified in pubKeyCredParams are supported.")
+            }
+        }
+    }
+
+    // Authenticator selection
+    let require_uv = false
+    let sel_v = rt.get_str(pk, "authenticatorSelection")?
+    if sel_v.is_object() {
+        let uv_v = rt.get_str(sel_v, "userVerification")?
+        if uv_v.is_string() && rt.to_utf8(uv_v) == "required" { require_uv = true }
+    }
+
+    let exclude_ids = wa_read_descriptor_ids(mut rt, pk, "excludeCredentials")?
+    let cross_origin = rt.host.view.parent != NO_SLOT
+    let client_data_json = webauthn.build_client_data_json("create", challenge, origin, cross_origin)
+
+    // Path 1: In-process SoftAuthenticator (enabled in tests)
+    if rt.host.platform.webauthn_soft.is_some() {
+        let req = webauthn.CreateRequest {
+            id: 0
+            rp_id: rp_id.clone()
+            user_id_b64: webauthn.base64url_encode(user_id)
+            user_name: user_name.clone()
+            client_data_json: client_data_json.clone()
+            require_uv
+            exclude_ids_b64: move exclude_ids
+        }
+        let .Some(soft) = std.mem.take(mut rt.host.platform.webauthn_soft) else {
+            fail win_error(mut rt, "NotAllowedError", "Authenticator unavailable.")
+        }
+        let r = try soft.create(req)
+        rt.host.platform.webauthn_soft = .Some(move soft)
+        match r {
+            .Ok(res) => return build_attestation_credential(mut rt, client_data_json, res)?
+            .Err(e) => fail win_error(mut rt, e.name, e.message)
+        }
+    }
+
+    // Path 2: Sandbox-safe IPC bridge to unsandboxed parent process
+    if rt.host.platform.webauthn_bridge {
+        let req_id = rt.host.platform.realm.webauthn.next_id
+        rt.host.platform.realm.webauthn.next_id += 1
+        let promise = rt.new_promise()
+        let p_root = rt.root(promise)
+        let s_root: Option<js.Root> = match sig_h {
+            .Some(h) => .Some(rt.root(wrap_abort_signal(mut rt, h)))
+            .None => .None
+        }
+        rt.host.platform.realm.webauthn.pending.push(PendingWebAuthn {
+            id: req_id
+            kind: "create"
+            promise: p_root
+            signal_root: s_root
+            client_data_json: client_data_json.clone()
+            rp_id: rp_id.clone()
+        })
+        let uv_s = if require_uv { "true" } else { "false" }
+        let msg = "{\"op\":\"webauthn_req\",\"kind\":\"create\",\"id\":${req_id},\"rpId\":${std.json.encode(rp_id)},\"userId\":${std.json.encode(webauthn.base64url_encode(user_id))},\"userName\":${std.json.encode(user_name)},\"clientDataJSON\":${std.json.encode(client_data_json)},\"requireUv\":${uv_s},\"excludeIds\":${wa_encode_str_array(exclude_ids)}}"
+        rt.host.platform.webauthn_out.push(move msg)
+        return promise
+    }
+
+    // Path 3: Headless / no authenticator attached
+    fail win_error(mut rt, "NotAllowedError", "The operation either timed out or was not allowed.")
+}
+
+/// `navigator.credentials.get(options)` entry point (bound via `[Fn="webauthn_get"]`).
+/// Delegates non-`publicKey` requests to `CredentialsContainer_get` in `nav_devices.blood`.
+pub fn CredentialsContainer_webauthn_get(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } {
+    if !options.is_object() { return CredentialsContainer_get(mut rt, options)? }
+    let pk = rt.get_str(options, "publicKey")?
+    if pk.is_undefined() { return CredentialsContainer_get(mut rt, options)? }
+
+    let sig_h = wa_extract_signal(mut rt, options)?
+    if !pk.is_object() { fail rt.type_error("publicKey must be an object") }
+
+    // RP ID validation
+    let rp_id_v = rt.get_str(pk, "rpId")?
+    let req_rp: Option<str> = if rp_id_v.is_undefined() { .None } else {
+        if !rp_id_v.is_string() { fail rt.type_error("rpId must be a string") }
+        .Some(rt.to_utf8(rp_id_v))
+    }
+    let (origin, rp_id) = wa_check_origin_and_rp(mut rt, req_rp)?
+
+    // Challenge
+    let ch_v = rt.get_str(pk, "challenge")?
+    let challenge = wa_buffer_source(mut rt, ch_v, 65536, "challenge")?
+
+    let require_uv = false
+    let uv_v = rt.get_str(pk, "userVerification")?
+    if uv_v.is_string() && rt.to_utf8(uv_v) == "required" { require_uv = true }
+
+    let allow_ids = wa_read_descriptor_ids(mut rt, pk, "allowCredentials")?
+    let cross_origin = rt.host.view.parent != NO_SLOT
+    let client_data_json = webauthn.build_client_data_json("get", challenge, origin, cross_origin)
+
+    // Path 1: In-process SoftAuthenticator (enabled in tests)
+    if rt.host.platform.webauthn_soft.is_some() {
+        let req = webauthn.GetRequest {
+            id: 0
+            rp_id: rp_id.clone()
+            client_data_json: client_data_json.clone()
+            require_uv
+            allow_ids_b64: move allow_ids
+        }
+        let .Some(soft) = std.mem.take(mut rt.host.platform.webauthn_soft) else {
+            fail win_error(mut rt, "NotAllowedError", "Authenticator unavailable.")
+        }
+        let r = try soft.get(req)
+        rt.host.platform.webauthn_soft = .Some(move soft)
+        match r {
+            .Ok(res) => return build_assertion_credential(mut rt, client_data_json, res)?
+            .Err(e) => fail win_error(mut rt, e.name, e.message)
+        }
+    }
+
+    // Path 2: Sandbox-safe IPC bridge to unsandboxed parent process
+    if rt.host.platform.webauthn_bridge {
+        let req_id = rt.host.platform.realm.webauthn.next_id
+        rt.host.platform.realm.webauthn.next_id += 1
+        let promise = rt.new_promise()
+        let p_root = rt.root(promise)
+        let s_root: Option<js.Root> = match sig_h {
+            .Some(h) => .Some(rt.root(wrap_abort_signal(mut rt, h)))
+            .None => .None
+        }
+        rt.host.platform.realm.webauthn.pending.push(PendingWebAuthn {
+            id: req_id
+            kind: "get"
+            promise: p_root
+            signal_root: s_root
+            client_data_json: client_data_json.clone()
+            rp_id: rp_id.clone()
+        })
+        let uv_s = if require_uv { "true" } else { "false" }
+        let msg = "{\"op\":\"webauthn_req\",\"kind\":\"get\",\"id\":${req_id},\"rpId\":${std.json.encode(rp_id)},\"clientDataJSON\":${std.json.encode(client_data_json)},\"requireUv\":${uv_s},\"allowIds\":${wa_encode_str_array(allow_ids)}}"
+        rt.host.platform.webauthn_out.push(move msg)
+        return promise
+    }
+
+    // Path 3: Headless / no authenticator attached
+    fail win_error(mut rt, "NotAllowedError", "The operation either timed out or was not allowed.")
+}
+
+// -- Page <-> Parent IPC delivery helpers ---------------------------------------------------------
+
+pub fn Host.take_webauthn_requests(mut h: Host) -> Vec<str> {
+    std.mem.take(mut h.platform.webauthn_out)
+}
+
+pub fn deliver_webauthn_reply(mut rt: js.Runtime, v: std.json.Value) {
+    let req_id = if v.get_view("id") is .Some(x) { (x.as_i64() ?? 0).to_u64() } else { 0u64 }
+    let idx = rt.host.platform.realm.webauthn.pending.find_index({ p => p.id == req_id }) ?? return
+    let item = rt.host.platform.realm.webauthn.pending.remove(idx) ?? return
+    let promise = rt.rooted(item.promise)
+    rt.unroot(item.promise)
+    if item.signal_root is .Some(sr) { rt.unroot(sr) }
+
+    let ok = if v.get_view("ok") is .Some(x) { x.as_bool() ?? false } else { false }
+    if !ok {
+        let err_name = if v.get_view("errorName") is .Some(x) { x.as_str() ?? "NotAllowedError" } else { "NotAllowedError" }
+        let err_msg = if v.get_view("errorMessage") is .Some(x) { x.as_str() ?? "WebAuthn request failed." } else { "WebAuthn request failed." }
+        let e = win_error(mut rt, err_name, err_msg)
+        rt.reject(promise, e.v)
+        return
+    }
+
+    if item.kind == "create" {
+        let transports: Vec<str> = []
+        if v.get_view("transports") is .Some(ts) {
+            for i in 0..ts.len() {
+                if ts.at_view(i) is .Some(tv) {
+                    if tv.as_str() is .Some(s) { transports.push(s.clone()) }
+                }
+            }
+        }
+        let res = webauthn.CreateResult {
+            cred_id_b64: if v.get_view("credId") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            attestation_object_b64: if v.get_view("attestationObject") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            auth_data_b64: if v.get_view("authData") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            spki_b64: if v.get_view("spki") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            alg: if v.get_view("alg") is .Some(x) { (x.as_i64() ?? -7).to_i32() } else { webauthn.COSE_ALG_ES256 }
+            transports: move transports
+            attachment: if v.get_view("attachment") is .Some(x) { (x.as_str() ?? "platform").clone() } else { "platform" }
+        }
+        match try build_attestation_credential(mut rt, item.client_data_json, res) {
+            .Ok(cred) => rt.resolve(promise, cred)
+            .Err(e) => rt.reject(promise, e.v)
+        }
+    } else {
+        let res = webauthn.GetResult {
+            cred_id_b64: if v.get_view("credId") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            auth_data_b64: if v.get_view("authData") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            signature_b64: if v.get_view("signature") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            user_handle_b64: if v.get_view("userHandle") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            attachment: if v.get_view("attachment") is .Some(x) { (x.as_str() ?? "platform").clone() } else { "platform" }
+        }
+        match try build_assertion_credential(mut rt, item.client_data_json, res) {
+            .Ok(cred) => rt.resolve(promise, cred)
+            .Err(e) => rt.reject(promise, e.v)
+        }
+    }
+}
+
+pub fn Page.deliver_webauthn_reply(mut p: Page, v: std.json.Value) {
+    let doc = p.host.at
+    let .Some(h) = p.open_heap(doc) else { return }
+    deliver_webauthn_reply(mut p.runtimes[h.ix], v)
+    p.close_heap(h)
+}
