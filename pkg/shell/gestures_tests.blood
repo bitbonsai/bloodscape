@@ -497,34 +497,36 @@ test "blocker 6: tab switch, blur, menu, and palette cancel armed gestures while
     set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
     draw_ui(mut w, s)
 
-    // Arm a Back swipe, then blur window -> canceled, idle does not navigate.
+    // Arm a Back swipe, then blur window -> canceled & latched, idle does not navigate.
     let t: u64 = 15_000_000_000
     does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: -90.0, dy: 0.0, precise: true })
     assert s.nav_swipe.armed
     does(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 2.0, focused: false }))
-    assert !s.nav_swipe.active() && !s.nav_swipe.armed
+    assert !s.nav_swipe.active() && !s.nav_swipe.armed && s.nav_swipe.cooldown
     let _ = step_g(mut s, t)
-    let _ = step_g(mut s, t + GESTURE_IDLE_NS)
-    assert sent(mut s) == ""
+    let _ = step_g(mut s, t + GESTURE_COOLDOWN_GAP_NS)
+    assert sent(mut s) == "" && !s.nav_swipe.cooldown
 
-    // Refocus, arm Back swipe, open Command Palette -> canceled, idle does not navigate.
+    // Refocus, arm Back swipe, open Command Palette -> canceled & latched, idle does not navigate.
     does(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 2.0, focused: true }))
     does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: -90.0, dy: 0.0, precise: true })
     assert s.nav_swipe.armed
     does(mut s, .PaletteToggle)
-    assert s.palette.open && !s.nav_swipe.active() && !s.nav_swipe.armed
+    assert s.palette.open && !s.nav_swipe.active() && !s.nav_swipe.armed && s.nav_swipe.cooldown
     let _ = step_g(mut s, t + 500_000_000)
-    let _ = step_g(mut s, t + 500_000_000 + GESTURE_IDLE_NS)
-    assert sent(mut s) == ""
+    let _ = step_g(mut s, t + 500_000_000 + GESTURE_COOLDOWN_GAP_NS)
+    assert sent(mut s) == "" && !s.nav_swipe.cooldown
     does(mut s, .PaletteClose)
 
-    // Arm Back swipe and sidebar drag, open tab menu -> both canceled.
+    // Arm Back swipe and sidebar drag, open tab menu -> both canceled & latched.
     does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: -90.0, dy: 0.0, precise: true })
     does(mut s, .SidebarSwipe { profile: false, dx: 20.0, dy: 0.0, precise: true })
     assert s.nav_swipe.armed && s.space_swipe.active
     does(mut s, .Menu(TabMenu { tab: s.browser.tab, x: 50.0, y: 100.0 }))
-    assert !s.nav_swipe.active() && !s.space_swipe.active
+    assert !s.nav_swipe.active() && !s.space_swipe.active && s.nav_swipe.cooldown && s.space_swipe.cooldown
     does(mut s, .MenuGone)
+    let _ = step_g(mut s, t + 800_000_000)
+    let _ = step_g(mut s, t + 800_000_000 + GESTURE_COOLDOWN_GAP_NS)
 
     // Arm Back swipe, switch to a new tab (with history) -> canceled, does not navigate new tab; cooldown preserved.
     let tab1 = s.browser.tab
@@ -538,7 +540,7 @@ test "blocker 6: tab switch, blur, menu, and palette cancel armed gestures while
     s.space_swipe.cooldown = true
     assert s.nav_swipe.armed
     does(mut s, .PickTab { id: tab2 })
-    assert !s.nav_swipe.active() && s.space_swipe.cooldown
+    assert !s.nav_swipe.active() && s.nav_swipe.cooldown && s.space_swipe.cooldown
     let _ = step_g(mut s, t + 1_000_000_000)
     let _ = step_g(mut s, t + 1_000_000_000 + GESTURE_IDLE_NS)
     assert !sent(mut s).contains("navigateToHistoryEntry")
@@ -578,4 +580,102 @@ test "blocker 7: Device Mode maps pane coordinates before checking layer_ports a
     let clear_y = frame.y + 350.0 * frame.scale
     does(mut s, .PageWheel { right: false, x: clear_x, y: clear_y, mods: ui.Mods {}, dx: -150.0, dy: 0.0, precise: true })
     assert sent(mut s).contains("\"method\":\"Page.navigateToHistoryEntry\",\"params\":{\"entryId\":1}")
+}
+
+test "round 2 Q2: tab switch mid-swipe latches momentum tail so new tab never navigates" {
+    let (w, s) = gesture_scene()
+    defer w.close()
+    with_history(mut s)
+    set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+    let tab1 = s.browser.tab
+
+    // Create tab2 with its own live page, history, and compositor scroll bounds, then return to tab1.
+    does(mut s, .NewTab)
+    let tab2 = s.browser.tab
+    s.browser.page.state = .Live
+    s.browser.page.session = "S2"
+    s.browser.page.url = "https://tab2.example/2"
+    s.browser.page.history = [
+        HistoryEntry { id: 30, url: "https://tab2.example/1" },
+        HistoryEntry { id: 31, url: "https://tab2.example/2" },
+    ]
+    s.browser.page.history_index = .Some(1)
+    assert s.browser.can_back()
+    does(mut s, .PickTab { id: tab1 })
+    set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+    let _ = sent(mut s)
+    draw_ui(mut w, s)
+
+    // 24pt events 8ms apart with 2% decay; switch to tab2 after the 4th event while momentum continues.
+    let t: u64 = 20_000_000_000
+    let mag: f32 = 24.0
+    for i in 0u64..80 {
+        let now = t + i * 8_000_000
+        if i == 4 {
+            assert s.nav_swipe.armed
+            does(mut s, .PickTab { id: tab2 })
+            set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+            let _ = sent(mut s)
+            assert !s.nav_swipe.active() && s.nav_swipe.cooldown
+        }
+        does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: 0.0 - mag, dy: 0.0, precise: true })
+        let _ = step_g(mut s, now)
+        assert !sent(mut s).contains("navigateToHistoryEntry")
+        mag = mag * 0.98
+    }
+    // After quiet gap, cooldown clears and a fresh swipe on tab2 works.
+    let _ = step_g(mut s, t + 80 * 8_000_000 + GESTURE_COOLDOWN_GAP_NS)
+    assert !s.nav_swipe.cooldown
+    does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: -150.0, dy: 0.0, precise: true })
+    assert sent(mut s).contains("\"method\":\"Page.navigateToHistoryEntry\",\"params\":{\"entryId\":30}")
+}
+
+test "round 2 Q1: Ctrl/Opt modifier Space swipe releasing modifier mid-momentum across 420ms slide never triggers Back" {
+    let (w, s) = gesture_scene()
+    defer w.close()
+    // Space 1 has history, Space 2 has history (so swiping right on Space 2 goes to Space 1).
+    with_history(mut s)
+    let sp1 = s.browser.workspace.active_space_id ?? 0
+    does(mut s, .NewSpace)
+    let sp2 = s.browser.workspace.active_space_id ?? 0
+    s.transition.active = false
+    s.browser.page.state = .Live
+    s.browser.page.session = "S3"
+    s.browser.page.url = "https://sp2.example/2"
+    s.browser.page.history = [
+        HistoryEntry { id: 40, url: "https://sp2.example/1" },
+        HistoryEntry { id: 41, url: "https://sp2.example/2" },
+    ]
+    s.browser.page.history_index = .Some(1)
+    set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+    let _ = sent(mut s)
+    draw_ui(mut w, s)
+
+    // 24pt events 8ms apart with 2% decay; Ctrl held for the first 12 events, then released while
+    // Space 2 -> Space 1 slide runs for 420ms (~53 events) and momentum keeps arriving past 600ms.
+    let t: u64 = 25_000_000_000
+    let mag: f32 = 24.0
+    let switched = false
+    for i in 0u64..120 {
+        let now = t + i * 8_000_000
+        let mods = if i < 12 { ui.Mods { ctrl: true } } else { ui.Mods {} }
+        does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods, dx: 0.0 - mag, dy: 0.0, precise: true })
+        if !switched && (s.browser.workspace.active_space_id ?? 0) == sp1 {
+            switched = true
+            set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+            let _ = sent(mut s)
+        }
+        // Step the real 420ms Space slide transition alongside gesture timers.
+        if s.transition.active {
+            let _ = s.transition.step(now, true)
+        }
+        let _ = step_g(mut s, now)
+        assert !sent(mut s).contains("navigateToHistoryEntry")
+        mag = mag * 0.98
+    }
+    assert switched && (s.browser.workspace.active_space_id ?? 0) == sp1 && !s.transition.active && s.nav_swipe.cooldown
+
+    // After quiet gap, cooldown clears cleanly.
+    let _ = step_g(mut s, t + 120 * 8_000_000 + GESTURE_COOLDOWN_GAP_NS)
+    assert !s.nav_swipe.cooldown && !s.space_swipe.cooldown
 }

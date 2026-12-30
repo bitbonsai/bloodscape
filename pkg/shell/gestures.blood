@@ -85,6 +85,13 @@ pub fn NavSwipeState.needs_tick(st: NavSwipeState) -> bool {
     !(st.dir is .None) || st.retracting || st.cooldown || st.page_owned
 }
 
+/// Cancel any in-progress swipe and latch momentum cooldown until a quiet gap.
+pub fn NavSwipeState.latch_cooldown(mut st: NavSwipeState) {
+    st.cooldown = true
+    st.dirty_stamp = true
+    st.reset()
+}
+
 pub fn NavSwipeState.reset(mut st: NavSwipeState) {
     st.dir = .None
     st.accum = 0.0
@@ -406,6 +413,13 @@ pub fn SpaceSwipeState.needs_tick(st: SpaceSwipeState) -> bool {
     st.active || st.retracting || st.cooldown
 }
 
+/// Cancel any in-progress sidebar swipe and latch momentum cooldown until a quiet gap.
+pub fn SpaceSwipeState.latch_cooldown(mut st: SpaceSwipeState) {
+    st.cooldown = true
+    st.dirty_stamp = true
+    st.reset()
+}
+
 pub fn SpaceSwipeState.reset(mut st: SpaceSwipeState) {
     st.active = false
     st.accum = 0.0
@@ -563,10 +577,19 @@ pub fn SpaceSwipeState.step(mut st: SpaceSwipeState, now_ns: u64) -> bool {
 // Scene integration helpers
 // ---------------------------------------------------------------------------
 
-/// Cancel any in-progress page or sidebar swipe while preserving momentum cooldown latches.
+/// Cancel any in-progress page or sidebar swipe. If a swipe or wheel run was actively in progress,
+/// latch cooldown until the quiet gap so the remaining momentum tail cannot trigger on the new target.
 pub fn Scene.cancel_gestures(mut s: Scene) {
-    s.nav_swipe.reset()
-    s.space_swipe.reset()
+    if (!(s.nav_swipe.dir is .None) && !s.nav_swipe.retracting) || s.nav_swipe.page_owned {
+        s.nav_swipe.latch_cooldown()
+    } else {
+        s.nav_swipe.reset()
+    }
+    if s.space_swipe.active {
+        s.space_swipe.latch_cooldown()
+    } else {
+        s.space_swipe.reset()
+    }
 }
 
 /// Whether a previous / next Space exists in the active Profile.
@@ -594,20 +617,29 @@ pub fn Scene.can_step_profile(s: Scene) -> (bool, bool) {
 
 /// Handle a Space or Profile horizontal trackpad swipe (from sidebar or modifier swipe over page).
 pub fn Scene.handle_space_swipe(mut s: Scene, target: SwipeTarget, dx: f32, dy: f32, precise: bool, mut cmds: ui.Cmds<Msg>) {
-    if s.menu.is_some() || s.palette.open { return }
+    if s.menu.is_some() || s.palette.open {
+        if precise && is_horizontal_swipe(dx, dy) {
+            if s.space_swipe.cooldown { s.space_swipe.dirty_stamp = true }
+            if s.nav_swipe.cooldown { s.nav_swipe.dirty_stamp = true }
+        }
+        return
+    }
     let (can_prev, can_next) = match target {
         .Space => s.can_step_space()
         .Profile => s.can_step_profile()
     }
     match s.space_swipe.feed(dx, dy, precise, target, can_prev, can_next, s.transition.active) {
         .Trigger { target: t, forward } => {
-            s.nav_swipe.reset()
+            s.nav_swipe.latch_cooldown()
             match t {
                 .Space => update_scene(mut s, .StepSpace { forward }, mut cmds)
                 .Profile => update_scene(mut s, .StepProfile { forward }, mut cmds)
             }
         }
-        .Consumed | .Pass => {}
+        .Consumed => {
+            if precise && dx.abs() > 0.25 && s.nav_swipe.cooldown { s.nav_swipe.dirty_stamp = true }
+        }
+        .Pass => {}
     }
 }
 
@@ -616,7 +648,13 @@ pub fn Scene.handle_space_swipe(mut s: Scene, target: SwipeTarget, dx: f32, dy: 
 /// 2. Horizontal overscroll past scroll bounds -> Back/Forward navigation with edge arrow indicator.
 /// 3. Everything else -> forwarded to the page as a normal `.Wheel` action.
 pub fn Scene.handle_page_wheel(mut s: Scene, right: bool, x: f32, y: f32, mods: ui.Mods, dx: f32, dy: f32, precise: bool, mut cmds: ui.Cmds<Msg>) {
-    if s.transition.active || s.menu.is_some() || s.palette.open { return }
+    if s.transition.active || s.menu.is_some() || s.palette.open {
+        if precise && (dx.abs() > 0.25 || dy.abs() > 0.25) {
+            if s.nav_swipe.cooldown { s.nav_swipe.dirty_stamp = true }
+            if s.space_swipe.cooldown && is_horizontal_swipe(dx, dy) { s.space_swipe.dirty_stamp = true }
+        }
+        return
+    }
     if precise {
         if modifier_swipe_target(mods) is .Some(target) {
             let (can_prev, can_next) = match target {
@@ -625,14 +663,17 @@ pub fn Scene.handle_page_wheel(mut s: Scene, right: bool, x: f32, y: f32, mods: 
             }
             match s.space_swipe.feed(dx, dy, precise, target, can_prev, can_next, s.transition.active) {
                 .Trigger { target: t, forward } => {
-                    s.nav_swipe.reset()
+                    s.nav_swipe.latch_cooldown()
                     match t {
                         .Space => update_scene(mut s, .StepSpace { forward }, mut cmds)
                         .Profile => update_scene(mut s, .StepProfile { forward }, mut cmds)
                     }
                     return
                 }
-                .Consumed => return
+                .Consumed => {
+                    if dx.abs() > 0.25 && s.nav_swipe.cooldown { s.nav_swipe.dirty_stamp = true }
+                    return
+                }
                 .Pass => {}
             }
         }
