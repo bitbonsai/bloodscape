@@ -147,6 +147,12 @@ pub enum Msg {
     PalettePick { at: u64 }
     /// Time to look which tabs may sleep.
     Tick
+    /// Incoming external URL wake notification (`kAEGetURL` or single-instance handoff socket).
+    ExternalWake
+    /// Validated external `http(s)` URL to open in a new tab.
+    ExternalUrl { url: str }
+    /// Request macOS to register Bloodscape.app as the default `http`/`https` browser.
+    SetDefaultBrowser
 }
 
 /// What the window draws and changes by itself. The child process stays outside, so this can be tested.
@@ -228,6 +234,14 @@ pub struct Scene {
     /// The tab the bar was last about, and whether there were two panes.
     at_tab: u64 = 0
     at_split: bool = false
+    /// Wake pipe fd from macOS `kAEGetURL` handler (`-1` when inactive).
+    url_wake: i32 = -1
+    /// Listening Unix-domain socket fd for single-instance handoff (`-1` when inactive).
+    handoff_fd: i32 = -1
+    /// Path to `<data_dir>/handoff.sock` to unlink on close.
+    handoff_path: str = ""
+    /// Set by `Cmd+K` "Set as Default Browser"; executed in `Shown.turn`.
+    pub pending_default_browser: bool = false
 }
 
 pub fn Scene.new(view: View) -> Scene {
@@ -913,6 +927,8 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: ui_theme(s.theme), capacity: NODES })
     sh.on_change({ info => .Changed(info) })
     if s.wake >= 0 { sh.fd(s.wake, .Wake) }
+    if s.url_wake >= 0 { sh.fd(s.url_wake, .ExternalWake) }
+    if s.handoff_fd >= 0 { sh.fd(s.handoff_fd, .ExternalWake) }
     if s.reaping { sh.every("reap", std.time.millis(50), .Wake) }
     if s.behind { sh.every("retry", std.time.millis(4), .Retry) }
     if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
@@ -967,7 +983,9 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Close => { s.closing = true; cmds.quit() }
         // `Shown.turn` does what is due.
-        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim | .GestureAnim => {}
+        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim | .GestureAnim | .ExternalWake => {}
+        .ExternalUrl { url } => { let _ = s.open_external_url(url, mut cmds) }
+        .SetDefaultBrowser => { s.pending_default_browser = true }
         .PageWheel { right, x, y, mods, dx, dy, precise } => s.handle_page_wheel(right, x, y, mods, dx, dy, precise, mut cmds)
         .SidebarSwipe { profile, dx, dy, precise } => s.handle_space_swipe(if profile { .Profile } else { .Space }, dx, dy, precise, mut cmds)
         .NavigatePane { right, forward } => {
@@ -1473,7 +1491,7 @@ priv fn flush_profile_db_saves(mut scene: Scene) needs { std.sys.Fs, std.sys.Ran
 }
 
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
-pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup) -> Shown needs { CoreFoundation, compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Threads, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } fails { std.os.Errno } {
+pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup, handoff_fd: i32 = -1, handoff_path: str = "") -> Shown needs { CoreFoundation, DefaultBrowserHost, compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Threads, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } fails { std.os.Errno } {
     let view = view_of(if setup.bare { START_W } else { START_W - SIDEBAR }, START_H, TOP, 2.0)
     let child = Child.start(child_args(program, view.w, view.h))?
     let scene = Scene.new(view)
@@ -1548,6 +1566,11 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     scene.at_tab = scene.browser.tab
     scene.follow()
     scene.wake = child.wake
+    scene.url_wake = install_url_handler()
+    if handoff_fd >= 0 {
+        scene.handoff_fd = handoff_fd
+        scene.handoff_path = handoff_path.clone()
+    }
     let serif = if std.os.target() is .MacOs { "Georgia" } else { "serif" }
     runner.font(READER_SERIF, serif)
     runner.font(READER_SERIF_BOLD, serif, 3)
@@ -1594,11 +1617,37 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
 
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
-pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, NativeContextMenu, MacXattr, compositor.Metal, media.AV, Speakers, pdf.Native, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } {
+pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, NativeContextMenu, DefaultBrowserHost, MacXattr, compositor.Metal, media.AV, Speakers, pdf.Native, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } {
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
     took = .None
     let changed = false
     w.free_panes()
+    // Drain external URLs from macOS `kAEGetURL` and single-instance handoff socket.
+    let ext_activate = false
+    for _ in 0..MAX_EXTERNAL_URLS_PER_TURN {
+        if pop_external_url() is .Some(raw) {
+            if validate_external_url(raw) is .Some(valid_url) {
+                let _ = w.runner.send(mut w.scene, .Main, .ExternalUrl { url: valid_url }, update_scene)
+                ext_activate = true
+                changed = true
+            }
+            continue
+        }
+        let .Some(raw) = accept_handoff_url(w.scene.handoff_fd) else { break }
+        if raw == HANDOFF_ACTIVATE_MSG {
+            ext_activate = true
+        } else if validate_external_url(raw) is .Some(valid_url) {
+            let _ = w.runner.send(mut w.scene, .Main, .ExternalUrl { url: valid_url }, update_scene)
+            ext_activate = true
+            changed = true
+        }
+    }
+    if ext_activate { activate_window() }
+    if std.mem.replace(mut w.scene.pending_default_browser, false) {
+        let res = request_default_browser()
+        w.scene.browser.say(default_browser_toast(res))
+        changed = true
+    }
     // Lazily load an unloaded Profile from `profiles/<id>/spaces.json` when switched to,
     // then picked like one that was there all along, so its commands reach the window too.
     if std.mem.replace(mut w.scene.pending_profile_switch, .None) is .Some(target_pid) {
@@ -1823,7 +1872,11 @@ priv fn Shown.turn_page(mut w: Shown, mut took: Option<f64>) -> bool needs { Mac
 }
 
 /// The window goes first, so closing feels immediate, then the child and its pages. False if it had to be killed.
-pub fn Shown.close(move w: Shown) -> bool needs { compositor.Metal, media.AV, Speakers, pdf.Native, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto, workspace.ProfileKeyHost } {
+pub fn Shown.close(move w: Shown) -> bool needs { DefaultBrowserHost, compositor.Metal, media.AV, Speakers, pdf.Native, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto, workspace.ProfileKeyHost } {
+    if w.scene.handoff_fd >= 0 {
+        close_handoff_listener(w.scene.handoff_fd, w.scene.handoff_path)
+        w.scene.handoff_fd = -1
+    }
     // Before the wait below, or it would go on without a window.
     w.scene.browser.unsplit()
     w.free_panes()
