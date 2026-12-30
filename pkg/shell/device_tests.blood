@@ -1,0 +1,334 @@
+namespace shell
+
+test "builtin device presets have exact dimensions, DPR, mobile flags, and UAs" {
+    let list = builtin_device_presets()
+    assert list.len() == 6
+
+    assert list[0].id == "responsive" && list[0].name == "Responsive" && !list[0].custom
+    assert list[1].id == "iphone-16-pro" && list[1].name == "iPhone 16 Pro"
+        && list[1].width == 393 && list[1].height == 852 && list[1].dpr == 3.0
+        && list[1].mobile && list[1].ua_kind == .IosMobile
+    assert list[2].id == "iphone-se" && list[2].name == "iPhone SE"
+        && list[2].width == 375 && list[2].height == 667 && list[2].dpr == 2.0
+        && list[2].mobile && list[2].ua_kind == .IosMobile
+    assert list[3].id == "pixel-9" && list[3].name == "Pixel 9"
+        && list[3].width == 412 && list[3].height == 915 && list[3].dpr == 2.625
+        && list[3].mobile && list[3].ua_kind == .AndroidMobile
+    assert list[4].id == "ipad-air" && list[4].name == "iPad Air"
+        && list[4].width == 820 && list[4].height == 1180 && list[4].dpr == 2.0
+        && list[4].mobile && list[4].ua_kind == .Tablet
+    assert list[5].id == "desktop-1440" && list[5].name == "Desktop 1440"
+        && list[5].width == 1440 && list[5].height == 900 && list[5].dpr == 2.0
+        && !list[5].mobile && list[5].ua_kind == .Desktop
+
+    assert device_ua_string(.IosMobile).contains("iPhone")
+    assert device_ua_string(.AndroidMobile).contains("Android")
+    assert device_ua_string(.Tablet).contains("iPad")
+    assert device_ua_string(.Desktop) == ""
+    assert device_platform_string(.IosMobile) == "iPhone"
+    assert device_platform_string(.AndroidMobile) == "Linux armv8l"
+    assert device_platform_string(.Tablet) == "iPad"
+    assert device_platform_string(.Desktop) == ""
+}
+
+test "rotate swaps portrait/landscape, DPR and UA cycle cleanly, and metrics JSON matches" {
+    let d = DeviceModeState {}
+    assert d.select_by_id("iphone-16-pro")
+    assert d.width == 393 && d.height == 852
+    let p_portrait = device_metrics_params(d)
+    assert p_portrait.contains("\"width\":393") && p_portrait.contains("\"height\":852")
+    assert p_portrait.contains("\"deviceScaleFactor\":3.0") && p_portrait.contains("\"mobile\":true")
+    assert p_portrait.contains("\"type\":\"portraitPrimary\",\"angle\":0")
+
+    d.rotate()
+    assert d.width == 852 && d.height == 393
+    let p_landscape = device_metrics_params(d)
+    assert p_landscape.contains("\"width\":852") && p_landscape.contains("\"height\":393")
+    assert p_landscape.contains("\"type\":\"landscapePrimary\",\"angle\":90")
+
+    d.rotate()
+    assert d.width == 393 && d.height == 852
+
+    assert format_dpr_badge(1.0) == "1×"
+    assert format_dpr_badge(2.0) == "2×"
+    assert format_dpr_badge(3.0) == "3×"
+    assert format_dpr_badge(2.625) == "2.625×"
+
+    d.dpr = 1.0
+    d.cycle_dpr(); assert d.dpr == 2.0
+    d.cycle_dpr(); assert d.dpr == 3.0
+    d.cycle_dpr(); assert d.dpr == 1.0
+
+    d.ua_kind = .IosMobile
+    d.cycle_ua(); assert d.ua_kind == .AndroidMobile && d.mobile
+    d.cycle_ua(); assert d.ua_kind == .Tablet && d.mobile
+    d.cycle_ua(); assert d.ua_kind == .Desktop && !d.mobile
+    d.cycle_ua(); assert d.ua_kind == .IosMobile && d.mobile
+
+    d.set_dimensions(100, 9999)
+    assert d.width == DEVICE_MIN_SIDE && d.height == DEVICE_MAX_SIDE && d.preset_id == "responsive"
+}
+
+test "custom presets create, select, delete, and round-trip through JSON and disk" {
+    let d = DeviceModeState {}
+    d.set_dimensions(430, 932)
+    d.dpr = 3.0
+    d.ua_kind = .IosMobile
+    d.mobile = true
+
+    assert d.save_custom("   ").is_none()
+    let .Some(id1) = d.save_custom("iPhone 16 Pro Max") else { assert false; return }
+    assert id1 == "custom:iphone-16-pro-max"
+    assert d.presets_dirty
+    assert d.preset_id == id1 && d.preset_name == "iPhone 16 Pro Max"
+
+    // Duplicate name gets a distinct ID.
+    d.set_dimensions(1280, 720)
+    d.dpr = 1.0
+    d.ua_kind = .Desktop
+    d.mobile = false
+    let .Some(id2) = d.save_custom("iPhone 16 Pro Max") else { assert false; return }
+    assert id2 != id1 && d.custom_presets.len() == 2
+
+    // Selecting first custom preset restores its exact metrics and UA.
+    assert d.select_by_id(id1)
+    assert d.width == 430 && d.height == 932 && d.dpr == 3.0 && d.mobile && d.ua_kind == .IosMobile
+
+    // Pure JSON round-trip.
+    let raw = encode_custom_presets(d.custom_presets)
+    let decoded = decode_custom_presets(raw)
+    assert decoded.len() == 2
+    assert decoded[0].id == id1 && decoded[0].width == 430 && decoded[0].height == 932 && decoded[0].dpr == 3.0 && decoded[0].mobile && decoded[0].ua_kind == .IosMobile && decoded[0].custom
+    assert decoded[1].id == id2 && decoded[1].width == 1280 && decoded[1].height == 720 && decoded[1].dpr == 1.0 && !decoded[1].mobile && decoded[1].ua_kind == .Desktop && decoded[1].custom
+
+    // Corrupt JSON fails safely to empty list.
+    assert decode_custom_presets("not json").is_empty()
+    assert decode_custom_presets("{\"presets\":[{\"name\":\"\",\"width\":300,\"height\":600}]}").is_empty()
+
+    // Filesystem round-trip in a temp directory.
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodscape-device-presets-test-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.create_dir_mode(dir, 448)
+        let path = device_presets_path(Setup { data_dir: dir.clone() })
+        assert path == "$dir/device_presets.json"
+        assert save_custom_presets(path, d.custom_presets)
+        let loaded = load_custom_presets(path)
+        assert loaded == d.custom_presets
+        let _ = try std.sys.Fs.remove(path)
+        let _ = try std.sys.Fs.remove(dir)
+    }
+
+    // Legacy file path fallback.
+    assert device_presets_path(Setup { file: "/tmp/bs/tabs.json" }) == "/tmp/bs/device_presets.json"
+    assert device_presets_path(Setup {}) == ""
+
+    // Deleting the currently selected custom preset falls back to Responsive cleanly.
+    assert d.delete_custom(id1)
+    assert d.custom_presets.len() == 1
+    assert d.preset_id == "responsive" && d.preset_name == "Responsive"
+    assert !d.delete_custom("custom:missing")
+}
+
+test "device_frame_rect centers at 100% when fitting and auto-scales down when larger than canvas" {
+    // Fits comfortably at 100% scale: 1200x960 pane, 36pt toolbar -> 1200x924 canvas, 393x852 device.
+    let f1 = device_frame_rect(1200.0, 960.0, DEVICE_BAR, 393, 852)
+    assert f1.scale == 1.0
+    assert f1.w == 393.0 && f1.h == 852.0
+    assert f1.x == 403.0
+    assert f1.y == DEVICE_BAR + 36.0
+
+    // Larger than canvas: 1440x900 device inside 760x536 pane (760x500 canvas, 20pt padding -> 720x460 available).
+    // Width ratio = 720/1440 = 0.5, height ratio = 460/900 = 0.5111 -> scale = 0.5, frame = 720x450.
+    let f2 = device_frame_rect(760.0, 536.0, DEVICE_BAR, 1440, 900)
+    assert (f2.scale - 0.5).abs() < 0.001
+    assert f2.w == 720.0 && f2.h == 450.0
+    assert f2.x == 20.0
+    assert f2.y == DEVICE_BAR + 25.0
+}
+
+test "map_device_point and map_device_act map scaled coordinates accurately and reject matte backdrop" {
+    // scale = 0.5, frame at x=20, y=61, w=720, h=450 representing 1440x900 CSS pixels.
+    let f = device_frame_rect(760.0, 536.0, DEVICE_BAR, 1440, 900)
+    assert f.x == 20.0 && f.y == 61.0 && f.w == 720.0 && f.h == 450.0
+
+    // Outside frame (matte left, matte top/toolbar, matte right, matte bottom) -> None.
+    assert map_device_point(f, 10.0, 100.0).is_none()
+    assert map_device_point(f, 100.0, 20.0).is_none()
+    assert map_device_point(f, 740.0, 100.0).is_none()
+    assert map_device_point(f, 100.0, 511.0).is_none()
+
+    // Inside frame: (20 + 100, 61 + 50) at 0.5 scale -> (200, 100) CSS pixels.
+    let .Some((cx, cy)) = map_device_point(f, 120.0, 111.0) else { assert false; return }
+    assert (cx - 200.0).abs() < 0.01 && (cy - 100.0).abs() < 0.01
+
+    // Press outside is dropped; Press inside maps to CSS pixels.
+    assert map_device_act(f, .Press { x: 5.0, y: 100.0, mods: 0, button: .Left, clicks: 1 }).is_none()
+    match map_device_act(f, .Press { x: 120.0, y: 111.0, mods: 0, button: .Left, clicks: 1 }) {
+        .Some(.Press { x, y, .. }) => assert (x - 200.0).abs() < 0.01 && (y - 100.0).abs() < 0.01
+        _ => assert false
+    }
+
+    // Move outside is dropped; Wheel inside scales deltas by 1/scale.
+    assert map_device_act(f, .Move { x: 5.0, y: 100.0, mods: 0 }).is_none()
+    assert map_device_act(f, .Wheel { x: 5.0, y: 100.0, mods: 0, dx: 0.0, dy: 20.0 }).is_none()
+    match map_device_act(f, .Wheel { x: 120.0, y: 111.0, mods: 0, dx: 10.0, dy: -20.0 }) {
+        .Some(.Wheel { x, y, dx, dy, .. }) => {
+            assert (x - 200.0).abs() < 0.01 && (y - 100.0).abs() < 0.01
+            assert (dx - 20.0).abs() < 0.01 && (dy - (-40.0)).abs() < 0.01
+        }
+        _ => assert false
+    }
+
+    // Release outside frame clamps instead of dropping so active drags release cleanly.
+    match map_device_act(f, .Release { x: 0.0, y: 0.0, mods: 0, button: .Left }) {
+        .Some(.Release { x, y, .. }) => assert x == 0.0 && y == 0.0
+        _ => assert false
+    }
+
+    // Keyboard / Blur pass through unchanged.
+    assert map_device_act(f, .Blur) is .Some(.Blur)
+}
+
+test "Cmd+Shift+M shortcut and Cmd+K palette wire to DeviceToggle" {
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    assert window_key(.Char { ch: 'm' }, cmd_shift) is .Some(.DeviceToggle)
+    assert window_key(.Char { ch: 'M' }, cmd_shift) is .Some(.DeviceToggle)
+    assert shortcut_key(.Char { ch: 'm' }, cmd_shift, true) is .Some(.DeviceToggle)
+    assert shortcut_key(.Char { ch: 'M' }, cmd_shift, false) is .Some(.DeviceToggle)
+
+    let s = at("https://example.com/")
+    s.browser.page.resizing = false
+    let _ = sent(mut s)
+
+    let items = s.palette_items()
+    let found = items.any({ item => item.label == "Toggle Mobile Device Mode" && item.detail == "Cmd+Shift+M" && item.act == .DeviceMode })
+    assert found
+
+    // Open palette, search "mobile device", run it -> enters Device Mode.
+    does(mut s, .PaletteToggle)
+    let matches = palette_find(s.palette_items(), "mobile device")
+    assert !matches.is_empty() && matches[0].act == .DeviceMode
+    s.palette.hits = move matches
+    s.palette.at = 0
+    does(mut s, .PaletteRun)
+    assert s.browser.device.active
+}
+
+test "enter/exit Device Mode emits and restores viewport, DPR, mobile flag, and UA" {
+    let s = at("https://example.com/")
+    s.browser.page.resizing = false
+    let _ = sent(mut s)
+    let orig_view = s.browser.view
+
+    // Enter Device Mode (defaults to iPhone 16 Pro: 393x852, DPR 3, iOS UA).
+    does(mut s, .DeviceToggle)
+    assert s.browser.device.active
+    assert s.device_w.value == "393" && s.device_h.value == "852"
+    let enter_out = sent(mut s)
+    assert enter_out.contains("Emulation.setDeviceMetricsOverride")
+    assert enter_out.contains("\"width\":393") && enter_out.contains("\"height\":852")
+    assert enter_out.contains("\"deviceScaleFactor\":3.0") && enter_out.contains("\"mobile\":true")
+    assert enter_out.contains("Emulation.setUserAgentOverride")
+    assert enter_out.contains("iPhone")
+
+    // Switch to Pixel 9 -> updates metrics + Android UA.
+    s.browser.page.resizing = false
+    does(mut s, .Device(.SelectPreset { id: "pixel-9" }))
+    let px_out = sent(mut s)
+    assert px_out.contains("\"width\":412") && px_out.contains("\"height\":915")
+    assert px_out.contains("\"deviceScaleFactor\":2.625")
+    assert px_out.contains("Emulation.setUserAgentOverride") && px_out.contains("Pixel 9")
+
+    // Rotate -> swaps width and height and switches to landscapePrimary.
+    s.browser.page.resizing = false
+    does(mut s, .Device(.Rotate))
+    let rot_out = sent(mut s)
+    assert rot_out.contains("\"width\":915") && rot_out.contains("\"height\":412")
+    assert rot_out.contains("\"type\":\"landscapePrimary\",\"angle\":90")
+
+    // Closing DevTools keeps Device Mode active (documented policy).
+    does(mut s, .DevToolsToggle)
+    assert s.browser.devtools.open
+    does(mut s, .DevToolsClose)
+    assert s.browser.device.active
+
+    // Exiting Device Mode restores normal window viewport, mobile:false, and default desktop UA.
+    s.browser.page.resizing = false
+    does(mut s, .DeviceToggle)
+    assert !s.browser.device.active
+    let exit_out = sent(mut s)
+    assert exit_out.contains("Emulation.setDeviceMetricsOverride")
+    assert exit_out.contains("\"width\":${orig_view.w}") && exit_out.contains("\"height\":${orig_view.h}")
+    assert exit_out.contains("\"mobile\":false")
+    assert exit_out.contains("Emulation.setUserAgentOverride")
+    assert exit_out.contains("\"userAgent\":\"\"")
+}
+
+test "switching tabs and split panes cleanly exits Device Mode and restores outgoing tab" {
+    let s = at("https://example.com/")
+    s.browser.page.resizing = false
+    let _ = sent(mut s)
+
+    // Enable Device Mode on tab 1.
+    does(mut s, .DeviceToggle)
+    assert s.browser.device.active
+    let _ = sent(mut s)
+    s.browser.page.resizing = false
+
+    // Opening a new tab demotes tab 1 -> exits Device Mode and restores tab 1's viewport + desktop UA.
+    does(mut s, .NewTab)
+    assert !s.browser.device.active
+    let tab_out = sent(mut s)
+    assert tab_out.contains("Emulation.setDeviceMetricsOverride") && tab_out.contains("\"mobile\":false")
+    assert tab_out.contains("Emulation.setUserAgentOverride") && tab_out.contains("\"userAgent\":\"\"")
+
+    // Split View: enable Device Mode on focused pane, then switch focus to the other pane -> exits cleanly.
+    let s2 = at("https://example.com/")
+    s2.browser.page.resizing = false
+    let _ = sent(mut s2)
+    does(mut s2, .SplitToggle)
+    assert s2.browser.beside.is_some()
+    let focused_right = s2.browser.on_right
+    s2.browser.page.state = .Live
+    s2.browser.page.session = "S_RIGHT"
+    s2.browser.page.resizing = false
+    let _ = sent(mut s2)
+
+    does(mut s2, .DeviceToggle)
+    assert s2.browser.device.active
+    let _ = sent(mut s2)
+    s2.browser.page.resizing = false
+
+    does(mut s2, .FocusPane { right: !focused_right })
+    assert !s2.browser.device.active
+    let split_out = sent(mut s2)
+    assert split_out.contains("Emulation.setDeviceMetricsOverride") && split_out.contains("\"mobile\":false")
+    assert split_out.contains("Emulation.setUserAgentOverride") && split_out.contains("\"userAgent\":\"\"")
+}
+
+test "Cmd+S sidebar resize keeps Device Mode frame_view at emulated device and restores updated window width on exit" {
+    let s = at("https://example.com/")
+    s.wide = 1200.0
+    s.high = 900.0
+    s.scale = 2.0
+    s.browser.page.resizing = false
+    let _ = sent(mut s)
+
+    does(mut s, .DeviceToggle)
+    assert s.browser.device.active
+    assert s.frame_view() == View { w: 393, h: 852, scale: 3.0 }
+    let _ = sent(mut s)
+    s.browser.page.resizing = false
+
+    // Toggle sidebar off: b.view updates to wider window, frame_view stays at emulated device, no spurious resize sent.
+    s.sidebar = false
+    s.fit_pages()
+    assert s.browser.view.w == 1200
+    assert s.frame_view() == View { w: 393, h: 852, scale: 3.0 }
+    assert !sent(mut s).contains("Emulation.setDeviceMetricsOverride")
+
+    // Exiting Device Mode now restores to the new 1200px width.
+    does(mut s, .DeviceToggle)
+    assert !s.browser.device.active
+    assert sent(mut s).contains("\"width\":1200")
+}

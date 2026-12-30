@@ -40,12 +40,15 @@ pub struct Page {
     /// A frame for the previous size may be in flight during a resize.
     prior: Option<View> = .None
     told: Option<View> = .None
+    told_mobile: bool = false
     resizing: bool = false
     /// When it was told a width on the sidebar's way, 0 for not, and how long it took to show itself at the last one. Before the first
     /// it is what a page of a few screens takes.
     follows_since: u64 = 0
     follow_lag: u64 = 50_000_000
     emulated_scheme: Option<Appearance> = .None
+    emulated_ua: str = ""
+    emulated_platform: str = ""
     /// What the person has it see instead of the system's, for testing.
     pub scheme: Option<Appearance> = .None
     /// The origin whose cookies and storage are being cleared, "" for none.
@@ -237,6 +240,8 @@ pub struct Browser {
     pub pending_context_menu: Option<PageContextInfo> = .None
     /// Native in-window DevTools drawer state (Console, Network, Elements).
     pub devtools: DevToolsState = DevToolsState {}
+    /// DevTools Mobile & Responsive Device Mode state (applies to focused pane).
+    pub device: DeviceModeState = DeviceModeState {}
     trip: u64 = 0
     history_gen: u64 = 0
     history_move_gen: u64 = 0
@@ -298,14 +303,65 @@ pub fn Browser.resize(mut b: Browser, view: View) {
     b.settle_view()
 }
 
+/// The effective CSS viewport and scale sent to the page: device preset when Device Mode is active,
+/// otherwise the zoomed window/pane viewport.
+pub fn Browser.effective_view(b: Browser) -> View {
+    if b.device.active { b.device.view() } else { zoomed_view(b.view, b.page.zoom_pct) }
+}
+
 /// Tells the page its size, one change at a time: a drag of the window's edge makes many.
 fn Browser.settle_view(mut b: Browser) {
-    let v = zoomed_view(b.view, b.page.zoom_pct)
-    if !(b.page.state is .Live) || b.page.resizing || b.page.told == .Some(v) { return }
+    let v = b.effective_view()
+    let mobile = b.device.active && b.device.mobile
+    if !(b.page.state is .Live) || b.page.resizing || (b.page.told == .Some(v) && b.page.told_mobile == mobile) { return }
     b.page.prior = b.page.told
     b.page.told = .Some(v)
+    b.page.told_mobile = mobile
     b.page.resizing = true
-    b.tell("Emulation.setDeviceMetricsOverride", "{\"width\":${v.w},\"height\":${v.h},\"deviceScaleFactor\":${number(v.scale.to_f64())},\"mobile\":false}", .Resized)
+    let params = if b.device.active {
+        device_metrics_params(b.device)
+    } else {
+        "{\"width\":${v.w},\"height\":${v.h},\"deviceScaleFactor\":${number(v.scale.to_f64())},\"mobile\":false}"
+    }
+    b.tell("Emulation.setDeviceMetricsOverride", params, .Resized)
+}
+
+/// Syncs `Emulation.setUserAgentOverride` for Device Mode, restoring default desktop UA when inactive.
+fn Browser.settle_user_agent(mut b: Browser) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    let want_ua = if b.device.active { b.device.user_agent() } else { "" }
+    let want_plat = if b.device.active { b.device.platform() } else { "" }
+    if b.page.emulated_ua == want_ua && b.page.emulated_platform == want_plat { return }
+    b.page.emulated_ua = want_ua.clone()
+    b.page.emulated_platform = want_plat.clone()
+    b.tell("Emulation.setUserAgentOverride", device_ua_params(want_ua, want_plat), .Nothing)
+}
+
+/// Pushes current Device Mode viewport, DPR, mobile flag, and User-Agent to the active live page.
+pub fn Browser.device_sync(mut b: Browser) {
+    b.settle_view()
+    b.settle_user_agent()
+}
+
+/// Toggles Device Mode on/off for the focused pane, applying or cleanly restoring emulation overrides.
+pub fn Browser.device_toggle(mut b: Browser) {
+    if b.device.active {
+        b.device_exit()
+    } else {
+        b.device.active = true
+        b.device.menu_open = false
+        b.device.saving = false
+        b.device_sync()
+    }
+}
+
+/// Cleanly exits Device Mode and restores the page's normal window viewport, DPR, and desktop UA.
+pub fn Browser.device_exit(mut b: Browser) {
+    if !b.device.active { return }
+    b.device.active = false
+    b.device.menu_open = false
+    b.device.saving = false
+    b.device_sync()
 }
 
 /// Active tab's zoom percentage (`50..=300`).
@@ -366,10 +422,11 @@ pub fn Browser.select_all(mut b: Browser) {
     b.tell("Runtime.evaluate", eval_params(select_all_js()), .Nothing)
 }
 
-/// Runs a DOM hit-test at window-point coordinates `(x, y)` to populate the page context menu.
+/// Runs a DOM hit-test at window-point coordinates `(x, y)` (or CSS coordinates when Device Mode is active)
+/// to populate the page context menu.
 pub fn Browser.request_context_menu(mut b: Browser, x: f32, y: f32) {
     if b.gone != "" || !(b.page.state is .Live) { return }
-    let inv = 1.0 / zoom_factor(b.page.zoom_pct)
+    let inv = if b.device.active { 1.0 } else { 1.0 / zoom_factor(b.page.zoom_pct) }
     let css_x = x * inv
     let css_y = y * inv
     b.tell("Runtime.evaluate", eval_params(context_hit_test_js(css_x, css_y)), .ContextHit { css_x, css_y })
@@ -669,7 +726,7 @@ pub fn Browser.act(mut b: Browser, a: Act) {
         if std.mem.replace(mut b.page.pdf, .None) is .Some(p) { p.act(a, high); b.page.pdf = .Some(move p) }
         return
     }
-    let scaled = scale_act_for_zoom(a.clone(), b.page.zoom_pct)
+    let scaled = if b.device.active { a.clone() } else { scale_act_for_zoom(a.clone(), b.page.zoom_pct) }
     if scaled is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = ""; b.gesture = true }
     // The person has gone elsewhere on the page by now.
     if scaled is .Press { .. } | .Key { .. } | .Wheel { .. } { b.page.back_to = .None }
@@ -775,6 +832,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.flag_crash(false)
             b.settle_view()
             b.settle_color_scheme()
+            b.settle_user_agent()
             b.tell("Emulation.setScrollbarsHidden", "{\"hidden\":true}", .Nothing)
             b.tell("Page.enable", "{}", .Nothing)
             // Start any initial navigation before screencast so the child does not paint a transient about:blank.

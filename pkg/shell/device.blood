@@ -1,0 +1,702 @@
+/// DevTools Mobile & Responsive Device Mode: built-in and custom device presets,
+/// centered auto-fit device frame geometry with exact pointer/wheel coordinate mapping,
+/// CDP Emulation payload builders, persistence, and the compact device toolbar UI.
+namespace shell
+
+/// Height of the compact device toolbar above the centered canvas, in points.
+pub const DEVICE_BAR: f32 = 36.0
+/// Matte padding around the centered device frame when space permits, in points.
+pub const DEVICE_PAD: f32 = 20.0
+/// Minimum and maximum emulated CSS viewport sides, in pixels.
+pub const DEVICE_MIN_SIDE: u32 = 200
+pub const DEVICE_MAX_SIDE: u32 = 3840
+/// Minimum and maximum emulated DPR.
+pub const DEVICE_MIN_DPR: f32 = 0.5
+pub const DEVICE_MAX_DPR: f32 = 4.0
+/// Cap on saved custom presets and on-disk file size.
+pub const MAX_CUSTOM_PRESETS: u64 = 32
+priv const MAX_PRESETS_FILE_BYTES: u64 = 65_536
+priv const MAX_PRESET_NAME_LEN: u64 = 64
+
+/// Standard User-Agent strings for built-in and custom device presets.
+pub const UA_IOS_MOBILE: str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+pub const UA_ANDROID_MOBILE: str = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+pub const UA_IPAD_TABLET: str = "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+@derive(Copy, Eq, Show)
+pub enum DeviceUaKind {
+    IosMobile
+    AndroidMobile
+    Tablet
+    Desktop
+}
+
+@derive(Eq, Show)
+pub struct DevicePreset {
+    pub id: str
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub dpr: f32
+    pub mobile: bool
+    pub ua_kind: DeviceUaKind
+    pub custom: bool = false
+}
+
+/// Centered device frame geometry in pane-local window points.
+@derive(Copy, Eq, Show)
+pub struct DeviceFrame {
+    /// Top-left corner of the rendered device viewport relative to the pane (`y >= toolbar_h`).
+    pub x: f32
+    pub y: f32
+    /// Displayed width and height in window points (scaled down if larger than canvas).
+    pub w: f32
+    pub h: f32
+    /// Auto-fit scale factor (`<= 1.0`, `1.0` when rendered at 100%).
+    pub scale: f32
+    /// Emulated CSS viewport dimensions.
+    pub dev_w: u32
+    pub dev_h: u32
+}
+
+pub enum DeviceMsg {
+    ToggleMenu
+    CloseMenu
+    SelectPreset { id: str }
+    Rotate
+    CycleDpr
+    CycleUa
+    EditW(ui.FieldChange)
+    EditH(ui.FieldChange)
+    CommitSize
+    OpenSave
+    CancelSave
+    EditSaveName(ui.FieldChange)
+    ConfirmSave
+    DeleteCustom { id: str }
+}
+
+/// Device Mode state owned by `Browser`.
+/// Policy on DevTools close: Device Mode stays active when the DevTools drawer is closed so users
+/// who toggled via `Cmd+Shift+M` or want full canvas room keep their mobile preview until they
+/// exit via `Cmd+Shift+M`, `Cmd+K`, or the toolbar `×` button. Switching tabs or panes exits
+/// Device Mode cleanly and restores the outgoing tab's normal viewport, DPR, and desktop UA.
+pub struct DeviceModeState {
+    pub active: bool = false
+    pub preset_id: str = "iphone-16-pro"
+    pub preset_name: str = "iPhone 16 Pro"
+    pub width: u32 = 393
+    pub height: u32 = 852
+    pub dpr: f32 = 3.0
+    pub mobile: bool = true
+    pub ua_kind: DeviceUaKind = .IosMobile
+    pub custom_presets: Vec<DevicePreset> = []
+    pub presets_dirty: bool = false
+    pub menu_open: bool = false
+    pub saving: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Built-in presets & UA helpers
+// ---------------------------------------------------------------------------
+
+pub fn builtin_device_presets() -> Vec<DevicePreset> {
+    [
+        DevicePreset { id: "responsive", name: "Responsive", width: 390, height: 844, dpr: 2.0, mobile: true, ua_kind: .IosMobile }
+        DevicePreset { id: "iphone-16-pro", name: "iPhone 16 Pro", width: 393, height: 852, dpr: 3.0, mobile: true, ua_kind: .IosMobile }
+        DevicePreset { id: "iphone-se", name: "iPhone SE", width: 375, height: 667, dpr: 2.0, mobile: true, ua_kind: .IosMobile }
+        DevicePreset { id: "pixel-9", name: "Pixel 9", width: 412, height: 915, dpr: 2.625, mobile: true, ua_kind: .AndroidMobile }
+        DevicePreset { id: "ipad-air", name: "iPad Air", width: 820, height: 1180, dpr: 2.0, mobile: true, ua_kind: .Tablet }
+        DevicePreset { id: "desktop-1440", name: "Desktop 1440", width: 1440, height: 900, dpr: 2.0, mobile: false, ua_kind: .Desktop }
+    ]
+}
+
+pub fn device_ua_string(kind: DeviceUaKind) -> str {
+    match kind {
+        .IosMobile => UA_IOS_MOBILE.clone()
+        .AndroidMobile => UA_ANDROID_MOBILE.clone()
+        .Tablet => UA_IPAD_TABLET.clone()
+        .Desktop => ""
+    }
+}
+
+pub fn device_platform_string(kind: DeviceUaKind) -> str {
+    match kind {
+        .IosMobile => "iPhone"
+        .AndroidMobile => "Linux armv8l"
+        .Tablet => "iPad"
+        .Desktop => ""
+    }
+}
+
+pub fn device_ua_label(kind: DeviceUaKind) -> str {
+    match kind {
+        .IosMobile => "iOS"
+        .AndroidMobile => "Android"
+        .Tablet => "Tablet"
+        .Desktop => "Desktop"
+    }
+}
+
+priv fn device_ua_key(kind: DeviceUaKind) -> str {
+    match kind {
+        .IosMobile => "ios"
+        .AndroidMobile => "android"
+        .Tablet => "tablet"
+        .Desktop => "desktop"
+    }
+}
+
+priv fn parse_ua_kind(s: str) -> DeviceUaKind {
+    match s {
+        "ios" => .IosMobile
+        "android" => .AndroidMobile
+        "tablet" => .Tablet
+        "desktop" => .Desktop
+        _ => .IosMobile
+    }
+}
+
+pub fn clamp_device_side(v: u32) -> u32 {
+    if v < DEVICE_MIN_SIDE { DEVICE_MIN_SIDE } else if v > DEVICE_MAX_SIDE { DEVICE_MAX_SIDE } else { v }
+}
+
+pub fn clamp_device_dpr(v: f32) -> f32 {
+    if !(v >= DEVICE_MIN_DPR) { DEVICE_MIN_DPR } else if v > DEVICE_MAX_DPR { DEVICE_MAX_DPR } else { v }
+}
+
+pub fn format_dpr_badge(dpr: f32) -> str {
+    let rounded = (dpr * 1000.0).round().to_i64()
+    if rounded % 1000 == 0 {
+        "${rounded / 1000}×"
+    } else if rounded % 100 == 0 {
+        "${rounded / 1000}.${(rounded % 1000) / 100}×"
+    } else {
+        "${number(dpr.to_f64())}×"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State mutations
+// ---------------------------------------------------------------------------
+
+pub fn DeviceModeState.user_agent(d: DeviceModeState) -> str { device_ua_string(d.ua_kind) }
+pub fn DeviceModeState.platform(d: DeviceModeState) -> str { device_platform_string(d.ua_kind) }
+pub fn DeviceModeState.view(d: DeviceModeState) -> View { View { w: d.width, h: d.height, scale: d.dpr } }
+
+pub fn DeviceModeState.all_presets(d: DeviceModeState) -> Vec<DevicePreset> {
+    let out = builtin_device_presets()
+    for p in d.custom_presets { out.push(p.clone()) }
+    out
+}
+
+pub fn DeviceModeState.apply_preset(mut d: DeviceModeState, p: DevicePreset) {
+    d.preset_id = p.id.clone()
+    d.preset_name = p.name.clone()
+    d.width = clamp_device_side(p.width)
+    d.height = clamp_device_side(p.height)
+    d.dpr = clamp_device_dpr(p.dpr)
+    d.mobile = p.mobile
+    d.ua_kind = p.ua_kind
+    d.menu_open = false
+    d.saving = false
+}
+
+pub fn DeviceModeState.select_by_id(mut d: DeviceModeState, id: str) -> bool {
+    for p in d.all_presets() {
+        if p.id == id {
+            d.apply_preset(p)
+            return true
+        }
+    }
+    false
+}
+
+/// Swaps width and height to toggle portrait/landscape orientation.
+pub fn DeviceModeState.rotate(mut d: DeviceModeState) {
+    let old_w = d.width
+    d.width = d.height
+    d.height = old_w
+}
+
+/// Cycles DPR through standard badges: 1× -> 2× -> 3× -> 1×.
+pub fn DeviceModeState.cycle_dpr(mut d: DeviceModeState) {
+    d.dpr = if d.dpr < 1.5 { 2.0 } else if d.dpr < 2.5 { 3.0 } else { 1.0 }
+}
+
+/// Cycles UA profile through iOS -> Android -> Tablet -> Desktop -> iOS.
+pub fn DeviceModeState.cycle_ua(mut d: DeviceModeState) {
+    d.ua_kind = match d.ua_kind {
+        .IosMobile => .AndroidMobile
+        .AndroidMobile => .Tablet
+        .Tablet => .Desktop
+        .Desktop => .IosMobile
+    }
+    d.mobile = d.ua_kind != .Desktop
+}
+
+/// Updates custom width/height and switches the selected label to Responsive if a built-in fixed preset was active.
+pub fn DeviceModeState.set_dimensions(mut d: DeviceModeState, w: u32, h: u32) {
+    d.width = clamp_device_side(w)
+    d.height = clamp_device_side(h)
+    if d.preset_id != "responsive" {
+        d.preset_id = "responsive"
+        d.preset_name = "Responsive"
+    }
+}
+
+priv fn make_custom_id(name: str, existing: [DevicePreset]) -> str {
+    let slug = ""
+    let lower = std.text.lower(name.trim())
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            slug.push(std.text.from_scalar(c.to_u32()))
+        } else if slug != "" && !slug.ends_with("-") {
+            slug.push("-")
+        }
+    }
+    while slug.ends_with("-") && slug.len() > 0 { slug = slug[..slug.len() - 1].clone() }
+    if slug == "" { slug = "device" }
+    let base = "custom:$slug"
+    let candidate = base.clone()
+    let n: u64 = 2
+    while existing.any({ p => p.id == candidate }) {
+        candidate = "$base-$n"
+        n += 1
+    }
+    candidate
+}
+
+/// Saves the current width, height, DPR, mobile flag, and UA kind as a named custom preset.
+/// Returns the created preset ID on success, or `.None` if the name is empty or the cap is reached.
+pub fn DeviceModeState.save_custom(mut d: DeviceModeState, raw_name: str) -> Option<str> {
+    let clean = raw_name.trim()
+    if clean == "" || d.custom_presets.len() >= MAX_CUSTOM_PRESETS { return .None }
+    let name = if clean.len() > MAX_PRESET_NAME_LEN { clean[..MAX_PRESET_NAME_LEN].clone() } else { clean.clone() }
+    let id = make_custom_id(name, d.custom_presets)
+    let preset = DevicePreset {
+        id: id.clone()
+        name: name.clone()
+        width: clamp_device_side(d.width)
+        height: clamp_device_side(d.height)
+        dpr: clamp_device_dpr(d.dpr)
+        mobile: d.mobile
+        ua_kind: d.ua_kind
+        custom: true
+    }
+    d.custom_presets.push(move preset)
+    d.preset_id = id.clone()
+    d.preset_name = name
+    d.presets_dirty = true
+    d.saving = false
+    d.menu_open = false
+    .Some(id)
+}
+
+/// Deletes a saved custom preset by ID. If it was currently selected, falls back to Responsive
+/// while preserving the current dimensions.
+pub fn DeviceModeState.delete_custom(mut d: DeviceModeState, id: str) -> bool {
+    let .Some(ix) = d.custom_presets.find_index({ p => p.id == id }) else { return false }
+    let _ = try d.custom_presets.remove(ix)
+    d.presets_dirty = true
+    if d.preset_id == id {
+        d.preset_id = "responsive"
+        d.preset_name = "Responsive"
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// CDP Emulation payload builders (strictly supported pkg/app fields)
+// ---------------------------------------------------------------------------
+
+/// JSON params for `Emulation.setDeviceMetricsOverride` when Device Mode is active.
+pub fn device_metrics_params(d: DeviceModeState) -> str {
+    let w = clamp_device_side(d.width)
+    let h = clamp_device_side(d.height)
+    let dpr = number(clamp_device_dpr(d.dpr).to_f64())
+    let mob = if d.mobile { "true" } else { "false" }
+    if d.mobile {
+        let orient = if w > h { "\"landscapePrimary\",\"angle\":90" } else { "\"portraitPrimary\",\"angle\":0" }
+        "{\"width\":$w,\"height\":$h,\"deviceScaleFactor\":$dpr,\"mobile\":$mob,\"screenWidth\":$w,\"screenHeight\":$h,\"screenOrientation\":{\"type\":$orient}}"
+    } else {
+        "{\"width\":$w,\"height\":$h,\"deviceScaleFactor\":$dpr,\"mobile\":$mob,\"screenWidth\":$w,\"screenHeight\":$h}"
+    }
+}
+
+/// JSON params for `Emulation.setUserAgentOverride` (`""` restores default desktop UA/platform).
+pub fn device_ua_params(user_agent: str, platform: str) -> str {
+    "{\"userAgent\":${quoted(user_agent)},\"platform\":${quoted(platform)}}"
+}
+
+// ---------------------------------------------------------------------------
+// Centered device frame geometry & pointer/wheel coordinate mapping
+// ---------------------------------------------------------------------------
+
+/// Computes the centered, auto-fit device frame inside a pane of `(pane_w, pane_h)` points
+/// below a top toolbar of `toolbar_h` points.
+pub fn device_frame_rect(pane_w: f32, pane_h: f32, toolbar_h: f32, dev_w: u32, dev_h: u32) -> DeviceFrame {
+    let cw = std.f32.max(1.0, pane_w)
+    let ch = std.f32.max(1.0, pane_h - toolbar_h)
+    let pad_x = if cw > DEVICE_PAD * 2.0 + 40.0 { DEVICE_PAD } else { 0.0 }
+    let pad_y = if ch > DEVICE_PAD * 2.0 + 40.0 { DEVICE_PAD } else { 0.0 }
+    let avail_w = std.f32.max(1.0, cw - pad_x * 2.0)
+    let avail_h = std.f32.max(1.0, ch - pad_y * 2.0)
+    let dw = std.f32.max(1.0, clamp_device_side(dev_w).to_f32())
+    let dh = std.f32.max(1.0, clamp_device_side(dev_h).to_f32())
+    let raw_scale = std.f32.min(1.0, std.f32.min(avail_w / dw, avail_h / dh))
+    let scale = if raw_scale > 0.05 { raw_scale } else { 0.05 }
+    let fw = (dw * scale).floor()
+    let fh = (dh * scale).floor()
+    let fx = ((cw - fw) * 0.5).floor()
+    let fy = toolbar_h + ((ch - fh) * 0.5).floor()
+    DeviceFrame {
+        x: fx
+        y: fy
+        w: std.f32.max(1.0, fw)
+        h: std.f32.max(1.0, fh)
+        scale
+        dev_w: clamp_device_side(dev_w)
+        dev_h: clamp_device_side(dev_h)
+    }
+}
+
+/// Maps a pane-local window point `(px, py)` into device CSS coordinates `(css_x, css_y)`.
+/// Returns `.None` when `(px, py)` lies outside the centered device frame (e.g. on the matte backdrop).
+pub fn map_device_point(f: DeviceFrame, px: f32, py: f32) -> Option<(f32, f32)> {
+    if px < f.x || px >= f.x + f.w || py < f.y || py >= f.y + f.h { return .None }
+    let cx = std.f32.max(0.0, std.f32.min(f.dev_w.to_f32(), (px - f.x) / f.scale))
+    let cy = std.f32.max(0.0, std.f32.min(f.dev_h.to_f32(), (py - f.y) / f.scale))
+    .Some((cx, cy))
+}
+
+priv fn clamp_device_point(f: DeviceFrame, px: f32, py: f32) -> (f32, f32) {
+    let cx = std.f32.max(0.0, std.f32.min(f.dev_w.to_f32(), (px - f.x) / f.scale))
+    let cy = std.f32.max(0.0, std.f32.min(f.dev_h.to_f32(), (py - f.y) / f.scale))
+    (cx, cy)
+}
+
+/// Maps a pane-local `Act` into device CSS coordinates.
+/// Pointer moves, presses, and wheel events outside the device frame return `.None`.
+/// Button releases outside the frame are clamped so drags started inside release cleanly.
+pub fn map_device_act(f: DeviceFrame, move a: Act) -> Option<Act> {
+    match a {
+        .Move { x, y, mods } => {
+            let (cx, cy) = map_device_point(f, x, y)?
+            .Some(.Move { x: cx, y: cy, mods })
+        }
+        .Press { x, y, mods, button, clicks } => {
+            let (cx, cy) = map_device_point(f, x, y)?
+            .Some(.Press { x: cx, y: cy, mods, button, clicks })
+        }
+        .Release { x, y, mods, button } => {
+            let (cx, cy) = clamp_device_point(f, x, y)
+            .Some(.Release { x: cx, y: cy, mods, button })
+        }
+        .Wheel { x, y, mods, dx, dy } => {
+            let (cx, cy) = map_device_point(f, x, y)?
+            .Some(.Wheel { x: cx, y: cy, mods, dx: dx / f.scale, dy: dy / f.scale })
+        }
+        other => .Some(move other)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom preset persistence (`device_presets.json` alongside preferences/profile state)
+// ---------------------------------------------------------------------------
+
+pub fn device_presets_path(setup: Setup) -> str {
+    if setup.data_dir != "" { return "${setup.data_dir}/device_presets.json" }
+    if setup.file != "" {
+        let dir = std.path.parent(setup.file) ?? ""
+        if dir != "" { return "$dir/device_presets.json" }
+    }
+    ""
+}
+
+pub fn encode_custom_presets(presets: [DevicePreset]) -> str {
+    let out = "{\"version\":1,\"presets\":["
+    let first = true
+    for p in presets {
+        if !p.custom { continue }
+        if !first { out.push(",") }
+        first = false
+        let mob = if p.mobile { "true" } else { "false" }
+        out.push("{\"id\":${quoted(p.id)},\"name\":${quoted(p.name)},\"width\":${p.width},\"height\":${p.height},\"dpr\":${number(p.dpr.to_f64())},\"mobile\":$mob,\"ua\":${quoted(device_ua_key(p.ua_kind))}}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn decode_custom_presets(text: str) -> Vec<DevicePreset> {
+    let out: Vec<DevicePreset> = []
+    let v = std.json.decode_value_bytes(std.bytes.of_str(text), 32) catch { _e => return out }
+    let .Some(list) = v.get_view("presets") else { return out }
+    for i in 0..list.len() {
+        if out.len() >= MAX_CUSTOM_PRESETS { break }
+        let .Some(item) = list.at_view(i) else { continue }
+        let name = text_of(item, "name").trim()
+        if name == "" { continue }
+        let clipped_name = if name.len() > MAX_PRESET_NAME_LEN { name[..MAX_PRESET_NAME_LEN].clone() } else { name }
+        let wf = number_of(item, "width")
+        let hf = number_of(item, "height")
+        let df = number_of(item, "dpr")
+        if !(wf >= 1.0 && hf >= 1.0 && wf.is_finite() && hf.is_finite()) { continue }
+        let dpr = if df > 0.0 && df.is_finite() { clamp_device_dpr(df.to_f32()) } else { 2.0 }
+        let ua_kind = parse_ua_kind(text_of(item, "ua"))
+        let mobile = if item.get_view("mobile") is .Some(.Bool(b)) { b } else { ua_kind != .Desktop }
+        let raw_id = text_of(item, "id").trim()
+        let id = if raw_id != "" && !out.any({ p => p.id == raw_id }) { raw_id } else { make_custom_id(clipped_name, out) }
+        out.push(DevicePreset {
+            id
+            name: clipped_name
+            width: clamp_device_side(wf.round().to_u32())
+            height: clamp_device_side(hf.round().to_u32())
+            dpr
+            mobile
+            ua_kind
+            custom: true
+        })
+    }
+    out
+}
+
+pub fn load_custom_presets(path: str) -> Vec<DevicePreset> needs { std.sys.Fs } {
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_PRESETS_FILE_BYTES) catch { _e => return [] }
+    let text = std.text.from_utf8(std.slice.to_vec(bytes.view_range(0, bytes.len()))) catch { _e => return [] }
+    decode_custom_presets(text)
+}
+
+pub fn save_custom_presets(path: str, presets: [DevicePreset]) -> bool needs { std.sys.Fs } {
+    if path == "" { return false }
+    write_tabs(path, encode_custom_presets(presets))
+}
+
+// ---------------------------------------------------------------------------
+// Scene helpers & compact Device Toolbar UI
+// ---------------------------------------------------------------------------
+
+fn Scene.device_frame(s: Scene) -> DeviceFrame {
+    let area = s.page_rect()
+    let d = s.browser.device
+    device_frame_rect(area.w, area.h, DEVICE_BAR, d.width, d.height)
+}
+
+fn Scene.sync_device_fields(mut s: Scene) {
+    s.device_w.set("${s.browser.device.width}")
+    s.device_h.set("${s.browser.device.height}")
+}
+
+priv fn device_save_field_id(s: Scene) -> ui.Id {
+    s.page_id().child("device_shell").child("device_bar").child("dev_save_name")
+}
+
+fn Scene.handle_device_msg(mut s: Scene, move m: DeviceMsg, mut cmds: ui.Cmds<Msg>) {
+    match move m {
+        .ToggleMenu => {
+            s.browser.device.menu_open = !s.browser.device.menu_open
+            s.browser.device.saving = false
+        }
+        .CloseMenu => {
+            s.browser.device.menu_open = false
+            s.browser.device.saving = false
+        }
+        .SelectPreset { id } => {
+            if s.browser.device.select_by_id(id) {
+                s.sync_device_fields()
+                s.browser.device_sync()
+                cmds.focus(s.page_id())
+            }
+        }
+        .Rotate => {
+            s.browser.device.rotate()
+            s.sync_device_fields()
+            s.browser.device_sync()
+            cmds.focus(s.page_id())
+        }
+        .CycleDpr => {
+            s.browser.device.cycle_dpr()
+            s.browser.device_sync()
+            cmds.focus(s.page_id())
+        }
+        .CycleUa => {
+            s.browser.device.cycle_ua()
+            s.browser.device_sync()
+            cmds.focus(s.page_id())
+        }
+        .EditW(change) => { let _ = s.device_w.apply_change(change) }
+        .EditH(change) => { let _ = s.device_h.apply_change(change) }
+        .CommitSize => {
+            let w = std.num.parse_u32(s.device_w.value.trim()) ?? s.browser.device.width
+            let h = std.num.parse_u32(s.device_h.value.trim()) ?? s.browser.device.height
+            s.browser.device.set_dimensions(w, h)
+            s.sync_device_fields()
+            s.browser.device_sync()
+            cmds.focus(s.page_id())
+        }
+        .OpenSave => {
+            s.browser.device.menu_open = false
+            s.browser.device.saving = true
+            s.device_name.set("")
+            cmds.focus(device_save_field_id(s))
+        }
+        .CancelSave => {
+            s.browser.device.saving = false
+            cmds.focus(s.page_id())
+        }
+        .EditSaveName(change) => { let _ = s.device_name.apply_change(change) }
+        .ConfirmSave => {
+            if s.browser.device.save_custom(s.device_name.value).is_some() {
+                s.device_name.set("")
+                s.save_due = true
+                cmds.focus(s.page_id())
+            }
+        }
+        .DeleteCustom { id } => {
+            if s.browser.device.delete_custom(id) {
+                s.save_due = true
+            }
+        }
+    }
+}
+
+/// Draws the compact device toolbar at the top of the focused pane.
+pub fn draw_device_toolbar(s: Scene, frame: DeviceFrame, mut v: ui.View<Msg>) {
+    let t = palette_of(s.theme)
+    let d = s.browser.device
+    let bar_bg = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets { left: 10.0, right: 10.0 }
+    })
+    let pill = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        text_align: .Some(.Center)
+        color: .Some(t.text)
+        bg: .Some(t.bg)
+        hover_bg: .Some(t.border)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 5.0
+        pad: ui.Insets { left: 8.0, right: 8.0 }
+    })
+    let dim_input = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 4.0
+        pad: ui.Insets { left: 5.0, right: 5.0, top: 2.0, bottom: 2.0 }
+    })
+    let muted = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let icon_btn = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        text_align: .Some(.Center)
+        color: .Some(t.text)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.border)
+        radius: 5.0
+    })
+    let badge = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+        text_align: .Some(.Center)
+        color: .Some(t.accent)
+        bg: .Some(t.bg)
+        hover_bg: .Some(t.border)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 4.0
+    })
+    let scale_pct = (frame.scale * 100.0).round().to_u32()
+
+    v.row("device_bar", ui.Box { w: .Fill, h: .Fixed(DEVICE_BAR), align: .Center, gap: 6.0, style: bar_bg }) { mut v =>
+        v.button_box("dev_preset", "${d.preset_name} ▾", .Fixed(132.0), .Fixed(24.0), pill, .Device(.ToggleMenu))
+        v.text_field("dev_w", "W", s.device_w, ui.FieldSpec { w: .Fixed(50.0), h: .Fixed(24.0), style: dim_input }, { move c => .Device(.EditW(c)) })
+        v.on_key(.Enter, ui.Mods {}, .Device(.CommitSize))
+        v.text("dev_x", "×", muted)
+        v.text_field("dev_h", "H", s.device_h, ui.FieldSpec { w: .Fixed(50.0), h: .Fixed(24.0), style: dim_input }, { move c => .Device(.EditH(c)) })
+        v.on_key(.Enter, ui.Mods {}, .Device(.CommitSize))
+        v.button_box("dev_rotate", "↻", .Fixed(26.0), .Fixed(24.0), icon_btn, .Device(.Rotate))
+        v.describe_label("Rotate orientation")
+        v.button_box("dev_dpr", format_dpr_badge(d.dpr), .Fixed(46.0), .Fixed(22.0), badge, .Device(.CycleDpr))
+        v.describe_label("Cycle device pixel ratio")
+        v.button_box("dev_ua", device_ua_label(d.ua_kind), .Fixed(58.0), .Fixed(22.0), badge, .Device(.CycleUa))
+        v.describe_label("Cycle User-Agent")
+        if d.saving {
+            v.text_field("dev_save_name", "Preset name…", s.device_name, ui.FieldSpec { w: .Fixed(120.0), h: .Fixed(24.0), style: dim_input }, { move c => .Device(.EditSaveName(c)) })
+            v.on_key(.Enter, ui.Mods {}, .Device(.ConfirmSave))
+            v.on_key(.Escape, ui.Mods {}, .Device(.CancelSave))
+            v.button_box("dev_save_ok", "Save", .Fixed(46.0), .Fixed(24.0), pill, .Device(.ConfirmSave))
+            v.button_box("dev_save_no", "×", .Fixed(22.0), .Fixed(24.0), icon_btn, .Device(.CancelSave))
+        } else {
+            v.button_box("dev_save", "+ Save", .Fixed(54.0), .Fixed(22.0), icon_btn, .Device(.OpenSave))
+            v.describe_label("Save current settings as custom preset")
+        }
+        v.spacer("dev_gap", .Fill, .Fixed(1.0))
+        v.text("dev_scale", "${scale_pct}%", muted)
+        v.button_box("dev_close", "×", .Fixed(24.0), .Fixed(24.0), icon_btn, .DeviceToggle)
+        v.describe_label("Exit Device Mode")
+    }
+}
+
+/// Draws the preset dropdown overlay when `device.menu_open` is true.
+pub fn draw_device_menu(s: Scene, mut v: ui.View<Msg>) {
+    let t = palette_of(s.theme)
+    let d = s.browser.device
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true })
+    let panel = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets { top: 4.0, bottom: 4.0, left: 4.0, right: 4.0 }
+    })
+    let row_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+        hover_bg: .Some(t.border)
+        radius: 5.0
+        pad: ui.Insets { left: 8.0, right: 8.0 }
+    })
+    let row_on = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.accent)
+        bg: .Some(t.bg)
+        hover_bg: .Some(t.border)
+        radius: 5.0
+        pad: ui.Insets { left: 8.0, right: 8.0 }
+    })
+    let del_btn = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        text_align: .Some(.Center)
+        color: .Some(t.muted)
+        hover_color: .Some(ui.Color.from_rgb(0xEF4444, 1.0))
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.border)
+        radius: 4.0
+    })
+
+    v.col("dev_menu_cover", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 10.0, top: DEVICE_BAR + 2.0 }, style: cover }) { mut v =>
+        v.col("dev_menu_panel", ui.Box { w: .Fixed(248.0), h: .Hug, gap: 2.0, style: panel }) { mut v =>
+            for p in d.all_presets() {
+                let is_sel = p.id == d.preset_id
+                let label = "${p.name}  ${p.width}×${p.height}"
+                v.row("pm_${p.id}", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, gap: 4.0 }) { mut v =>
+                    v.button_box("pick_${p.id}", label, .Fill, .Fixed(26.0), if is_sel { row_on } else { row_st }, .Device(.SelectPreset { id: p.id.clone() }))
+                    if p.custom {
+                        v.button_box("del_${p.id}", "×", .Fixed(22.0), .Fixed(22.0), del_btn, .Device(.DeleteCustom { id: p.id.clone() }))
+                        v.describe_label("Delete custom preset")
+                    }
+                }
+            }
+            v.button_box("pm_save", "+ Save Current as Preset…", .Fill, .Fixed(26.0), row_st, .Device(.OpenSave))
+        }
+    }
+    v.on_input { move e =>
+        if e.kind is .Down { .. } { .Send(.Device(.CloseMenu)) } else { .Pass }
+    }
+}
