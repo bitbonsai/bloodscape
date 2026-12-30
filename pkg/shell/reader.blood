@@ -1,0 +1,377 @@
+/// Reader Mode: the article of the page on show as plain text, drawn by the window itself.
+///
+/// The page gives its text to one read-only script and isn't changed, so leaving puts back exactly what was there. What
+/// comes from the page is a stranger's word: it is checked, bounded, and only ever drawn as text.
+namespace shell
+
+/// Height of the strip with the controls, in points.
+pub const READER_BAR: f32 = 38.0
+/// Faces for `.Serif`, registered in `Shown.open`. The system has none among its own.
+const READER_SERIF: u8 = 16
+const READER_SERIF_BOLD: u8 = 17
+pub const READER_SIZES: [u32; 9] = [13, 15, 17, 19, 21, 24, 28, 32, 38]
+priv const READER_SIZE: u32 = 19
+
+/// What the script may answer, in bytes, and what is drawn of it.
+priv const MAX_READER_REPLY: u64 = 8_388_608
+priv const MAX_READER_BLOCKS: u64 = 1_500
+priv const MAX_READER_CHARS: u64 = 700_000
+/// A longer text is cut at a space into several, as each is laid out as a whole.
+priv const READER_PIECE: u64 = 4_000
+
+@derive(Copy, Eq, Show)
+pub enum ReaderKind {
+    Text
+    Heading
+    Item
+    Quote
+    Code
+    /// A caption, or a word from the window.
+    Note
+}
+
+@derive(Eq, Show)
+pub struct ReaderBlock {
+    pub kind: ReaderKind
+    /// 1 to 6 for a heading, how deep an item is from 0.
+    pub level: u32 = 0
+    /// What stands before an item, "" where it goes on.
+    pub mark: str = ""
+    pub text: str
+}
+
+pub struct Article {
+    pub id: u64
+    pub title: str = ""
+    pub byline: str = ""
+    pub minutes: u64 = 1
+    pub blocks: Vec<ReaderBlock> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReaderFont { Serif, Sans, Mono }
+
+@derive(Copy, Eq, Show)
+pub enum ReaderPaper { Light, Sepia, Dark }
+
+/// How articles look, the same in every tab.
+@derive(Copy, Eq)
+pub struct ReaderLook {
+    pub font: ReaderFont = .Serif
+    pub size: u32 = READER_SIZE
+    /// None goes with the window.
+    pub paper: Option<ReaderPaper> = .None
+}
+
+pub fn ReaderLook.paper_on(l: ReaderLook, theme: Appearance) -> ReaderPaper {
+    l.paper ?? (if theme is .Dark { ReaderPaper.Dark } else { ReaderPaper.Light })
+}
+
+pub fn ReaderLook.resize(mut l: ReaderLook, larger: bool) {
+    let at: u64 = 3
+    for i in 0u64..9 { if READER_SIZES[i] == l.size { at = i } }
+    l.size = READER_SIZES[if larger { std.num.min(at + 1, 8) } else { at.saturating_sub(1) }]
+}
+
+/// Control characters, and those that turn the direction of the text around them.
+fn is_unsafe_char(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || c == 0x061C || c == 0x200E || c == 0x200F ||
+        (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+}
+
+/// `raw` without what doesn't belong in a text, in pieces of a bounded length. Code keeps its spaces and empty lines.
+fn reader_pieces(raw: str, code: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let n: u64 = 0
+    let line_end = false
+    for c in raw.chars() {
+        if c == 9 { now.push(if code { "    " } else { " " }); n += 1; continue }
+        if c != 10 && is_unsafe_char(c) { continue }
+        if c == 10 && line_end && !code { continue }
+        line_end = c == 10
+        now.push_scalar(c)
+        n += 1
+        if (n >= READER_PIECE && (line_end || (c == 32 && !code))) || n >= READER_PIECE * 2 {
+            if now.trim() != "" { out.push(if code { now.clone() } else { now.trim().clone() }) }
+            now = ""
+            n = 0
+        }
+    }
+    if now.trim() != "" { out.push(if code { now.clone() } else { now.trim().clone() }) }
+    out
+}
+
+/// One line of at most `most` characters.
+priv fn reader_line(v: std.json.Value, key: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text_of(v, key).chars() {
+        if n == most { break }
+        out.push_scalar(if is_unsafe_char(c) { 32 } else { c })
+        n += 1
+    }
+    out.trim().clone()
+}
+
+/// Words, with two characters of a script that has no spaces between them as one.
+fn count_words(text: str) -> u64 {
+    let words: u64 = 0
+    let wide: u64 = 0
+    let inside = false
+    for c in text.chars() {
+        if c >= 0x2E80 && c <= 0x9FFF { wide += 1; inside = false; continue }
+        let gap = c == 32 || c == 10
+        if !gap && !inside { words += 1 }
+        inside = !gap
+    }
+    words + (wide + 1) / 2
+}
+
+/// The answer to `READER_JS`, none when the page has no article or the answer isn't one.
+pub fn read_article(body: std.json.Value, id: u64) -> Option<Article> {
+    let raw = eval_string_value(body)?
+    if raw.len() > MAX_READER_REPLY { return .None }
+    let v = std.json.decode_value_bytes(std.bytes.of_str(raw), 8) catch { _ => return .None }
+    if !(v.get_view("ok")?.as_bool() ?? false) { return .None }
+    let list = v.get_view("blocks")?
+    if !list.is_array() { return .None }
+    let a = Article { id, title: reader_line(v, "title", 300), byline: reader_line(v, "by", 120) }
+    let cut = if v.get_view("more") is .Some(m) { m.as_bool() ?? false } else { false }
+    let chars: u64 = 0
+    let words: u64 = 0
+    for i in 0..list.len() {
+        let .Some(b) = list.at_view(i) else { continue }
+        let kind: ReaderKind = match text_of(b, "k") {
+            "p" => .Text
+            "h" => .Heading
+            "l" => .Item
+            "q" => .Quote
+            "c" => .Code
+            "n" => .Note
+            _ => continue
+        }
+        let level = std.f64.clamp(number_of(b, "n"), 0.0, 6.0).to_u32()
+        let mark = reader_line(b, "m", 8)
+        for text in reader_pieces(text_of(b, "t"), kind is .Code) {
+            // The title and the author stand above already.
+            if kind is .Heading && text == a.title { continue }
+            if kind is .Text && a.blocks.len() < 3 && a.byline != "" && (text == a.byline || text.ascii_lower_str() == "by ${a.byline.ascii_lower_str()}") { continue }
+            if a.blocks.len() >= MAX_READER_BLOCKS || chars >= MAX_READER_CHARS { cut = true; break }
+            chars += text.len()
+            words += count_words(text)
+            a.blocks.push(ReaderBlock { kind, level, mark: std.mem.take(mut mark), text: text.clone() })
+        }
+    }
+    if a.blocks.is_empty() { return .None }
+    if cut { a.blocks.push(ReaderBlock { kind: .Note, text: "The article goes on. Leave Reader Mode to see the rest on the page." }) }
+    a.minutes = std.num.max(1, (words + 115) / 230)
+    .Some(move a)
+}
+
+/// Whose article it is and how long it takes. The site is the window's own word, so that a page can't pose as another.
+pub fn Article.about(a: Article, place: str) -> str {
+    let time = "${a.minutes} min read"
+    let whose = if place == "" { time } else { "$place · $time" }
+    if a.byline == "" { whose } else { "${a.byline} · $whose" }
+}
+
+// ---- The page on show
+
+/// Whether there is a document that may have an article.
+pub fn Browser.can_read(b: Browser) -> bool {
+    b.gone == "" && b.page.state is .Live && b.page.landed && b.page.pdf.is_none() && b.failure.is_none() && b.page.url != "" && b.page.url != BLANK
+}
+
+/// The number of the article that shows, 0 for none.
+pub fn Browser.reading(b: Browser) -> u64 { if b.page.reader is .Some(a) { a.id } else { 0 } }
+
+pub fn Browser.close_reader(mut b: Browser) {
+    b.page.reader = .None
+    b.page.reader_ask = 0
+}
+
+/// Shows the page's article, or the page again.
+pub fn Browser.toggle_reader(mut b: Browser) {
+    if b.page.reader.is_some() || b.page.reader_ask != 0 { b.close_reader(); return }
+    if !b.can_read() { b.hint = "There is no article to read here."; return }
+    b.articles += 1
+    b.page.reader_ask = b.articles
+    b.hint = ""
+    b.tell("Runtime.evaluate", eval_params(READER_JS), .Reader { id: b.articles })
+}
+
+/// The answer for the article number `id`. One for a page that has gone since is dropped.
+fn Browser.article_came(mut b: Browser, id: u64, failed: bool, body: std.json.Value) {
+    if b.page.reader_ask != id { return }
+    b.page.reader_ask = 0
+    if !failed && read_article(body, id) is .Some(a) {
+        if a.title == "" { a.title = b.page.title.clone() }
+        // Whatever is held down on the page is let go: its release won't reach it.
+        b.act(.Blur)
+        b.page.reader = .Some(move a)
+    } else { b.hint = "There is no article to read on this page." }
+}
+
+/// Whether `a` and `b` are one document, wherever in it they point.
+fn same_document(a: str, b: str) -> bool { a[..a.find("#") ?? a.len()] == b[..b.find("#") ?? b.len()] }
+
+/// How far a key scrolls the article, in points. `high` is the page area's height.
+pub fn reader_scroll(key: ui.KeyIn, mods: ui.Mods, high: f32) -> Option<f32> {
+    let back = mods == ui.Mods { shift: true }
+    if mods != NO_MODS && !(back && key is .Space | .Char { ch: ' ' }) { return .None }
+    let screen = std.f32.max(high - READER_BAR - 40.0, 40.0)
+    match key {
+        .Down => .Some(40.0)
+        .Up => .Some(-40.0)
+        .PageDown => .Some(screen)
+        .PageUp => .Some(0.0 - screen)
+        .Space | .Char { ch: ' ' } => .Some(if back { 0.0 - screen } else { screen })
+        .Home => .Some(-1.0e7)
+        .End => .Some(1.0e7)
+        _ => .None
+    }
+}
+
+// ---- Drawing
+
+@derive(Copy)
+priv struct ReaderInks { paper: ui.Color, ink: ui.Color, quiet: ui.Color, line: ui.Color, fill: ui.Color }
+
+priv fn reader_inks(p: ReaderPaper) -> ReaderInks {
+    let of: [u32; 5] = match p {
+        .Light => [0xFFFFFF, 0x1F2328, 0x656D76, 0xDDE1E6, 0xF3F4F6]
+        .Sepia => [0xF7EFDD, 0x43331F, 0x806B4E, 0xE0D2B4, 0xEFE4CB]
+        .Dark => [0x1B1C1F, 0xD8DADF, 0x9197A1, 0x35373D, 0x27292E]
+    }
+    ReaderInks {
+        paper: ui.Color.from_rgb(of[0], 1.0), ink: ui.Color.from_rgb(of[1], 1.0), quiet: ui.Color.from_rgb(of[2], 1.0)
+        line: ui.Color.from_rgb(of[3], 1.0), fill: ui.Color.from_rgb(of[4], 1.0)
+    }
+}
+
+priv fn reader_font(l: ReaderLook, times: f32, bold: bool) -> ui.Font {
+    let pt = (l.size.to_f32() * times).round()
+    let face = match l.font {
+        .Serif => if bold { READER_SERIF_BOLD } else { READER_SERIF }
+        .Sans => if bold { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+        .Mono => ui.FACE_MONO
+    }
+    // Whole lines, or the last one loses the ends of its letters.
+    ui.Font { line_height: (pt * (if bold { 1.3 } else { 1.6 })).round(), trim_line_height: false, ..ui.Font.sized(pt, face) }
+}
+
+/// Each article begins at its top, so each has a scroll of its own.
+fn reader_scroll_id(id: u64) -> ui.Id { page_id().child("in_clip").child("page_anim").child("reader").child("reader_text_$id") }
+
+/// What the drawn article depends on, in one number.
+fn reader_rev(id: u64, look: ReaderLook, paper: ReaderPaper) -> u64 {
+    let font: u64 = match look.font { .Serif => 0, .Sans => 1, .Mono => 2 }
+    let on: u64 = match paper { .Light => 0, .Sepia => 1, .Dark => 2 }
+    id * 1024 + look.size.to_u64() * 16 + font * 4 + on
+}
+
+fn draw_reader(s: Scene, a: Article, mut v: ui.View<Msg>) {
+    let look = s.browser.reader_look
+    let paper = look.paper_on(s.theme)
+    let c = reader_inks(paper)
+    let sheet = v.style(ui.Style { bg: .Some(c.paper), clip_children: true })
+    v.col("reader", ui.Box { w: .Fill, h: .Fill, style: sheet }) { mut v =>
+        draw_reader_bar(look, paper, c, mut v)
+        v.scroll("reader_text_${a.id}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                let pt = look.size.to_f32()
+                let column = ui.Box { w: .Fill, h: .Hug, max_w: pt * 36.0, gap: pt * 0.75, pad: ui.Insets { left: 24.0, right: 24.0, top: 40.0, bottom: 96.0 } }
+                // Built again only when something about it changes, not each time the page beneath sends a word.
+                v.col_rev("article", reader_rev(a.id, look, paper), column) { mut v => draw_article(a, short_place(place_of(s.browser.page.url)), look, c, mut v) }
+            }
+        }
+    }
+}
+
+priv fn draw_article(a: Article, place: str, look: ReaderLook, c: ReaderInks, mut v: ui.View<Msg>) {
+    let pt = look.size.to_f32()
+    let text = v.style(ui.Style { font: reader_font(look, 1.0, false), color: .Some(c.ink) })
+    let quiet = v.style(ui.Style { font: reader_font(look, 1.0, false), color: .Some(c.quiet) })
+    let small = v.style(ui.Style { font: reader_font(look, 0.8, false), color: .Some(c.quiet) })
+    let code = v.style(ui.Style { font: ui.Font { line_height: (pt * 1.3).round(), trim_line_height: false, ..ui.Font.sized((pt * 0.82).round(), ui.FACE_MONO) }, color: .Some(c.ink) })
+    let code_box = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0, clip_children: true, pad: ui.Insets.all(14.0) })
+    let bar = v.style(ui.Style { bg: .Some(c.line), radius: 1.5 })
+    let title = v.style(ui.Style { font: reader_font(look, 1.9, true), color: .Some(c.ink) })
+    let head = v.style(ui.Style { font: reader_font(look, 1.45, true), color: .Some(c.ink) })
+    let head3 = v.style(ui.Style { font: reader_font(look, 1.2, true), color: .Some(c.ink) })
+    let head4 = v.style(ui.Style { font: reader_font(look, 1.05, true), color: .Some(c.ink) })
+    if a.title != "" {
+        v.text_box("title", a.title, .Fill, .Hug, title)
+        v.describe_heading()
+    }
+    v.text_box("about", a.about(place), .Fill, .Hug, small)
+    v.rect("rule", ui.Box { h: .Fixed(1.0), style: bar })
+    for i in 0..a.blocks.len() {
+        let b = a.blocks[i]
+        match b.kind {
+            .Text => v.item_styled(i, b.text, text)
+            .Note => v.item_styled(i, b.text, small)
+            .Heading => {
+                v.item_styled(i, b.text, if b.level <= 2 { head } else if b.level == 3 { head3 } else { head4 })
+                v.describe_heading()
+            }
+            .Code => v.col_ix(i, ui.Box { style: code_box }) { mut v => v.text_box("text", b.text, .Fill, .Hug, code) }
+            .Quote => v.row_ix(i, ui.Box { gap: pt * 0.8 }) { mut v =>
+                v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, style: bar })
+                v.text_box("text", b.text, .Fill, .Hug, quiet)
+            }
+            .Item => v.row_ix(i, ui.Box { gap: pt * 0.4 }) { mut v =>
+                if b.level > 0 { v.spacer("in", .Fixed(b.level.to_f32() * pt * 1.6), .Fixed(1.0)) }
+                v.text_box("mark", b.mark, .Fixed(pt * 1.6), .Hug, quiet)
+                v.text_box("text", b.text, .Fill, .Hug, text)
+            }
+        }
+    }
+}
+
+priv fn draw_reader_bar(look: ReaderLook, paper: ReaderPaper, c: ReaderInks, mut v: ui.View<Msg>) {
+    let push = ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(c.quiet), hover_color: .Some(c.ink), radius: 5.0
+        bg: .Some(c.paper), hover_bg: .Some(c.fill), pressed_bg: .Some(c.line)
+    }
+    let off = v.style(push)
+    let on = v.style(ui.Style { color: .Some(c.ink), bg: .Some(c.fill), ..push })
+    let words = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(c.quiet) })
+    let strip = v.style(ui.Style { bg: .Some(c.paper), border_w: 1.0, border: .Some(c.line), pad: ui.Insets { left: 12.0, right: 12.0 }, clip_children: true })
+    v.row("reader_bar", ui.Box { h: .Fixed(READER_BAR), align: .Center, gap: 4.0, style: strip }) { mut v =>
+        // First, so that a narrow window doesn't cut it off.
+        v.button_box("exit", "Exit Reader", .Fixed(88.0), .Fixed(24.0), on, .ReaderClose)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        for (name, font) in [("Serif", ReaderFont.Serif), ("Sans", ReaderFont.Sans), ("Mono", ReaderFont.Mono)] {
+            v.button_box(name, name, .Fixed(58.0), .Fixed(24.0), if look.font == font { on } else { off }, .ReaderSetFont(font))
+        }
+        v.spacer("gap2", .Fixed(10.0), .Fixed(1.0))
+        v.button_box("smaller", "A−", .Fixed(30.0), .Fixed(24.0), off, .ReaderSize { larger: false })
+        v.text_box("size", "${look.size}", .Fixed(24.0), .Fixed(18.0), words)
+        v.button_box("larger", "A+", .Fixed(30.0), .Fixed(24.0), off, .ReaderSize { larger: true })
+        v.spacer("gap3", .Fixed(10.0), .Fixed(1.0))
+        for (name, p) in [("Light", ReaderPaper.Light), ("Sepia", ReaderPaper.Sepia), ("Dark", ReaderPaper.Dark)] {
+            v.button_box(name, name, .Fixed(58.0), .Fixed(24.0), if paper == p { on } else { off }, .ReaderSetPaper(p))
+        }
+    }
+}
+
+/// Scrolls the article as a wheel over its middle would, so that both stop at the same ends.
+fn Shown.turn_reader(mut w: Shown) -> bool {
+    let dy = std.mem.replace(mut w.scene.reader_scroll, 0.0)
+    let id = w.scene.browser.reading()
+    if dy == 0.0 || id == 0 { return false }
+    let .Some(ix) = w.runner.find_slot(.Main) else { return false }
+    let .Some(slot) = w.runner.take_slot(ix) else { return false }
+    if slot.session.scene.rect_of(reader_scroll_id(id)) is .Some(r) {
+        slot.session.scene.input_with(mut w.scene, .Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy }, draw_scene, { mut s, move m, move c => update_scene(mut s, move m, mut c); move c })
+    }
+    w.runner.restore_slot(ix, move slot)
+    true
+}
+
+/// Finds the article and gives it as JSON: `ok`, `title`, `by`, `more` when it was cut, and `blocks` with a kind `k`, level
+/// `n`, mark `m` and text `t`. Paragraphs score for the elements around them, by length and commas and against links, and
+/// the text of the best one's article is walked. It only reads: nothing in the document is set, added or marked.
+const READER_JS: str = "(function(){try{var SKIP={SCRIPT:1,STYLE:1,NOSCRIPT:1,TEMPLATE:1,BUTTON:1,SELECT:1,TEXTAREA:1,INPUT:1,SVG:1,CANVAS:1,IFRAME:1,OBJECT:1,VIDEO:1,AUDIO:1,NAV:1,ASIDE:1,FOOTER:1,FORM:1,DIALOG:1,MENU:1};var INLINE={A:1,ABBR:1,B:1,BDI:1,BDO:1,BIG:1,CITE:1,CODE:1,DATA:1,DEL:1,DFN:1,EM:1,FONT:1,I:1,IMG:1,INS:1,KBD:1,LABEL:1,MARK:1,OUTPUT:1,PICTURE:1,Q:1,RUBY:1,S:1,SAMP:1,SMALL:1,SPAN:1,STRONG:1,SUB:1,SUP:1,TIME:1,TT:1,U:1,VAR:1,WBR:1};var JUNK=/(^|[\\s_-])(comments?|shar(e|ing)|social|related|recommended|newsletter|promo|advert|ads?|breadcrumbs?|sidebar|editsection|noprint|sr-only|visually-hidden|screen-reader-text|toc|infobox|navbox|hatnote|catlinks|reflist|references|printfooter|coordinates)(?![a-z0-9])/i,ROLE=/^(navigation|complementary|search|dialog|menu|toolbar|contentinfo)/;function tag(e){return String(e.tagName||'').toUpperCase();}function clean(s){return String(s||'').replace(/\\s+/g,' ').trim();}function meta(n){var m=document.querySelector('meta[name=\"'+n+'\"],meta[property=\"'+n+'\"]');return m?clean(m.getAttribute('content')):'';}function hidden(e){if(e.hasAttribute('hidden')||e.getAttribute('aria-hidden')==='true')return true;var s=window.getComputedStyle(e);return !!s&&(s.display==='none'||s.visibility==='hidden');}function gone(e){for(var c=e;c;c=c.parentElement)if(hidden(c))return true;return false;}var points=new Map();function add(e,n){if(e&&e.nodeType===1)points.set(e,(points.get(e)||0)+n);}var all=document.querySelectorAll('p,pre,blockquote,li,td,div,section,article');for(var i=0;i<all.length&&i<8000;i++){var e=all[i],own=!/^(P|PRE|BLOCKQUOTE|LI)/.test(tag(e)),t='';if(own){for(var c=e.firstChild;c;c=c.nextSibling)if(c.nodeType===3)t+=c.nodeValue;}else t=e.textContent;t=clean(t);if(t.length<(own?80:25)||e.closest('nav,aside,footer'))continue;var linked=0,as=e.querySelectorAll('a');for(var j=0;j<as.length;j++)linked+=clean(as[j].textContent).length;var n=(1+t.split(/[,、，]/).length+Math.min(t.length/100,3))*Math.max(0,1-linked/t.length);if(own){add(e,n);add(e.parentElement,n/2);}else{add(e.parentElement,n);add(e.parentElement&&e.parentElement.parentElement,n/2);}}var best=Array.from(points.entries()).sort(function(a,b){return b[1]-a[1];}),top=null;for(var i=0;i<best.length&&i<20;i++)if(!gone(best[i][0])){top=best[i][0];break;}if(!top)return '{\"ok\":false}';var root=top.closest('[itemprop~=\"articleBody\"]')||top.closest('article')||top.closest('main,[role=\"main\"]')||top;var out=[],total=0,prose=0,more=false,buf='',lists=0,cur={k:'p',n:0,m:''};function put(k,n,m,t){if(!t)return;if(out.length>=1500||total>=600000){more=true;return;}total+=t.length;if(k==='p'||k==='q'||k==='l')prose+=t.length;out.push({k:k,n:n,m:m,t:t.slice(0,600000)});}function flush(){var t=buf.split('\\n').map(clean).filter(Boolean).join('\\n');buf='';if(t){put(cur.k,cur.n,cur.m,t);cur.m='';}}function walk(e,deep){if(deep>200)return;var num=parseInt(e.getAttribute('start')||'1',10)||1,ordered=tag(e)==='OL';for(var n=e.firstChild;n&&!more;n=n.nextSibling){if(n.nodeType===3){buf+=n.nodeValue.replace(/\\s+/g,' ');continue;}if(n.nodeType!==1)continue;var t=tag(n);if(t==='BR'){buf+='\\n';continue;}if(!n.contains(top)&&(SKIP[t]||JUNK.test((n.getAttribute('class')||'')+' '+(n.getAttribute('id')||''))||ROLE.test(n.getAttribute('role')||'')||hidden(n)))continue;if(t==='SUP'&&n.querySelector('a[href^=\"#\"]'))continue;if(INLINE[t]){walk(n,deep+1);continue;}if(t==='TD'||t==='TH'){if(clean(buf))buf+=' | ';walk(n,deep+1);continue;}flush();if(t==='PRE'){put('c',0,'',n.textContent.replace(/\\s+(?![\\s\\S])/,''));continue;}var was=cur,list=t==='UL'||t==='OL';if(/^H[1-6]/.test(t)&&t.length===2)cur={k:'h',n:+t.charAt(1),m:''};else if(t==='BLOCKQUOTE')cur={k:'q',n:0,m:''};else if(t==='LI')cur={k:'l',n:Math.max(0,Math.min(lists-1,5)),m:ordered?(num++)+'.':'•'};else if(t==='FIGCAPTION'||t==='CAPTION')cur={k:'n',n:0,m:''};if(list)lists++;walk(n,deep+1);flush();if(list)lists--;cur=was;}}walk(root,0);flush();if(prose<140)return '{\"ok\":false}';var h=root.querySelector('h1'),name=clean(document.title);if(!h){var d=document.querySelector('h1');if(d&&clean(d.textContent)&&name.indexOf(clean(d.textContent))>=0)h=d;}var title=(h&&clean(h.textContent))||meta('og:title')||name;var by=meta('author');if(!by||/^https?:/i.test(by)){var a=document.querySelector('[itemprop~=\"author\"],[rel~=\"author\"],.byline,.author');by=a?clean(a.textContent):'';}return JSON.stringify({ok:true,title:title.slice(0,300),by:by.length>120?'':by,more:more,blocks:out});}catch(x){return '{\"ok\":false}';}})()"

@@ -1,0 +1,206 @@
+namespace shell
+
+/// Base64 of `samples` as the page process sends them.
+priv fn pcm(samples: [f32]) -> str {
+    let raw: Vec<u8> = []
+    for s in samples {
+        let bits = s.to_bits()
+        for k in 0u32..4u32 { raw.push(((bits >> (k * 8)) & 0xff).to_u8()) }
+    }
+    std.enc.base64_str(raw, .Standard)
+}
+
+priv fn sound(epoch: u32, page: str, ctx: str, rate: str, channels: str, data: str) -> str {
+    "{\"epoch\":$epoch,\"page\":\"$page\",\"ctx\":$ctx,\"rate\":$rate,\"channels\":$channels,\"pcm\":\"$data\"}"
+}
+
+priv fn heard_as(text: str) -> Option<AudioNote> { read_audio(std.json.Value.parse(text) ?? .Null) }
+
+priv fn note(page: u64, context: u32, frames: u64) -> AudioNote {
+    AudioNote { page, context, rate: 48000.0, channels: 2, samples: Vec.filled<f32>(frames * 2, 0.25) }
+}
+
+/// What went to the speakers: outputs opened, closed and started, samples written, and how many still fit.
+priv struct Tally { opened: u64 = 0, closed: u64 = 0, started: u64 = 0, samples: u64 = 0, room: u64 = 1_000_000, broken: bool = false }
+
+priv layer FakeSpeakers(move s: Shared<Mutex<Tally>>): Speakers {
+    fn open(_rate: f64, _channels: u32) -> u64 { s.with_mutex { mut x => if x.broken { 0u64 } else { x.opened += 1; x.opened } } }
+    fn write(_output: u64, samples: [f32]) -> u64 {
+        let n = samples.len
+        s.with_mutex { mut x => let fits = std.num.min(n, x.room); x.room -= fits; x.samples += fits; fits }
+    }
+    fn start(_output: u64) { s.with_mutex { mut x => x.started += 1 } }
+    fn close(_output: u64) { s.with_mutex { mut x => x.closed += 1 } }
+}
+
+test "a piece of sound is read as the page process writes it" {
+    let .Some(n) = heard_as(sound(1, "77", "65537", "44100.0", "2", pcm([0.5, -0.5, 0.25, 1.0]))) else { assert false; return }
+    assert n.page == 77 && n.context == 65537 && n.rate == 44100.0 && n.channels == 2
+    assert n.samples == [0.5f32, -0.5, 0.25, 1.0]
+}
+
+test "samples that aren't numbers or are too loud can't reach the speakers" {
+    let .Some(n) = heard_as(sound(1, "1", "0", "48000", "1", pcm([std.f32.from_bits(0x7FC00000), std.f32.from_bits(0x7F800000), 900.0, -3.0]))) else { assert false; return }
+    assert n.samples == [0.0f32, 0.0, 1.0, -1.0]
+}
+
+test "a rate, channel count or length out of bounds is refused" {
+    let ok = pcm([0.1, 0.1, 0.1, 0.1])
+    assert heard_as(sound(1, "1", "0", "8000", "1", ok)).is_some() && heard_as(sound(1, "1", "0", "192000", "4", ok)).is_some()
+    for rate in ["7999", "192001", "0", "-48000", "1e999", "\"48000\"", "null"] { assert heard_as(sound(1, "1", "0", rate, "1", ok)).is_none() }
+    for channels in ["0", "9", "-1", "1.5", "4294967297", "null"] { assert heard_as(sound(1, "1", "0", "48000", channels, ok)).is_none() }
+    for ctx in ["-1", "0.5", "4294967296", "null"] { assert heard_as(sound(1, "1", ctx, "48000", "1", ok)).is_none() }
+    for page in ["", "-1", "x"] { assert heard_as(sound(1, page, "0", "48000", "1", ok)).is_none() }
+    // Nothing, no base64, half a sample, half a frame.
+    for data in ["", "????", "AAA=", pcm([0.1])] { assert heard_as(sound(1, "1", "0", "48000", "2", data)).is_none() }
+    // A fifth of a second at 8 kHz is 1600 samples.
+    assert heard_as(sound(1, "1", "0", "8000", "1", pcm(Vec.filled<f32>(1600, 0.1)))).is_some()
+    assert heard_as(sound(1, "1", "0", "8000", "1", pcm(Vec.filled<f32>(1604, 0.1)))).is_none()
+    assert heard_as("{}").is_none() && heard_as("[]").is_none()
+}
+
+test "an output collects a little before it plays, and closes when its context goes quiet" {
+    let speakers = Shared.new_mutex(Tally {})
+    defer speakers.release_mutex()
+    provide { FakeSpeakers(speakers.share()) } {
+        let d = AudioDeck {}
+        let now: u64 = 5_000_000_000
+        for i in 0u64..4 {
+            d.notes.push(note(1, 0, 480))
+            let next = d.turn(now + i * 10_000_000)
+            assert next == now + i * 10_000_000 + AUDIO_IDLE && !d.outs[0].running
+        }
+        d.notes.push(note(1, 0, 480))
+        let _ = d.turn(now + 40_000_000)
+        assert d.outs.len() == 1 && d.outs[0].running
+        speakers.with_mutex { x => assert x.opened == 1 && x.started == 1 && x.samples == 4800 && x.closed == 0 }
+        assert d.turn(now + 900_000_000) != 0 && d.outs.len() == 1
+        assert d.turn(now + 40_000_000 + AUDIO_IDLE) == 0 && d.outs.is_empty()
+        speakers.with_mutex { x => assert x.closed == 1 }
+    }
+}
+
+test "at most eight contexts sound at once" {
+    let speakers = Shared.new_mutex(Tally {})
+    defer speakers.release_mutex()
+    provide { FakeSpeakers(speakers.share()) } {
+        let d = AudioDeck {}
+        for i in 0u32..12 { d.notes.push(note(1, i, 100)) }
+        let _ = d.turn(1)
+        assert d.outs.len() == MAX_AUDIO_OUTPUTS
+        d.close()
+        speakers.with_mutex { x => assert x.opened == 8 && x.closed == 8 }
+    }
+}
+
+test "a context with another rate gets an output of its own, and a full one begins anew" {
+    let speakers = Shared.new_mutex(Tally {})
+    defer speakers.release_mutex()
+    provide { FakeSpeakers(speakers.share()) } {
+        let d = AudioDeck {}
+        d.notes.push(note(1, 0, 100))
+        d.notes.push(AudioNote { page: 1, context: 0, rate: 44100.0, channels: 2, samples: [0.0, 0.0] })
+        let _ = d.turn(1)
+        assert d.outs.len() == 1 && d.outs[0].rate == 44100.0
+        speakers.with_mutex { mut x => assert x.opened == 2 && x.closed == 1; x.room = 1 }
+        d.notes.push(AudioNote { page: 1, context: 0, rate: 44100.0, channels: 2, samples: [0.0, 0.0] })
+        let _ = d.turn(2)
+        assert d.outs.is_empty()
+        speakers.with_mutex { x => assert x.closed == 2 }
+    }
+}
+
+test "what piled up while the window was held up is skipped, not played late" {
+    let speakers = Shared.new_mutex(Tally {})
+    defer speakers.release_mutex()
+    provide { FakeSpeakers(speakers.share()) } {
+        let d = AudioDeck {}
+        for _ in 0u64..100 { d.notes.push(note(1, 0, 480)) }
+        let _ = d.turn(1)
+        // A second came. What starts it, 150 ms more and the piece that goes past that are taken.
+        assert d.outs[0].ahead < 48000.0 * 0.22 && d.outs[0].skipped > 30_000
+        // By then the speakers have caught up.
+        d.notes.push(note(1, 0, 480))
+        let _ = d.turn(500_000_000)
+        assert d.outs[0].ahead == 480.0
+        d.close()
+    }
+}
+
+test "without a device nothing is written, and not every piece asks for one" {
+    let speakers = Shared.new_mutex(Tally { broken: true })
+    defer speakers.release_mutex()
+    provide { FakeSpeakers(speakers.share()) } {
+        let d = AudioDeck {}
+        for i in 0u64..5 { d.notes.push(note(1, 0, 480)); let _ = d.turn(i + 1) }
+        assert d.outs.len() == 1 && d.outs[0].output == 0
+        d.close()
+        speakers.with_mutex { x => assert x.samples == 0 && x.closed == 0 }
+    }
+}
+
+/// Page `n` of `with_tabs` plays something under the epoch `epoch`.
+priv fn plays(mut s: Scene, n: u64, epoch: u32, page: str) { page_event(mut s, n, "Page.bloodscapeAudio", sound(epoch, page, "0", "48000", "1", pcm([0.5, 0.5]))) }
+
+test "only the tab on show is heard, under its own epoch" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    plays(mut s, 1, s.browser.epoch, "10")
+    assert s.browser.audio.notes.len() == 1
+    plays(mut s, 1, s.browser.epoch - 1, "10")
+    plays(mut s, 0, s.browser.epoch, "10")
+    assert s.browser.audio.notes.len() == 1
+    s.browser.audio.reset = false
+    act_on(mut s, .PickNth { n: 1 })
+    assert s.browser.audio.reset && s.browser.audio.notes.is_empty()
+}
+
+test "sound ends with its document, also when the next is of the same site" {
+    let speakers = Shared.new_mutex(Tally {})
+    defer speakers.release_mutex()
+    provide { FakeSpeakers(speakers.share()) } {
+        let f = Fake {}
+        let s = with_tabs(mut f, 1)
+        s.browser.audio.reset = false
+        plays(mut s, 0, s.browser.epoch, "10")
+        let _ = s.browser.audio.turn(1)
+        assert s.browser.audio.outs.len() == 1
+        // A step within the document changes nothing.
+        page_event(mut s, 0, "Page.navigatedWithinDocument", "{\"frameId\":\"T0\",\"url\":\"https://t0.test/#a\"}")
+        assert !s.browser.audio.reset
+        lands(mut s, 0, "https://t0.test/next", "Next")
+        // What the old document still had on its way is too late.
+        plays(mut s, 0, s.browser.epoch, "10")
+        assert s.browser.audio.notes.is_empty()
+        plays(mut s, 0, s.browser.epoch, "11")
+        let _ = s.browser.audio.turn(2)
+        assert s.browser.audio.outs.len() == 1 && s.browser.audio.outs[0].page == 11
+        speakers.with_mutex { x => assert x.opened == 2 && x.closed == 1 }
+    }
+}
+
+test "a closed tab, a crash and the browser's end leave no output open" {
+    for how in 0u64..3 {
+        let speakers = Shared.new_mutex(Tally {})
+        defer speakers.release_mutex()
+        provide { FakeSpeakers(speakers.share()) } {
+            let f = Fake {}
+            let s = with_tabs(mut f, 2)
+            plays(mut s, 1, s.browser.epoch, "10")
+            let _ = s.browser.audio.turn(1)
+            assert s.browser.audio.outs.len() == 1
+            match how {
+                0 => act_on(mut s, .CloseThis)
+                1 => hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T1\"}}")
+                _ => s.browser.hear(.Gone { why: "it closed its pipe" })
+            }
+            assert s.browser.audio.turn(2) == 0 && s.browser.audio.outs.is_empty()
+            speakers.with_mutex { x => assert x.opened == 1 && x.closed == 1 }
+        }
+    }
+}
+
+test "sound alone doesn't make the window draw" {
+    assert !note_needs_redraw(read_note(std.bytes.of_str("{\"method\":\"Page.bloodscapeAudio\",\"sessionId\":\"S\",\"params\":{}}")))
+    assert note_needs_redraw(read_note(std.bytes.of_str("{\"method\":\"Page.frameStartedLoading\",\"sessionId\":\"S\",\"params\":{}}")))
+}
