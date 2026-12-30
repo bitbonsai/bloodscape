@@ -1283,14 +1283,49 @@ priv fn Host.has_pending_audio_ended(h: Host) -> bool {
     false
 }
 
-/// Pump all running live AudioContexts for elapsed `dt_sec` and dispatch any `ended` events.
+/// True when any live AudioContext in any runtime of this Page (top document or iframes)
+/// is currently running and has active graph nodes.
+pub fn Page.has_running_audio(p: Page) -> bool {
+    let n = p.runtimes.len_linear()
+    for r in 0u64..n {
+        if p.runtimes[r].host.has_running_audio() { return true }
+    }
+    p.host.has_running_audio()
+}
+
+/// Pump all running live AudioContexts across all runtimes (top document + iframes) for elapsed
+/// `dt_sec`, disambiguate `ctx_ix` by runtime serial so frames never collide, and dispatch
+/// `ended` events in each context's owning runtime.
 pub fn Page.pump_audio(mut p: Page, dt_sec: f64) -> Vec<AudioChunk> {
-    let chunks = p.host.pump_audio_dt(dt_sec)
-    if p.host.has_pending_audio_ended() {
-        if p.open_heap(p.top) is .Some(heap) {
+    let out: Vec<AudioChunk> = []
+    let n = p.runtimes.len_linear()
+    let ended_realms: Vec<u32> = []
+    for r in 0u64..n {
+        let serial = p.runtimes[r].serial
+        let chunks = p.runtimes[r].host.pump_audio_dt(dt_sec)
+        for ch in chunks {
+            let unique_id = ((serial & 0xffff) << 16) | (ch.ctx_ix & 0xffff)
+            out.push(AudioChunk { ctx_ix: unique_id, sample_rate: ch.sample_rate, channels: ch.channels, samples: ch.samples.clone() })
+        }
+        if p.runtimes[r].host.has_pending_audio_ended() {
+            ended_realms.push(r.to_u32())
+        }
+    }
+    // Dispatch `ended` events inside each owning runtime with the host lent properly.
+    for realm_ix in ended_realms {
+        let back = p.host.at
+        let doc = p.top
+        for d in 0u32..p.host.documents() {
+            if frame_view(p.host, d).scripts.realm == realm_ix {
+                doc = d
+                break
+            }
+        }
+        if p.open_heap(doc) is .Some(heap) {
             flush_audio_ended(mut p.runtimes[heap.ix])
             p.close_heap(heap)
         }
+        p.host.enter(back)
     }
-    move chunks
+    move out
 }

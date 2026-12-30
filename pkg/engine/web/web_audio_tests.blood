@@ -274,3 +274,45 @@ test "Web Audio: disconnect(AudioParam) removes only the targeted AudioParam lin
     // If disconnect(g1.gain) removed only g1.gain, g2.gain still receives +1.0 so output is ~1.0 (not 0.0 and not 2.0).
     assert win_eval(mut rt, "Math.abs(rendered.getChannelData(0)[10] - 1.0) < 0.01")? == js.TRUE
 }
+
+test "Web Audio: Page.pump_audio reads script-created AudioContext in runtime slots, advances currentTime, and fires onended" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><script>
+        window.__ended = 0;
+        window.__ctx = new AudioContext({ sampleRate: 8000 });
+        var osc = __ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = 400;
+        osc.onended = function() { window.__ended++; };
+        osc.connect(__ctx.destination);
+        osc.start(0);
+        osc.stop(0.05);
+        </script>
+    """, "https://audio.test/")
+    // Context lives in p.runtimes[realm].host.slots, not p.host.slots.
+    assert p.has_running_audio()
+    let c1 = p.pump_audio(0.025)
+    assert c1.len() == 1 && c1[0].sample_rate == 8000.0 && c1[0].channels == 2 && c1[0].samples.len() == 400
+    let peak: f32 = 0.0
+    for s in c1[0].samples {
+        let a = if s < 0.0 { 0.0 - s } else { s }
+        if a > peak { peak = a }
+    }
+    assert peak > 0.9
+
+    // Verify currentTime advanced and onended has not fired yet.
+    if p.open_heap(p.top) is .Some(h1) {
+        assert win_eval(mut p.runtimes[h1.ix], "__ctx.currentTime >= 0.02 && __ended === 0")? == js.TRUE
+        p.close_heap(h1)
+    } else { assert false }
+
+    // Pump past 0.05s stop time => onended fires inside the owning runtime.
+    let c2 = p.pump_audio(0.05)
+    assert c2.len() == 1
+    if p.open_heap(p.top) is .Some(h2) {
+        assert win_eval(mut p.runtimes[h2.ix], "__ctx.currentTime >= 0.07 && __ended === 1")? == js.TRUE
+        p.close_heap(h2)
+    } else { assert false }
+}
