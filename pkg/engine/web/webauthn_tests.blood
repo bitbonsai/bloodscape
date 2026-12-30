@@ -169,4 +169,89 @@ test "WebAuthn rejects insecure origin and RP-ID mismatch with SecurityError" {
             publicKey: { rpId: 'example.com', challenge: ch2 }
         }).catch(e => put('http:' + e.name));
     """, "http:SecurityError")?
+
+    // PSL public suffix RP IDs (co.uk, github.io) must reject with SecurityError
+    rt.host.doc.url = "https://evil.co.uk/"
+    assert nav_gives(mut rt, """
+        const ch3 = new Uint8Array([9, 8, 7, 6]);
+        navigator.credentials.get({
+            publicKey: { rpId: 'co.uk', challenge: ch3 }
+        }).catch(e => put('psl1:' + e.name));
+    """, "psl1:SecurityError")?
+    rt.host.doc.url = "https://alice.github.io/"
+    assert nav_gives(mut rt, """
+        const ch4 = new Uint8Array([9, 8, 7, 6]);
+        navigator.credentials.create({
+            publicKey: {
+                rp: { name: 'GH', id: 'github.io' },
+                user: { id: new Uint8Array([1]), name: 'u', displayName: 'U' },
+                challenge: ch4,
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }]
+            }
+        }).catch(e => put('psl2:' + e.name));
+    """, "psl2:SecurityError")?
+}
+
+test "WebAuthn rejects unsupported residentKey required and cross-platform attachment" {
+    let rt = nav_lab()?
+    defer rt.close()
+    rt.host.platform.webauthn_bridge = true
+    assert nav_gives(mut rt, """
+        const ch = new Uint8Array([1, 2, 3, 4]);
+        navigator.credentials.create({
+            publicKey: {
+                rp: { name: 'A', id: 'a.test' },
+                user: { id: new Uint8Array([1]), name: 'u', displayName: 'U' },
+                challenge: ch,
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                authenticatorSelection: { residentKey: 'required' }
+            }
+        }).catch(e => put('rk:' + e.name));
+        navigator.credentials.create({
+            publicKey: {
+                rp: { name: 'A', id: 'a.test' },
+                user: { id: new Uint8Array([1]), name: 'u', displayName: 'U' },
+                challenge: ch,
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                authenticatorSelection: { authenticatorAttachment: 'cross-platform' }
+            }
+        }).catch(e => put('cp:' + e.name));
+    """, "rk:NotSupportedError|cp:NotSupportedError")?
+}
+
+test "WebAuthn bridge sends raw challenge, emits cancel on abort, and drops stale post-navigation replies" {
+    let rt = nav_lab()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.com/login"
+    rt.host.platform.webauthn_bridge = true
+    assert nav_gives(mut rt, """
+        const ctrl = new AbortController();
+        navigator.credentials.get({
+            publicKey: { rpId: 'example.com', challenge: new Uint8Array([1, 2, 3, 4]), timeout: 5000 },
+            signal: ctrl.signal
+        }).catch(e => put('aborted:' + e.name));
+        ctrl.abort();
+    """, "aborted:AbortError")?
+    let msgs = rt.host.take_webauthn_requests()
+    assert msgs.len() == 2
+    // First message is webauthn_req with raw base64url challenge (NOT clientDataJSON) and clamped timeoutMs
+    assert msgs[0].contains("\"op\":\"webauthn_req\"")
+    assert msgs[0].contains("\"challenge\":\"AQIDBA\"")
+    assert !msgs[0].contains("\"clientDataJSON\"")
+    assert msgs[0].contains("\"timeoutMs\":5000")
+    // Second message is webauthn_cancel for the aborted request
+    assert msgs[1].contains("\"op\":\"webauthn_cancel\"")
+
+    // Start a request, then simulate navigation (platform_reset): cancel op emitted and routes cleared
+    assert nav_gives(mut rt, """
+        navigator.credentials.get({
+            publicKey: { rpId: 'example.com', challenge: new Uint8Array([5, 6, 7, 8]) }
+        }).then(() => put('should-not-deliver'));
+    """, "")?
+    let _ = rt.host.take_webauthn_requests()
+    assert rt.host.platform.webauthn_routes.len() == 1
+    platform_reset(mut rt.host.platform)
+    assert rt.host.platform.webauthn_routes.is_empty()
+    let cancel_msgs = rt.host.take_webauthn_requests()
+    assert cancel_msgs.len() == 1 && cancel_msgs[0].contains("\"op\":\"webauthn_cancel\"")
 }

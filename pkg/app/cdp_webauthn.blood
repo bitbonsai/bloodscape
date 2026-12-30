@@ -1,28 +1,28 @@
 /// Sandbox-safe WebAuthn IPC bridge between sandboxed page processes and the unsandboxed parent process.
-/// Page processes never call `webauthn.Native`; they send `FRAME_CTL` `webauthn_req` JSON messages,
-/// and the parent process executes `webauthn.platform_create` / `webauthn.platform_get` and replies
-/// with `FRAME_CTL` `webauthn_res`.
+/// - Page processes never hold `webauthn.Native` or touch Keychain/LocalAuthentication.
+/// - Parent process constructs `clientDataJSON` from its own trusted target URL/origin and raw challenge.
+/// - Parent process validates RP-ID using PSL (`webauthn.validate_rp_id` / `net.site_of`).
+/// - Platform prompt runs asynchronously off `front_loop` (max 1 active request at a time);
+///   `front_loop` polls completion and supports `webauthn_cancel` (on AbortSignal, timeout, navigation, or tab close).
+/// - Keychain tags are isolated by profile/context ID; private/incognito contexts use in-memory ephemeral keys.
 namespace app
 
-/// Parent-side helper: drain queued WebAuthn requests in `front_loop`.
-priv fn drain_webauthn_queue(mut f: Front) needs { std.sys.Host, std.sys.Poll, Sys, webauthn.Native } {
-    if f.webauthn_queue.is_empty() { return }
-    let queued = std.mem.take(mut f.webauthn_queue)
-    for item in queued {
-        let t = item.0
-        if t >= f.targets.len() || !f.targets[t].live { continue }
-        let v = std.json.decode_value_bytes(std.bytes.of_str(item.1), 32) catch { std.json.Bad { .. } => continue }
-        front_webauthn_request(mut f, t, v)
-    }
-    flush_owed(mut f)
+priv struct ActiveWebAuthn {
+    pub req_id: u64 = 0
+    pub target: u64 = 0
+    pub target_host: u64 = 0
+    pub win: u32 = 0
+    pub kind: str = ""
+    pub profile_id: str = "default"
+    pub ephemeral: bool = false
+    pub rp_id: str = ""
+    pub client_data_json: str = ""
+    pub cred_id: Vec<u8> = []
+    pub auth_data: Vec<u8> = []
+    pub deadline_ns: u64 = 0
 }
 
-/// Parent-side helper: query OS platform UV authenticator availability.
-priv fn webauthn_uvpaa_available() -> bool needs { webauthn.Native } {
-    webauthn.is_platform_uv_available()
-}
-
-/// Page-side: flush outbound WebAuthn requests from the sandboxed page to the front process.
+/// Page-side: flush outbound WebAuthn requests and cancel ops from the sandboxed page to the front process.
 priv fn flush_webauthn(mut c: Cdp, mut p: web.Page) {
     let reqs = p.host.take_webauthn_requests()
     for msg in reqs {
@@ -50,72 +50,226 @@ priv fn wa_json_str_list(items: [str]) -> str {
     out
 }
 
-/// Parent-side (unsandboxed): handle a WebAuthn request from target `t` using the OS platform authenticator.
-priv fn front_webauthn_request(mut f: Front, t: u64, v: std.json.Value) needs { std.sys.Host, std.sys.Poll, Sys, webauthn.Native } {
+/// Parent-side helper: query OS platform UV authenticator availability.
+priv fn webauthn_uvpaa_available() -> bool needs { webauthn.Native } {
+    webauthn.is_platform_uv_available()
+}
+
+/// Stable profile/context Keychain namespace + whether this context is private/ephemeral.
+priv fn webauthn_profile_scope(f: Front, t: u64) -> (str, bool) {
+    let ctx_id = f.targets[t].ctx
+    let ctx_ix = find_context(f, ctx_id)
+    let is_private = f.cfg.private_clients
+        || (if ctx_ix is .Some(ci) { f.contexts[ci].owner.is_some() } else { false })
+        || f.cfg.user_data_dir.is_empty()
+    // Stable tag: hash of user_data_dir + context id (or context id for ephemeral) so profiles never collide.
+    let raw = if f.cfg.user_data_dir.is_empty() { "ephemeral:${ctx_id}" } else { "${f.cfg.user_data_dir}:${ctx_id}" }
+    let digest = std.crypto.sha256(raw)
+    let prof_id = webauthn.base64url_encode(digest[0..12])
+    (prof_id, is_private)
+}
+
+priv fn send_webauthn_error(mut f: Front, target_host: u64, win: u32, req_id: u64, name: str, message: str) needs { std.sys.Poll, Sys } {
+    let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":false,\"errorName\":${q(name)},\"errorMessage\":${q(message)}}"
+    to_page(mut f, target_host, FRAME_CTL, win, reply)
+}
+
+/// Cancel any active WebAuthn request belonging to target `t` (called on navigation, close, crash).
+priv fn cancel_webauthn_for_target(mut f: Front, t: u64) needs { webauthn.Native } {
+    if f.webauthn_active is .Some(active) && active.target == t {
+        webauthn.platform_cancel(active.req_id)
+        f.webauthn_cancelled_ids.push(active.req_id)
+    }
+}
+
+/// Handle a `webauthn_cancel` op from target `t`.
+priv fn front_webauthn_cancel(mut f: Front, t: u64, v: std.json.Value) needs { webauthn.Native } {
+    let req_id = if v.get_view("id") is .Some(x) { (x.as_i64() ?? 0).to_u64() } else { 0u64 }
+    if f.webauthn_active is .Some(active) && active.target == t && (req_id == 0 || active.req_id == req_id) {
+        webauthn.platform_cancel(active.req_id)
+        f.webauthn_cancelled_ids.push(active.req_id)
+    }
+}
+
+/// Parent-side (unsandboxed): validate and start an async WebAuthn request off `front_loop`.
+/// Constructs `clientDataJSON` from the parent's trusted target URL/origin and raw challenge.
+priv fn front_webauthn_start(mut f: Front, t: u64, v: std.json.Value) needs { std.sys.Host, std.sys.Poll, Sys, webauthn.Native } {
     let req_id = if v.get_view("id") is .Some(x) { (x.as_i64() ?? 0).to_u64() } else { 0u64 }
     let kind = j_str(v, "kind")
     let rp_id = j_str(v, "rpId")
-    let client_data_json = j_str(v, "clientDataJSON")
-    let require_uv = j_bool(v, "requireUv", false)
+    let challenge_b64 = j_str(v, "challenge")
+    let cross_origin = j_bool(v, "crossOrigin", false)
+    let raw_timeout = if v.get_view("timeoutMs") is .Some(x) { (x.as_i64() ?? 60000) } else { 60000 }
+    let timeout_ms: u32 = if raw_timeout < 1000 { 1000 } else if raw_timeout > 300000 { 300000 } else { raw_timeout.to_u32() }
     let target_host = host_of(f, t)
     let win = f.targets[t].win
 
-    // Defense-in-depth: verify the page's known URL in the parent process is a secure origin
-    // and matches the requested RP ID before touching Keychain/biometrics.
+    // Enforce max 1 active request at a time
+    if f.webauthn_active.is_some() {
+        send_webauthn_error(mut f, target_host, win, req_id, "InvalidStateError", "Another WebAuthn request is already in progress.")
+        return
+    }
+
+    // Validate challenge bytes
+    let challenge = webauthn.base64url_decode(challenge_b64) ?? {
+        send_webauthn_error(mut f, target_host, win, req_id, "TypeError", "Invalid base64url challenge.")
+        return
+    }
+    if challenge.is_empty() || challenge.len() > 65536 {
+        send_webauthn_error(mut f, target_host, win, req_id, "TypeError", "Invalid challenge length.")
+        return
+    }
+
+    // Defense-in-depth: verify the target's known URL in the parent process is a secure origin
+    // and matches the requested RP ID (including PSL via net.site_of) before touching Keychain/biometrics.
     let page_url = f.targets[t].url
-    let origin_ok = webauthn.is_secure_origin(page_url) && match (try std.url.parse(page_url)).ok() {
+    let parsed_opt = (try std.url.parse(page_url)).ok()
+    let origin_ok = webauthn.is_secure_origin(page_url) && match parsed_opt {
         .Some(u) => webauthn.validate_rp_id(u.host, rp_id)
         .None => false
     }
     if !origin_ok {
-        let err = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":false,\"errorName\":\"SecurityError\",\"errorMessage\":\"Origin or RP ID verification failed in parent process.\"}"
-        to_page(mut f, target_host, FRAME_CTL, win, err)
+        send_webauthn_error(mut f, target_host, win, req_id, "SecurityError", "Origin or RP ID verification failed in parent process.")
         return
     }
+    let trusted_origin = match parsed_opt {
+        .Some(u) => u.origin()
+        .None => ""
+    }
+    if trusted_origin.is_empty() || trusted_origin == "null" {
+        send_webauthn_error(mut f, target_host, win, req_id, "SecurityError", "Invalid parent origin.")
+        return
+    }
+
+    // Parent constructs clientDataJSON from its own trusted origin — never trusts page-provided clientDataJSON.
+    let client_kind = if kind == "create" { "create" } else { "get" }
+    let client_data_json = webauthn.build_client_data_json(client_kind, challenge, trusted_origin, cross_origin)
+    let (profile_id, ephemeral) = webauthn_profile_scope(f, t)
+    let deadline_ns = std.perf.now_ns() + timeout_ms.to_u64() * 1_000_000
 
     if kind == "create" {
         let cred_id = std.sys.Random.bytes(32) ?? []
         if cred_id.len() != 32 {
-            let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":false,\"errorName\":\"OperationError\",\"errorMessage\":\"Failed to generate random credential ID.\"}"
-            to_page(mut f, target_host, FRAME_CTL, win, reply)
+            send_webauthn_error(mut f, target_host, win, req_id, "OperationError", "Failed to generate random credential ID.")
             return
         }
         let req = webauthn.CreateRequest {
             id: req_id
-            rp_id
+            profile_id: profile_id.clone()
+            ephemeral
+            rp_id: rp_id.clone()
             user_id_b64: j_str(v, "userId")
             user_name: j_str(v, "userName")
-            client_data_json
-            require_uv
+            client_data_json: client_data_json.clone()
+            require_uv: true
+            timeout_ms
             exclude_ids_b64: wa_str_list(j_at(v, "excludeIds"))
         }
-        match try webauthn.platform_create(req, cred_id) {
-            .Ok(res) => {
-                let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"attestationObject\":${q(res.attestation_object_b64)},\"authData\":${q(res.auth_data_b64)},\"spki\":${q(res.spki_b64)},\"alg\":${res.alg},\"transports\":${wa_json_str_list(res.transports)},\"attachment\":${q(res.attachment)}}"
-                to_page(mut f, target_host, FRAME_CTL, win, reply)
+        match try webauthn.platform_start_create(req, cred_id) {
+            .Ok(_) => {
+                f.webauthn_active = .Some(ActiveWebAuthn {
+                    req_id, target: t, target_host, win, kind: "create"
+                    profile_id, ephemeral, rp_id, client_data_json
+                    cred_id: move cred_id
+                    deadline_ns
+                })
             }
-            .Err(e) => {
-                let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":false,\"errorName\":${q(e.name)},\"errorMessage\":${q(e.message)}}"
-                to_page(mut f, target_host, FRAME_CTL, win, reply)
-            }
+            .Err(e) => send_webauthn_error(mut f, target_host, win, req_id, e.name, e.message)
         }
     } else {
+        // signCount = 0; UP=1, UV=1 (parent always requires real LA verification before signing).
+        let auth_data = webauthn.build_auth_data(rp_id, true, true, true, false, 0, [], [])
         let req = webauthn.GetRequest {
             id: req_id
-            rp_id
-            client_data_json
-            require_uv
+            profile_id: profile_id.clone()
+            ephemeral
+            rp_id: rp_id.clone()
+            client_data_json: client_data_json.clone()
+            require_uv: true
+            timeout_ms
             allow_ids_b64: wa_str_list(j_at(v, "allowIds"))
         }
-        match try webauthn.platform_get(req) {
-            .Ok(res) => {
-                let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"authData\":${q(res.auth_data_b64)},\"signature\":${q(res.signature_b64)},\"userHandle\":${q(res.user_handle_b64)},\"attachment\":${q(res.attachment)}}"
-                to_page(mut f, target_host, FRAME_CTL, win, reply)
+        match try webauthn.platform_start_get(req, auth_data) {
+            .Ok(_) => {
+                f.webauthn_active = .Some(ActiveWebAuthn {
+                    req_id, target: t, target_host, win, kind: "get"
+                    profile_id, ephemeral, rp_id, client_data_json
+                    auth_data: move auth_data
+                    deadline_ns
+                })
             }
-            .Err(e) => {
-                let reply = "{\"op\":\"webauthn_res\",\"id\":${req_id},\"ok\":false,\"errorName\":${q(e.name)},\"errorMessage\":${q(e.message)}}"
-                to_page(mut f, target_host, FRAME_CTL, win, reply)
+            .Err(e) => send_webauthn_error(mut f, target_host, win, req_id, e.name, e.message)
+        }
+    }
+}
+
+/// Parent-side helper: process queued WebAuthn ops and poll active async request without blocking `front_loop`.
+priv fn tick_webauthn(mut f: Front) needs { std.sys.Host, std.sys.Poll, Sys, webauthn.Native } {
+    // 1. Process queued cancel / start / target-gone events
+    if !f.webauthn_queue.is_empty() {
+        let queued = std.mem.take(mut f.webauthn_queue)
+        for item in queued {
+            let t = item.0
+            if item.1 == "__cancel_target__" {
+                cancel_webauthn_for_target(mut f, t)
+                continue
+            }
+            if t >= f.targets.len() || !f.targets[t].live { continue }
+            let v = std.json.decode_value_bytes(std.bytes.of_str(item.1), 32) catch { std.json.Bad { .. } => continue }
+            let op = j_str(v, "op")
+            if op == "webauthn_cancel" {
+                front_webauthn_cancel(mut f, t, v)
+            } else if op == "webauthn_req" {
+                front_webauthn_start(mut f, t, v)
             }
         }
     }
+
+    // 2. Enforce deadline on active request
+    if f.webauthn_active is .Some(active) {
+        if std.perf.now_ns() >= active.deadline_ns {
+            webauthn.platform_cancel(active.req_id)
+            f.webauthn_cancelled_ids.push(active.req_id)
+        }
+    }
+
+    // 3. Non-blocking poll for completion of active async request
+    if f.webauthn_active.is_none() { return }
+    let .Some(outcome) = webauthn.platform_poll() else { return }
+    let .Some(active) = std.mem.take(mut f.webauthn_active) else { return }
+
+    let was_cancelled = f.webauthn_cancelled_ids.contains(active.req_id)
+    f.webauthn_cancelled_ids.retain { id => id != active.req_id }
+    let target_alive = active.target < f.targets.len() && f.targets[active.target].live
+
+    if was_cancelled || !target_alive {
+        // Delete any key created after cancellation/navigation/close
+        if active.kind == "create" && outcome.rc == 65 {
+            webauthn.platform_delete_key(active.profile_id, active.ephemeral, active.rp_id, webauthn.base64url_encode(active.cred_id))
+        }
+        if target_alive {
+            send_webauthn_error(mut f, active.target_host, active.win, active.req_id, "AbortError", "The WebAuthn operation was cancelled.")
+        }
+        flush_owed(mut f)
+        return
+    }
+
+    if active.kind == "create" {
+        match try webauthn.finish_platform_create(active.rp_id, active.client_data_json, active.cred_id, outcome) {
+            .Ok(res) => {
+                let reply = "{\"op\":\"webauthn_res\",\"id\":${active.req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"clientDataJSON\":${q(res.client_data_json)},\"attestationObject\":${q(res.attestation_object_b64)},\"authData\":${q(res.auth_data_b64)},\"spki\":${q(res.spki_b64)},\"alg\":${res.alg},\"transports\":${wa_json_str_list(res.transports)},\"attachment\":${q(res.attachment)}}"
+                to_page(mut f, active.target_host, FRAME_CTL, active.win, reply)
+            }
+            .Err(e) => send_webauthn_error(mut f, active.target_host, active.win, active.req_id, e.name, e.message)
+        }
+    } else {
+        match try webauthn.finish_platform_get(active.client_data_json, active.auth_data, outcome) {
+            .Ok(res) => {
+                let reply = "{\"op\":\"webauthn_res\",\"id\":${active.req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"clientDataJSON\":${q(res.client_data_json)},\"authData\":${q(res.auth_data_b64)},\"signature\":${q(res.signature_b64)},\"userHandle\":${q(res.user_handle_b64)},\"attachment\":${q(res.attachment)}}"
+                to_page(mut f, active.target_host, FRAME_CTL, active.win, reply)
+            }
+            .Err(e) => send_webauthn_error(mut f, active.target_host, active.win, active.req_id, e.name, e.message)
+        }
+    }
+    flush_owed(mut f)
 }

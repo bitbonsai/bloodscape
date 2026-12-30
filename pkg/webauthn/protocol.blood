@@ -78,25 +78,27 @@ priv fn is_valid_domain_syntax(s: str) -> bool {
 
 /// Validate a Relying Party ID against the caller's origin host per WebAuthn §5.4.1.
 /// - `rp_id` must be a valid domain string (case-insensitive ASCII).
-/// - If `origin_host` is an IP literal, only exact match is allowed (or rejected for cross-domain).
+/// - If `origin_host` is an IP literal, only exact match is allowed.
 /// - Otherwise `rp_id` must equal `origin_host`, or be a registrable domain suffix of `origin_host`
-///   (i.e. `origin_host` ends with `.` + `rp_id` and `rp_id` contains at least one dot so bare TLDs
-///   like "com" or "org" are rejected).
+///   checked against the Public Suffix List (`net.site_of`), rejecting public suffixes like `co.uk` or `github.io`.
 pub fn validate_rp_id(origin_host: str, rp_id: str) -> bool {
-    let host = origin_host.ascii_lower_str()
-    let rp = rp_id.ascii_lower_str()
-    if host.is_empty() || rp.is_empty() { return false }
-    if is_ip_host(host) {
-        return rp == host
+    let raw_host = origin_host.ascii_lower_str()
+    let raw_rp = rp_id.ascii_lower_str()
+    if raw_host.is_empty() || raw_rp.is_empty() { return false }
+    if is_ip_host(raw_host) {
+        return raw_rp == raw_host
     }
-    if !is_valid_domain_syntax(rp) { return false }
+    let host = if raw_host.ends_with(".") { raw_host[..raw_host.len() - 1].clone() } else { raw_host }
+    let rp = if raw_rp.ends_with(".") { raw_rp[..raw_rp.len() - 1].clone() } else { raw_rp }
+    if !is_valid_domain_syntax(host) || !is_valid_domain_syntax(rp) { return false }
     if rp == host { return true }
-    // Subdomain suffix match: must not be a bare TLD (must contain at least one dot).
+    // Subdomain suffix match: must contain a dot and must not be shorter than the registrable domain (eTLD+1).
     if !rp.contains(".") { return false }
-    // Reject obvious two-label public suffixes if someone passes a bare eTLD like "co.uk" when host is "evil.co.uk"
-    // shortcut: full PSL lookup lives in pkg/net; pkg/webauthn has no dep on pkg/net, upgrade if PSL shared to pkg/base.
     let suffix = ".${rp}"
-    host.ends_with(suffix)
+    if !host.ends_with(suffix) { return false }
+    let site = net.site_of(host)
+    if site.is_empty() { return false }
+    rp == site || (rp.len() > site.len() && rp.ends_with(".${site}"))
 }
 
 /// Default effective domain RP ID from an origin URL.
@@ -168,19 +170,34 @@ pub fn parse_auth_data_header(auth_data: [u8]) -> Option<AuthDataSummary> {
     .Some(AuthDataSummary { rp_id_hash: move rp_id_hash, flags, sign_count })
 }
 
+/// Pack a list of UTF-8 credential ID strings into length-prefixed binary (`u16_be len || bytes`) for FFI.
+pub fn pack_id_list(ids: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        if id.is_empty() || id.len() > 255 { continue }
+        out.push_u16_be(id.len().to_u16())
+        out.push_str(id)
+    }
+    out.into_vec()
+}
+
 /// IPC request/response payloads between sandboxed page process and unsandboxed parent process.
 pub struct CreateRequest {
     pub id: u64 = 0
+    pub profile_id: str = "default"
+    pub ephemeral: bool = false
     pub rp_id: str = ""
     pub user_id_b64: str = ""
     pub user_name: str = ""
     pub client_data_json: str = ""
-    pub require_uv: bool = false
+    pub require_uv: bool = true
+    pub timeout_ms: u32 = 60000
     pub exclude_ids_b64: Vec<str> = []
 }
 
 pub struct CreateResult {
     pub cred_id_b64: str = ""
+    pub client_data_json: str = ""
     pub attestation_object_b64: str = ""
     pub auth_data_b64: str = ""
     pub spki_b64: str = ""
@@ -191,14 +208,18 @@ pub struct CreateResult {
 
 pub struct GetRequest {
     pub id: u64 = 0
+    pub profile_id: str = "default"
+    pub ephemeral: bool = false
     pub rp_id: str = ""
     pub client_data_json: str = ""
-    pub require_uv: bool = false
+    pub require_uv: bool = true
+    pub timeout_ms: u32 = 60000
     pub allow_ids_b64: Vec<str> = []
 }
 
 pub struct GetResult {
     pub cred_id_b64: str = ""
+    pub client_data_json: str = ""
     pub auth_data_b64: str = ""
     pub signature_b64: str = ""
     pub user_handle_b64: str = ""

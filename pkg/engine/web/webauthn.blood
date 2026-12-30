@@ -42,14 +42,21 @@ pub struct PublicKeyCredExtra {
 pub struct PendingWebAuthn {
     priv id: u64 = 0
     priv kind: str = ""
+    priv doc: u32 = 0
     priv promise: js.Root = js.Root { ix: 0 }
     priv signal_root: Option<js.Root> = .None
     priv client_data_json: str = ""
     priv rp_id: str = ""
+    priv timeout_handle: u32 = 0
+}
+
+pub struct WebAuthnRoute {
+    pub req_id: u64 = 0
+    pub doc: u32 = 0
+    pub nav_url: str = ""
 }
 
 pub struct WebAuthnState {
-    priv next_id: u64 = 1
     priv extras: Map<u32, PublicKeyCredExtra> = Map.new()
     priv pending: Vec<PendingWebAuthn> = []
 }
@@ -433,6 +440,48 @@ priv fn wa_encode_str_array(items: [str]) -> str {
     out
 }
 
+priv fn wa_read_timeout_ms(mut rt: js.Runtime, pk: js.Value) -> u32 fails { js.Throw } {
+    let tv = rt.get_str(pk, "timeout")?
+    if tv.is_undefined() { return 60000 }
+    if !tv.is_number() { return 60000 }
+    let n = tv.as_num()
+    if n != n || n <= 0.0 { return 1000 }
+    if n < 1000.0 { return 1000 }
+    if n > 300000.0 { return 300000 }
+    n.to_u32()
+}
+
+/// Compute whether the current document is cross-origin relative to any ancestor in the frame chain,
+/// and enforce Permissions Policy (`allow="publickey-credentials-create"` / `publickey-credentials-get`)
+/// on cross-origin iframes.
+priv fn wa_check_iframe_policy(mut rt: js.Runtime, is_create: bool) -> bool fails { js.Throw } {
+    let doc = rt.host.at
+    let my_origin = frame_origin(rt.host, doc)
+    let cross_origin = false
+    let cur = doc
+    for _i in 0..MAX_FRAME_DEPTH {
+        let up = frame_view(rt.host, cur).parent
+        if up == NO_SLOT { break }
+        let anc_origin = frame_origin(rt.host, up)
+        if anc_origin != my_origin || my_origin == "null" {
+            cross_origin = true
+            let owner = frame_view(rt.host, cur).owner
+            let feature = if is_create { "publickey-credentials-create" } else { "publickey-credentials-get" }
+            let allow_str = base.own(ha(frame_tree(rt.host, up), owner, "allow")).ascii_lower_str()
+            if !allow_str.contains(feature) {
+                fail win_error(mut rt, "NotAllowedError", "The '${feature}' feature is not enabled in this cross-origin frame.")
+            }
+        }
+        cur = up
+    }
+    cross_origin
+}
+
+priv fn wa_cancel_route(mut h: Host, req_id: u64) {
+    h.platform.webauthn_routes.retain { r => r.req_id != req_id }
+    h.platform.webauthn_out.push("{\"op\":\"webauthn_cancel\",\"id\":${req_id}}")
+}
+
 /// Called by `abort_signal` in `event_abort.blood` whenever an AbortSignal fires.
 pub fn webauthn_aborted(mut rt: js.Runtime, signal: js.Value) {
     let r = unwrap(rt, signal)
@@ -445,6 +494,8 @@ pub fn webauthn_aborted(mut rt: js.Runtime, signal: js.Value) {
         }
         if matched {
             let item = rt.host.platform.realm.webauthn.pending.remove(i) ?? break
+            if item.timeout_handle != 0 { rt.host.cancel_callback(.WebAuthnTimeout, item.timeout_handle) }
+            wa_cancel_route(mut rt.host, item.id)
             let p = rt.rooted(item.promise)
             rt.unroot(item.promise)
             if item.signal_root is .Some(sr) { rt.unroot(sr) }
@@ -453,6 +504,18 @@ pub fn webauthn_aborted(mut rt: js.Runtime, signal: js.Value) {
             i += 1
         }
     }
+}
+
+/// Called when a scheduled `.WebAuthnTimeout` fires for an in-flight request.
+pub fn webauthn_timed_out(mut rt: js.Runtime, handle: u32) {
+    let idx = rt.host.platform.realm.webauthn.pending.find_index({ p => p.timeout_handle == handle }) ?? return
+    let item = rt.host.platform.realm.webauthn.pending.remove(idx) ?? return
+    wa_cancel_route(mut rt.host, item.id)
+    let p = rt.rooted(item.promise)
+    rt.unroot(item.promise)
+    if item.signal_root is .Some(sr) { rt.unroot(sr) }
+    let e = win_error(mut rt, "NotAllowedError", "The operation timed out.")
+    rt.reject(p, e.v)
 }
 
 /// `navigator.credentials.create(options)` entry point (bound via `[Fn="webauthn_create"]`).
@@ -465,7 +528,7 @@ pub fn CredentialsContainer_webauthn_create(mut rt: js.Runtime, options: js.Valu
     let sig_h = wa_extract_signal(mut rt, options)?
     if !pk.is_object() { fail rt.type_error("publicKey must be an object") }
 
-    // RP validation
+    // RP validation (uses PSL via net.site_of inside webauthn.validate_rp_id)
     let rp_obj = rt.get_str(pk, "rp")?
     if !rp_obj.is_object() { fail rt.type_error("Missing required field 'rp'") }
     let rp_id_v = rt.get_str(rp_obj, "id")?
@@ -474,6 +537,7 @@ pub fn CredentialsContainer_webauthn_create(mut rt: js.Runtime, options: js.Valu
         .Some(rt.to_utf8(rp_id_v))
     }
     let (origin, rp_id) = wa_check_origin_and_rp(mut rt, req_rp)?
+    let cross_origin = wa_check_iframe_policy(mut rt, true)?
 
     // Challenge
     let ch_v = rt.get_str(pk, "challenge")?
@@ -509,16 +573,26 @@ pub fn CredentialsContainer_webauthn_create(mut rt: js.Runtime, options: js.Valu
         }
     }
 
-    // Authenticator selection
-    let require_uv = false
+    // Authenticator selection: reject unsupported cross-platform attachment and required resident keys
+    let require_uv = true
     let sel_v = rt.get_str(pk, "authenticatorSelection")?
     if sel_v.is_object() {
+        let att_v = rt.get_str(sel_v, "authenticatorAttachment")?
+        if att_v.is_string() && rt.to_utf8(att_v) == "cross-platform" {
+            fail win_error(mut rt, "NotSupportedError", "Cross-platform authenticators are not supported.")
+        }
+        let rk_v = rt.get_str(sel_v, "residentKey")?
+        let rrk_v = rt.get_str(sel_v, "requireResidentKey")?
+        let wants_resident = (rk_v.is_string() && rt.to_utf8(rk_v) == "required") || rrk_v == js.TRUE
+        if wants_resident && rt.host.platform.webauthn_soft.is_none() {
+            fail win_error(mut rt, "NotSupportedError", "Discoverable (resident) credentials are not yet supported.")
+        }
         let uv_v = rt.get_str(sel_v, "userVerification")?
-        if uv_v.is_string() && rt.to_utf8(uv_v) == "required" { require_uv = true }
+        if uv_v.is_string() && rt.to_utf8(uv_v) == "discouraged" { require_uv = true }
     }
 
+    let timeout_ms = wa_read_timeout_ms(mut rt, pk)?
     let exclude_ids = wa_read_descriptor_ids(mut rt, pk, "excludeCredentials")?
-    let cross_origin = rt.host.view.parent != NO_SLOT
     let client_data_json = webauthn.build_client_data_json("create", challenge, origin, cross_origin)
 
     // Path 1: In-process SoftAuthenticator (enabled in tests)
@@ -530,6 +604,7 @@ pub fn CredentialsContainer_webauthn_create(mut rt: js.Runtime, options: js.Valu
             user_name: user_name.clone()
             client_data_json: client_data_json.clone()
             require_uv
+            timeout_ms
             exclude_ids_b64: move exclude_ids
         }
         let .Some(soft) = std.mem.take(mut rt.host.platform.webauthn_soft) else {
@@ -543,26 +618,39 @@ pub fn CredentialsContainer_webauthn_create(mut rt: js.Runtime, options: js.Valu
         }
     }
 
-    // Path 2: Sandbox-safe IPC bridge to unsandboxed parent process
+    // Path 2: Sandbox-safe IPC bridge to unsandboxed parent process.
+    // Send raw challenge + crossOrigin so the parent constructs clientDataJSON from its own trusted origin.
     if rt.host.platform.webauthn_bridge {
-        let req_id = rt.host.platform.realm.webauthn.next_id
-        rt.host.platform.realm.webauthn.next_id += 1
+        let req_id = rt.host.platform.webauthn_next_id
+        rt.host.platform.webauthn_next_id += 1
+        let doc = rt.host.at
+        let timeout_handle = req_id.to_u32()
+        rt.host.schedule(.WebAuthnTimeout, timeout_handle, timeout_ms, false)
         let promise = rt.new_promise()
         let p_root = rt.root(promise)
         let s_root: Option<js.Root> = match sig_h {
             .Some(h) => .Some(rt.root(wrap_abort_signal(mut rt, h)))
             .None => .None
         }
+        rt.host.platform.webauthn_routes.push(WebAuthnRoute {
+            req_id
+            doc
+            nav_url: rt.host.doc.url.clone()
+        })
         rt.host.platform.realm.webauthn.pending.push(PendingWebAuthn {
             id: req_id
             kind: "create"
+            doc
             promise: p_root
             signal_root: s_root
             client_data_json: client_data_json.clone()
             rp_id: rp_id.clone()
+            timeout_handle
         })
         let uv_s = if require_uv { "true" } else { "false" }
-        let msg = "{\"op\":\"webauthn_req\",\"kind\":\"create\",\"id\":${req_id},\"rpId\":${std.json.encode(rp_id)},\"userId\":${std.json.encode(webauthn.base64url_encode(user_id))},\"userName\":${std.json.encode(user_name)},\"clientDataJSON\":${std.json.encode(client_data_json)},\"requireUv\":${uv_s},\"excludeIds\":${wa_encode_str_array(exclude_ids)}}"
+        let co_s = if cross_origin { "true" } else { "false" }
+        let ch_b64 = webauthn.base64url_encode(challenge)
+        let msg = "{\"op\":\"webauthn_req\",\"kind\":\"create\",\"id\":${req_id},\"rpId\":${std.json.encode(rp_id)},\"challenge\":${std.json.encode(ch_b64)},\"crossOrigin\":${co_s},\"userId\":${std.json.encode(webauthn.base64url_encode(user_id))},\"userName\":${std.json.encode(user_name)},\"requireUv\":${uv_s},\"timeoutMs\":${timeout_ms},\"excludeIds\":${wa_encode_str_array(exclude_ids)}}"
         rt.host.platform.webauthn_out.push(move msg)
         return promise
     }
@@ -581,24 +669,22 @@ pub fn CredentialsContainer_webauthn_get(mut rt: js.Runtime, options: js.Value) 
     let sig_h = wa_extract_signal(mut rt, options)?
     if !pk.is_object() { fail rt.type_error("publicKey must be an object") }
 
-    // RP ID validation
+    // RP ID validation (uses PSL via net.site_of inside webauthn.validate_rp_id)
     let rp_id_v = rt.get_str(pk, "rpId")?
     let req_rp: Option<str> = if rp_id_v.is_undefined() { .None } else {
         if !rp_id_v.is_string() { fail rt.type_error("rpId must be a string") }
         .Some(rt.to_utf8(rp_id_v))
     }
     let (origin, rp_id) = wa_check_origin_and_rp(mut rt, req_rp)?
+    let cross_origin = wa_check_iframe_policy(mut rt, false)?
 
     // Challenge
     let ch_v = rt.get_str(pk, "challenge")?
     let challenge = wa_buffer_source(mut rt, ch_v, 65536, "challenge")?
 
-    let require_uv = false
-    let uv_v = rt.get_str(pk, "userVerification")?
-    if uv_v.is_string() && rt.to_utf8(uv_v) == "required" { require_uv = true }
-
+    let require_uv = true
+    let timeout_ms = wa_read_timeout_ms(mut rt, pk)?
     let allow_ids = wa_read_descriptor_ids(mut rt, pk, "allowCredentials")?
-    let cross_origin = rt.host.view.parent != NO_SLOT
     let client_data_json = webauthn.build_client_data_json("get", challenge, origin, cross_origin)
 
     // Path 1: In-process SoftAuthenticator (enabled in tests)
@@ -608,6 +694,7 @@ pub fn CredentialsContainer_webauthn_get(mut rt: js.Runtime, options: js.Value) 
             rp_id: rp_id.clone()
             client_data_json: client_data_json.clone()
             require_uv
+            timeout_ms
             allow_ids_b64: move allow_ids
         }
         let .Some(soft) = std.mem.take(mut rt.host.platform.webauthn_soft) else {
@@ -621,26 +708,39 @@ pub fn CredentialsContainer_webauthn_get(mut rt: js.Runtime, options: js.Value) 
         }
     }
 
-    // Path 2: Sandbox-safe IPC bridge to unsandboxed parent process
+    // Path 2: Sandbox-safe IPC bridge to unsandboxed parent process.
+    // Send raw challenge + crossOrigin so the parent constructs clientDataJSON from its own trusted origin.
     if rt.host.platform.webauthn_bridge {
-        let req_id = rt.host.platform.realm.webauthn.next_id
-        rt.host.platform.realm.webauthn.next_id += 1
+        let req_id = rt.host.platform.webauthn_next_id
+        rt.host.platform.webauthn_next_id += 1
+        let doc = rt.host.at
+        let timeout_handle = req_id.to_u32()
+        rt.host.schedule(.WebAuthnTimeout, timeout_handle, timeout_ms, false)
         let promise = rt.new_promise()
         let p_root = rt.root(promise)
         let s_root: Option<js.Root> = match sig_h {
             .Some(h) => .Some(rt.root(wrap_abort_signal(mut rt, h)))
             .None => .None
         }
+        rt.host.platform.webauthn_routes.push(WebAuthnRoute {
+            req_id
+            doc
+            nav_url: rt.host.doc.url.clone()
+        })
         rt.host.platform.realm.webauthn.pending.push(PendingWebAuthn {
             id: req_id
             kind: "get"
+            doc
             promise: p_root
             signal_root: s_root
             client_data_json: client_data_json.clone()
             rp_id: rp_id.clone()
+            timeout_handle
         })
         let uv_s = if require_uv { "true" } else { "false" }
-        let msg = "{\"op\":\"webauthn_req\",\"kind\":\"get\",\"id\":${req_id},\"rpId\":${std.json.encode(rp_id)},\"clientDataJSON\":${std.json.encode(client_data_json)},\"requireUv\":${uv_s},\"allowIds\":${wa_encode_str_array(allow_ids)}}"
+        let co_s = if cross_origin { "true" } else { "false" }
+        let ch_b64 = webauthn.base64url_encode(challenge)
+        let msg = "{\"op\":\"webauthn_req\",\"kind\":\"get\",\"id\":${req_id},\"rpId\":${std.json.encode(rp_id)},\"challenge\":${std.json.encode(ch_b64)},\"crossOrigin\":${co_s},\"requireUv\":${uv_s},\"timeoutMs\":${timeout_ms},\"allowIds\":${wa_encode_str_array(allow_ids)}}"
         rt.host.platform.webauthn_out.push(move msg)
         return promise
     }
@@ -659,6 +759,8 @@ pub fn deliver_webauthn_reply(mut rt: js.Runtime, v: std.json.Value) {
     let req_id = if v.get_view("id") is .Some(x) { (x.as_i64() ?? 0).to_u64() } else { 0u64 }
     let idx = rt.host.platform.realm.webauthn.pending.find_index({ p => p.id == req_id }) ?? return
     let item = rt.host.platform.realm.webauthn.pending.remove(idx) ?? return
+    if item.timeout_handle != 0 { rt.host.cancel_callback(.WebAuthnTimeout, item.timeout_handle) }
+    rt.host.platform.webauthn_routes.retain { r => r.req_id != req_id }
     let promise = rt.rooted(item.promise)
     rt.unroot(item.promise)
     if item.signal_root is .Some(sr) { rt.unroot(sr) }
@@ -672,6 +774,14 @@ pub fn deliver_webauthn_reply(mut rt: js.Runtime, v: std.json.Value) {
         return
     }
 
+    // Use parent-constructed clientDataJSON when provided (trusted parent origin).
+    let cd_json = if v.get_view("clientDataJSON") is .Some(x) {
+        let s = x.as_str() ?? ""
+        if s.is_empty() { item.client_data_json } else { s.clone() }
+    } else {
+        item.client_data_json
+    }
+
     if item.kind == "create" {
         let transports: Vec<str> = []
         if v.get_view("transports") is .Some(ts) {
@@ -683,6 +793,7 @@ pub fn deliver_webauthn_reply(mut rt: js.Runtime, v: std.json.Value) {
         }
         let res = webauthn.CreateResult {
             cred_id_b64: if v.get_view("credId") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            client_data_json: cd_json.clone()
             attestation_object_b64: if v.get_view("attestationObject") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
             auth_data_b64: if v.get_view("authData") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
             spki_b64: if v.get_view("spki") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
@@ -690,28 +801,36 @@ pub fn deliver_webauthn_reply(mut rt: js.Runtime, v: std.json.Value) {
             transports: move transports
             attachment: if v.get_view("attachment") is .Some(x) { (x.as_str() ?? "platform").clone() } else { "platform" }
         }
-        match try build_attestation_credential(mut rt, item.client_data_json, res) {
+        match try build_attestation_credential(mut rt, cd_json, res) {
             .Ok(cred) => rt.resolve(promise, cred)
             .Err(e) => rt.reject(promise, e.v)
         }
     } else {
         let res = webauthn.GetResult {
             cred_id_b64: if v.get_view("credId") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            client_data_json: cd_json.clone()
             auth_data_b64: if v.get_view("authData") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
             signature_b64: if v.get_view("signature") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
             user_handle_b64: if v.get_view("userHandle") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
             attachment: if v.get_view("attachment") is .Some(x) { (x.as_str() ?? "platform").clone() } else { "platform" }
         }
-        match try build_assertion_credential(mut rt, item.client_data_json, res) {
+        match try build_assertion_credential(mut rt, cd_json, res) {
             .Ok(cred) => rt.resolve(promise, cred)
             .Err(e) => rt.reject(promise, e.v)
         }
     }
 }
 
+/// Route a parent WebAuthn reply to the exact originating document/realm.
+/// Drops silently if the document retired, navigated away, or no longer exists.
 pub fn Page.deliver_webauthn_reply(mut p: Page, v: std.json.Value) {
-    let doc = p.host.at
-    let .Some(h) = p.open_heap(doc) else { return }
+    let req_id = if v.get_view("id") is .Some(x) { (x.as_i64() ?? 0).to_u64() } else { 0u64 }
+    let r_idx = p.host.platform.webauthn_routes.find_index({ r => r.req_id == req_id }) ?? return
+    let route = p.host.platform.webauthn_routes.remove(r_idx) ?? return
+    if route.doc >= p.host.documents() { return }
+    if frame_view(p.host, route.doc).retired { return }
+    if frame_tree(p.host, route.doc).url != route.nav_url { return }
+    let .Some(h) = p.open_heap(route.doc) else { return }
     deliver_webauthn_reply(mut p.runtimes[h.ix], v)
     p.close_heap(h)
 }
