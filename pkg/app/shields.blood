@@ -1,0 +1,63 @@
+namespace app
+
+@derive(std.Json)
+priv struct Shields {
+    enabled: bool = true
+    off: Vec<str> = []
+}
+
+priv fn shield_settings(s: Shields) -> net.HostCmd { .Shields { enabled: s.enabled, off: s.off.clone() } }
+
+/// Context keys can come from clients. Only canonical numeric Profile IDs name directories.
+priv fn shields_dir(root: str, key: str) -> str {
+    if root.is_empty() || !key.starts_with("profile:") { return "" }
+    let id = std.num.parse_u64(key[8..]) ?? return ""
+    if id == 0 || key != "profile:$id" { return "" }
+    std.path.join(std.path.join(root, "profiles"), "$id")
+}
+
+priv fn shield_file(dir: str, name: str, limit: u64) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, name), limit) ?? return ""
+    bytes.to_str() ?? ""
+}
+
+priv fn load_shields(dir: str) -> Shields needs { std.sys.Fs } {
+    std.json.decode<Shields>(shield_file(dir, "shields.json", 1_048_576)) ?? Shields {}
+}
+
+priv fn shields_command(mut f: Front, t: u32, action: str) -> str
+    needs { std.sys.Host, std.os.Libc, Sys } fails { CdpError } {
+    let c = find_context(f, f.targets[t].ctx) ?? fail cdp_fail("Missing Profile")
+    if f.contexts[c].net.fd < 0 { fail cdp_fail("Network unavailable") }
+    let s = f.contexts[c].shields.clone()
+    let site = ""
+    if (try std.url.parse(f.targets[t].url)).ok() is .Some(u) && u.scheme is "http" | "https" {
+        site = net.site_of(net.policy_host(u.host))
+    }
+    match action {
+        "global" => s.enabled = !s.enabled
+        "site" => {
+            if net.reverse_domain_key(site).is_none() { return "{\"status\":\"Open a website to toggle Shields\"}" }
+            if s.off.contains(site) { s.off.retain { x => x != site } } else { s.off.push(site.clone()) }
+        }
+        "status" => {}
+        _ => fail cdp_params("Unknown Shields action")
+    }
+    if action != "status" {
+        let dir = shields_dir(f.cfg.user_data_dir, f.contexts[c].profile_key)
+        if !dir.is_empty() {
+            let data = std.json.encode<Shields>(s)
+            if data.len() > 1_048_576 { fail cdp_fail("Too many site exceptions") }
+            std.sys.Fs.make_dir_all(dir) ?? fail cdp_fail("Cannot open Profile")
+            std.os.save_atomic(std.path.join(dir, "shields.json"), data) ?? fail cdp_fail("Cannot save Shields")
+        }
+        f.contexts[c].net.say(shield_settings(s))
+    }
+    let count = f.targets[host_of(f, t.to_u64())].wire.blocked
+    let global = if s.enabled { "on" } else { "off" }
+    let local = if s.off.contains(site) { "off" } else { "on" }
+    let status = if site.is_empty() { "Shields $global" } else { "Shields $global globally, $local for $site" }
+    f.contexts[c].shields = move s
+    "{\"status\":${q(status)},\"blocked\":$count}"
+}
