@@ -75,126 +75,30 @@ test "v2 index upgrades cleanly to v3" {
     for p in cov { ranges.push_u32_le(p) }
     bytes.push_bytes(ranges.view_of())
 
-    assert old_index(bytes) && index_header(bytes).is_none()
+    assert old_index(bytes) && index_total_bytes(bytes).is_none()
     let db = FontDb.new()
     assert db.load_index(bytes, stat(100)) == 1
     assert !old_index(db.save_index()) && db.save_index() == a.save_index()
 }
 
-test "v3 header stores total_bytes and watched dirs, detecting truncation and dir changes" {
+test "v3 header stores total_bytes and catches truncated or corrupt indexes" {
     let db = FontDb.new()
     db.index_file("/fix.ttf", 100, 7, fix(FIX_SIMPLE))
-    let dirs = [
-        WatchDir { path: "/Library/Fonts", dev: 1, ino: 20, ctime: 200, mtime: 190 }
-        WatchDir { path: "/System/Library/Fonts", dev: 1, ino: 10, ctime: 100, mtime: 90 }
-        WatchDir { path: "/Network/Library/Fonts", dev: 0, ino: 0, ctime: 0, mtime: 0 }
-    ]
-    let saved = db.save_index_with(dirs, true)
+    let saved = db.save_index()
 
-    // Header can be decoded from a small prefix without unpacking entries.
-    let prefix = saved.view_of()[0..std.num.min(saved.len(), 256)]
-    let .Some(hdr) = index_header(prefix) else { assert false; return }
-    assert hdr.complete && hdr.total_bytes == saved.len() && hdr.dirs.len() == 3 && hdr.dirs[0].path == "/Library/Fonts"
+    // 16-byte prefix is enough to read expected total length without unpacking entries.
+    assert index_total_bytes(saved.view_of()[0..16]) == .Some(saved.len())
 
     // Truncated v3 index: header total_bytes mismatches file size and load_index rejects it.
     let cut = saved.view_of()[0..saved.len() / 2]
-    let .Some(cut_hdr) = index_header(cut) else { assert false; return }
-    assert cut_hdr.total_bytes == saved.len() && cut_hdr.total_bytes != cut.len()
+    assert index_total_bytes(cut) == .Some(saved.len())
     let back = FontDb.new()
     assert back.load_index(cut, stat(100)) == 0 && !back.has_file("/fix.ttf")
 
-    // Order-independent dir match and invalidation on ctime or newly created dir.
-    let reordered = [dirs[2].clone(), dirs[0].clone(), dirs[1].clone()]
-    assert watch_dirs_match(hdr.dirs.view_of(), reordered)
-    let changed_ctime = [dirs[0].clone(), WatchDir { path: "/System/Library/Fonts", dev: 1, ino: 10, ctime: 101, mtime: 90 }, dirs[2].clone()]
-    let created_missing = [dirs[0].clone(), dirs[1].clone(), WatchDir { path: "/Network/Library/Fonts", dev: 1, ino: 30, ctime: 300, mtime: 300 }]
-    assert !watch_dirs_match(hdr.dirs.view_of(), changed_ctime)
-    assert !watch_dirs_match(hdr.dirs.view_of(), created_missing)
-}
-
-test "in-place font replacement invalidates stale entry even when dir stamps are unchanged" {
-    let dirs = [WatchDir { path: "/Users/alice/Library/Fonts", dev: 1, ino: 50, ctime: 500, mtime: 500 }]
-    let db = FontDb.new()
-    db.index_file("/Users/alice/Library/Fonts/U.ttf", 100, 7, fix(FIX_SIMPLE))
-    let saved = db.save_index_with(dirs, true)
-
-    // Same path and unchanged directory stamps, but file size/mtime changed in place.
-    let updated_now: Map<str, (u64, i64)> = Map.new()
-    updated_now.insert("/Users/alice/Library/Fonts/U.ttf", (200, 9))
-    let reloaded = FontDb.new()
-    assert reloaded.load_index(saved, updated_now) == 0 && !reloaded.has_file("/Users/alice/Library/Fonts/U.ttf")
-
-    reloaded.index_file("/Users/alice/Library/Fonts/U.ttf", 200, 9, fix(FIX_BOLD))
-    let f = reloaded.select(Query { families: ["fix bold"] }, 'A')
-    assert reloaded.info(f).weight_min >= 700.0
-}
-
-test "two-tier macOS classification, split, merge, unknown-family, and LastResort missed-glyph" {
-    assert is_core_macos_font("/System/Library/Fonts/Helvetica.ttc")
-    assert is_core_macos_font("/System/Library/Fonts/SFNS.ttf")
-    assert !is_core_macos_font("/System/Library/Fonts/")
-    assert !is_core_macos_font("/System/Library/Fonts/Supplemental/Arial.ttf")
-    assert !is_core_macos_font("/Library/Fonts/Custom.otf")
-    assert !is_core_macos_font("/Users/alice/Library/Fonts/Mono.ttf")
-
-    let core_path = "/System/Library/Fonts/Helvetica.ttc"
-    let supp_path = "/System/Library/Fonts/Supplemental/Georgia.ttf"
-    let dirs = [WatchDir { path: "/System/Library/Fonts", dev: 1, ino: 10, ctime: 100, mtime: 90 }]
-
-    // Build Tier 1 only (complete = false).
-    let tier1 = FontDb.new()
-    tier1.index_file(core_path, 100, 7, fix(FIX_SIMPLE))
-    let tier1_bytes = tier1.save_index_with(dirs, false)
-    let .Some(h1) = index_header(tier1_bytes) else { assert false; return }
-    assert !h1.complete && h1.total_bytes == tier1_bytes.len()
-
-    // Generic or already-indexed family does not set missed_family.
-    let _ = tier1.select(Query { families: ["fix sans", "sans-serif"] }, 'A')
-    assert !tier1.has_missed_family()
-
-    // Unknown named family (e.g. Georgia in Supplemental/) sets missed_family.
-    let _ = tier1.select(Query { families: ["Georgia", "monospace"] }, 'A')
-    assert tier1.has_missed_family() && tier1.take_missed_family() && !tier1.has_missed_family()
-
-    // Missing local() sets missed_family.
-    let wid = tier1.declare_web(WebFace { family: "LocalOnly" })
-    assert !tier1.local_web(wid, "Georgia") && tier1.take_missed_family()
-
-    // Uncovered non-PUA character triggers missed_glyph; PUA does not.
-    let _ = tier1.select(Query { families: ["fix sans"] }, 0xE001)
-    assert !tier1.has_missed_glyph()
-    let _ = tier1.select(Query { families: ["fix sans"] }, 0x05D0)
-    assert tier1.has_missed_glyph() && tier1.take_missed_glyph() && !tier1.has_missed_glyph()
-
-    // A LastResort entry covering all codepoints must still trigger missed_glyph.
-    let lr = FontDb.new()
-    lr.index_file(core_path, 100, 7, fix(FIX_SIMPLE))
-    let lr_info = lr.entries[0].info.clone()
-    lr_info.families = ["LastResort"]
-    lr_info.postscript = "LastResort"
-    lr_info.coverage = [0, 0x10FFFF]
-    let lr_file = lr.files.len().to_u32()
-    lr.files.push(FontFile { path: "/System/Library/Fonts/LastResort.otf", size: 50, mtime: 7 })
-    db_add_entry(mut lr, move lr_info, lr_file, 0)
-    let _ = lr.select(Query { families: ["fix sans"] }, 0x13A0)
-    assert lr.has_missed_glyph() && lr.take_missed_glyph()
-
-    // Load Tier 1 via load_index, merge Tier 2, normalize in place, and save complete.
-    let now: Map<str, (u64, i64)> = Map.new()
-    now.insert(core_path.clone(), (100, 7))
-    now.insert(supp_path.clone(), (200, 9))
-    let merged = FontDb.new()
-    assert merged.load_index(tier1_bytes, now) == 1
-    merged.index_file(supp_path, 200, 9, fix(FIX_BOLD))
-    merged.normalize_order()
-    let merged_bytes = merged.save_index_with(dirs, true)
-
-    // Compare against single-pass full index built in reverse order.
-    let full = FontDb.new()
-    full.index_file(supp_path, 200, 9, fix(FIX_BOLD))
-    full.index_file(core_path, 100, 7, fix(FIX_SIMPLE))
-    full.normalize_order()
-    assert full.save_index_with(dirs, true) == merged_bytes
+    // Bad magic or short prefix returns None and is not treated as an older index.
+    assert index_total_bytes(b"notfont123456789").is_none()
+    assert !old_index(b"notfont123456789")
+    assert index_total_bytes(saved.view_of()[0..14]).is_none()
 }
 
 test "normalize_order sorts system files in place without losing loaded bytes or faces" {

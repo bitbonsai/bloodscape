@@ -7,14 +7,8 @@ namespace app
 priv const CONTROL_PORT: str = "--control-port="
 /// The helper that builds the font index. Not in `--help`.
 priv const FONTS_ARG: str = "__fonts"
-priv const FONTS_TIER_ENV: str = "BLOOD_FONTS_TIER"
-priv const FONT_HEAD: u64 = 1_048_576
-priv const FONT_TAIL: u64 = 524_288
 /// What a page process says when macOS refuses the lock. It has loaded nothing.
 priv const NO_SANDBOX: u8 = 78
-
-@derive(Copy, Eq)
-priv enum FontIndexState { Fresh, CoreOnly, StaleComplete, Missing }
 
 priv fn page_mode(args: Vec<str>) -> bool { args.len() > 0 && (args[0] == WORKER_ARG || args[0] == CDP_PAGE_ARG || args[0] == POOL_PAGE_ARG) }
 
@@ -68,212 +62,47 @@ priv fn locked_page(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std
     }
 }
 
-priv fn is_index_font_name(name: str) -> bool {
-    let n = std.text.lower(name)
-    n.ends_with(".ttf") || n.ends_with(".otf") || n.ends_with(".ttc") || n.ends_with(".otc") || n.ends_with(".dfont")
-}
-
-priv fn stat_watch_dir(path: str) -> Option<fonts.WatchDir> needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return .Some(fonts.WatchDir { path: path.clone() }) }
-            return .None
-        }
-    }
-    if st.inode == 0 || st.changed.ns == 0 { return .None }
-    .Some(fonts.WatchDir { path: path.clone(), dev: st.dev, ino: st.inode, ctime: st.changed.ns, mtime: st.modified.ns })
-}
-
-priv fn read_font_bytes(path: str, size: u64, sample: bool) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let limit: u64 = 268_435_456
-    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
-    defer std.sys.Fs.close_quiet(move fd)
-    let st = std.sys.Fs.stat_fd(fd) ?? return .None
-    if !(st.kind is .File) || st.len > limit { return .None }
-    if sample && st.len == size && FONT_HEAD + FONT_TAIL < st.len {
-        let data = std.bytes.Bytes.with_capacity(FONT_HEAD + FONT_TAIL)
-        let _ = std.sys.Fs.read_at(fd, 0, FONT_HEAD, mut data) ?? return .None
-        let _ = std.sys.Fs.read_at(fd, st.len - FONT_TAIL, FONT_TAIL, mut data) ?? return .None
-        if data.len() == FONT_HEAD + FONT_TAIL { return .Some(std.bytes.Bytes.into_vec(move data)) }
-        return .None
-    }
-    let data = std.bytes.Bytes.with_capacity(st.len + 1)
-    let n = std.sys.Fs.read_at(fd, 0, st.len + 1, mut data) ?? return .None
-    if n > st.len {
-        let full = std.sys.Fs.read_regular_bounded_fd(fd, limit) ?? return .None
-        return .Some(std.bytes.Bytes.into_vec(move full))
-    }
-    .Some(std.bytes.Bytes.into_vec(move data))
-}
-
-/// Index the installed fonts for all page processes, which may read the index but not write it.
-/// Runs inside the macOS sandbox with write access to the index cache folder only.
-/// `BLOOD_FONTS_TIER=core` indexes only top-level `/System/Library/Fonts/*`;
-/// otherwise merges any existing core index with Supplemental, `/Library/Fonts`, and `~/Library/Fonts`.
+/// Index the installed fonts for all page processes, which may read the index but not write it. This
+/// process sees no page: its document is the text below. It may write in the index's folder only.
 priv fn index_fonts() -> u8 needs { std.sys.Host, std.tasks.Tasks, sandbox.Os } {
     let places = page_places()
     places.builds_index = true
     if places.cache == "" || !sandbox.lock(places) { return NO_SANDBOX }
-    let core_only = std.sys.Env.var(FONTS_TIER_ENV) == .Some("core")
-    let c = net.host_paths(net.Config {})
-    if c.profile_dir.is_empty() { return 1 }
-    let cache_path = std.path.join(c.profile_dir, net.FONT_CACHE)
-
-    let watch_dirs: Vec<fonts.WatchDir> = []
-    let watch_valid = true
-    let files: Vec<(str, u64, i64)> = []
-
-    if core_only {
-        for dir in ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts", "/Network/Library/Fonts", "${c.home}/Library/Fonts"] {
-            if stat_watch_dir(dir) is .Some(w) { watch_dirs.push(move w) } else { watch_valid = false }
-        }
-        let items = std.sys.Fs.list("/System/Library/Fonts") ?? return 1
-        for item in items {
-            if item.name.starts_with(".") || !is_index_font_name(item.name) { continue }
-            let path = std.path.join("/System/Library/Fonts", item.name)
-            let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { continue }
-            if s.kind is .File { files.push((move path, s.len, s.modified.ns)) }
-        }
-    } else {
-        let dirs: Vec<str> = ["/System/Library/Fonts", "/Library/Fonts", "/Network/Library/Fonts", "${c.home}/Library/Fonts"]
-        let visited: Set<str> = Set.new()
-        while (try dirs.pop()).ok() is .Some(dir) && visited.len() < 16384 && files.len() < 100000 {
-            let .Some(w) = stat_watch_dir(dir) else { watch_valid = false; continue }
-            let is_missing = w.ino == 0
-            watch_dirs.push(move w)
-            if is_missing { continue }
-            let .Some(st) = (try std.sys.Fs.stat(dir)).ok() else { watch_valid = false; continue }
-            if !(st.kind is .Dir) || !visited.insert("${st.dev}:${st.inode}") { continue }
-            let items = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { watch_valid = false; continue } }
-            for item in items {
-                if item.name.starts_with(".") { continue }
-                let supported = is_index_font_name(item.name)
-                if !supported && item.kind is .File { continue }
-                let path = std.path.join(dir, item.name)
-                let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { watch_valid = false; continue }
-                if s.kind is .Dir { dirs.push(move path); continue }
-                if supported && s.kind is .File { files.push((move path, s.len, s.modified.ns)) }
-            }
-        }
-        if !dirs.is_empty() || watch_dirs.len() > 32768 { watch_valid = false }
-    }
-
-    files.sort_by { a, b => a.0.cmp(b.0) }
-    let db = fonts.FontDb.new()
-    if !core_only {
-        // Reuse any Tier 1 entries already on disk so we don't re-read core fonts.
-        let existing = std.sys.Fs.read_regular_bounded_nofollow(cache_path, 64_000_000) ?? std.bytes.Bytes.new()
-        if existing.len() > 0 {
-            let now: Map<str, (u64, i64)> = Map.new()
-            for f in files { now.insert(f.0.clone(), (f.1, f.2)) }
-            let _ = db.load_index(existing.view_of(), now)
-        }
-    }
-
-    for f in files {
-        if db.has_file(f.0) { continue }
-        let sample = f.1 > FONT_HEAD + FONT_TAIL
-        if read_font_bytes(f.0, f.1, sample) is .Some(bytes) {
-            db.index_file(f.0, f.1, f.2, bytes.view_of(), if sample { FONT_HEAD } else { 0 })
-        }
-        if !db.has_file(f.0) && sample {
-            if read_font_bytes(f.0, f.1, false) is .Some(bytes) {
-                db.index_file(f.0, f.1, f.2, bytes.view_of(), 0)
-            }
-        }
-    }
-
-    db.normalize_order()
-    if !watch_valid { watch_dirs.clear() }
-    let bytes = db.save_index_with(watch_dirs.view_of(), !core_only)
-    std.sys.Fs.write_atomic(cache_path, bytes.view_of()) ?? return 1
-    0
+    let out = render(Job { what: .Screenshot, url: "data:text/html,<p>fonts", scripts: false })
+    if out.ok() { 0 } else { 1 }
 }
 
-/// Inspect the v3 header of `fonts.idx` (reading at most 8 KiB) to verify exact
-/// file length, watched directory stamps, and whether Tier 2 is already complete.
-priv fn fonts_state(c: net.Config) -> FontIndexState needs { std.sys.Fs } {
-    let cache_path = std.path.join(c.profile_dir, net.FONT_CACHE)
-    let fd = std.sys.Fs.open(cache_path, .ReadNonBlock) ?? return .Missing
+/// Whether `fonts.idx` is missing, truncated/corrupt, or older than a watched font folder.
+priv fn fonts_changed(c: net.Config) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(std.path.join(c.profile_dir, net.FONT_CACHE), .ReadNonBlock) ?? return true
     defer std.sys.Fs.close_quiet(move fd)
-    let made = std.sys.Fs.stat_fd(fd) ?? return .Missing
-    if !(made.kind is .File) || made.len == 0 { return .Missing }
-    let prefix = std.bytes.Bytes.with_capacity(8192)
-    let _ = std.sys.Fs.read_at(fd, 0, 8192, mut prefix) ?? return .Missing
-    if fonts.index_header(prefix.view_of()) is .Some(hdr) {
-        if hdr.total_bytes != made.len { return .Missing }
-        let dirs_ok = !hdr.dirs.is_empty()
-        if dirs_ok {
-            for d in hdr.dirs {
-                let st = std.sys.Fs.stat(d.path) catch {
-                    std.sys.IoError { kind, .. } => {
-                        if d.ino == 0 && kind is .NotFound { continue }
-                        dirs_ok = false
-                        break
-                    }
-                }
-                if d.ino == 0 || st.dev != d.dev || st.inode != d.ino || st.changed.ns != d.ctime || st.modified.ns != d.mtime {
-                    dirs_ok = false
-                    break
-                }
-            }
-        }
-        if dirs_ok { return if hdr.complete { .Fresh } else { .CoreOnly } }
-        return if hdr.complete { .StaleComplete } else { .Missing }
+    let made = std.sys.Fs.stat_fd(fd) ?? return true
+    if !(made.kind is .File) || made.len == 0 { return true }
+    let prefix = std.bytes.Bytes.with_capacity(16)
+    let _ = std.sys.Fs.read_at(fd, 0, 16, mut prefix) ?? return true
+    if fonts.index_total_bytes(prefix.view_of()) is .Some(expected) {
+        if expected != made.len { return true }
+    } else if !fonts.old_index(prefix.view_of()) {
+        return true
     }
-    if !fonts.old_index(prefix.view_of()) { return .Missing }
-    // Older v1/v2 index: fall back to directory ctime vs cache mtime.
     for dir in ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts", "${c.home}/Library/Fonts"] {
         let st = std.sys.Fs.stat(dir) ?? continue
-        if st.changed.ns > made.modified.ns { return .StaleComplete }
+        if st.changed.ns > made.modified.ns { return true }
     }
-    .Fresh
-}
-
-priv fn spawn_fonts_helper(tier: str, wait: bool) -> i32 needs { std.sys.Process, std.sys.ProcSys } {
-    let self_path = std.sys.Process.self_path() ?? return 0
-    let env: Vec<str> = []
-    for e in std.sys.inherited_env() {
-        if page_variable(e) && !e.starts_with("$FONTS_TIER_ENV=") { env.push(e.clone()) }
-    }
-    env.push("$FONTS_TIER_ENV=$tier")
-    let actions = std.sys.SpawnActions { words: [0; 12] }
-    let pid = std.sys.SpawnPid { value: 0 }
-    let rc = std.sys.ProcSys.actions_init(mut actions)
-    if rc == 0 {
-        rc = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0)
-        if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0) }
-        if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0) }
-        if rc == 0 {
-            rc = try { std.sys.ProcSys.spawn_attrs(mut pid, self_path, .Some(actions), .None, [self_path.clone(), FONTS_ARG], env)? }
-                catch { std.os.Errno { code } => code }
-        }
-        let _ = std.sys.ProcSys.actions_destroy(mut actions)
-    }
-    if rc != 0 || pid.value <= 0 { return 0 }
-    if wait {
-        let st = std.sys.SpawnStatus { value: 0 }
-        let _ = std.sys.ProcSys.wait(pid.value, mut st, 0) ?? -1
-        return 0
-    }
-    pid.value
+    false
 }
 
 /// Bring the font index up to date before the first page process asks for it.
-/// Builds Tier 1 (core) synchronously when missing or corrupt, then spawns Tier 2 (full)
-/// asynchronously in the background. Keeps an existing complete index intact while
-/// Tier 2 rebuilds on directory changes.
-priv fn prepare_fonts(c: net.Config) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
-    if c.profile_dir.is_empty() { return 0 }
-    match fonts_state(c) {
-        .Fresh => 0
-        .CoreOnly | .StaleComplete => spawn_fonts_helper("full", false)
-        .Missing => {
-            std.sys.Fs.make_dir_all(c.profile_dir) ?? return 0
-            let _ = spawn_fonts_helper("core", true)
-            spawn_fonts_helper("full", false)
-        }
-    }
+priv fn prepare_fonts(c: net.Config) needs { std.sys.Fs, std.sys.Process } {
+    if c.profile_dir.is_empty() || !fonts_changed(c) { return }
+    std.sys.Fs.make_dir_all(c.profile_dir) ?? return
+    let self_path = std.sys.Process.self_path() ?? return
+    let cmd = std.sys.command(self_path)
+    std.sys.arg(mut cmd, FONTS_ARG)
+    std.sys.timeout(mut cmd, 20_000_000_000)
+    let _ = std.sys.Process.run_status(cmd) ?? return
+    // When only fonts went away there was nothing new to write. Don't ask again each time.
+    std.sys.Fs.set_times(std.path.join(c.profile_dir, net.FONT_CACHE), .Omit, .Now) ?? ()
 }
 
 /// Commands that never start a page.
@@ -286,17 +115,12 @@ priv fn pageless(args: Vec<str>) -> bool {
 @inline
 priv fn with_page_help(body: () -> u8) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } {
     let c = net.host_paths(net.Config {})
-    let bg_fonts = prepare_fonts(c)
+    prepare_fonts(c)
     let folder = std.sys.Env.var("TMPDIR") ?? "/private/tmp"
-    let code = sandbox.with_roots(folder, { => body() }) ?? {
+    sandbox.with_roots(folder, { => body() }) ?? {
         std.sys.Stdio.eprintln("blood-browser: could not prepare the trusted certificates for page processes")
         1
     }
-    if bg_fonts > 0 {
-        let st = std.sys.SpawnStatus { value: 0 }
-        let _ = std.sys.ProcSys.wait(bg_fonts, mut st, 1) ?? -1
-    }
-    code
 }
 
 /// A page that is alone keeps its own time: when that is up it answers with what it has read so far.
