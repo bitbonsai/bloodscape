@@ -4,6 +4,11 @@
 namespace shell
 
 pub const DEVTOOLS_HEIGHT: f32 = 330.0
+/// Of a drawer at the left or right edge.
+pub const DEVTOOLS_WIDTH: f32 = 420.0
+/// Narrower than this, the header gives what the tab can do a row of its own.
+priv const DEVTOOLS_ONE_ROW: f32 = 680.0
+priv const DEVTOOLS_HEADER: f32 = 30.0
 pub const DEVTOOLS_MAX_CONSOLE: u64 = 500
 pub const DEVTOOLS_MAX_NETWORK: u64 = 500
 pub const DEVTOOLS_MAX_HISTORY: u64 = 100
@@ -55,7 +60,11 @@ pub struct NetworkEntry {
 }
 
 pub struct DevToolsState {
+    /// Also while the drawer slides out: what it knows goes when it is out of sight.
     pub open: bool = false
+    /// The edge it is at, kept while it is closed and from tab to tab.
+    pub dock: DockSide = .Bottom
+    pub slide: DockSlide = DockSlide {}
     pub tab: DevToolsTab = .Console
     pub console: Vec<ConsoleEntry> = []
     pub console_next_id: u64 = 1
@@ -70,7 +79,111 @@ pub struct DevToolsState {
     pub dirty: bool = false
 }
 
-/// Height of the bottom-docked DevTools drawer in points, 0 when closed.
+// ---------------------------------------------------------------------------
+// Where the drawer is, and how it gets there (`pkg/motion`)
+// ---------------------------------------------------------------------------
+
+/// The edge of the page area that DevTools is at.
+@derive(Copy, Eq)
+pub enum DockSide { Bottom, Right, Left, Top }
+
+/// Whether the drawer stands beside the page, not above or below it.
+pub fn DockSide.beside(d: DockSide) -> bool { d == .Left || d == .Right }
+
+/// Splits `body` in the page's part and the drawer's, which takes `size` points at its edge.
+pub fn dock_split(body: ui.Rect, dock: DockSide, size: f32) -> (ui.Rect, ui.Rect) {
+    let ui.Rect { x, y, w, h } = body
+    let n = std.f32.max(0.0, std.f32.min(size, if dock.beside() { w } else { h }))
+    match dock {
+        .Bottom => (ui.Rect { x, y, w, h: h - n }, ui.Rect { x, y: y + h - n, w, h: n })
+        .Top => (ui.Rect { x, y: y + n, w, h: h - n }, ui.Rect { x, y, w, h: n })
+        .Right => (ui.Rect { x, y, w: w - n, h }, ui.Rect { x: x + w - n, y, w: n, h })
+        .Left => (ui.Rect { x: x + n, y, w: w - n, h }, ui.Rect { x, y, w: n, h })
+    }
+}
+
+/// Critically damped, as a Profile switch.
+priv const DOCK_SPRING: motion.Spring = motion.Spring { duration: 0.34, bounce: 0.0 }
+/// Out of the old edge on the way to a new one, which is only half of the way.
+priv const DOCK_LEAVE_SPRING: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
+/// It is at rest by then in any case.
+pub const DOCK_SETTLE_SECS: f32 = 0.5
+/// Of the drawer's size, less than a point.
+priv const DOCK_NEAR: f32 = 0.002
+
+/// What the drawer is on its way to.
+@derive(Copy, Eq)
+pub enum DockGoal {
+    Open
+    Closed
+    /// Out of sight, and from there in at another edge.
+    Side(DockSide)
+}
+
+/// The slide of the drawer in or out at its edge.
+@derive(Copy)
+pub struct DockSlide {
+    pub active: bool = false
+    pub goal: DockGoal = .Open
+    /// The first `step`, 0 before it.
+    pub start_ns: u64 = 0
+    pub seg: motion.Segment = motion.Segment { target: 1.0, x0: 1.0, v0: 0.0, form: .Rest }
+    /// How much of the drawer is in sight, in `[0, 1]`.
+    pub part: f32 = 1.0
+    pub speed: f32 = 0.0
+}
+
+/// Turns the drawer toward `goal` from where it is, at the speed it has.
+pub fn DockSlide.begin(mut d: DockSlide, goal: DockGoal) {
+    let target: f32 = if goal is .Open { 1.0 } else { 0.0 }
+    d.seg = motion.segment(if goal is .Side(_) { DOCK_LEAVE_SPRING } else { DOCK_SPRING }, d.part, d.speed, target)
+    d.goal = goal
+    d.start_ns = 0
+    d.active = true
+}
+
+/// At its goal, and still.
+pub fn DockSlide.finish(mut d: DockSlide) {
+    d.part = d.seg.target
+    d.speed = 0.0
+    d.active = false
+}
+
+/// Moves the drawer to where it is at `now_ns`. True once, when it has come to its goal.
+pub fn DockSlide.step(mut d: DockSlide, now_ns: u64) -> bool {
+    if !d.active { return false }
+    if d.start_ns == 0 { d.start_ns = now_ns; return false }
+    let t = (if now_ns > d.start_ns { now_ns - d.start_ns } else { 0 }).to_f32() / 1_000_000_000.0
+    let p = motion.pose(d.seg, t)
+    if t < DOCK_SETTLE_SECS && (p.x - d.seg.target).abs() > DOCK_NEAR {
+        d.part = std.f32.max(0.0, std.f32.min(1.0, p.x))
+        d.speed = p.v
+        return false
+    }
+    d.finish()
+    true
+}
+
+/// Whether the drawer is on its way out for good.
+pub fn DevToolsState.leaving(d: DevToolsState) -> bool { d.open && d.slide.active && d.slide.goal is .Closed }
+
+/// The edge the drawer is at, or the one it is on its way to.
+pub fn DevToolsState.docked(d: DevToolsState) -> DockSide {
+    if d.slide.active && d.slide.goal is .Side(to) { to } else { d.dock }
+}
+
+/// What the drawer takes of a page area of `w` by `h` once it stands still, in whole points as the page has.
+pub fn devtools_drawer_size(dock: DockSide, w: f32, h: f32) -> f32 {
+    if dock.beside() { devtools_drawer_width(w) } else { devtools_drawer_height(h, 0.0, true).round() }
+}
+
+/// Width of a drawer at the left or right edge of `avail` points. At least half stays with the page.
+pub fn devtools_drawer_width(avail: f32) -> f32 {
+    if !(avail > 40.0) { return 0.0 }
+    std.f32.min(DEVTOOLS_WIDTH, avail * 0.5).round()
+}
+
+/// Height of a DevTools drawer at the bottom or top edge in points, 0 when closed.
 /// Keeps at least half the available height for the page on short windows.
 pub fn devtools_drawer_height(window_h: f32, top: f32, open: bool) -> f32 {
     if !open { return 0.0 }
@@ -606,9 +719,52 @@ priv fn console_badge(level: ConsoleLevel) -> str {
     }
 }
 
-/// Draws the bottom-docked DevTools drawer (header tabs + active panel).
-pub fn draw_devtools(s: Scene, mut v: ui.View<Msg>, drawer_h: f32) {
-    if !(drawer_h > 1.0) { return }
+fn drawer_id() -> ui.Id { body_id().child("devtools").child("drawer") }
+
+/// A row or a column under one key, so that what is in it keeps its scroll position and the keyboard when that changes.
+fn draw_flow(mut v: ui.View<Msg>, across: bool, key: str, b: ui.Box, body: |mut ui.View<Msg>| -> ()) {
+    if across { v.row(key, b) { mut v => body(mut v) } } else { v.col(key, b) { mut v => body(mut v) } }
+}
+
+/// The buttons that move the drawer to another edge.
+priv fn draw_dock_buttons(dt: DevToolsState, mut v: ui.View<Msg>, t: ui.Theme) {
+    let on = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(t.accent), bg: .Some(t.border), radius: 4.0, pad: ui.Insets.zero() })
+    let off = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(t.muted), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 4.0, pad: ui.Insets.zero() })
+    let now = dt.docked()
+    v.row("dt_dock", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, gap: 2.0 }) { mut v =>
+        for (key, icon, label, side) in [("bottom", "⬓", "Dock to bottom", DockSide.Bottom), ("right", "◨", "Dock to right", DockSide.Right), ("left", "◧", "Dock to left", DockSide.Left), ("top", "⬒", "Dock to top", DockSide.Top)] {
+            v.button_box(key, icon, .Fixed(20.0), .Fixed(20.0), if side == now { on } else { off }, .DevToolsDock(side))
+            v.describe_label(label)
+        }
+    }
+}
+
+/// Draws the DevTools drawer (header tabs + active panel) at its edge. It has its full size at all times: while it slides,
+/// the edge of the window cuts it off.
+pub fn draw_devtools(s: Scene, mut v: ui.View<Msg>) {
+    let dock = s.browser.devtools.dock
+    let body = s.body()
+    let full = devtools_drawer_size(dock, body.w, body.h)
+    if !(full > 1.0) { return }
+    let clip = v.style(ui.Style { clip_children: true })
+    let shown = ui.Sizing.Fixed(s.drawer_shown())
+    let justify = if dock == .Left || dock == .Top { ui.Justify.End } else { ui.Justify.Start }
+    if dock.beside() {
+        v.row("devtools", ui.Box { w: shown, h: .Fill, justify, style: clip }) { mut v => draw_drawer(s, mut v, .Fixed(full), .Fill, full, body.h) }
+    } else {
+        v.col("devtools", ui.Box { w: .Fill, h: shown, justify, style: clip }) { mut v => draw_drawer(s, mut v, .Fill, .Fixed(full), body.w, full) }
+    }
+}
+
+/// What the tab that shows can do.
+priv fn draw_tab_tools(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, action: ui.StyleId) {
+    match s.browser.devtools.tab {
+        .Console | .Network => v.button_box("dt_clear", "Clear", .Fixed(52.0), .Fixed(22.0), action, .DevToolsClear)
+        .Elements => draw_edit_tools(s, mut v, t, action)
+    }
+}
+
+priv fn draw_drawer(s: Scene, mut v: ui.View<Msg>, w: ui.Sizing, h: ui.Sizing, wide: f32, high: f32) {
     let t = palette_of(s.theme)
     let dt = s.browser.devtools
     let shell_bg = v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), clip_children: true })
@@ -654,26 +810,34 @@ pub fn draw_devtools(s: Scene, mut v: ui.View<Msg>, drawer_h: f32) {
         hover_bg: .Some(t.border)
         radius: 5.0
     })
+    let clip = v.style(ui.Style { clip_children: true })
+    let one_row = wide >= DEVTOOLS_ONE_ROW
 
-    v.col("devtools", ui.Box { w: .Fill, h: .Fixed(drawer_h), style: shell_bg }) { mut v =>
-        // Header bar: Pick, Console / Network / Elements tabs, what the tab can do, and Close (×)
-        v.row("dt_header", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0, style: header_bg }) { mut v =>
-            if dt.tab is .Elements { draw_edit_pick(s, mut v, tab_on, action_btn) }
-            v.button_box("tab_console", "Console", .Fixed(72.0), .Fixed(22.0), if dt.tab is .Console { tab_on } else { tab_off }, .DevToolsTab(.Console))
-            v.button_box("tab_network", "Network", .Fixed(72.0), .Fixed(22.0), if dt.tab is .Network { tab_on } else { tab_off }, .DevToolsTab(.Network))
-            v.button_box("tab_elements", "Elements", .Fixed(76.0), .Fixed(22.0), if dt.tab is .Elements { tab_on } else { tab_off }, .DevToolsTab(.Elements))
-            v.spacer("dt_gap", .Fill, .Fixed(1.0))
-            match dt.tab {
-                .Console => v.button_box("dt_clear", "Clear", .Fixed(52.0), .Fixed(22.0), action_btn, .DevToolsClear)
-                .Network => v.button_box("dt_clear", "Clear", .Fixed(52.0), .Fixed(22.0), action_btn, .DevToolsClear)
-                .Elements => draw_edit_tools(s, mut v, t, action_btn)
+    v.col("drawer", ui.Box { w, h, style: shell_bg }) { mut v =>
+        // Header bar: Pick, Console / Network / Elements tabs, what the tab can do, the dock buttons and Close (×), which
+        // stay in sight in any width.
+        v.row("dt_header", ui.Box { h: .Fixed(DEVTOOLS_HEADER), align: .Center, gap: 6.0, style: header_bg }) { mut v =>
+            v.row("dt_tabs", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 6.0, style: clip }) { mut v =>
+                if one_row && dt.tab is .Elements { draw_edit_pick(s, mut v, tab_on, action_btn) }
+                v.button_box("tab_console", "Console", .Fixed(72.0), .Fixed(22.0), if dt.tab is .Console { tab_on } else { tab_off }, .DevToolsTab(.Console))
+                v.button_box("tab_network", "Network", .Fixed(72.0), .Fixed(22.0), if dt.tab is .Network { tab_on } else { tab_off }, .DevToolsTab(.Network))
+                v.button_box("tab_elements", "Elements", .Fixed(76.0), .Fixed(22.0), if dt.tab is .Elements { tab_on } else { tab_off }, .DevToolsTab(.Elements))
             }
+            if one_row { draw_tab_tools(s, mut v, t, action_btn) }
+            draw_dock_buttons(dt, mut v, t)
             v.button_box("dt_close", "×", .Fixed(24.0), .Fixed(22.0), close_btn, .DevToolsClose)
+        }
+        if !one_row {
+            v.row("dt_tools", ui.Box { h: .Fixed(DEVTOOLS_HEADER), align: .Center, gap: 6.0, style: header_bg }) { mut v =>
+                if dt.tab is .Elements { draw_edit_pick(s, mut v, tab_on, action_btn) }
+                v.spacer("dt_gap", .Fill, .Fixed(1.0))
+                draw_tab_tools(s, mut v, t, action_btn)
+            }
         }
         match dt.tab {
             .Console => draw_devtools_console(s, mut v, t)
             .Network => draw_devtools_network(s, mut v, t)
-            .Elements => draw_edit(s, mut v, t)
+            .Elements => draw_edit(s, mut v, t, wide, high - DEVTOOLS_HEADER * (if one_row { 1.0 } else { 2.0 }))
         }
     }
 }
@@ -756,6 +920,8 @@ priv fn draw_devtools_console(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
 
 priv fn draw_devtools_network(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
     let dt = s.browser.devtools
+    // Beside the page there is no room for every column, and the details go below the list.
+    let beside = dt.dock.beside()
     let head_bg = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets { left: 8.0, right: 8.0 } })
     let head_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted), clip_children: true })
     let cell_txt = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.text), clip_children: true })
@@ -770,11 +936,13 @@ priv fn draw_devtools_network(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
         v.text_box("h_method", "Method", .Fixed(52.0), .Fixed(18.0), head_txt)
         v.text_box("h_status", "Status", .Fixed(48.0), .Fixed(18.0), head_txt)
         v.text_box("h_url", "Name / Path", .Fill, .Fixed(18.0), head_txt)
-        v.text_box("h_type", "Type", .Fixed(78.0), .Fixed(18.0), head_txt)
-        v.text_box("h_size", "Size", .Fixed(64.0), .Fixed(18.0), head_txt)
+        if !beside {
+            v.text_box("h_type", "Type", .Fixed(78.0), .Fixed(18.0), head_txt)
+            v.text_box("h_size", "Size", .Fixed(64.0), .Fixed(18.0), head_txt)
+        }
         v.text_box("h_time", "Time", .Fixed(56.0), .Fixed(18.0), head_txt)
     }
-    v.row("dt_net_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    draw_flow(mut v, !beside, "dt_net_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.scroll("dt_net_list", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
             if dt.network.is_empty() {
                 v.row("empty", ui.Box { h: .Fixed(26.0), align: .Center, style: row_st }) { mut v =>
@@ -805,15 +973,17 @@ priv fn draw_devtools_network(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
                         v.text_box("m", req.method, .Fixed(52.0), .Fixed(18.0), cell_txt)
                         v.text_box("s", status_str, .Fixed(48.0), .Fixed(18.0), status_style)
                         v.text_box("u", req.short_url, .Fill, .Fixed(18.0), cell_txt)
-                        v.text_box("t", req.resource_type, .Fixed(78.0), .Fixed(18.0), cell_muted)
-                        v.text_box("sz", size_str, .Fixed(64.0), .Fixed(18.0), cell_muted)
+                        if !beside {
+                            v.text_box("t", req.resource_type, .Fixed(78.0), .Fixed(18.0), cell_muted)
+                            v.text_box("sz", size_str, .Fixed(64.0), .Fixed(18.0), cell_muted)
+                        }
                         v.text_box("tm", time_str, .Fixed(56.0), .Fixed(18.0), cell_muted)
                     }
                 }
             }
         }
         if dt.selected_network_entry() is .Some(sel) {
-            v.scroll("dt_net_detail", ui.Box { w: .Fixed(320.0), h: .Fill, gap: 3.0, style: detail_bg }) { mut v =>
+            v.scroll("dt_net_detail", ui.Box { w: if beside { .Fill } else { .Fixed(320.0) }, h: .Fill, gap: 3.0, style: detail_bg }) { mut v =>
                 v.text("d_title", "Request Details", head_txt)
                 v.text("d_url", "URL: ${sel.url}", cell_txt)
                 v.text("d_status", "Status: ${sel.status_code} ${sel.status_text}", cell_txt)

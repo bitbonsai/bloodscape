@@ -115,6 +115,10 @@ pub enum Msg {
     DevToolsReplHistory { older: bool }
     DevToolsSelectRequest { id: str }
     DevToolsEdit(EditMsg)
+    /// To another edge of the page area.
+    DevToolsDock(DockSide)
+    /// The drawer is on its way.
+    DevToolsAnim
     /// Time to look which tabs may sleep.
     Tick
 }
@@ -196,11 +200,80 @@ priv fn Scene.top(s: Scene) -> f32 {
     TOP + (if s.find.open { FIND_BAR } else { 0.0 }) + (if s.browser.page.pdf.is_some() { PDF_BAR } else { 0.0 })
 }
 
-/// The page area of a window of this size: the sidebar, top bars, and open DevTools drawer take their share.
+/// What the sidebar and the bars leave of the window, for the page and DevTools.
+fn Scene.body(s: Scene) -> ui.Rect {
+    let x = if s.sidebar { SIDEBAR } else { 0.0 }
+    let y = s.top()
+    let w = if s.wide > 0.0 { s.wide } else { START_W }
+    let h = if s.high > 0.0 { s.high } else { START_H }
+    ui.Rect { x, y, w: std.f32.max(0.0, w - x), h: std.f32.max(0.0, h - y) }
+}
+
+/// Where the page is in the window. While the drawer slides, the page has the room of a closed one, and the drawer goes over
+/// it: the page is laid out once for a slide, not for each of its frames, and no gap opens between the two.
+fn Scene.page_rect(s: Scene) -> ui.Rect {
+    let d = s.browser.devtools
+    let body = s.body()
+    if !d.open || d.slide.active { return body }
+    dock_split(body, d.dock, devtools_drawer_size(d.dock, body.w, body.h)).0
+}
+
+/// What the page is told of `page_rect`. Where that begins is the layout's business, which gives the page its events from there.
 fn Scene.page_view(s: Scene) -> View {
-    let top = s.top()
-    let bottom = devtools_drawer_height(s.high, top, s.browser.devtools.open)
-    view_of(if s.sidebar { s.wide - SIDEBAR } else { s.wide }, s.high - bottom, top, s.scale)
+    let r = s.page_rect()
+    view_of(r.w, r.h, 0.0, s.scale)
+}
+
+/// How many points of the drawer are in sight now, on whole pixels.
+fn Scene.drawer_shown(s: Scene) -> f32 {
+    let d = s.browser.devtools
+    if !d.open { return 0.0 }
+    let body = s.body()
+    let full = devtools_drawer_size(d.dock, body.w, body.h)
+    if !d.slide.active { return full }
+    let px = if s.scale > 0.0 { s.scale } else { 1.0 }
+    (full * d.slide.part * px).round() / px
+}
+
+/// Sends the drawer to `goal`. In a window without a size yet nobody sees it move, so there it arrives at once.
+priv fn Scene.slide_drawer(mut s: Scene, goal: DockGoal) {
+    s.browser.devtools.slide.begin(goal)
+    if s.wide > 0.0 { s.browser.resize(s.page_view()); return }
+    s.browser.devtools.slide.finish()
+    s.land_drawer()
+}
+
+priv fn Scene.land_drawer(mut s: Scene) {
+    match s.browser.devtools.slide.goal {
+        // The tree may have another height than before.
+        .Open => if s.browser.devtools.edit.sel != 0 { s.browser.devtools.edit.reveal = 4 }
+        .Closed => s.browser.devtools_close_drawer()
+        .Side(side) => { s.browser.devtools.dock = side; s.slide_drawer(.Open) }
+    }
+}
+
+/// Moves the drawer on to `now_ns`, and does what is due where it arrives.
+pub fn Scene.step_drawer(mut s: Scene, now_ns: u64) {
+    if !s.browser.devtools.slide.step(now_ns) { return }
+    s.land_drawer()
+    if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+}
+
+/// Opens the drawer, or turns one around that is on its way out.
+priv fn Scene.open_drawer(mut s: Scene, tab: Option<DevToolsTab>) {
+    s.leave_bar()
+    let was_open = s.browser.devtools.open
+    let leaving = s.browser.devtools.leaving()
+    s.browser.devtools_open_drawer(tab)
+    if !was_open { s.browser.devtools.slide.part = 0.0 }
+    if !was_open || leaving { s.slide_drawer(.Open) }
+}
+
+/// What DevTools knows of the page goes once the drawer is out of sight.
+priv fn Scene.close_drawer(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if !s.browser.devtools.open || s.browser.devtools.leaving() { return }
+    s.slide_drawer(.Closed)
+    cmds.focus(page_id())
 }
 
 /// Applies `theme` to the window chrome and page emulation. Returns true when it changed.
@@ -377,10 +450,11 @@ pub fn shortcut_key(key: ui.KeyIn, mods: ui.Mods, editing: bool) -> Option<Msg> 
 }
 
 priv fn main_id() -> ui.Id { ui.key("root").child("all").child("main") }
-priv fn page_id() -> ui.Id { main_id().child("page") }
+fn body_id() -> ui.Id { main_id().child("body") }
+priv fn page_id() -> ui.Id { body_id().child("page") }
 priv fn field_id() -> ui.Id { main_id().child("bar").child("address") }
 priv fn find_field_id() -> ui.Id { main_id().child("find_bar").child("find_input") }
-priv fn devtools_repl_id() -> ui.Id { main_id().child("devtools").child("dt_repl_bar").child("dt_repl_input") }
+priv fn devtools_repl_id() -> ui.Id { drawer_id().child("dt_repl_bar").child("dt_repl_input") }
 
 priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
     let t = palette_of(s.theme)
@@ -510,25 +584,12 @@ priv fn draw_find_bar(s: Scene, mut v: ui.View<Msg>) {
 /// The strip above the location bar, and the page below it.
 priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
     let t = palette_of(s.theme)
-    let page_bg = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
     // The window's own buttons are over the sidebar, or here without one.
     let strip = v.style(ui.Style { clip_children: true, bg: .Some(t.bg), pad: ui.Insets { left: if s.sidebar { 12.0 } else { 84.0 }, right: 12.0 } })
     let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let push = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.text), radius: 7.0, border_w: 1.0, border: .Some(t.border)
-        bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border)
-    })
     let p_color = if s.browser.active_profile() is .Some(p) { p.color } else { workspace.DEFAULT_PROFILE_COLOR }
     let accent_bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p_color, 1.0)) })
-    let page_w = if s.wide > 0.0 { if s.sidebar { std.f32.max(1.0, s.wide - SIDEBAR) } else { s.wide } } else { START_W - SIDEBAR }
-    let page_opacity = if s.transition.active { s.transition.opacity } else { 1.0 }
-    let in_ox = if s.transition.active { s.transition.offset_x } else { 0.0 }
-    let out_ox = if s.transition.active { s.transition.outgoing_offset_x() } else { 0.0 }
-    let out_opacity = if s.transition.active { s.transition.outgoing_opacity() } else { 0.0 }
-    let clip_row = v.style(ui.Style { clip_children: true })
-    let page_anim = v.style(ui.Style { opacity: page_opacity, clip_children: true })
-    let prev_anim = v.style(ui.Style { opacity: out_opacity, clip_children: true })
     v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.rect("profile_accent", ui.Box { h: .Fixed(2.0), style: accent_bar })
         v.row("strip", ui.Box { h: .Fixed(STRIP - 2.0), align: .Center, gap: 12.0, style: strip }) { mut v =>
@@ -538,106 +599,129 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
         draw_bar(s, mut v)
         if s.find.open { draw_find_bar(s, mut v) }
         if s.browser.page.pdf is .Some(p) { draw_pdf_bar(s, p, mut v) }
-        let pdf_words = if s.browser.page.pdf is .Some(p) { p.words() } else { "" }
-        let trouble = s.trouble()
-        v.stack("page", ui.Box { h: .Fill, style: page_bg }) { mut v =>
-            // The outgoing Profile's or Space's page. It stands still until the incoming one has something to show, then slides
-            // out and fades.
-            if s.transition.active && s.held is .Some(old) && out_opacity > 0.01 {
-                if ui.ExternalSlot.new(old.slot) is .Some(slot) {
-                    v.row("prev_clip", ui.Box { w: .Fill, h: .Fill, justify: if out_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
-                        if out_ox > 0.5 { v.spacer("out_l", .Fixed(out_ox), .Fixed(1.0)) }
-                        v.stack("prev_frame", ui.Box { w: .Fixed(page_w), h: .Fill, style: prev_anim }) { mut v =>
-                            v.image_styled("prev_pic", ui.Size { w: old.w, h: old.h }, ui.ImageId.external(slot), ui.StyleId.none())
-                        }
-                        if out_ox < -0.5 { v.spacer("out_r", .Fixed(0.0 - out_ox), .Fixed(1.0)) }
+        // DevTools and the page. It stands beside the page or above or below it, and both keep their keys.
+        let dock = s.browser.devtools.dock
+        draw_flow(mut v, dock.beside(), "body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let first = dock == .Left || dock == .Top
+            if s.browser.devtools.open && first { draw_devtools(s, mut v) }
+            draw_page(s, mut v)
+            if s.browser.devtools.open && !first { draw_devtools(s, mut v) }
+        }
+    }
+}
+
+priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
+    let t = palette_of(s.theme)
+    let page_bg = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
+    let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let push = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.text), radius: 7.0, border_w: 1.0, border: .Some(t.border)
+        bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border)
+    })
+    // While the drawer slides beside the page it covers some of this, and an article isn't wrapped anew for each frame.
+    let page_w = std.f32.max(1.0, s.page_rect().w)
+    let page_opacity = if s.transition.active { s.transition.opacity } else { 1.0 }
+    let in_ox = if s.transition.active { s.transition.offset_x } else { 0.0 }
+    let out_ox = if s.transition.active { s.transition.outgoing_offset_x() } else { 0.0 }
+    let out_opacity = if s.transition.active { s.transition.outgoing_opacity() } else { 0.0 }
+    let clip_row = v.style(ui.Style { clip_children: true })
+    let page_anim = v.style(ui.Style { opacity: page_opacity, clip_children: true })
+    let prev_anim = v.style(ui.Style { opacity: out_opacity, clip_children: true })
+    let pdf_words = if s.browser.page.pdf is .Some(p) { p.words() } else { "" }
+    let trouble = s.trouble()
+    v.stack("page", ui.Box { h: .Fill, style: page_bg }) { mut v =>
+        // The outgoing Profile's or Space's page. It stands still until the incoming one has something to show, then slides
+        // out and fades.
+        if s.transition.active && s.held is .Some(old) && out_opacity > 0.01 {
+            if ui.ExternalSlot.new(old.slot) is .Some(slot) {
+                v.row("prev_clip", ui.Box { w: .Fill, h: .Fill, justify: if out_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
+                    if out_ox > 0.5 { v.spacer("out_l", .Fixed(out_ox), .Fixed(1.0)) }
+                    v.stack("prev_frame", ui.Box { w: .Fixed(page_w), h: .Fill, style: prev_anim }) { mut v =>
+                        v.image_styled("prev_pic", ui.Size { w: old.w, h: old.h }, ui.ImageId.external(slot), ui.StyleId.none())
                     }
+                    if out_ox < -0.5 { v.spacer("out_r", .Fixed(0.0 - out_ox), .Fixed(1.0)) }
                 }
             }
-            // Incoming page sliding in (both directions genuinely translated) + fading in.
-            v.row("in_clip", ui.Box { w: .Fill, h: .Fill, justify: if in_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
-                if in_ox > 0.5 { v.spacer("in_l", .Fixed(in_ox), .Fixed(1.0)) }
-                v.stack("page_anim", ui.Box { w: .Fixed(page_w), h: .Fill, style: page_anim }) { mut v =>
-                    // At its own size, not stretched: while the window changes size, text keeps its shape until
-                    // the page's next picture.
-                    if trouble != "" {
-                        v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
-                            v.text("words", trouble, quiet)
-                            if s.browser.gone == "" && s.browser.page.state is .Crashed { v.button_box("again", "Reload", .Fixed(96.0), .Fixed(30.0), push, .Reload { hard: false }) }
-                        }
-                    } else if s.browser.page.reader is .Some(a) {
-                        draw_reader(s, a, mut v)
-                    } else if pdf_words != "" {
-                        v.col("pdf_wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("pdf_words", pdf_words, quiet) }
-                    } else if s.layers_live && s.shown is .Some(size) {
-                        if ui.ExternalSlot.new(LAYER_SLOTS[s.face]) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
-                    } else if s.page_slot_live && s.shown is .Some(size) {
-                        if ui.ExternalSlot.new(PAGE_SLOTS[s.face]) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
-                    } else if s.waits_for_page() && !(s.transition.active && s.held.is_some()) {
-                        v.text("wait", "Loading…", quiet)
+        }
+        // Incoming page sliding in (both directions genuinely translated) + fading in.
+        v.row("in_clip", ui.Box { w: .Fill, h: .Fill, justify: if in_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
+            if in_ox > 0.5 { v.spacer("in_l", .Fixed(in_ox), .Fixed(1.0)) }
+            v.stack("page_anim", ui.Box { w: .Fixed(page_w), h: .Fill, style: page_anim }) { mut v =>
+                // At its own size, not stretched: while the window changes size, text keeps its shape until
+                // the page's next picture.
+                if trouble != "" {
+                    v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+                        v.text("words", trouble, quiet)
+                        if s.browser.gone == "" && s.browser.page.state is .Crashed { v.button_box("again", "Reload", .Fixed(96.0), .Fixed(30.0), push, .Reload { hard: false }) }
                     }
+                } else if s.browser.page.reader is .Some(a) {
+                    draw_reader(s, a, mut v)
+                } else if pdf_words != "" {
+                    v.col("pdf_wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("pdf_words", pdf_words, quiet) }
+                } else if s.layers_live && s.shown is .Some(size) {
+                    if ui.ExternalSlot.new(LAYER_SLOTS[s.face]) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
+                } else if s.page_slot_live && s.shown is .Some(size) {
+                    if ui.ExternalSlot.new(PAGE_SLOTS[s.face]) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
+                } else if s.waits_for_page() && !(s.transition.active && s.held.is_some()) {
+                    v.text("wait", "Loading…", quiet)
                 }
-                if in_ox < -0.5 { v.spacer("in_r", .Fixed(0.0 - in_ox), .Fixed(1.0)) }
             }
-            if s.browser.active_download is .Some(dl) {
-                let toast_bg = v.style(ui.Style {
-                    bg: .Some(t.surface)
-                    border_w: 1.0
-                    border: .Some(t.border)
-                    radius: 8.0
-                    pad: ui.Insets { left: 10.0, right: 6.0, top: 6.0, bottom: 6.0 }
-                })
-                let toast_text = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-                let toast_x = v.style(ui.Style {
-                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center)
-                    color: .Some(t.muted), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 4.0
-                })
-                v.col("dl_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start }) { mut v =>
-                    v.row("dl_pad", ui.Box { h: .Hug, pad: ui.Insets { left: 12.0, bottom: 12.0 } }) { mut v =>
-                        v.row("dl_toast", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 8.0, style: toast_bg }) { mut v =>
-                            v.text("dl_label", format_download_status(dl), toast_text)
-                            v.button_box("dl_close", "×", .Fixed(20.0), .Fixed(20.0), toast_x, .DismissDownload)
-                        }
+            if in_ox < -0.5 { v.spacer("in_r", .Fixed(0.0 - in_ox), .Fixed(1.0)) }
+        }
+        if s.browser.active_download is .Some(dl) {
+            let toast_bg = v.style(ui.Style {
+                bg: .Some(t.surface)
+                border_w: 1.0
+                border: .Some(t.border)
+                radius: 8.0
+                pad: ui.Insets { left: 10.0, right: 6.0, top: 6.0, bottom: 6.0 }
+            })
+            let toast_text = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+            let toast_x = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center)
+                color: .Some(t.muted), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 4.0
+            })
+            v.col("dl_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start }) { mut v =>
+                v.row("dl_pad", ui.Box { h: .Hug, pad: ui.Insets { left: 12.0, bottom: 12.0 } }) { mut v =>
+                    v.row("dl_toast", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 8.0, style: toast_bg }) { mut v =>
+                        v.text("dl_label", format_download_status(dl), toast_text)
+                        v.button_box("dl_close", "×", .Fixed(20.0), .Fixed(20.0), toast_x, .DismissDownload)
                     }
                 }
             }
         }
-        v.on_input { move e =>
-            if e.kind is .Key { key, .. } {
-                if shortcut_key(key, e.mods, false) is .Some(m) { return .Send(move m) }
+    }
+    v.on_input { move e =>
+        if e.kind is .Key { key, .. } {
+            if shortcut_key(key, e.mods, false) is .Some(m) { return .Send(move m) }
+        }
+        // The page beneath an article hears nothing. What is left here goes on to the article's own scrolling.
+        if s.browser.reading() != 0 && s.trouble() == "" {
+            return match e.kind {
+                .Key { key: .Escape, .. } => .Send(.ReaderClose)
+                .Key { key, .. } => if reader_scroll(key, e.mods, s.browser.view.h.to_f32()) is .Some(dy) { .Send(.ReaderScroll { dy }) } else { .Pass }
+                .Focus => .Send(.PageFocus)
+                .Blur => .Send(.Did(.Blur))
+                _ => .Pass
             }
-            // The page beneath an article hears nothing. What is left here goes on to the article's own scrolling.
-            if s.browser.reading() != 0 && s.trouble() == "" {
-                return match e.kind {
-                    .Key { key: .Escape, .. } => .Send(.ReaderClose)
-                    .Key { key, .. } => if reader_scroll(key, e.mods, s.browser.view.h.to_f32()) is .Some(dy) { .Send(.ReaderScroll { dy }) } else { .Pass }
-                    .Focus => .Send(.PageFocus)
-                    .Blur => .Send(.Did(.Blur))
-                    _ => .Pass
+        }
+        if e.kind is .Key { key, .. } {
+            if route_clipboard_key(key, e.mods, .Page) is .Some(ca) {
+                return match ca {
+                    .Copy => .Send(.Copy)
+                    .Cut => .Send(.Cut)
+                    .Paste => .Send(.Paste)
+                    .SelectAll => .Send(.SelectAll)
                 }
             }
-            if e.kind is .Key { key, .. } {
-                if route_clipboard_key(key, e.mods, .Page) is .Some(ca) {
-                    return match ca {
-                        .Copy => .Send(.Copy)
-                        .Cut => .Send(.Cut)
-                        .Paste => .Send(.Paste)
-                        .SelectAll => .Send(.SelectAll)
-                    }
-                }
-                if key is .Escape && s.find.open { return .Send(.FindClose) }
-                if key is .Escape && s.browser.failure.is_some() { return .Send(.Restore) }
-            }
-            if e.kind is .Down { button: .Right, .. } {
-                return .Send(.PageContext { x: e.x, y: e.y })
-            }
-            if e.kind is .Focus { return .Send(.PageFocus) }
-            if act_of(e) is .Some(a) { .Send(.Did(a)) } else { .Pass }
+            if key is .Escape && s.find.open { return .Send(.FindClose) }
+            if key is .Escape && s.browser.failure.is_some() { return .Send(.Restore) }
         }
-        if s.browser.devtools.open {
-            let win_h = if s.high > 0.0 { s.high } else { START_H }
-            draw_devtools(s, mut v, devtools_drawer_height(win_h, s.top(), true))
+        if e.kind is .Down { button: .Right, .. } {
+            return .Send(.PageContext { x: e.x, y: e.y })
         }
+        if e.kind is .Focus { return .Send(.PageFocus) }
+        if act_of(e) is .Some(a) { .Send(.Did(a)) } else { .Pass }
     }
 }
 
@@ -694,6 +778,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.pdf_at != 0 { sh.at("pdf", s.pdf_at, .Frame) }
     if s.audio_at != 0 { sh.at("audio", s.audio_at, .Frame) }
     if s.transition.active { sh.every("profile_anim", std.time.millis(8), .ProfileAnim) }
+    if s.browser.devtools.slide.active { sh.every("devtools_anim", std.time.millis(8), .DevToolsAnim) }
     if !s.closing && s.browser.gone == "" { sh.every("tick", std.time.seconds(s.setup.tick_secs.to_i64()), .Tick) }
     if s.follow_system && !s.closing { sh.every("theme", std.time.millis(1000), .CheckTheme) }
 }
@@ -718,7 +803,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Close => { s.closing = true; cmds.quit() }
         // `Shown.turn` does what is due.
-        .Wake | .Retry | .Frame | .ProfileAnim => {}
+        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim => {}
         .CheckTheme => if s.follow_system { s.check_theme = true }
         .Locate => locate(mut s, mut cmds)
         .Edit(change) => {
@@ -921,30 +1006,24 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ReaderSetPaper(paper) => { s.browser.reader_look.paper = .Some(paper); cmds.focus(page_id()) }
         .ReaderScroll { dy } => s.reader_scroll += dy
         .DevToolsToggle => {
-            if s.browser.devtools.open {
-                s.browser.devtools_close_drawer()
-                if s.wide > 0.0 { s.browser.resize(s.page_view()) }
-                cmds.focus(page_id())
+            if s.browser.devtools.open && !s.browser.devtools.leaving() {
+                s.close_drawer(mut cmds)
             } else {
-                s.leave_bar()
-                s.browser.devtools_open_drawer(.None)
-                if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+                s.open_drawer(.None)
                 if s.browser.devtools.tab is .Console { cmds.focus(devtools_repl_id()) }
             }
         }
-        .DevToolsClose => {
-            if s.browser.devtools.open {
-                s.browser.devtools_close_drawer()
-                if s.wide > 0.0 { s.browser.resize(s.page_view()) }
-                cmds.focus(page_id())
-            }
-        }
+        .DevToolsClose => s.close_drawer(mut cmds)
         .DevToolsInspect => {
-            s.leave_bar()
-            let was_open = s.browser.devtools.open
-            s.browser.devtools_open_drawer(.Some(.Elements))
+            s.open_drawer(.Some(.Elements))
             s.browser.edit_look_at()
-            if !was_open && s.wide > 0.0 { s.browser.resize(s.page_view()) }
+        }
+        .DevToolsDock(side) => {
+            let d = s.browser.devtools
+            if d.open && !d.leaving() && side != d.docked() {
+                // Back to the edge it is just leaving: it turns around.
+                s.slide_drawer(if side == d.dock { .Open } else { .Side(side) })
+            }
         }
         .DevToolsTab(tab) => {
             s.browser.devtools.tab = tab
@@ -1327,6 +1406,10 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         let going = w.scene.transition.step(std.perf.now_ns(), w.scene.has_arrived())
         if !going { w.let_go() }
         if !w.scene.transition.waiting { w.runner.invalidate(.Main) }
+    }
+    if w.scene.browser.devtools.slide.active {
+        w.scene.step_drawer(std.perf.now_ns())
+        w.runner.invalidate(.Main)
     }
     if std.mem.replace(mut w.scene.check_theme, false) && w.scene.follow_system {
         if w.scene.set_theme(system_appearance()) { w.runner.invalidate(.Main) }
