@@ -70,6 +70,40 @@ pub struct PaletteState {
 
 // ---- Finding
 
+priv fn is_word_byte(c: u8) -> bool { c >= 128 || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }
+
+priv fn starts_word(text: str, i: u64) -> bool { i == 0 || !is_word_byte(text.byte(i - 1)) }
+
+/// Best contiguous match tier of `word` in `text` (both lowercased):
+/// 3 = start of text, 2 = start of a word, 1 = inside a word, 0 = absent.
+priv fn exact_band_in(text: str, word: str) -> u64 {
+    if word == "" || word.len() > text.len() { return 0 }
+    let tb = std.bytes.of_str(text)
+    let wb = std.bytes.of_str(word)
+    let best: u64 = 0
+    for i in 0..text.len() - word.len() + 1 {
+        if tb[i] != wb[0] || !std.bytes.eq(tb[i..i + word.len()], wb) { continue }
+        if i == 0 { return 3 }
+        if starts_word(text, i) { return 2 }
+        best = 1
+    }
+    best
+}
+
+/// True when `word` appears as a full word in `text` (bounded on both sides by non-word bytes).
+priv fn whole_word_in(text: str, word: str) -> bool {
+    if word == "" || word.len() > text.len() { return false }
+    let tb = std.bytes.of_str(text)
+    let wb = std.bytes.of_str(word)
+    for i in 0..text.len() - word.len() + 1 {
+        if tb[i] != wb[0] || !std.bytes.eq(tb[i..i + word.len()], wb) { continue }
+        let left_ok = i == 0 || !is_word_byte(tb[i - 1])
+        let right_ok = i + word.len() == text.len() || !is_word_byte(tb[i + word.len()])
+        if left_ok && right_ok { return true }
+    }
+    false
+}
+
 /// Inserts `pos` into sorted, deduplicated byte offset list `out`.
 priv fn push_unique_pos(mut out: Vec<u64>, pos: u64) {
     let at = out.len()
@@ -80,38 +114,44 @@ priv fn push_unique_pos(mut out: Vec<u64>, pos: u64) {
 
 /// Scores `item` against `query` with `pkg/fuzzy` (`Matcher` in `.Insensitive` mode) and
 /// writes matched byte positions within `item.label` into `highlights`.
-/// Every whitespace-separated term must match `label`, `kind`, `detail`, or `also`.
-/// Label matches outrank `detail`/`also`/`kind` matches; exact prefix/substring matches on
-/// `label` get an explicit bonus so they naturally rank highest.
+/// Every whitespace-separated term must match `label`, `detail`, `also`, or `kind`.
+/// Contiguous matches in `label` rank highest, whole-piece matches in `detail`/`also`/`kind`
+/// outrank any scattered fuzzy match, and `pkg/fuzzy` ranks scattered label matches + highlights.
 priv fn palette_eval(mut m: fuzzy.Matcher, query: str, item: PaletteItem, mut highlights: Vec<u64>) -> u64 {
     highlights.clear()
     let trimmed = query.trim()
     if trimmed == "" { return 0 }
     let q_lower = std.text.lower(trimmed)
     let label_lower = std.text.lower(item.label)
+    let detail_lower = std.text.lower(item.detail)
+    let also_lower = std.text.lower(item.also)
+    let kind_lower = std.text.lower(item.kind)
     let label_bytes = std.bytes.of_str(item.label)
-    let detail_bytes = std.bytes.of_str(item.detail)
-    let also_bytes = std.bytes.of_str(item.also)
     let sum: u64 = 0
     let matched_any = false
     for word in trimmed.split(" ") {
         if word == "" { continue }
         matched_any = true
+        let w_lower = std.text.lower(word)
         let wbytes = std.bytes.of_str(word)
         let term_score: u64 = 0
-        if m.match_indices(wbytes, label_bytes) is .Some(hit) {
-            // Bias positive so even negative Smith-Waterman scores remain > 0 and beat non-label hits.
-            let adj = if hit.score > -1000 { (hit.score + 1000).to_u64() } else { 1 }
-            term_score = 400 + adj
+        let lband = exact_band_in(label_lower, w_lower)
+        if lband > 0 {
+            term_score = if lband == 3 { 4000 } else if lband == 2 { 3500 } else { 3000 }
+            if m.match_indices(wbytes, label_bytes) is .Some(hit) {
+                for pos in hit.positions { push_unique_pos(mut highlights, pos) }
+            }
+        } else if detail_lower != "" && detail_lower.contains(w_lower) {
+            term_score = if detail_lower == w_lower { 2600 } else if exact_band_in(detail_lower, w_lower) >= 2 { 2450 } else { 2300 }
+        } else if also_lower != "" && also_lower.contains(w_lower) {
+            term_score = if whole_word_in(also_lower, w_lower) { 2250 } else if exact_band_in(also_lower, w_lower) >= 2 { 2150 } else { 2000 }
+        } else if kind_lower != "" && kind_lower == w_lower {
+            term_score = 1800
+        } else if m.match_indices(wbytes, label_bytes) is .Some(hit) {
+            // Strictly below all exact/whole-piece bands (1800+) so scattered letters never beat an exact word.
+            let clamped = if hit.score < -400 { -400 } else if hit.score > 1000 { 1000 } else { hit.score }
+            term_score = (clamped + 500).to_u64()
             for pos in hit.positions { push_unique_pos(mut highlights, pos) }
-        } else if m.score_only(wbytes, detail_bytes) is .Some(ds) {
-            let adj = if ds > -100 { (ds + 100).to_u64() } else { 1 }
-            term_score = 120 + std.num.min(adj, 220)
-        } else if m.score_only(wbytes, also_bytes) is .Some(as_) {
-            let adj = if as_ > -100 { (as_ + 100).to_u64() } else { 1 }
-            term_score = 60 + std.num.min(adj, 180)
-        } else if item.kind != "" && std.text.lower(item.kind) == std.text.lower(word) {
-            term_score = 40
         }
         if term_score == 0 {
             highlights.clear()

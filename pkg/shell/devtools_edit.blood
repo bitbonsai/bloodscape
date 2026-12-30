@@ -682,29 +682,46 @@ pub enum HtmlMode { Text, Tag, Comment }
 pub const SYNTAX_MAX_LINE_BYTES: u64 = 1024
 
 /// Maximum number of spans emitted per highlighted line.
-priv const SYNTAX_MAX_SPANS: u64 = 48
+pub const SYNTAX_MAX_SPANS: u64 = 48
 
-/// Maps a `syntax.Tone` to an adaptive Light/Dark color for DevTools panels.
-priv fn syntax_tone_color(tone: syntax.Tone, ink: EditInks, t: ui.Theme) -> ui.Color {
+/// Canonicalises a `syntax.Tone` to the colour bucket drawn by DevTools so neighbouring spans
+/// sharing the same colour merge into one text node.
+priv fn canonical_syntax_tone(tone: syntax.Tone) -> syntax.Tone {
     match tone {
-        .Keyword => ink.attr
-        .StringLit => ink.value
-        .Comment => ink.quiet
-        .Number | .Constant => ink.amber
-        .Type | .Function => ink.tag
-        .Property | .Parameter | .Variable => t.text
-        .Operator | .Punctuation => t.muted
-        .Addition => ink.green
-        .Deletion => ink.red
-        .Info => t.accent
-        .Plain | .Space => t.text
+        .Keyword => .Keyword
+        .StringLit => .StringLit
+        .Number | .Constant => .Number
+        .Type | .Function => .Function
+        .Comment | .Operator | .Punctuation => .Comment
+        _ => .Plain
     }
 }
 
-/// Tokenizes a single line with `pkg/syntax` (`language`: `"js"`, `"css"` via `"generic"`, `"json"`,
-/// etc.) into `(syntax.Tone, str)` spans. Lines longer than `SYNTAX_MAX_LINE_BYTES` fall back to
-/// one `.Plain` span so oversized minified lines never stall the UI.
-pub fn highlight_syntax_line(language: str, line: str) -> Vec<(syntax.Tone, str)> {
+/// Merges neighbouring same-colour spans and, if more than `max_spans` remain, collapses the
+/// remainder into one trailing `.Plain` span so no text is ever dropped.
+priv fn compact_syntax_spans(spans: Vec<(syntax.Tone, str)>, max_spans: u64) -> Vec<(syntax.Tone, str)> {
+    let merged: Vec<(syntax.Tone, str)> = []
+    for (tone, txt) in spans {
+        if txt == "" { continue }
+        let canon = canonical_syntax_tone(tone)
+        if !merged.is_empty() && merged[merged.len() - 1].0 == canon {
+            let last = merged.len() - 1
+            merged[last].1.push(txt)
+        } else {
+            merged.push((canon, txt.clone()))
+        }
+    }
+    if max_spans == 0 || merged.len() <= max_spans { return merged }
+    let out: Vec<(syntax.Tone, str)> = []
+    let keep = max_spans - 1
+    for i in 0..keep { out.push((merged[i].0, merged[i].1.clone())) }
+    let rest = ""
+    for i in keep..merged.len() { rest.push(merged[i].1) }
+    out.push((.Plain, move rest))
+    out
+}
+
+priv fn highlight_syntax_line_raw(language: str, line: str) -> Vec<(syntax.Tone, str)> {
     let out: Vec<(syntax.Tone, str)> = []
     if line == "" { return out }
     if line.len() > SYNTAX_MAX_LINE_BYTES {
@@ -723,13 +740,17 @@ pub fn highlight_syntax_line(language: str, line: str) -> Vec<(syntax.Tone, str)
     out
 }
 
-/// Highlights a CSS value or selector snippet using `pkg/syntax` (`"generic"` lexer) with
-/// CSS-aware refinements (`#hex`, numbers+units, functions, strings, `!important`) and the
-/// `SYNTAX_MAX_LINE_BYTES` bound guard.
-pub fn highlight_css_value(line: str) -> Vec<(syntax.Tone, str)> {
+/// Tokenizes a single line with `pkg/syntax` (`language`: `"js"`, `"generic"`, `"json"`, etc.)
+/// into colour-merged `(syntax.Tone, str)` spans bounded to `SYNTAX_MAX_SPANS` without dropping
+/// text. Lines longer than `SYNTAX_MAX_LINE_BYTES` fall back to one `.Plain` span.
+pub fn highlight_syntax_line(language: str, line: str) -> Vec<(syntax.Tone, str)> {
+    compact_syntax_spans(highlight_syntax_line_raw(language, line), SYNTAX_MAX_SPANS)
+}
+
+priv fn highlight_css_value_raw(line: str) -> Vec<(syntax.Tone, str)> {
     if line == "" { return [] }
     if line.len() > SYNTAX_MAX_LINE_BYTES { return [(.Plain, line.clone())] }
-    let raw = highlight_syntax_line("generic", line)
+    let raw = highlight_syntax_line_raw("generic", line)
     let out: Vec<(syntax.Tone, str)> = []
     for i in 0..raw.len() {
         let (tone, text) = raw[i]
@@ -741,7 +762,7 @@ pub fn highlight_css_value(line: str) -> Vec<(syntax.Tone, str)> {
             out.push((.Constant, text[0..end].clone()))
             if end < text.len() {
                 let tail: str = text[end..].clone()
-                for (st, sx) in highlight_css_value(tail) { out.push((st, sx.clone())) }
+                for (st, sx) in highlight_css_value_raw(tail) { out.push((st, sx.clone())) }
             }
             continue
         }
@@ -755,6 +776,13 @@ pub fn highlight_css_value(line: str) -> Vec<(syntax.Tone, str)> {
         out.push((refined, text.clone()))
     }
     out
+}
+
+/// Highlights a CSS value or selector snippet using `pkg/syntax` (`"generic"` lexer) with
+/// CSS-aware refinements (`#hex`, numbers+units, functions, strings, `!important`), colour
+/// merging, and both `SYNTAX_MAX_LINE_BYTES` and `SYNTAX_MAX_SPANS` tail-preserving guards.
+pub fn highlight_css_value(line: str) -> Vec<(syntax.Tone, str)> {
+    compact_syntax_spans(highlight_css_value_raw(line), SYNTAX_MAX_SPANS)
 }
 
 /// Colours one line of markup. Oversized lines (> `SYNTAX_MAX_LINE_BYTES`) fall back to a single
@@ -834,58 +862,45 @@ pub enum DiffSign { Same, Gone, New, Gap, Title }
 @derive(Eq, Show)
 pub struct DiffLine { pub sign: DiffSign, pub text: str }
 
-priv fn join_lines_lf(lines: [str]) -> str {
-    if lines.is_empty() { return "" }
-    let out = ""
-    for l in lines {
-        out.push(l)
-        out.push("\n")
-    }
-    move out
-}
-
-/// Computes a unified diff using first-party `pkg/diff` (`diff.diff_lines` + `diff.group_hunks`),
-/// emitting two lines of context around each change and a `.Gap` (`…`) separator between hunks.
+/// What turns `a` into `b`, line by line, with two lines of what stayed around each change.
 pub fn diff_lines(a: Vec<str>, b: Vec<str>) -> Vec<DiffLine> {
-    let a_str = join_lines_lf(a)
-    let b_str = join_lines_lf(b)
-    let edits = diff.diff_lines(std.bytes.of_str(a_str), std.bytes.of_str(b_str))
-    let hunks = diff.group_hunks(edits, 2)
-    let out: Vec<DiffLine> = []
-    for h_ix in 0..hunks.len() {
-        if h_ix > 0 { out.push(DiffLine { sign: .Gap, text: "…" }) }
-        for e in hunks[h_ix].edits {
-            match e.op {
-                .Equal => {
-                    for k in 0..e.a_len {
-                        let idx = e.a_start + k
-                        if idx < a.len() { out.push(DiffLine { sign: .Same, text: a[idx].clone() }) }
-                    }
-                }
-                .Delete => {
-                    for k in 0..e.a_len {
-                        let idx = e.a_start + k
-                        if idx < a.len() { out.push(DiffLine { sign: .Gone, text: a[idx].clone() }) }
-                    }
-                }
-                .Insert => {
-                    for k in 0..e.b_len {
-                        let idx = e.b_start + k
-                        if idx < b.len() { out.push(DiffLine { sign: .New, text: b[idx].clone() }) }
-                    }
-                }
+    let head = 0u64
+    while head < a.len() && head < b.len() && a[head] == b[head] { head += 1 }
+    let tail = 0u64
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    let n = a.len() - head - tail
+    let m = b.len() - head - tail
+    let all: Vec<DiffLine> = []
+    for i in 0..head { all.push(DiffLine { sign: .Same, text: a[i].clone() }) }
+    let i = 0u64
+    let k = 0u64
+    if n * m <= 1_000_000 {
+        // From each pair of lines on, how many lines the rests have in common.
+        let w = m + 1
+        let t: Vec<u32> = Vec.filled<u32>((n + 1) * w, 0u32)
+        for x in 1..n + 1 {
+            for y in 1..m + 1 {
+                let at = (n - x) * w + (m - y)
+                t[at] = if a[head + n - x] == b[head + m - y] { t[at + w + 1] + 1 } else { std.num.max(t[at + w], t[at + 1]) }
             }
         }
+        while i < n && k < m {
+            if a[head + i] == b[head + k] { all.push(DiffLine { sign: .Same, text: a[head + i].clone() }); i += 1; k += 1 }
+            else if t[(i + 1) * w + k] >= t[i * w + k + 1] { all.push(DiffLine { sign: .Gone, text: a[head + i].clone() }); i += 1 }
+            else { all.push(DiffLine { sign: .New, text: b[head + k].clone() }); k += 1 }
+        }
     }
+    while i < n { all.push(DiffLine { sign: .Gone, text: a[head + i].clone() }); i += 1 }
+    while k < m { all.push(DiffLine { sign: .New, text: b[head + k].clone() }); k += 1 }
+    for j in 0..tail { all.push(DiffLine { sign: .Same, text: a[a.len() - tail + j].clone() }) }
+    let out: Vec<DiffLine> = []
+    for j in 0..all.len() {
+        let near = false
+        for q in (if j > 2 { j - 2 } else { 0 })..std.num.min(j + 3, all.len()) { if all[q].sign != .Same { near = true } }
+        if near { out.push(all[j].clone()) } else if !out.is_empty() && out[out.len() - 1].sign != .Gap { out.push(DiffLine { sign: .Gap, text: "…" }) }
+    }
+    if !out.is_empty() && out[out.len() - 1].sign == .Gap { let _ = try out.pop() }
     out
-}
-
-/// Produces a standard unified diff patch (`---` / `+++` / `@@` hunks) via `pkg/diff.format_unified`.
-/// Returns an empty string when `before` and `after` are identical.
-pub fn unified_diff_patch(before: str, after: str, label_a: str, label_b: str, context: u64 = 2) -> str {
-    let raw = diff.format_unified(std.bytes.of_str(before), std.bytes.of_str(after), label_a, label_b, context)
-    if raw.len() == 0 { return "" }
-    std.text.from_utf8_lossy(raw.view_of())
 }
 
 /// An element whose markup changed.
@@ -1978,7 +1993,7 @@ priv fn draw_edit_styles(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, push: ui.St
                             let spans = highlight_css_value(clean_val)
                             v.row("value", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, style: value_row }) { mut v =>
                                 v.on_click(.DevToolsEdit(.Cell(Cell { block: b.id, ix: i, side: .Value })))
-                                for k in 0..std.num.min(spans.len(), SYNTAX_MAX_SPANS) {
+                                for k in 0..spans.len() {
                                     let st = match spans[k].0 {
                                         .Keyword => css_kw
                                         .StringLit => css_str
