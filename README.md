@@ -83,6 +83,12 @@ open out/Bloodscape.app
 
 The engine is the slow part, at 5 to 20 minutes.
 
+For WebRTC calls, build the transport library before the last two commands. It needs CMake, or `uvx` to run it. Without the library, pages see a browser that can't make calls.
+
+```sh
+python3 pkg/webrtc/build_lib.py
+```
+
 On Linux there is no window yet. `./install.sh build` builds the engine and installs it as `blood-browser`.
 
 ## Use it with an agent

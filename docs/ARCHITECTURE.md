@@ -265,7 +265,7 @@ A package may offer more. Changing one of these signatures needs every caller fi
 
 ## The window
 
-`pkg/shell` is the macOS app. It holds no engine code and opens no port. It starts `blood-browser` as a child process and speaks the DevTools protocol to it over a pair of pipes.
+`pkg/shell` is the macOS app. It holds no engine code, and opens no port except for the UDP sockets of a call. It starts `blood-browser` as a child process and speaks the DevTools protocol to it over a pair of pipes.
 
 ```
 window (pkg/shell)            tabs, sidebar, DevTools, Metal
@@ -279,6 +279,7 @@ blood-browser                 one browser context for each Profile
 - **Tabs.** `workspace` decides which tab shows, which keep a page process and which sleep. The shell carries that out.
 - **Profiles.** Each has a SQLite file for cookies, `localStorage`, history and permissions. Cookie values are sealed with AES-256-GCM, with a key from the macOS Keychain.
 - **Media, sound and PDFs.** `media`, `audio` and `pdf` hand decoding, sound output and PDF drawing to macOS. They run in the window's process, because page processes can't reach those services.
+- **Calls.** Page processes have no sockets, camera or microphone, so an `RTCPeerConnection` in a page only holds state. It sends its wishes over the pipes (`pkg/webrtc/WIRE.md`), and `webrtc` in the window's process does the work: ICE, DTLS and SRTP with libdatachannel, H.264 with VideoToolbox, Opus with AudioToolbox. The library is a separate file that is loaded at the first call. The window treats every message as a stranger's, takes the origin from its own address bar, asks the person before a device opens, and shows a mark while one is on. A call goes on in the background and ends with its page: devices, sockets and codecs are closed in the same turn. A page hears random `.local` names in place of this Mac's addresses until it has been given a device.
 - **DevTools.** The drawer uses the same pipes as the rest of the window, and subscribes to nothing while it's closed.
 
 | Package | Job |
@@ -287,6 +288,7 @@ blood-browser                 one browser context for each Profile
 | `compositor` | The layer tree and its Metal drawing |
 | `workspace` | Profiles, Spaces, tabs and what is saved of them |
 | `media`, `audio`, `pdf` | Video, sound and PDF pages, through macOS |
+| `webrtc` | Calls: connections, data channels, camera, microphone and their codecs |
 | `webauthn` | Passkeys, with keys in the macOS Keychain |
 | `sandbox` | The Seatbelt profile around page and network processes |
 

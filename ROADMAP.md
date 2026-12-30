@@ -20,7 +20,7 @@ What Bloodscape still needs, roughly in the order it matters. These are goals wi
 - **VoiceOver.** The window has to pass a page's content on to screen readers.
 - **Closer to Chrome.** Many pages still differ in layout or detail. The [conformance results](docs/CONFORMANCE.md) show where.
 - **Heavy web apps.** JavaScript runs in an interpreter, so large apps are slower than in Chrome.
-- **Calls.** WebRTC isn't there.
+- **Calls.** WebRTC is in place with Opus and H.264. It hasn't been in a call on a real site yet, and VP8, screen sharing and more than four videos are missing.
 
 ## Agents beside you
 

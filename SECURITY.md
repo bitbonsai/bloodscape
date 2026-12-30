@@ -33,6 +33,9 @@ This covers the Bloodscape window and `blood-browser`, the engine it runs:
 - **Pages from the internet can't reach your home network.** Requests from public
   pages to `localhost` and private addresses are blocked, unless you go there
   yourself. A name that only your proxy can look up isn't checked.
+- **Calls leave from the window's process.** WebRTC runs there, outside the sandbox, because page processes have no
+  sockets and no devices. A site gets the camera or microphone only after you allow it. As in other browsers, a page
+  can make a connection to an address on your network without asking.
 - **The control ports are trusted.** Anyone who can reach the CDP, WebDriver,
   HTTP or MCP port can drive the browser, read its pages and cookies, and make
   it fetch any address it can reach. Keep them on `127.0.0.1`, set a token

@@ -26,6 +26,8 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Added
 
+- WebRTC in the macOS window: `RTCPeerConnection`, data channels, and `getUserMedia` with a question for each site
+  and a mark while the camera or microphone is on. Opus and H.264 only.
 - WebGL canvases in the macOS window are drawn by its GPU, with smooth edges, at up to 120 frames a second.
   That includes cube, 3D, array, float, integer and depth textures, triangle fans and line loops.
 - `--gpu` for page commands on macOS draws the WebGL canvases of screenshots and PDFs on the GPU.

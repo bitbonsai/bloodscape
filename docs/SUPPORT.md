@@ -49,7 +49,7 @@ Not yet:
 - **Passkeys on real sites.** Touch ID passkeys have unit tests only.
 - **Composed text.** Japanese, Chinese and Korean input doesn't work inside pages.
 - **VoiceOver.** Screen readers don't get the page's content.
-- **Calls.** There's no WebRTC.
+- **Calls on real sites.** WebRTC connects two pages with sound, pictures and data in tests, and hasn't been in a call on a real site. It has Opus and H.264 only, shows four videos at a time, and can't share the screen or restart a connection that moved to another network.
 - **Updates.** The app doesn't update itself.
 - **Linux and Windows.** The window runs on macOS only.
 

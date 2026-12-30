@@ -116,10 +116,15 @@ See `tools/idl/test/sample.blood` for more signatures.
 ### Left out on purpose
 
 Pages test for these and then rely on them, so they stay away until they work:
-WebGPU, WebRTC, WebTransport, MediaSource, WebCodecs, XR, USB, Bluetooth, file
+WebGPU, WebTransport, MediaSource, WebCodecs, XR, USB, Bluetooth, file
 pickers, push, view transitions, AudioContext. Also `Highlight` and
 `CSS.highlights`: the registry is easy, but `::highlight()` isn't painted, and
 editors and search boxes that find it no longer mark anything themselves.
+
+WebRTC and `MediaStream` (`tools/idl/webrtc.idl`) are there only for a page whose window makes calls
+(`PageOptions.webrtc`): `install_calls` in `bind.blood` adds them. The page side is `rtc_*.blood` and
+`media_stream.blood`. It holds state and passes numbers; `pkg/webrtc/WIRE.md` has the messages. Tests stand in for
+the window with `FakeWindow` in `rtc_tests.blood`.
 
 ### Comparing with Chrome
 
