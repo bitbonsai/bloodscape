@@ -158,10 +158,14 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"ignored\"}]}")
     assert s.browser.devtools.console.is_empty()
 
-    // Toggle open: enables Runtime/Network and shrinks page viewport
+    // Toggle open: enables Runtime/Network at once, and shrinks the page viewport when the drawer is in place
     does(mut s, .DevToolsToggle)
     assert s.browser.devtools.open
+    assert s.page_view().h == full_h
     let open_out = sent(mut s)
+    assert !open_out.contains("Emulation.setDeviceMetricsOverride")
+    let _ = settle_drawer(mut s)
+    open_out = "$open_out\n${sent(mut s)}"
     assert open_out.contains("Runtime.enable")
     assert open_out.contains("Network.enable")
     // The Console shows, so nothing is drawn over the page.
@@ -189,10 +193,14 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     let dom_out = sent(mut s)
     assert dom_out.contains("Page.createIsolatedWorld")
 
-    // Close disables domains and restores full page viewport
+    // Close restores the full page viewport at once, and disables domains when the drawer is out of sight
     does(mut s, .DevToolsClose)
-    assert !s.browser.devtools.open
+    assert s.browser.devtools.open && s.browser.devtools.leaving()
     let close_out = sent(mut s)
+    assert !close_out.contains("Runtime.disable")
+    let _ = settle_drawer(mut s)
+    assert !s.browser.devtools.open
+    close_out = "$close_out\n${sent(mut s)}"
     assert close_out.contains("Runtime.disable")
     assert close_out.contains("Network.disable")
     assert close_out.contains("Emulation.setDeviceMetricsOverride")
@@ -419,4 +427,303 @@ test "oversized Page.frameNavigated is fatal (.Gone) while oversized Runtime.con
     for _ in 0..17 { rt_buf.push_bytes(chunk) }
     rt_buf.push_str("\"}}")
     assert read_note(rt_buf.view_range(0, rt_buf.len())) is .Skipped
+}
+
+// ---------------------------------------------------------------------------
+// Docking and the drawer's slide
+// ---------------------------------------------------------------------------
+
+/// A window of 1200 by 864 that shows a page, and has told it its size.
+priv fn windowed() -> Scene {
+    let s = at("https://a.example/")
+    does(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 2.0, focused: true }))
+    let _ = resized(mut s)
+    move s
+}
+
+/// Lets the page answer that it has its new size. Gives what it was told.
+priv fn resized(mut s: Scene) -> str {
+    let out = sent(mut s)
+    if out.contains("Emulation.setDeviceMetricsOverride") {
+        let id = id_of(out, "Emulation.setDeviceMetricsOverride")
+        heard(mut s, "{\"id\":$id,\"result\":{}}")
+    }
+    move out
+}
+
+/// Runs the drawer's clock at 120 frames a second until it stands still. Gives the number of frames.
+priv fn settle_drawer(mut s: Scene) -> u64 {
+    let n: u64 = 0
+    while s.browser.devtools.slide.active && n < 1_000 {
+        n += 1
+        s.step_drawer(1_000_000_000 + n * 8_333_333)
+    }
+    n
+}
+
+priv fn same_rect(a: ui.Rect, b: ui.Rect) -> bool {
+    (a.x - b.x).abs() < 0.51 && (a.y - b.y).abs() < 0.51 && (a.w - b.w).abs() < 0.51 && (a.h - b.h).abs() < 0.51
+}
+
+/// How many timers the window asks for.
+priv fn timers(s: Scene) -> u64 {
+    let sh = ui.app.Shell.new<WindowId, Msg>()
+    declare_window(s, mut sh)
+    sh.everies.len()
+}
+
+test "dock_split gives page and drawer their parts at every edge" {
+    let body = ui.Rect { x: 220.0, y: 64.0, w: 980.0, h: 800.0 }
+    let (page, drawer) = dock_split(body, .Bottom, 330.0)
+    assert page == ui.Rect { x: 220.0, y: 64.0, w: 980.0, h: 470.0 } && drawer == ui.Rect { x: 220.0, y: 534.0, w: 980.0, h: 330.0 }
+    let (page2, drawer2) = dock_split(body, .Top, 330.0)
+    assert page2 == ui.Rect { x: 220.0, y: 394.0, w: 980.0, h: 470.0 } && drawer2 == ui.Rect { x: 220.0, y: 64.0, w: 980.0, h: 330.0 }
+    let (page3, drawer3) = dock_split(body, .Right, 420.0)
+    assert page3 == ui.Rect { x: 220.0, y: 64.0, w: 560.0, h: 800.0 } && drawer3 == ui.Rect { x: 780.0, y: 64.0, w: 420.0, h: 800.0 }
+    let (page4, drawer4) = dock_split(body, .Left, 420.0)
+    assert page4 == ui.Rect { x: 640.0, y: 64.0, w: 560.0, h: 800.0 } && drawer4 == ui.Rect { x: 220.0, y: 64.0, w: 420.0, h: 800.0 }
+    // It never takes more than there is.
+    assert dock_split(body, .Left, 5_000.0).0.w == 0.0
+}
+
+test "a drawer beside the page leaves at least half of the width to it" {
+    assert devtools_drawer_width(980.0) == DEVTOOLS_WIDTH
+    for w in [820.0f32, 500.0f32, 261.0f32, 100.0f32] {
+        let d = devtools_drawer_width(w)
+        assert d > 0.0 && d <= w / 2.0 + 0.5 && d == d.round()
+    }
+    assert devtools_drawer_width(20.0) == 0.0
+}
+
+test "the page's rect and what the page is told fit the edge DevTools is at, with and without the sidebar" {
+    let s = windowed()
+    assert s.browser.devtools.dock == .Bottom
+    does(mut s, .DevToolsToggle)
+    let _ = settle_drawer(mut s)
+    for sidebar in [true, false] {
+        s.sidebar = sidebar
+        let x = if sidebar { SIDEBAR } else { 0.0 }
+        let w = 1200.0 - x
+        let h = 864.0 - TOP
+        for (side, want) in [
+            (DockSide.Bottom, ui.Rect { x, y: TOP, w, h: h - 330.0 })
+            (DockSide.Right, ui.Rect { x, y: TOP, w: w - 420.0, h })
+            (DockSide.Left, ui.Rect { x: x + 420.0, y: TOP, w: w - 420.0, h })
+            (DockSide.Top, ui.Rect { x, y: TOP + 330.0, w, h: h - 330.0 })
+        ] {
+            does(mut s, .DevToolsDock(side))
+            let _ = settle_drawer(mut s)
+            assert s.browser.devtools.dock == side && s.page_rect() == want
+            let v = s.page_view()
+            assert v.w == want.w.to_u32() && v.h == want.h.to_u32() && v.scale == 2.0
+        }
+    }
+    // The find bar moves both down.
+    s.find.open = true
+    assert s.page_rect().y == TOP + FIND_BAR + 330.0
+}
+
+test "the window lays page and drawer out where page_rect says, and a click lands on that point of the page at every edge" {
+    let s = windowed()
+    does(mut s, .DevToolsToggle)
+    let _ = settle_drawer(mut s)
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    for side in [DockSide.Bottom, DockSide.Right, DockSide.Left, DockSide.Top] {
+        does(mut s, .DevToolsDock(side))
+        let _ = settle_drawer(mut s)
+        let _ = resized(mut s)
+        step(mut w, s)
+        let want = s.page_rect()
+        let size = devtools_drawer_size(side, s.body().w, s.body().h)
+        let .Some(page) = w.rect_of(page_id()) else { assert false; return }
+        let .Some(drawer) = w.rect_of(drawer_id()) else { assert false; return }
+        assert same_rect(page, want) && same_rect(drawer, dock_split(s.body(), side, size).1)
+        // The dock buttons and the way out are in sight at every size.
+        let .Some(shut) = w.rect_of(drawer_id().child("dt_header").child("dt_close")) else { assert false; return }
+        assert shut.x >= drawer.x && shut.x + shut.w <= drawer.x + drawer.w
+        put_in(mut w, mut s, .Down { x: want.x + 31.0, y: want.y + 17.0 })
+        let out = sent(mut s)
+        assert out.contains("\"mousePressed\"") && out.contains("\"x\":31.0,\"y\":17.0")
+        put_in(mut w, mut s, .Up { x: want.x + 31.0, y: want.y + 17.0 })
+        let _ = sent(mut s)
+        put_in(mut w, mut s, .Wheel { x: want.x + 5.0, y: want.y + 9.0, dy: 40.0 })
+        let wheeled = sent(mut s)
+        assert wheeled.contains("\"x\":5.0,\"y\":9.0")
+        // The page has done it, so the next turn of the wheel goes out at once too.
+        let id = id_of(wheeled, "Input.dispatchMouseEvent")
+        heard(mut s, "{\"id\":$id,\"result\":{}}")
+    }
+}
+
+test "the drawer slides in and out by a spring, and nothing ticks once it stands still" {
+    let s = windowed()
+    does(mut s, .DevToolsToggle)
+    assert s.browser.devtools.slide.active && s.drawer_shown() == 0.0
+    let moving = timers(s)
+    let _ = sent(mut s)
+    let last = 0.0f32
+    let t: u64 = 1_000_000_000
+    let frames: u64 = 0
+    while s.browser.devtools.slide.active && frames < 1_000 {
+        t += 8_333_333
+        frames += 1
+        s.step_drawer(t)
+        let now = s.drawer_shown()
+        // On whole pixels, always further, never past the end, and the page isn't laid out on the way.
+        assert now >= last && now <= 330.0 && now * 2.0 == (now * 2.0).round()
+        if s.browser.devtools.slide.active { assert s.page_rect() == s.body() && s.browser.out == "" }
+        last = now
+        if frames == 12 { assert now > 100.0 && now < 330.0 }
+    }
+    assert last == 330.0 && frames > 20 && frames < 70
+    assert s.browser.view == s.page_view() && s.page_rect().h == s.body().h - 330.0
+    // Still: the window asks for no timer of the drawer's any more, and a late step changes nothing.
+    assert timers(s) + 1 == moving
+    let rest = s.browser.devtools.slide
+    s.step_drawer(t + 9_000_000_000)
+    assert !rest.active && rest.part == 1.0 && s.drawer_shown() == 330.0
+
+    // Out: open until it is out of sight.
+    does(mut s, .DevToolsClose)
+    assert s.browser.devtools.open && s.page_rect() == s.body()
+    s.step_drawer(t)
+    s.step_drawer(t + 80_000_000)
+    let half = s.drawer_shown()
+    assert half > 0.0 && half < 330.0
+    // Changed their mind: it goes back from where it is, and is the same DevTools.
+    does(mut s, .DevToolsToggle)
+    assert !s.browser.devtools.leaving() && s.drawer_shown() == half
+    let _ = settle_drawer(mut s)
+    assert s.browser.devtools.open && s.drawer_shown() == 330.0
+    does(mut s, .DevToolsToggle)
+    let _ = settle_drawer(mut s)
+    assert !s.browser.devtools.open && !s.browser.devtools.slide.active && s.drawer_shown() == 0.0
+}
+
+test "DevTools keeps its edge while closed and in other tabs, and a tab switch ends a drawer on its way out" {
+    let s = windowed()
+    let first = s.browser.tab
+    does(mut s, .DevToolsToggle)
+    does(mut s, .DevToolsDock(.Left))
+    let _ = settle_drawer(mut s)
+    does(mut s, .DevToolsClose)
+    let _ = settle_drawer(mut s)
+    assert !s.browser.devtools.open && s.browser.devtools.dock == .Left && s.page_rect() == s.body()
+    does(mut s, .DevToolsToggle)
+    let _ = settle_drawer(mut s)
+    does(mut s, .NewTab)
+    assert s.browser.devtools.open && s.browser.devtools.dock == .Left && s.page_rect().x == SIDEBAR + 420.0
+    does(mut s, .PickTab { id: first })
+    let _ = sent(mut s)
+    does(mut s, .DevToolsClose)
+    assert s.browser.devtools.leaving()
+    does(mut s, .NewTab)
+    assert !s.browser.devtools.open && !s.browser.devtools.slide.active && s.browser.devtools.dock == .Left
+    let out = sent(mut s)
+    assert out.contains("Runtime.disable") && !out.contains("Runtime.enable")
+}
+
+test "going to another edge keeps the console, the network, the selected element and its edits, and the keyboard" {
+    let s = windowed()
+    let _ = open_elements(mut s)
+    let _ = settle_drawer(mut s)
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$STATE}")
+    does(mut s, .DevToolsEdit(.Check { block: 21, ix: 0 }))
+    event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"kept\"}]}")
+    event(mut s, "Network.requestWillBeSent", "{\"requestId\":\"r1\",\"timestamp\":1.0,\"type\":\"Document\",\"request\":{\"url\":\"https://a.example/\",\"method\":\"GET\"}}")
+    s.browser.devtools.selected_request = "r1"
+    let _ = resized(mut s)
+    let edits = s.browser.devtools.edit.changes()
+    assert edits > 0
+
+    for side in [DockSide.Right, DockSide.Top, DockSide.Left, DockSide.Bottom] {
+        let was = s.browser.devtools.dock
+        does(mut s, .DevToolsDock(side))
+        // It leaves the old edge first, with the new one already lit.
+        assert s.browser.devtools.dock == was && s.browser.devtools.docked() == side && s.page_rect() == s.body()
+        // While it is on its way, the page goes on talking.
+        event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"more\"}]}")
+        let frames = settle_drawer(mut s)
+        assert frames > 20 && frames < 110 && s.browser.devtools.dock == side
+        let out = resized(mut s)
+        for word in ["Runtime.disable", "Network.disable", "Runtime.enable", "createIsolatedWorld", "revert", "stop"] { assert !out.contains(word) }
+        let d = s.browser.devtools
+        assert d.open && d.tab == .Elements && d.edit.sel == 9 && d.edit.world == 7 && d.edit.rows.len() == 4 && d.edit.changes() == edits
+        assert d.network.len() == 1 && d.selected_request == "r1" && d.console[0].text == "kept"
+    }
+    assert s.browser.devtools.console.len() == 5
+
+    // Back to the edge it is just leaving: it turns around.
+    does(mut s, .DevToolsDock(.Top))
+    s.step_drawer(1_000_000_000)
+    s.step_drawer(1_050_000_000)
+    does(mut s, .DevToolsDock(.Bottom))
+    assert s.browser.devtools.docked() == .Bottom && s.browser.devtools.slide.goal is .Open
+    let _ = settle_drawer(mut s)
+    assert s.browser.devtools.dock == .Bottom && s.browser.devtools.edit.changes() == edits
+}
+
+test "the Elements tab stacks beside the page, and a redock keeps scroll and keyboard" {
+    let s = windowed()
+    let _ = open_elements(mut s)
+    let _ = settle_drawer(mut s)
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$STATE}")
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    for side in [DockSide.Bottom, DockSide.Right, DockSide.Top, DockSide.Left] {
+        does(mut s, .DevToolsDock(side))
+        let _ = settle_drawer(mut s)
+        step(mut w, s)
+        let .Some(tree) = w.rect_of(edit_tree_id()) else { assert false; return }
+        let .Some(inspector) = w.rect_of(edit_id().child("side")) else { assert false; return }
+        if side.beside() {
+            assert tree.x == inspector.x && inspector.y >= tree.y + tree.h && tree.w >= 415.0 && inspector.h > 200.0
+        } else {
+            assert tree.y == inspector.y && inspector.x >= tree.x + tree.w && inspector.h > 200.0
+        }
+    }
+
+    // From the Console, with its log scrolled and the keyboard in its field.
+    does(mut s, .DevToolsTab(.Console))
+    does(mut s, .DevToolsDock(.Bottom))
+    let _ = settle_drawer(mut s)
+    for i in 0u64..100 { let _ = s.browser.devtools.push_console(.Log, "line $i", "") }
+    step(mut w, s)
+    put_in(mut w, mut s, .Focus { id: devtools_repl_id() })
+    let list = drawer_id().child("dt_console_list")
+    let .Some(r) = w.rect_of(list) else { assert false; return }
+    put_in(mut w, mut s, .Wheel { x: r.x + 50.0, y: r.y + 50.0, dy: 200.0 })
+    assert w.scroll_of(list) == 200.0 && w.focused() == devtools_repl_id()
+    does(mut s, .DevToolsDock(.Right))
+    let t: u64 = 1_000_000_000
+    while s.browser.devtools.slide.active {
+        t += 8_333_333
+        s.step_drawer(t)
+        step(mut w, s)
+        // Cut off by the edge of the window while it slides, not squeezed.
+        let .Some(d) = w.rect_of(drawer_id()) else { assert false; return }
+        assert if s.browser.devtools.dock == .Right { d.w == 420.0 } else { d.h == 330.0 }
+    }
+    assert s.browser.devtools.dock == .Right && w.scroll_of(list) == 200.0 && w.focused() == devtools_repl_id()
+}
+
+test "in a small window too, the drawer's buttons stay in reach" {
+    let s = windowed()
+    does(mut s, .Changed(ui.WindowInfo { w: 480.0, h: 280.0, scale: 1.0, focused: true }))
+    does(mut s, .DevToolsInspect)
+    let _ = settle_drawer(mut s)
+    let w = ui.Scene.open<Msg>(6_144, 480.0, 280.0)
+    defer w.close()
+    for side in [DockSide.Bottom, DockSide.Right, DockSide.Left, DockSide.Top] {
+        does(mut s, .DevToolsDock(side))
+        let _ = settle_drawer(mut s)
+        step(mut w, s)
+        let head = drawer_id().child("dt_header")
+        let .Some(drawer) = w.rect_of(drawer_id()) else { assert false; return }
+        let .Some(first) = w.rect_of(head.child("dt_dock")) else { assert false; return }
+        let .Some(shut) = w.rect_of(head.child("dt_close")) else { assert false; return }
+        assert first.x >= drawer.x && shut.x + shut.w <= drawer.x + drawer.w && shut.y + shut.h <= 280.0
+        assert s.page_rect().w >= 130.0 && s.page_rect().h >= 100.0
+    }
 }
