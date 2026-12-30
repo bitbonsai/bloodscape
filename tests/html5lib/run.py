@@ -27,7 +27,7 @@ def build(tmp, tool="runner"):
     bench = tool != "runner"
     # No test callbacks/branches in production. Instrument the tokenizer/tree boundary
     # only in this throwaway workspace. Bench builds use the untouched package.
-    (tmp / "workspace.blood").write_text('Workspace { members: ["pkg/*"], toolchain: "0.0.26" }\n')
+    (tmp / "workspace.blood").write_text('Workspace { members: ["pkg/*"], toolchain: "0.0.28" }\n')
     for pkg in ("base", "dom", "html5"):
         shutil.copytree(ROOT / "pkg" / pkg, tmp / "pkg" / pkg)
     pkg = tmp / "pkg/html5"
