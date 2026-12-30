@@ -1,0 +1,92 @@
+namespace app
+
+/// One page of a pooled process, with a real I/O thread: how wide the text is, and what its clock has.
+priv fn kept_text(mut keep: PageKeep, html: str) -> (str, Vec<str>)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    net.with_io(net.Config {}, { move io =>
+        let page = web.Page.open(move io, web.PageOptions { scripts: true, visuals: true, styles: true })
+        page.host.o.timings = true
+        lend_keep(mut keep, mut page, "one")
+        let _ = page.set_content(html, "https://example.test/")
+        let _ = try page.wait(.Load, 10_000)
+        let _ = try page.evaluate("t.getBoundingClientRect().width")
+        page.host.snapshot_fonts(web.deadline_in(10_000))
+        let width = page.evaluate("t.getBoundingClientRect().width") ?? "failed"
+        let stages: Vec<str> = []
+        for name in page.host.clock.names { stages.push(name.clone()) }
+        take_keep(mut keep, move page)
+        (move width, move stages)
+    })
+}
+
+test "the next page of a process reuses the installed fonts, and none that the last one brought" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // FIX_SIMPLE again: ten letters of 0.6em are 120 wide.
+        let own = "<style>@font-face{font-family:Kept;src:url(data:font/woff2;base64,d09GMgABAAAAAAHYAAoAAAAABBAAAAGOAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAABmAAbAqCAIEzATYCJAMsCxgABCAFgRAHRhv6AgAeB7lZ5hqUiJC2vZ14+P/9vu1z7xvVPJ4GN6m2+iQksQiV7O3TxCokSCST1/8A9QKT0zX46Caf/vAxW+Shjq0PlkgUAAdSYIsCK6AowexmEeKh1rk89157ohwvY0SVQqYXgDn/bq6eHLnHVNvzTRWA+LqH6AEJGZ2yQKfCVrRrlSU95tvssGPOeJajhB7z8K8uP1ruu+eWRf/qBIIaLO1GHQYwFq1oBIFwVRK0KMYNVU1FVLVgdu392ze+oeicn4kG4x+OPOTh1ocOTv73r2PgYYXtDwIYbg/q+QxJaFGvkh72SIC0NX0RCO4uWvRyT8vM10b+DA9e7Aaf1u9etr8lWQJBvllONT6dpLStAgDQEF/jN2kr6SSm8TUYjsq1PwACDQqhVpIAQBKotlqAUIsASY1aAarVaJFFUSe06p6TpNkQVE8nLj52tWfDvtMXnsnKKreVFjvmqh4b7HPaBesdcsQlJ+1zfqOOuyWg1PiL8G02YNA06z23zMpIkfPhPcfq9h24dPHQXxkAAA==)}</style>"
+        let text = "<!doctype html><span id=t style='font:20px Kept,serif'>AAAAAAAAAA</span>"
+        let fresh = new_keep(true, "")
+        let (plain, _) = kept_text(mut fresh, text)
+        assert plain != "120" && plain != "failed"
+
+        let keep = new_keep(true, "")
+        let (first, read) = kept_text(mut keep, "$own$text")
+        assert first == "120" && read.contains("font decode")
+        for _ in 0..2 {
+            let (next, checked) = kept_text(mut keep, text)
+            assert next == plain
+            // The files are looked at again, but the index isn't read.
+            assert checked.contains("font scan span") && !checked.contains("font decode")
+        }
+    }
+}
+
+/// The scripts of a page, which come from the network. What `leak` is after them, and whether any was parsed before.
+priv fn kept_scripts(mut keep: PageKeep, ctx: str, sources: Vec<str>) -> (str, bool) {
+    let cmds = std.sync.Channel.new<net.Cmd>(1)
+    let tx = cmds.sink()
+    cmds.release()
+    let rx = std.sync.Channel.unbounded<net.Event>()
+    let answer = rx.sink()
+    let page = web.Page.open(net.Handle.make(move tx, move rx, net.Boot.disabled(0.0, [0u8; 32])), web.PageOptions { scripts: true, visuals: false })
+    page.host.o.timings = true
+    lend_keep(mut keep, mut page, ctx)
+    let html = "<!doctype html>"
+    for i in 0..sources.len() {
+        html.push("<script src='/$i.js'></script>")
+        let id = net.ReqId { raw: i + 1 }
+        let _ = answer.send(.Head { id, head: net.Head { status: 200, status_text: "", url: "https://example.test/$i.js", redirected: false, headers: [], protocol: "h2" } })
+        let _ = answer.send(.Done { id, bytes: std.bytes.of_str(sources[i]) })
+    }
+    let _ = page.set_content(html, "https://example.test/")
+    let _ = try page.wait(.Load, 10_000)
+    let leak = page.evaluate("leak") ?? "failed"
+    let reused = page.host.clock.names.contains("js reuse")
+    take_keep(mut keep, move page)
+    answer.release()
+    (move leak, reused)
+}
+
+priv fn counting_script(n: u64) -> str { "globalThis.leak=(globalThis.leak||0)+1;/*$n*/${std.text.repeat(" ", 4096)}" }
+
+test "the next page of a process reuses parsed scripts but nothing they have done" {
+    let keep = new_keep(true, "")
+    let one: Vec<str> = [counting_script(1)]
+    assert kept_scripts(mut keep, "a", one) == ("1", false)
+    assert kept_scripts(mut keep, "a", one) == ("1", true)
+    assert kept_scripts(mut keep, "a", [counting_script(2)]) == ("1", false)
+    // Another profile finds nothing, and neither does the first when it's back.
+    assert kept_scripts(mut keep, "b", one) == ("1", false)
+    assert kept_scripts(mut keep, "a", one) == ("1", false)
+
+    let off = new_keep(false, "")
+    assert kept_scripts(mut off, "a", one) == ("1", false)
+    assert kept_scripts(mut off, "a", one) == ("1", false)
+}
+
+test "a process keeps the scripts of its pages up to a limit, and lets the oldest go" {
+    let keep = new_keep(true, "")
+    let many = [counting_script(i) for i in 0u64..100]
+    assert kept_scripts(mut keep, "a", many) == ("100", false)
+    assert kept_scripts(mut keep, "a", [counting_script(99)]) == ("1", true)
+    assert kept_scripts(mut keep, "a", [counting_script(0)]) == ("1", false)
+}
