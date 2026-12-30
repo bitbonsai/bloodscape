@@ -82,13 +82,73 @@ test "tools.on stops ready drain on CDP wire control events" {
     let _ = answer.send(.WsMessage { id: net.WIRE, text: false, bytes: [7u8] })
     let _ = answer.send(.Done { id: net.ReqId { raw: 602 }, bytes: [2u8] })
     collect_ready(mut h)
-    // Ordinary reply before the wire event is collected, wire event acts as a
-    // barrier, and the reply after it stays in the channel for the next turn.
-    assert h.backlog.len() == 2
+    // Ordinary reply before the wire event is collected; the wire event goes
+    // straight to tools.wire instead of backlog and stops the drain.
+    assert h.backlog.len() == 1
     assert event_id(h.backlog[0]) == 601
-    assert event_id(h.backlog[1]) == net.WIRE.raw
+    assert h.tools.wire.len() == 1 && std.slice.eq(h.tools.wire[0], [7u8])
     let rest = move h.io.next(0)
     assert rest is .Some(e) && event_id(e) == 602
+}
+
+priv fn dialog_probe_page() -> (Page, std.sync.Sink<net.Event>, std.sync.Channel<Vec<u8>>) {
+    let (io, answer) = buffered_io(16)
+    let out = std.sync.Channel.new<Vec<u8>>(16)
+    let p = Page.open(move io, PageOptions { scripts: true, visuals: true })
+    p.host.tools.on = true
+    p.host.tools.connect(out.sink(), .None)
+    let _ = p.set_content("""
+        <!doctype html><body>
+        <img src="/fail.png" onerror="alert('hi')">
+        <script>
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+            const end = performance.now() + 25;
+            while (performance.now() < end) {}
+        };
+        ch.port2.postMessage(1);
+        </script></body>
+        """, "https://example.test/")
+    p.host.tools.sessions.push(ToolSession { window: p.host.window_of(0), ix: 1, sid: "", page: true })
+    assert p.host.active == 1
+    (move p, move answer, move out)
+}
+
+test "dialog from queued reply preserves CDP wire command order" {
+    let (p, answer, out) = dialog_probe_page()
+    defer p.close()
+    defer answer.release()
+    defer out.release()
+    let _ = answer.send(.Failed { id: net.ReqId { raw: 1 }, kind: .Aborted, message: "nope" })
+    let _ = answer.send(.WsMessage { id: net.WIRE, text: false, bytes: [1u8, 65] })
+    let _ = answer.send(.WsMessage { id: net.WIRE, text: false, bytes: [1u8, 66] })
+    let _ = answer.send(.WsMessage { id: net.WIRE, text: false, bytes: [] })
+    // Pump like cdp_page: consume tools.wire between pumps, stopping on close.
+    let seen: Vec<u8> = []
+    let closed = false
+    for _ in 0..8 {
+        assert p.pump(deadline_in(1000))
+        let frames = std.mem.take(mut p.host.tools.wire)
+        for f in frames {
+            if f.is_empty() { seen.push(0); closed = true } else { seen.push(f[1]) }
+        }
+        if closed { break }
+    }
+    assert closed && std.slice.eq(seen, [65u8, 66, 0])
+}
+
+test "dialog from queued reply does not hang when CDP close frame follows" {
+    let (p, answer, out) = dialog_probe_page()
+    defer p.close()
+    defer answer.release()
+    defer out.release()
+    let _ = answer.send(.Failed { id: net.ReqId { raw: 1 }, kind: .Aborted, message: "nope" })
+    let _ = answer.send(.WsMessage { id: net.WIRE, text: false, bytes: [] })
+    // First pump runs the slow task, collects Failed(1), and delivers the close
+    // frame directly to tools.wire so the controller sees it before pumping alert().
+    assert p.pump(deadline_in(1000))
+    let frames = std.mem.take(mut p.host.tools.wire)
+    assert frames.len() == 1 && frames[0].is_empty()
 }
 
 test "collect_ready preserves replay_io ordering and disables it when tools.on" {
