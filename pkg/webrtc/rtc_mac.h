@@ -35,6 +35,8 @@ enum { CANDIDATE = 1, STATE, ICE, GATHERING, SIGNALING, CHANNEL, OPEN, MESSAGE, 
 @property(copy) NSString *label, *device;
 // Its device went away. Set before the page can know the source.
 @property _Atomic BOOL ended;
+// The window knows it. Until then nobody but us can stop it.
+@property _Atomic BOOL claimed;
 - (void)showPixels:(CVPixelBufferRef)pixels;
 - (void)hearMono:(const float *)samples count:(size_t)count;
 - (void)hearStereo:(const float *)samples frames:(size_t)frames;

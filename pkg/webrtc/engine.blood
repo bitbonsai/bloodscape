@@ -12,6 +12,11 @@ priv const ROOM: u64 = 300_000
 /// What one `poll` takes of all that happened. The rest waits for the next one, so that the window goes on.
 priv const MAX_TURN_EVENTS: u64 = 512
 priv const MAX_TURN_BYTES: u64 = 1_048_576
+/// With this much to tell and nobody asking, nothing is taken on that would add to it.
+priv const MAX_OUT: u64 = 1_048_576
+/// Bytes that a page may have on their way through its data channels. Pages keep to half of that by themselves, so one that
+/// comes here isn't following the rules. The library would take any amount.
+priv const MAX_SENT: u64 = 16_777_216
 /// What the window numbers itself starts here.
 priv const OURS: u32 = 1_048_576
 
@@ -28,6 +33,8 @@ priv struct Peer {
     /// Transceivers that have ended, by `mid`, and whether the other side has yet to hear of one.
     retired: Vec<str> = []
     ended: bool = false
+    /// Bytes that went to the library for its data channels, with what it says itself to open them.
+    handed: u64 = 0
 }
 
 /// A transceiver. The library knows it once it has a `mid`.
@@ -73,6 +80,8 @@ pub struct Engine {
     heard: Vec<Heard> = []
     shown: Vec<(u32, u64)> = []
     out: Vec<str> = []
+    out_bytes: u64 = 0
+    most_sent: u64 = MAX_SENT
     room: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Requests for devices that macOS hasn't answered.
     asking: Vec<u64> = []
@@ -127,23 +136,42 @@ priv fn Engine.why(mut e: Engine) -> str needs { Native } {
     if s == "" { "The operation failed" } else { s }
 }
 
-priv fn Engine.done(mut e: Engine, req: u64, more: str) { e.out.push("{\"ev\":\"done\",\"req\":$req,\"ok\":true$more}") }
+priv fn Engine.say(mut e: Engine, event: str) {
+    e.out_bytes += event.len()
+    e.out.push(event.clone())
+}
+priv fn Engine.done(mut e: Engine, req: u64, more: str) { e.say("{\"ev\":\"done\",\"req\":$req,\"ok\":true$more}") }
 priv fn Engine.no(mut e: Engine, req: u64, error: str, message: str) {
-    e.out.push("{\"ev\":\"done\",\"req\":$req,\"ok\":false,\"error\":${q(error)},\"message\":${q(message)}}")
+    e.say("{\"ev\":\"done\",\"req\":$req,\"ok\":false,\"error\":${q(error)},\"message\":${q(message)}}")
 }
 pub fn Engine.refuse(mut e: Engine, op: std.json.Value, error: str, message: str) { e.no(req_of(op), error, message) }
 
-priv fn Engine.peer(e: Engine, page: u32) -> Option<u64> { e.peers.find_index({ p => p.page == page }) }
+fn Engine.peer(e: Engine, page: u32) -> Option<u64> { e.peers.find_index({ p => p.page == page }) }
 priv fn Engine.pipe(e: Engine, page: u32) -> Option<u64> { e.pipes.find_index({ p => p.page == page }) }
 fn Engine.link(e: Engine, page: u32) -> Option<u64> { e.links.find_index({ l => l.page == page }) }
 /// Pages name sources by number. Only their own count.
 priv fn Engine.owns(e: Engine, src: i32) -> bool { src > 0 && (e.locals.any({ l => l.src == src }) || e.links.any({ l => l.remote == src })) }
 
-/// Every op of WIRE.md but `media` and `devices`, which the person has a say in.
-pub fn Engine.apply(mut e: Engine, op: std.json.Value) needs { Native, audio.Native } {
+/// Whether `op` only ends something. That is done whatever else has to wait, and doing it again does no harm.
+pub fn shuts(op: std.json.Value) -> bool {
+    match text(op, "op") { "close" | "dcclose" | "end" | "stop" => true, "enable" => !flag(op, "on"), _ => false }
+}
+
+/// It has as much to tell as it keeps: `apply` takes only what `shuts` until `poll` was called.
+pub fn Engine.full(e: Engine) -> bool { e.out_bytes >= MAX_OUT }
+
+/// Every op of WIRE.md but `media` and `devices`, which the person has a say in. False when it wasn't taken because of
+/// `full`, and has to come again.
+pub fn Engine.apply(mut e: Engine, op: std.json.Value) -> bool needs { Native, audio.Native } {
+    if e.full() && !shuts(op) { return false }
+    e.obey(op)
+    true
+}
+
+priv fn Engine.obey(mut e: Engine, op: std.json.Value) needs { Native, audio.Native } {
     let what = text(op, "op")
     if !e.ready() {
-        if what == "pc" { e.out.push("{\"ev\":\"state\",\"pc\":${id_of(op, "pc")},\"what\":\"connection\",\"value\":\"failed\"}") }
+        if what == "pc" { e.say("{\"ev\":\"state\",\"pc\":${id_of(op, "pc")},\"what\":\"connection\",\"value\":\"failed\"}") }
         else if op.get_view("req").is_some() { e.no(req_of(op), "OperationError", "Calls don't work on this machine") }
         return
     }
@@ -225,10 +253,20 @@ priv fn Engine.open_peer(mut e: Engine, op: std.json.Value, page: u32) needs { N
     if page == 0 || e.peer(page).is_some() { return }
     let native = if e.peers.len() < MAX_PEERS { Native.peer(e.context, std.bytes.of_str(servers(op)), (if flag(op, "relay") { 1u32 } else { 0u32 }) | (if e.near { 2u32 } else { 0u32 })) } else { -1 }
     if native <= 0 {
-        e.out.push("{\"ev\":\"state\",\"pc\":$page,\"what\":\"connection\",\"value\":\"failed\"}")
+        e.say("{\"ev\":\"state\",\"pc\":$page,\"what\":\"connection\",\"value\":\"failed\"}")
         return
     }
     e.peers.push(Peer { page, native })
+}
+
+/// Too much of something. Only this connection ends for it.
+priv fn Engine.fail_peer(mut e: Engine, p: u64) needs { Native } {
+    let page = e.peers[p].page
+    let gone: Vec<u32> = []
+    for d in e.pipes { if d.pc == page { gone.push(d.page) } }
+    for dc in gone { e.say("{\"ev\":\"dcclosed\",\"dc\":$dc}") }
+    e.say(state(page, "connection", "failed"))
+    e.close_peer(page)
 }
 
 priv fn Engine.close_peer(mut e: Engine, page: u32) needs { Native } {
@@ -289,7 +327,7 @@ priv fn Engine.lose_link(mut e: Engine, page: u32) needs { Native } {
     e.end_link(page)
     // It knows already.
     if p is .Some(k) { e.peers[k].ended = false }
-    e.out.push("{\"ev\":\"stopped\",\"tr\":$page}")
+    e.say("{\"ev\":\"stopped\",\"tr\":$page}")
 }
 
 /// A number for a new m-line that no other m-line of the connection has or had.
@@ -481,7 +519,7 @@ priv fn Engine.set_local(mut e: Engine, p: u64, req: u64, kind: str, given: str)
 priv fn Engine.tell_mid(mut e: Engine, i: u64) {
     if e.links[i].mid_told { return }
     e.links[i].mid_told = true
-    e.out.push("{\"ev\":\"mid\",\"tr\":${e.links[i].page},\"mid\":${q(e.links[i].mid)}}")
+    e.say("{\"ev\":\"mid\",\"tr\":${e.links[i].page},\"mid\":${q(e.links[i].mid)}}")
 }
 
 priv fn Engine.set_remote(mut e: Engine, p: u64, req: u64, kind: str, sdp: str) needs { Native } {
@@ -549,7 +587,7 @@ priv fn Engine.set_remote(mut e: Engine, p: u64, req: u64, kind: str, sdp: str) 
         if comes && !e.links[i].announced {
             let (streams, id) = s.msid()
             let l = e.links[i].clone()
-            e.out.push("{\"ev\":\"track\",\"pc\":$page,\"tr\":${l.page},\"mid\":${q(l.mid)},\"kind\":\"${l.kind}\",\"src\":${l.remote},\"dir\":\"${agreed(l.wants, l.theirs)}\",\"streams\":${std.json.encode(streams)},\"id\":${q(id)}}")
+            e.say("{\"ev\":\"track\",\"pc\":$page,\"tr\":${l.page},\"mid\":${q(l.mid)},\"kind\":\"${l.kind}\",\"src\":${l.remote},\"dir\":\"${agreed(l.wants, l.theirs)}\",\"streams\":${std.json.encode(streams)},\"id\":${q(id)}}")
         }
         e.links[i].announced = comes
     }
@@ -583,11 +621,12 @@ priv fn Engine.open_pipe(mut e: Engine, op: std.json.Value, pc: u32) needs { Nat
             (whole(op, "life", 0.0, 65535.0) ?? -1).to_i32(), (whole(op, "retx", 0.0, 65535.0) ?? -1).to_i32(), (whole(op, "id", 0.0, 65534.0) ?? -1).to_i32())
     }
     if native <= 0 {
-        e.out.push("{\"ev\":\"dcerror\",\"dc\":$page,\"message\":${q(e.why())}}")
-        e.out.push("{\"ev\":\"dcclosed\",\"dc\":$page}")
+        e.say("{\"ev\":\"dcerror\",\"dc\":$page,\"message\":${q(e.why())}}")
+        e.say("{\"ev\":\"dcclosed\",\"dc\":$page}")
         return
     }
     e.peers[p].data = true
+    e.peers[p].handed += label.len() + protocol.len() + 12
     e.pipes.push(Pipe { page, pc, native })
 }
 
@@ -598,9 +637,19 @@ priv fn Engine.send(mut e: Engine, op: std.json.Value) needs { Native } {
     if data.len() > MAX_TEXT / 3 * 4 + 8 { return }
     let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? return
     if bytes.len() > MAX_TEXT { return }
+    let .Some(p) = e.peer(e.pipes[i].pc) else { return }
+    // All connections of the page together, and also what channels that are closed by now left in the queue.
+    let waits: u64 = 0
+    for x in e.peers { if x.handed != 0 { waits += x.handed.saturating_sub(Native.sent(x.native)) } }
+    if waits + bytes.len() > e.most_sent { e.fail_peer(p); return }
+    e.peers[p].handed += bytes.len()
     let left = Native.channel_send(e.pipes[i].native, bytes, if flag(op, "bin") { 1 } else { 0 })
-    if left < 0 { e.out.push("{\"ev\":\"dcerror\",\"dc\":$page,\"message\":${q(e.why())}}"); return }
-    e.out.push("{\"ev\":\"dcsent\",\"dc\":$page,\"buffered\":$left}")
+    if left < 0 {
+        e.peers[p].handed -= bytes.len()
+        e.say("{\"ev\":\"dcerror\",\"dc\":$page,\"message\":${q(e.why())}}")
+        return
+    }
+    e.say("{\"ev\":\"dcsent\",\"dc\":$page,\"buffered\":$left}")
 }
 
 // -- Devices -----------------------------------------------------------------------------------------
@@ -646,16 +695,24 @@ priv fn Engine.stop_local(mut e: Engine, src: i32) needs { Native } {
     e.forget_sources()
 }
 
-/// The person took it back: all devices go off now, and the page hears that its tracks ended.
-pub fn Engine.revoke(mut e: Engine) needs { Native } {
-    if std.os.target() is .MacOs && e.context != 0 { Native.cancel(e.context) }
-    // One that had just opened comes as `CAPTURED` all the same, and is closed there because nobody asks for it now.
+/// Requests that wait for a device are over, and what has opened for them closes. Devices the page has stay.
+pub fn Engine.cancel(mut e: Engine) needs { Native } { e.cancel_all(0) }
+
+priv fn Engine.cancel_all(mut e: Engine, all: u32) needs { Native } {
+    // Done there and now. The `CAPTURED` of what had just opened may lie in the queue for as long as nobody calls `poll`.
+    if std.os.target() is .MacOs && e.context != 0 { Native.cancel(e.context, all) }
     for req in std.mem.take(mut e.asking) { e.no(req, "NotAllowedError", "Permission denied") }
+}
+
+/// The person took it back: all devices go off now, whether the window has heard of them or not, and the page hears that
+/// its tracks ended.
+pub fn Engine.revoke(mut e: Engine) needs { Native } {
+    e.cancel_all(1)
     let gone: Vec<i32> = []
     for l in e.locals { gone.push(l.src) }
     for src in gone {
         e.stop_local(src)
-        e.out.push("{\"ev\":\"ended\",\"src\":$src}")
+        e.say("{\"ev\":\"ended\",\"src\":$src}")
     }
 }
 
@@ -689,10 +746,11 @@ pub fn Engine.poll(mut e: Engine) -> Vec<str> needs { Native, audio.Native } {
         e.more = !e.pump()
         for p in 0..e.peers.len() { if !e.peers[p].told && e.peers[p].stable && e.lacks(p) {
             e.peers[p].told = true
-            e.out.push("{\"ev\":\"need\",\"pc\":${e.peers[p].page}}")
+            e.say("{\"ev\":\"need\",\"pc\":${e.peers[p].page}}")
         } }
         e.speakers.turn(e.heard, Native.now())
     }
+    e.out_bytes = 0
     std.mem.take(mut e.out)
 }
 
@@ -713,6 +771,8 @@ priv fn Engine.pump(mut e: Engine) -> bool needs { Native } {
     let context = e.context
     let bytes: u64 = 0
     for _ in 0..MAX_TURN_EVENTS {
+        // An event can be far longer than what it was made from: with each candidate goes the whole description.
+        if e.out_bytes >= MAX_OUT * 2 { return false }
         if Native.next(context, mut x, mut e.room.slice_mut(0, ROOM)) == 0 { return true }
         bytes += x.len.to_u64()
         e.happened(x)
@@ -729,30 +789,28 @@ priv fn Engine.happened(mut e: Engine, x: Event) needs { Native } {
     if x.kind == ENDED {
         if e.locals.any({ l => l.src == x.number }) {
             e.stop_local(x.number)
-            e.out.push("{\"ev\":\"ended\",\"src\":${x.number}}")
+            e.say("{\"ev\":\"ended\",\"src\":${x.number}}")
         } else if e.lost.len() < 64 { e.lost.push(x.number) }
         return
     }
-    if x.kind == SIZE { e.out.push("{\"ev\":\"size\",\"src\":${x.number},\"w\":${a >> 32},\"h\":${a & 0xffffffff}}"); return }
+    if x.kind == SIZE { e.say("{\"ev\":\"size\",\"src\":${x.number},\"w\":${a >> 32},\"h\":${a & 0xffffffff}}"); return }
     let .Some(p) = e.peers.find_index({ y => y.native == x.pc }) else { return }
     let page = e.peers[p].page
     if x.kind == FLOODED {
-        // The other side sends faster than the page hears. Only this connection ends for it.
-        for d in e.pipes { if d.pc == page { e.out.push("{\"ev\":\"dcclosed\",\"dc\":${d.page}}") } }
-        e.out.push(state(page, "connection", "failed"))
-        e.close_peer(page)
+        // The other side sends faster than the page hears.
+        e.fail_peer(p)
         return
     }
-    if x.kind == STATE { if a < 6 { e.out.push(state(page, "connection", STATES[a])) } }
-    else if x.kind == ICE { if a < 7 { e.out.push(state(page, "ice", ICE_STATES[a])) } }
+    if x.kind == STATE { if a < 6 { e.say(state(page, "connection", STATES[a])) } }
+    else if x.kind == ICE { if a < 7 { e.say(state(page, "ice", ICE_STATES[a])) } }
     else if x.kind == GATHERING {
-        if a < 3 { e.out.push(state(page, "gathering", GATHERING_STATES[a])) }
+        if a < 3 { e.say(state(page, "gathering", GATHERING_STATES[a])) }
         if a == 2 {
             let sdp = e.describe(p, 2)
-            e.out.push("{\"ev\":\"cand\",\"pc\":$page,\"cand\":\"\",\"mid\":\"\",\"sdp\":${q(sdp)}}")
+            e.say("{\"ev\":\"cand\",\"pc\":$page,\"cand\":\"\",\"mid\":\"\",\"sdp\":${q(sdp)}}")
         }
     }
-    else if x.kind == SIGNALING { if a < 5 { e.out.push(state(page, "signaling", SIGNALING_STATES[a])) } }
+    else if x.kind == SIGNALING { if a < 5 { e.say(state(page, "signaling", SIGNALING_STATES[a])) } }
     else if x.kind == CANDIDATE {
         let s = e.said(x.len.to_i32())
         let at = s.find("\n") ?? return
@@ -760,7 +818,7 @@ priv fn Engine.happened(mut e: Engine, x: Event) needs { Native } {
         if line.starts_with("a=") { line = line[2..].clone() }
         if !e.trusted { line = hide_candidate(line, { n => hidden(n) }) }
         let sdp = e.describe(p, 2)
-        e.out.push("{\"ev\":\"cand\",\"pc\":$page,\"cand\":${q(line)},\"mid\":${q(s[..at].clone())},\"sdp\":${q(sdp)}}")
+        e.say("{\"ev\":\"cand\",\"pc\":$page,\"cand\":${q(line)},\"mid\":${q(s[..at].clone())},\"sdp\":${q(sdp)}}")
     }
     else if x.kind == CHANNEL {
         let s = e.said(x.len.to_i32())
@@ -770,24 +828,26 @@ priv fn Engine.happened(mut e: Engine, x: Event) needs { Native } {
         e.next += 1
         e.peers[p].data = true
         e.peers[p].app = true
+        // The answer to it.
+        e.peers[p].handed += 1
         e.pipes.push(Pipe { page: dc, pc: page, native: x.number })
         let protocol = if at + 1 <= s.len() { s[at + 1..].clone() } else { "" }
-        e.out.push("{\"ev\":\"dc\",\"pc\":$page,\"dc\":$dc,\"label\":${q(s[..at].clone())},\"protocol\":${q(protocol)},\"id\":${a & 65535},\"ordered\":${a >> 16 & 1 == 1}}")
+        e.say("{\"ev\":\"dc\",\"pc\":$page,\"dc\":$dc,\"label\":${q(s[..at].clone())},\"protocol\":${q(protocol)},\"id\":${a & 65535},\"ordered\":${a >> 16 & 1 == 1}}")
     }
     else {
         let .Some(i) = e.pipes.find_index({ d => d.native == x.number }) else { return }
         let dc = e.pipes[i].page
-        if x.kind == OPEN { e.out.push("{\"ev\":\"dcopen\",\"dc\":$dc,\"id\":${std.num.max(Native.channel_stream(x.number), 0)}}") }
+        if x.kind == OPEN { e.say("{\"ev\":\"dcopen\",\"dc\":$dc,\"id\":${std.num.max(Native.channel_stream(x.number), 0)}}") }
         else if x.kind == MESSAGE {
             let data = std.enc.base64_str(e.room.view_range(0, x.len.to_u64()), .Standard)
-            e.out.push("{\"ev\":\"dcmsg\",\"dc\":$dc,\"bin\":${a == 1},\"data\":\"$data\"}")
+            e.say("{\"ev\":\"dcmsg\",\"dc\":$dc,\"bin\":${a == 1},\"data\":\"$data\"}")
         }
-        else if x.kind == SENT { e.out.push("{\"ev\":\"dcsent\",\"dc\":$dc,\"buffered\":$a,\"low\":true}") }
-        else if x.kind == FAILED { e.out.push("{\"ev\":\"dcerror\",\"dc\":$dc,\"message\":${q(e.said(x.len.to_i32()))}}") }
+        else if x.kind == SENT { e.say("{\"ev\":\"dcsent\",\"dc\":$dc,\"buffered\":$a,\"low\":true}") }
+        else if x.kind == FAILED { e.say("{\"ev\":\"dcerror\",\"dc\":$dc,\"message\":${q(e.said(x.len.to_i32()))}}") }
         else if x.kind == CLOSED {
             Native.channel_close(x.number, 1)
             let _ = try e.pipes.swap_remove(i)
-            e.out.push("{\"ev\":\"dcclosed\",\"dc\":$dc}")
+            e.say("{\"ev\":\"dcclosed\",\"dc\":$dc}")
         }
     }
 }
@@ -807,6 +867,7 @@ priv fn Engine.captured(mut e: Engine, req: u64, ok: bool, said: str) needs { Na
         let src = id_of(t, "src").to_i32()
         // Taken back while the device opened.
         if !wanted { Native.stop(src); continue }
+        Native.claim(src)
         e.locals.push(Local { src, video: text(t, "kind") == "video" })
     }
     if !wanted { return }
@@ -815,7 +876,7 @@ priv fn Engine.captured(mut e: Engine, req: u64, ok: bool, said: str) needs { Na
     for src in std.mem.take(mut e.lost) {
         if !e.locals.any({ l => l.src == src }) { continue }
         e.stop_local(src)
-        e.out.push("{\"ev\":\"ended\",\"src\":$src}")
+        e.say("{\"ev\":\"ended\",\"src\":$src}")
     }
 }
 
@@ -880,5 +941,6 @@ pub fn Engine.close(mut e: Engine) needs { Native, audio.Native } {
     e.lost.clear()
     e.more = false
     e.out.clear()
+    e.out_bytes = 0
     e.room = std.bytes.Bytes.new()
 }

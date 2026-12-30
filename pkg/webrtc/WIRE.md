@@ -11,7 +11,8 @@ only hold state; the work is done by `pkg/webrtc` in the window's process. Both 
 
 `key` is a secret that the window gives the browser process with `Browser.bloodscapeCalls` before a page opens. No page
 process sees it, and an event without it is dropped: page processes write their own events, and could write this one.
-`origin` is that of the tab's document if the network process has served one from there to this page process, else "".
+`origin` is that of the tab's document if the last top document that the network process served to this page process came
+from there, else "": one from before proves nothing, and with several windows in one process only the newest is known.
 `alone` says that it has served top documents of no other origin. `doc` counts them; when it changes the event comes without
 a text. `"over":true` in place of the text says that the page sent too much, and ends its call.
 
@@ -19,7 +20,8 @@ a text. `"over":true` in place of the text says that the page sent too much, and
 a message under an older one is dropped by either side. The DevTools session says which tab it is. None of this depends on
 the screencast: a call goes on while its tab is in the background.
 The window treats every op as input from a stranger. Devices open only for the origin the browser process vouches for, and
-an answer that was stored counts without asking only while `alone` is true.
+an answer that was stored counts without asking only while `alone` is true. When the stamp changes, whatever `page` says,
+all that was asked for under the old one is refused, and with another `origin` the devices close.
 The window passes `--webrtc` to the browser when `webrtc.library()` finds libdatachannel.dylib. Without the flag pages have none of
 the interfaces, and `getUserMedia` answers as on a machine without devices.
 
@@ -79,3 +81,6 @@ A message with no ops and a higher `page` only ends the calls of the document be
 Limits, checked by the window: 16 connections, 64 tracks and 256 data channels to a page, 256 KiB to a message and to
 an `sdp`, 32 ICE server addresses. A turn of the window takes at most 512 events or 1 MiB of a call, and what waits for a
 page beyond 32 MiB ends the connection it came from. Events about devices and states are never dropped.
+The window keeps about 1 MiB of answers that it can't pass on. Until it can, it only does what ends something (`close`,
+`dcclose`, `end`, `stop`, `enable` off); the rest waits in order, 16 MiB at most. Of what a page sends, 16 MiB over all its
+channels may be on their way; more ends the connection.

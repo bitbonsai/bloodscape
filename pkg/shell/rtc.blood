@@ -6,9 +6,9 @@
 /// is kept for each origin and Profile.
 ///
 /// The address in the bar is what the page process says it is, so it isn't enough to hand out a camera. The browser
-/// process puts a stamp on each message: a secret that no page process knows, the origin of the page if a document of
-/// it really came over the network to that process, and whether that process never had a document of another origin.
-/// Without the stamp nothing is heard. An answer from before counts without asking only for a process that was never
+/// process puts a stamp on each message: a secret that no page process knows, the origin of the page if the last document
+/// that came over the network to that process is of it, and whether that process never had a document of another origin.
+/// Without the stamp nothing is heard. When the stamp changes, whatever was asked for under the old one is over. An answer from before counts without asking only for a process that was never
 /// anywhere else: another site that had taken it over could otherwise go there and use what the person allowed that one.
 namespace shell
 
@@ -42,6 +42,8 @@ pub service Calls {
     /// 0 when there is none.
     fn open() -> u64
     fn apply(call: u64, op: std.json.Value)
+    /// It has as much to tell as it keeps. Until `poll` only ops that end something may go to it.
+    fn full(call: u64) -> bool
     /// Opens the devices that the person allowed, and answers `op`.
     fn media(call: u64, op: std.json.Value, audio: bool, video: bool)
     fn refuse(call: u64, op: std.json.Value, error: str, message: str)
@@ -59,6 +61,8 @@ pub service Calls {
     fn using(call: u64) -> (bool, bool)
     /// Closes the devices, also those that are about to open. The page hears that they ended.
     fn revoke(call: u64)
+    /// Closes what is opening. Devices that the page has stay.
+    fn cancel(call: u64)
     fn close(call: u64)
 }
 
@@ -150,7 +154,12 @@ pub struct DeviceAsk {
     pub video: bool
     /// The person closed the prompt.
     dismissed: bool = false
+    /// It was made under a stamp that has changed since.
+    stale: bool = false
 }
+
+/// Something of the page with the number of the stamp it came under.
+priv struct Under<T> { stamp: u64, it: T }
 
 pub struct Call {
     pub session: str
@@ -164,8 +173,16 @@ pub struct Call {
     pub alone: bool = false
     pub doc: u64 = 0
     /// What the page sent, unread until it has its turn, and what is left of the message that is being worked on.
-    texts: std.VecDeque<str> = std.VecDeque.new<str>()
+    texts: std.VecDeque<Under<str>> = std.VecDeque.new<Under<str>>()
     ops: std.VecDeque<std.json.Value> = std.VecDeque.new<std.json.Value>()
+    /// How often the stamp has changed, and under which one `ops` came.
+    stamp: u64 = 0
+    ops_stamp: u64 = 0
+    /// Ops that wait because nothing can be told to the page now, as text, which is a fraction of what their trees take.
+    held: std.VecDeque<Under<str>> = std.VecDeque.new<Under<str>>()
+    held_size: u64 = 0
+    /// What is opening has to close.
+    cancelled: bool = false
     /// The size of all that, a message counting until its last op.
     waits: u64 = 0
     now_at: u64 = 0
@@ -226,11 +243,7 @@ fn Browser.hear_call(mut b: Browser, params: std.json.Value) {
     if !(b.page.state is .Live) || b.page.session == "" { return }
     let doc = whole(params, "doc", 9007199254740991.0) ?? return
     let session = b.page.session.clone()
-    if b.call_ix(session) is .Some(i) {
-        b.calls[i].origin = text_of(params, "origin")
-        b.calls[i].alone = flag_of(params, "alone")
-        b.calls[i].doc = doc
-    }
+    if b.call_ix(session) is .Some(i) { b.calls[i].stamped(text_of(params, "origin"), flag_of(params, "alone"), doc) }
     if b.page.calls_over == .Some(doc) { return }
     if flag_of(params, "over") { b.flood_call(doc); return }
     let .Some(value) = params.get_view("text") else { return }
@@ -239,9 +252,24 @@ fn Browser.hear_call(mut b: Browser, params: std.json.Value) {
         b.calls.push(Call { session, tab: b.tab, page: b.page.calls_left, origin: text_of(params, "origin"), alone: flag_of(params, "alone"), doc })
         b.calls.len() - 1
     }
-    if b.calls[i].waits + text.len() > MAX_CALL_WAIT { b.flood_call(doc); return }
+    if b.calls[i].waits + b.calls[i].held_size + text.len() > MAX_CALL_WAIT { b.flood_call(doc); return }
     b.calls[i].waits += text.len()
-    b.calls[i].texts.push_back(text)
+    let stamp = b.calls[i].stamp
+    b.calls[i].texts.push_back(Under<str> { stamp, it: text })
+}
+
+/// What the browser process says about the page now. When that is something else than before, the page process may be in other
+/// hands, whatever its own count of documents says: questions, answers and requests from before are over. With another
+/// origin, or none, the devices go too.
+priv fn Call.stamped(mut c: Call, origin: str, alone: bool, doc: u64) {
+    if c.origin == origin && c.alone == alone && c.doc == doc { return }
+    if c.origin != origin { c.revoked = true } else { c.cancelled = true }
+    c.origin = origin.clone()
+    c.alone = alone
+    c.doc = doc
+    c.stamp += 1
+    c.said.clear()
+    for a in mut c.asks { a.stale = true }
 }
 
 /// The page that has its turn says more than the window can work off. Its call ends, and nothing more of this document is heard.
@@ -258,11 +286,17 @@ fn Browser.end_call(mut b: Browser, session: str) {
 
 priv fn Call.finish(mut c: Call) {
     c.over = true
-    c.texts = std.VecDeque.new<str>()
+    c.texts = std.VecDeque.new<Under<str>>()
     c.ops = std.VecDeque.new<std.json.Value>()
+    c.let_go()
     c.waits = 0
     c.now_at = 0
     c.asks.clear()
+}
+
+priv fn Call.let_go(mut c: Call) {
+    c.held = std.VecDeque.new<Under<str>>()
+    c.held_size = 0
 }
 
 /// The page that has its turn shows another document. What the old one still has on its way is too late.
@@ -309,7 +343,7 @@ priv fn Browser.verdict(b: Browser, c: Call, audio: bool, video: bool) -> Verdic
 fn Browser.open_ask(b: Browser) -> Option<AskFor> {
     let i = b.call_ix(b.page.session)?
     for a in b.calls[i].asks {
-        if a.dismissed { continue }
+        if a.dismissed || a.stale { continue }
         if b.verdict(b.calls[i], a.audio, a.video) is .Ask { mic, camera } {
             return .Some(AskFor { id: a.id, origin: b.call_origin(b.calls[i])?, doc: b.calls[i].doc, page: b.calls[i].page, mic, camera })
         }
@@ -408,6 +442,8 @@ pub fn Browser.turn_calls(mut b: Browser, now: u64) -> (u64, bool) needs { Calls
             if b.unsent <= MAX_UNSENT && Calls.behind(c.engine) { again = true }
         }
         if !c.ops.is_empty() || !c.texts.is_empty() { again = true }
+        // It goes on when the pipe has room, which nobody tells.
+        else if !c.held.is_empty() { if b.unsent <= MAX_UNSENT { again = true } else { at = now + CALL_POLL } }
         // All it had was from a document that is gone.
         else if !c.heard && c.engine == 0 { continue }
         kept.push(move c)
@@ -427,7 +463,9 @@ priv fn Call.next_op(mut c: Call, mut all: TurnBudget, mut own: TurnBudget) -> O
     while c.ops.is_empty() {
         c.waits -= std.mem.replace(mut c.now_at, 0)
         if own.text == 0 || all.text == 0 { return .None }
-        let text = c.texts.pop_front() ?? return .None
+        let next = c.texts.pop_front() ?? return .None
+        let text = next.it.clone()
+        c.ops_stamp = next.stamp
         c.now_at = text.len()
         own.text = own.text.saturating_sub(text.len())
         all.text = all.text.saturating_sub(text.len())
@@ -450,6 +488,7 @@ priv fn Call.read(mut c: Call, text: str) -> bool {
     if page > c.page && c.heard {
         // The one before is over, with all it had.
         c.renewed = true
+        c.let_go()
         c.asks.clear()
         c.said.clear()
         c.blocked = false
@@ -466,6 +505,18 @@ priv fn Browser.turn_call(mut b: Browser, mut c: Call, mut all: TurnBudget) need
     if away && !c.away && c.engine != 0 { Calls.revoke(c.engine) }
     c.away = away
     let own = TurnBudget { ops: MAX_TURN_OPS, text: MAX_TURN_TEXT }
+    // First of all, and whatever else has to wait.
+    if c.engine != 0 {
+        if std.mem.replace(mut c.revoked, false) { Calls.revoke(c.engine); c.cancelled = false }
+        if std.mem.replace(mut c.cancelled, false) { Calls.cancel(c.engine) }
+    }
+    while !b.call_stuck(c) && own.ops > 0 && all.ops > 0 {
+        let next = c.held.pop_front() ?? break
+        c.held_size -= next.it.len()
+        own.ops -= 1
+        all.ops -= 1
+        if (try std.json.decode_value_bytes(std.bytes.of_str(next.it), 32)).ok() is .Some(op) { b.do_op(mut c, op, next.stamp) }
+    }
     while c.next_op(mut all, mut own) is .Some(op) {
         if std.mem.replace(mut c.renewed, false) && c.engine != 0 {
             Calls.close(c.engine)
@@ -476,16 +527,24 @@ priv fn Browser.turn_call(mut b: Browser, mut c: Call, mut all: TurnBudget) need
             c.engine = Calls.open()
             if c.engine == 0 { c.finish(); return }
         }
-        if std.mem.replace(mut c.revoked, false) { Calls.revoke(c.engine) }
-        b.do_op(mut c, op)
+        // An engine that is new has nothing open.
+        c.revoked = false
+        c.cancelled = false
+        if c.held.is_empty() && !b.call_stuck(c) { b.do_op(mut c, op, c.ops_stamp); continue }
+        // Its turn comes after those before it. What ends something is also done at once: it does no harm twice.
+        if webrtc.shuts(op) { Calls.apply(c.engine, op) }
+        let text = op.encode()
+        if c.held_size + text.len() > MAX_CALL_WAIT { c.finish(); return }
+        c.held_size += text.len()
+        c.held.push_back(Under<str> { stamp: c.ops_stamp, it: text })
     }
     // A document that only says that it is there ends the calls of the one before.
     if std.mem.replace(mut c.renewed, false) && c.engine != 0 { Calls.close(c.engine); c.engine = 0 }
     if c.over || c.engine == 0 { return }
-    if std.mem.replace(mut c.revoked, false) { Calls.revoke(c.engine) }
     let waiting: Vec<DeviceAsk> = []
     let asks = std.mem.take(mut c.asks)
     for a in move asks {
+        if a.stale { Calls.refuse(c.engine, a.op, "NotAllowedError", "Permission denied"); continue }
         let v = b.verdict(c, a.audio, a.video)
         if v is .Wait { waiting.push(move a); continue }
         if v is .Allow { Calls.media(c.engine, a.op, a.audio, a.video); continue }
@@ -500,14 +559,19 @@ priv fn Browser.turn_call(mut b: Browser, mut c: Call, mut all: TurnBudget) need
     if b.unsent <= MAX_UNSENT { b.tell_call(c, Calls.poll(c.engine)) }
 }
 
-priv fn Browser.do_op(mut b: Browser, mut c: Call, op: std.json.Value) needs { Calls } {
+/// Whether nothing can be told to the page of `c` now, so that nothing may be begun that has an answer.
+priv fn Browser.call_stuck(b: Browser, c: Call) -> bool needs { Calls } { b.unsent > MAX_UNSENT || c.engine != 0 && Calls.full(c.engine) }
+
+/// `stamp` is the one that `op` came under. Only the present one can open or name a device.
+priv fn Browser.do_op(mut b: Browser, mut c: Call, op: std.json.Value, stamp: u64) needs { Calls } {
+    let now = stamp == c.stamp
     match text_of(op, "op") {
         "media" => {
             let audio = flag_of(op, "audio")
             let video = flag_of(op, "video")
             if !audio && !video {
                 Calls.refuse(c.engine, op, "TypeError", "At least one of audio and video must be requested")
-            } else if c.away || c.asks.len() >= MAX_ASKS {
+            } else if !now || c.away || c.asks.len() >= MAX_ASKS {
                 Calls.refuse(c.engine, op, "NotAllowedError", "Permission denied")
             } else {
                 b.ask_serial += 1
@@ -517,7 +581,7 @@ priv fn Browser.do_op(mut b: Browser, mut c: Call, op: std.json.Value) needs { C
         "devices" => {
             let mic = false
             let camera = false
-            if !c.away && b.call_origin(c) is .Some(origin) {
+            if now && !c.away && b.call_origin(c) is .Some(origin) {
                 mic = b.call_answer(c, origin, .Microphone) == .Some(true)
                 camera = b.call_answer(c, origin, .Camera) == .Some(true)
             }

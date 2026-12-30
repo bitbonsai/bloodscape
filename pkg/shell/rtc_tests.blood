@@ -1,11 +1,13 @@
 namespace shell
 
 /// What went to the engines, and what they have to say. `page` is what `poll` gives next.
-priv struct Desk { opened: u64 = 0, closed: Vec<u64> = [], log: str = "", say: Vec<str> = [], mic: bool = false, camera: bool = false, busy: bool = true, views: Vec<(u32, u64)> = [], frames: u64 = 0, behind: bool = false, polls: u64 = 0 }
+priv struct Desk { opened: u64 = 0, closed: Vec<u64> = [], log: str = "", say: Vec<str> = [], mic: bool = false, camera: bool = false, busy: bool = true, views: Vec<(u32, u64)> = [], frames: u64 = 0, behind: bool = false, polls: u64 = 0, full: bool = false }
 
 priv layer FakeCalls(move d: Shared<Mutex<Desk>>): Calls {
     fn open() -> u64 { d.with_mutex { mut x => x.opened += 1; x.opened } }
     fn apply(call: u64, op: std.json.Value) { d.with_mutex { mut x => x.log.push("$call:${text_of(op, "op")} ") } }
+    fn full(_call: u64) -> bool { d.with_mutex { x => x.full } }
+    fn cancel(call: u64) { d.with_mutex { mut x => x.log.push("$call:cancel ") } }
     fn media(call: u64, op: std.json.Value, audio: bool, video: bool) {
         d.with_mutex { mut x =>
             x.log.push("$call:media${number_of(op, "req").to_u64()}${if audio { "+mic" } else { "" }}${if video { "+cam" } else { "" }} ")
@@ -43,6 +45,12 @@ priv fn origin_there(s: Scene, n: u64) -> str { if parsed(s.browser.address_of("
 priv fn calls_out(mut s: Scene, n: u64, page: str, ops: str) {
     let origin = origin_there(s, n)
     stamped(mut s, n, origin, true, 1, "{\"page\":$page,\"ops\":[$ops]}")
+}
+
+/// The same after `doc` documents came over the network for it, all from where it is.
+priv fn calls_out_at(mut s: Scene, n: u64, doc: u64, ops: str) {
+    let origin = origin_there(s, n)
+    stamped(mut s, n, origin, true, doc, "{\"page\":1,\"ops\":[$ops]}")
 }
 
 priv fn wants(req: u64, audio: bool, video: bool) -> str { "{\"op\":\"media\",\"req\":$req,\"audio\":$audio,\"video\":$video}" }
@@ -512,11 +520,11 @@ test "a page that says it is where no document came from gets nothing, whatever 
         // Nor does it help to be stamped as somebody else.
         stamped(mut s, 0, "https://t0.test", true, 1, "{\"page\":1,\"ops\":[${wants(2, true, true)}]}")
         turn_at(mut s, T0)
-        assert s.prompt.is_none() && log_of(d) == "1:no2=NotAllowedError "
+        assert s.prompt.is_none() && log_of(d) == "1:revoke 1:no2=NotAllowedError "
         // It did fetch a document from there, but it was elsewhere before: the person is asked, and a block still counts.
         stamped(mut s, 0, "https://meet.test", false, 2, "{\"page\":1,\"ops\":[{\"op\":\"devices\",\"req\":7},${wants(3, false, true)}]}")
         turn_at(mut s, T0)
-        assert log_of(d) == "1:devices " && s.prompt is .Some(p) && p.what.camera && !p.what.mic
+        assert log_of(d) == "1:revoke 1:devices " && s.prompt is .Some(p) && p.what.camera && !p.what.mic
         assert says_to_prompt(mut s, .Allow)
         stamped(mut s, 0, "https://meet.test", false, 2, "{\"page\":1,\"ops\":[{\"op\":\"devices\",\"req\":7},${wants(4, false, true)}]}")
         turn_at(mut s, T0)
@@ -524,7 +532,7 @@ test "a page that says it is where no document came from gets nothing, whatever 
         // That answer was for this document.
         stamped(mut s, 0, "https://meet.test", false, 3, "{\"page\":2,\"ops\":[${wants(5, false, true)}]}")
         turn_at(mut s, T0)
-        assert s.prompt.is_some() && log_of(d) == ""
+        assert s.prompt.is_some() && log_of(d) == "1:cancel "
         s.browser.grants.set(pid, "https://meet.test", .Camera, .Some(false))
         turn_at(mut s, T0)
         assert s.prompt.is_none() && log_of(d) == "2:no5=NotAllowedError "
@@ -593,8 +601,12 @@ test "an answer to a prompt whose page has changed does nothing" {
             assert s.browser.grants.answer(pid, "https://t0.test", .Camera).is_none() && s.browser.grants.answer(pid, "https://meet.test", .Camera).is_none()
             turn_at(mut s, T0 + 1_000_000_000)
             assert !log_of(d).contains("media1")
+            // With another count by the page alone its question is asked anew.
+            assert s.prompt.is_none() || how == 3
             if how == 0 {
-                // It is asked again, under another number and with a guard of its own.
+                // The request is over. Another one asks under its own number and with a guard of its own.
+                calls_out_at(mut s, 0, 2, wants(1, false, true))
+                turn_at(mut s, T0 + 1_000_000_000)
                 assert s.prompt is .Some(p) && p.ask == 2 && p.what.doc == 2 && p.since == T0 + 1_000_000_000
                 assert !s.answer_prompt(1, .Allow, T0 + 9_000_000_000) && !s.answer_prompt(2, .Allow, T0 + 1_000_000_001)
                 assert says_to_prompt(mut s, .Allow)
@@ -632,14 +644,13 @@ test "a Profile that is left has no devices from then on, and tabs of the one on
             assert other != first
             if by_space { s.browser.pick_space(home); turn_at(mut s, T0); let _ = log_of(d) } else { let _ = s.browser.pick_profile(first); turn_at(mut s, T0); let _ = log_of(d) }
             assert s.browser.active_profile_id() == first
-            stamped(mut s, 1, "https://t1.test", false, 1, "{\"page\":1,\"ops\":[${wants(2, true, false)}]}")
-            turn_at(mut s, T0)
-            let _ = log_of(d)
             d.with_mutex { mut x => x.mic = true; x.camera = true }
             s.browser.calls[0].said.clear()
-            stamped(mut s, 1, "https://t1.test", false, 1, "{\"page\":1,\"ops\":[${wants(3, false, true)}]}")
+            s.browser.grants.set(first, "https://t1.test", .Camera, .None)
+            calls_out(mut s, 1, "1", wants(3, false, true))
             turn_at(mut s, T0)
             assert log_of(d) == "" && s.browser.calls[0].asks.len() == 1
+            s.browser.grants.set(first, "https://t1.test", .Camera, .Some(true))
             if by_space {
                 let there = s.browser.workspace.spaces.find_index({ x => x.profile_id == other }) ?? 0
                 s.browser.pick_space(s.browser.workspace.spaces[there].id)
@@ -761,5 +772,102 @@ test "engines keep what they have to tell while the pipe is full" {
         let (soon, _) = s.browser.turn_calls(T0)
         assert soon == T0 && s.browser.unsent > MAX_UNSENT - 1000
         d.with_mutex { x => assert x.polls == 1 }
+    }
+}
+
+/// The browser process says something else about page 0, with nothing from the page.
+priv fn restamped(mut s: Scene, origin: str, alone: bool, doc: u64) {
+    page_event(mut s, 0, "Page.bloodscapeRtc", "{\"key\":\"$KEY\",\"origin\":${quoted(origin)},\"alone\":$alone,\"doc\":$doc}")
+}
+
+test "what was asked for or allowed under another stamp is over, though the page counts no new document" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        let pid = s.browser.active_profile_id()
+        // Allowed and running, one more question open, and one more request unread.
+        calls_out(mut s, 0, "1", "{\"op\":\"pc\",\"pc\":1},${wants(1, true, false)}")
+        turn_at(mut s, T0)
+        assert says_to_prompt(mut s, .Allow)
+        turn_at(mut s, T0)
+        calls_out(mut s, 0, "1", wants(2, false, true))
+        turn_at(mut s, T0)
+        assert s.prompt.is_some() && log_of(d) == "1:pc 1:media1+mic "
+        calls_out(mut s, 0, "1", "${wants(3, true, false)},{\"op\":\"devices\",\"req\":4},{\"op\":\"offer\",\"pc\":1}")
+        // A document from elsewhere went to the process. The page goes on as if nothing had happened: same address, same count.
+        restamped(mut s, "", false, 2)
+        assert !says_to_prompt(mut s, .Allow)
+        turn_at(mut s, T0)
+        // The microphone is off, nothing that was asked before opens or names a device, and the connection goes on.
+        let log = log_of(d)
+        assert log == "1:revoke 1:no3=NotAllowedError 1:devices 1:offer 1:no2=NotAllowedError "
+        assert s.prompt.is_none() && s.browser.using_devices(s.browser.tab) == (false, false)
+        // It asks anew under the name it had: nobody vouches for that, so not even a question comes.
+        stamped(mut s, 0, "", false, 2, "{\"page\":1,\"ops\":[${wants(5, true, true)}]}")
+        turn_at(mut s, T0)
+        assert log_of(d) == "1:no5=NotAllowedError " && s.prompt.is_none()
+        assert s.browser.grants.answer(pid, "https://t0.test", .Camera).is_none()
+        // The same origin again, but the answer of before was for another document, and the process isn't alone.
+        stamped(mut s, 0, "https://t0.test", false, 3, "{\"page\":1,\"ops\":[${wants(6, true, false)}]}")
+        turn_at(mut s, T0)
+        assert log_of(d) == "1:revoke " && s.prompt.is_some()
+        assert says_to_prompt(mut s, .Allow)
+        turn_at(mut s, T0)
+        assert log_of(d) == "1:media6+mic "
+        // One more document of the same origin, as for a popup: what runs may stay, what is only opening may not.
+        restamped(mut s, "https://t0.test", false, 4)
+        turn_at(mut s, T0)
+        assert log_of(d) == "1:cancel " && s.browser.using_devices(s.browser.tab).0
+    }
+}
+
+test "while nothing can be told only what ends something is done, and the rest waits in order and within limits" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 2)
+        calls_out(mut s, 1, "1", "{\"op\":\"pc\",\"pc\":1}")
+        calls_out(mut s, 0, "1", "{\"op\":\"pc\",\"pc\":1}")
+        s.browser.settle_grants("", 1)
+        let _ = s.browser.turn_calls(T0)
+        let _ = log_of(d)
+        // First the pipe is full, then the engine itself.
+        for by_pipe in [true, false] {
+            if by_pipe { s.browser.unsent = MAX_UNSENT + 1 } else { d.with_mutex { mut x => x.full = true } }
+            calls_out(mut s, 0, "1", "{\"op\":\"offer\"},{\"op\":\"stop\",\"src\":1},{\"op\":\"stats\"},{\"op\":\"enable\",\"src\":1,\"on\":true},{\"op\":\"close\",\"pc\":1},${wants(1, true, true)}")
+            let (at, _) = s.browser.turn_calls(T0)
+            let n = if s.browser.calls[0].session == "S0" { 0u64 } else { 1u64 }
+            let held = s.browser.calls[n].engine
+            assert log_of(d) == "$held:stop $held:close " && s.browser.calls[n].held.len() == 6 && s.browser.calls[n].asks.is_empty()
+            if by_pipe { assert at == T0 + CALL_POLL; s.browser.unsent = 0 } else { d.with_mutex { mut x => x.full = false } }
+            let _ = s.browser.turn_calls(T0)
+            assert log_of(d) == "$held:offer $held:stop $held:stats $held:enable $held:close "
+            let i = s.browser.call_ix("S0") ?? 9
+            assert s.browser.calls[i].held.is_empty() && s.browser.calls[i].held_size == 0 && s.browser.calls[i].asks.len() == 1
+            s.browser.calls[i].asks.clear()
+        }
+        // A page that never stops while the pipe stays full keeps a bounded amount here, and loses its own call only.
+        s.browser.unsent = MAX_UNSENT + 1
+        let head = "{\"page\":1,\"ops\":[{\"op\":\"offer\",\"x\":\""
+        let text = "$head${std.text.from_utf8(Vec.filled(900_000, 'A'))?}\"},${pings(200)}]}"
+        let most: u64 = 0
+        let rounds: u64 = 0
+        while s.browser.call_ix("S0") is .Some(i) {
+            most = std.num.max(most, s.browser.calls[i].held_size + s.browser.calls[i].waits)
+            stamped(mut s, 0, "https://t0.test", true, 1, text)
+            let _ = s.browser.turn_calls(T0)
+            rounds += 1
+            assert rounds < 40
+        }
+        assert rounds >= 16 && most <= MAX_CALL_WAIT
+        assert !log_of(d).contains("offer") && s.browser.calls.len() == 1 && s.browser.gone == ""
+        // The other one ends when it is told to, full pipe or not.
+        page_event(mut s, 1, "Page.navigatedWithinDocument", "{\"frameId\":\"T1\",\"url\":\"https://meet.test/\"}")
+        let _ = s.browser.turn_calls(T0)
+        d.with_mutex { x => assert x.closed.len() == 2 }
+        assert s.browser.calls.is_empty()
     }
 }

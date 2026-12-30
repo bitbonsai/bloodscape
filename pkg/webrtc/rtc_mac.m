@@ -20,6 +20,7 @@ typedef void (*Callback)(int pc, int kind, int number, int64_t a, const void *da
     X(int, wants_offer, (int)) \
     X(int, channel, (int, const char *, size_t, const char *, size_t, int, int, int, int, int)) \
     X(int, channel_send, (int, const char *, size_t, int)) \
+    X(int64_t, sent, (int)) \
     X(int, channel_stream, (int)) \
     X(int, channel_close, (int, int)) \
     X(int, track, (int, const char *, size_t)) \
@@ -250,8 +251,22 @@ void bloodscape_rtc_stop(int32_t source) {
     }
 }
 
-// Requests for devices that nobody has answered: they open nothing any more, and what is open already closes.
-void bloodscape_rtc_cancel(uint64_t context) { @autoreleasepool { [(RtcContext *)look(contexts, context) forget]; } }
+// Requests for devices that the window hasn't had an answer to: nothing opens for them any more, and what has is closed,
+// also when the window hasn't heard of it yet. With `all` the devices it knows close as well.
+void bloodscape_rtc_cancel(uint64_t context, uint32_t all) {
+    @autoreleasepool {
+        RtcContext *c = look(contexts, context);
+        if (!c) return;
+        // An open that ends after this closes its devices itself. One that ended before has published them.
+        [c forget];
+        NSMutableArray<NSNumber *> *off = [NSMutableArray new];
+        os_unfair_lock_lock(&table);
+        [sources enumerateKeysAndObjectsUsingBlock:^(NSNumber *n, RtcSource *s, BOOL *stop) { if (s.context == c && s.local && (all || !s.claimed)) [off addObject:n]; }];
+        os_unfair_lock_unlock(&table);
+        for (NSNumber *n in off) bloodscape_rtc_stop(n.intValue);
+    }
+}
+void bloodscape_rtc_claim(int32_t source) { @autoreleasepool { ((RtcSource *)look(sources, (uint64_t)source)).claimed = YES; } }
 
 // 1 while a microphone is open, 2 while a camera is, from before it starts until it is off.
 uint32_t bloodscape_rtc_using(uint64_t context) {
@@ -317,6 +332,7 @@ int32_t bloodscape_rtc_channel(int32_t pc, const uint8_t *label, size_t label_le
     return ready ? lib.channel(pc, (const char *)label, label_len, (const char *)protocol, protocol_len, (int)ordered, (int)negotiated, life, tries, stream) : -1;
 }
 int32_t bloodscape_rtc_channel_send(int32_t dc, const uint8_t *data, size_t len, uint32_t binary) { return ready ? lib.channel_send(dc, (const char *)data, len, (int)binary) : -1; }
+uint64_t bloodscape_rtc_sent(int32_t pc) { return ready ? (uint64_t)MAX(lib.sent(pc), 0) : 0; }
 int32_t bloodscape_rtc_channel_stream(int32_t dc) { return ready ? lib.channel_stream(dc) : -1; }
 void bloodscape_rtc_channel_close(int32_t dc, uint32_t drop) { if (ready) lib.channel_close(dc, (int)drop); }
 
@@ -460,6 +476,7 @@ int32_t bloodscape_rtc_drawn(uint64_t context, uint32_t video) {
         RtcContext *c = look(contexts, context);
         if (!c) return 0;
         RtcSource *s = rtc_source_new(c, video != 0, YES);
+        s.claimed = YES;
         rtc_publish(s);
         return s.number;
     }
