@@ -1,0 +1,199 @@
+/// Speculative DNS + TCP + TLS preconnect scheduler for the address bar and link hover.
+/// Pure and deterministic: callers supply monotonic `now_ns`, so debounce, rate limiting,
+/// deduplication, and in-flight caps are unit-tested without wall-clock sleeps.
+///
+/// Privacy & security invariants:
+/// - Preconnect only (emits `Network.preconnect` with a normalized `http(s)` origin — no path,
+///   query, fragment, cookies, or speculative HTTP GET).
+/// - Strictly opt-outable (`enabled = false` disables all triggers immediately).
+/// - Bounded: 80 ms hover debounce, 150 ms address-bar debounce, max 2 concurrent in-flight
+///   preconnects, max 4 per second, and 10 s per-origin deduplication.
+/// - Cleared on Profile switch so origin history never crosses Profiles.
+namespace shell
+
+/// How long the pointer must rest over a link before hit-testing for preconnect (80 ms).
+pub const HOVER_DEBOUNCE_NS: u64 = 80_000_000
+/// How long address-bar typing must pause before preconnecting to the typed origin (150 ms).
+pub const ADDRESS_DEBOUNCE_NS: u64 = 150_000_000
+/// Per-origin deduplication cooldown (10 s).
+pub const PRECONNECT_COOLDOWN_NS: u64 = 10_000_000_000
+/// Sliding rate-limit window (1 s).
+pub const PRECONNECT_RATE_WINDOW_NS: u64 = 1_000_000_000
+/// Maximum preconnects allowed within `PRECONNECT_RATE_WINDOW_NS`.
+pub const PRECONNECT_MAX_PER_SEC: u64 = 4
+/// Maximum concurrent in-flight `Network.preconnect` commands.
+pub const PRECONNECT_MAX_INFLIGHT: u64 = 2
+/// Fallback expiry for an in-flight slot if no reply arrives (3 s).
+priv const PRECONNECT_INFLIGHT_TTL_NS: u64 = 3_000_000_000
+/// Cap on remembered recent origins.
+priv const PRECONNECT_RECENT_MAX: u64 = 64
+
+/// Validates `raw` and returns its canonical `http(s)` origin (`scheme://host[:port]/`),
+/// or `.None` for non-`http(s)` schemes, missing hosts, control characters, or userinfo.
+pub fn preconnect_origin(raw: str) -> Option<str> {
+    let t: str = raw.trim().clone()
+    if t == "" || t.len() > MAX_ADDRESS { return .None }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < 32 || c == 127 { return .None }
+    }
+    let .Some(u) = (try std.url.parse(t)).ok() else { return .None }
+    if !(u.scheme is "http" | "https") || u.host == "" || u.userinfo != "" { return .None }
+    let port_part = match u.port {
+        .Some(p) => {
+            let def: u16 = if u.scheme == "https" { 443 } else { 80 }
+            if p == def { "" } else { ":$p" }
+        }
+        .None => ""
+    }
+    .Some("${u.scheme}://${u.host}$port_part/")
+}
+
+/// Parses typed address-bar text and returns its `http(s)` preconnect origin, if valid.
+/// Rejects search queries, `file:`, `about:`, `javascript:`, `data:`, and userinfo URLs.
+pub fn address_preconnect_origin(typed: str) -> Option<str> {
+    let .Go { url } = read_address(typed) else { return .None }
+    preconnect_origin(url)
+}
+
+/// Minimal read-only DOM hit-test at CSS coordinates `(x, y)` that returns the enclosing
+/// `<a href>` URL string (or `""` if the pointer is not over a link).
+pub fn hover_link_hit_test_js(x: f32, y: f32) -> str {
+    let sx = number(x.to_f64())
+    let sy = number(y.to_f64())
+    "(function(x,y){var el=document.elementFromPoint?document.elementFromPoint(x,y):null;for(var c=el;c;c=c.parentElement){if(c.tagName==='A'&&c.href)return String(c.href);}return '';})($sx,$sy)"
+}
+
+/// Debounces, deduplicates, and rate-limits address-bar and link-hover preconnects.
+pub struct PreconnectScheduler {
+    /// Opt-out switch: when `false`, no preconnects are scheduled or emitted.
+    pub enabled: bool = true
+    addr_origin: str = ""
+    addr_due_ns: u64 = 0
+    hover_pending: bool = false
+    hover_x: f32 = 0.0
+    hover_y: f32 = 0.0
+    hover_due_ns: u64 = 0
+    hover_gen: u64 = 0
+    recent: Map<str, u64> = Map.new()
+    sent_times: Vec<u64> = []
+    inflight: Vec<(u64, u64)> = []
+}
+
+/// Clears all pending timers, recent-origin dedup entries, rate-limit history, and in-flight
+/// tracking while keeping `enabled`. Call on Profile switch so nothing crosses Profiles.
+pub fn PreconnectScheduler.reset(mut p: PreconnectScheduler) {
+    p.addr_origin = ""
+    p.addr_due_ns = 0
+    p.hover_pending = false
+    p.hover_due_ns = 0
+    p.hover_gen += 1
+    p.recent = Map.new()
+    p.sent_times.clear()
+    p.inflight.clear()
+}
+
+/// Whether either the address-bar or link-hover debounce timer is currently armed.
+pub fn PreconnectScheduler.has_pending(p: PreconnectScheduler) -> bool {
+    p.enabled && (p.addr_origin != "" || p.hover_pending)
+}
+
+/// Earliest armed debounce deadline in monotonic nanoseconds, or `0` when none is armed.
+pub fn PreconnectScheduler.next_due_ns(p: PreconnectScheduler) -> u64 {
+    if !p.enabled { return 0 }
+    let a = if p.addr_origin != "" { p.addr_due_ns } else { 0 }
+    let h = if p.hover_pending { p.hover_due_ns } else { 0 }
+    if a == 0 { h } else if h == 0 { a } else { std.num.min(a, h) }
+}
+
+/// Schedules (or resets) the 150 ms address-bar preconnect debounce for `text`.
+pub fn PreconnectScheduler.on_address_input(mut p: PreconnectScheduler, text: str, now_ns: u64) {
+    if !p.enabled { p.cancel_address(); return }
+    match address_preconnect_origin(text) {
+        .Some(origin) => {
+            p.addr_origin = origin
+            p.addr_due_ns = now_ns + ADDRESS_DEBOUNCE_NS
+        }
+        .None => p.cancel_address()
+    }
+}
+
+/// Cancels any pending address-bar preconnect (e.g., on Enter, Escape, or focus loss).
+pub fn PreconnectScheduler.cancel_address(mut p: PreconnectScheduler) {
+    p.addr_origin = ""
+    p.addr_due_ns = 0
+}
+
+/// Schedules (or resets) the 80 ms link-hover hit-test debounce at CSS coordinates `(css_x, css_y)`.
+pub fn PreconnectScheduler.on_pointer_move(mut p: PreconnectScheduler, css_x: f32, css_y: f32, now_ns: u64) {
+    if !p.enabled { p.cancel_hover(); return }
+    p.hover_pending = true
+    p.hover_x = css_x
+    p.hover_y = css_y
+    p.hover_due_ns = now_ns + HOVER_DEBOUNCE_NS
+    p.hover_gen += 1
+}
+
+/// Cancels any pending link-hover hit-test (e.g., on pointer leave, click, scroll, or navigation).
+pub fn PreconnectScheduler.cancel_hover(mut p: PreconnectScheduler) {
+    p.hover_pending = false
+    p.hover_due_ns = 0
+    p.hover_gen += 1
+}
+
+/// Drops expired rate-limit timestamps and stale in-flight slots.
+priv fn PreconnectScheduler.prune(mut p: PreconnectScheduler, now_ns: u64) {
+    p.sent_times.retain({ t => now_ns < t + PRECONNECT_RATE_WINDOW_NS })
+    p.inflight.retain({ slot => now_ns < slot.1 + PRECONNECT_INFLIGHT_TTL_NS })
+}
+
+/// Checks deduplication, rate limit, and concurrency cap for `origin`; if allowed, records it
+/// and returns `true`.
+pub fn PreconnectScheduler.try_acquire(mut p: PreconnectScheduler, origin: str, now_ns: u64) -> bool {
+    if !p.enabled || origin == "" { return false }
+    p.prune(now_ns)
+    if p.inflight.len() >= PRECONNECT_MAX_INFLIGHT { return false }
+    if p.sent_times.len() >= PRECONNECT_MAX_PER_SEC { return false }
+    if p.recent.get_cloned(origin) is .Some(last_ns) && now_ns < last_ns + PRECONNECT_COOLDOWN_NS {
+        return false
+    }
+    if p.recent.len() >= PRECONNECT_RECENT_MAX { p.recent = Map.new() }
+    p.recent.insert(origin.clone(), now_ns)
+    p.sent_times.push(now_ns)
+    true
+}
+
+/// Returns the debounced address-bar origin if its 150 ms timer has elapsed and rate limits allow.
+pub fn PreconnectScheduler.poll_address(mut p: PreconnectScheduler, now_ns: u64) -> Option<str> {
+    if !p.enabled || p.addr_origin == "" || now_ns < p.addr_due_ns { return .None }
+    let origin = std.mem.replace(mut p.addr_origin, "")
+    p.addr_due_ns = 0
+    if p.try_acquire(origin.clone(), now_ns) { .Some(origin) } else { .None }
+}
+
+/// Returns `(css_x, css_y, gen)` if the 80 ms link-hover debounce has elapsed.
+pub fn PreconnectScheduler.poll_hover(mut p: PreconnectScheduler, now_ns: u64) -> Option<(f32, f32, u64)> {
+    if !p.enabled || !p.hover_pending || now_ns < p.hover_due_ns { return .None }
+    p.hover_pending = false
+    p.hover_due_ns = 0
+    .Some((p.hover_x, p.hover_y, p.hover_gen))
+}
+
+/// Validates a DOM hit-test reply for `gen` and returns the `http(s)` origin to preconnect,
+/// or `.None` if stale, non-`http(s)`, recently preconnected, or rate-limited.
+pub fn PreconnectScheduler.on_hover_link(mut p: PreconnectScheduler, gen: u64, href: str, now_ns: u64) -> Option<str> {
+    if !p.enabled || gen != p.hover_gen { return .None }
+    let .Some(origin) = preconnect_origin(href) else { return .None }
+    if p.try_acquire(origin.clone(), now_ns) { .Some(origin) } else { .None }
+}
+
+/// Tracks an emitted `Network.preconnect` command id until its CDP reply arrives.
+pub fn PreconnectScheduler.record_inflight(mut p: PreconnectScheduler, cmd_id: u64, now_ns: u64) {
+    p.prune(now_ns)
+    p.inflight.push((cmd_id, now_ns))
+}
+
+/// Releases the in-flight slot for `cmd_id` when its CDP reply arrives.
+pub fn PreconnectScheduler.finish_inflight(mut p: PreconnectScheduler, cmd_id: u64) {
+    p.inflight.retain({ slot => slot.0 != cmd_id })
+}

@@ -344,3 +344,97 @@ test "a page that ends in the middle of an answer cancels it, and leaves the HTT
         assert got == [true, true, true, true, true, true]
     }
 }
+
+priv fn preconnect_on(mut b: TestBrowser, link: u32, urls: Vec<str>)
+    needs { std.sys.Net, std.sys.Clock } {
+    let (page_raw, served_raw) = test_pair() ?? return
+    let _ = b.sockets.send(served_raw)
+    b.say(.Attach { link, keep: false, opener: 0, config: b.config.clone() })
+    for url in urls { b.say(.Preconnect { link, url: url.clone() }) }
+    std.sys.Clock.sleep(std.time.millis(40))
+    std.sys.Net.close_quiet(std.os.from_raw(page_raw))
+    std.sys.Clock.sleep(std.time.millis(10))
+}
+
+test "preconnect warms a spare socket with zero HTTP requests and navigation reuses it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_counted({ port => with_profile({ mut b =>
+            let home = "http://127.0.0.1:$port/"
+            // Attach page 1, issue Preconnect twice (deduped), wait for handshake + lend.
+            preconnect_on(mut b, 1, [home.clone(), home.clone()])
+            // Page 2 navigates: must reuse connection #1 on its very first HTTP request ("1.1").
+            opened_page(mut b, 2, 0, [document(home)])
+        }) })
+        assert got == ["1.1"]
+    }
+}
+
+test "preconnect is strictly isolated per Profile" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_counted({ port =>
+            let home = "http://127.0.0.1:$port/"
+            with_profile({ mut a =>
+                preconnect_on(mut a, 1, [home.clone()])
+                // Profile B must NOT see Profile A's preconnected socket (gets connection #2).
+                let all = with_profile({ mut b => opened_page(mut b, 1, 0, [document(home)]) })
+                // Profile A's own page reuses its preconnected socket #1.
+                all.append_move(opened_page(mut a, 2, 0, [document(home)]))
+                all
+            })
+        })
+        assert got == ["2.1", "1.1"]
+    }
+}
+
+test "preconnect enforces http(s)-only, home-network isolation, blocklist, and in-flight cap" {
+    provide { std.sys.Host } {
+        let got = with_still_io({ mut io =>
+            let desk = test_desk(mut io) ?? return []
+            let page = io.seat(desk)
+            // Non-http(s), invalid, and userinfo URLs open nothing.
+            for bad in ["file:///etc/hosts", "javascript:alert(1)", "data:text/html,hi", "about:blank", "ftp://example.com/", "https://user:pass@example.com/", "not a url"] {
+                io.preconnect(bad)
+            }
+            let after_bad = io.open == 0
+            // Home-network isolation: private IP blocked when allow_private is false or page is exposed.
+            io.config.allow_private = false
+            io.preconnect("http://127.0.0.1:8080/")
+            let after_private = io.open == 0
+            io.config.allow_private = true
+            io.config.guard_home = true
+            io.exposed = true
+            io.preconnect("http://127.0.0.1:8080/")
+            let after_exposed = io.open == 0
+            io.exposed = false
+            // Ad/tracker blocklist: blocked domains are never preconnected.
+            io.blocklist.set_enabled(true)
+            let _ = io.blocklist.add_domain("tracker.test")
+            io.preconnect("https://sub.tracker.test/")
+            let after_blocked = io.open == 0
+            // In-flight cap (PRECONNECT_MAX_INFLIGHT = 2).
+            let c1 = Conn.empty(0)
+            c1.live = true
+            c1.preconnect = true
+            c1.stage = .Dialing
+            c1.host = "a.test"
+            c1.port = 443
+            c1.secure = true
+            let _ = io.conn_place(move c1, NONE)
+            let c2 = Conn.empty(0)
+            c2.live = true
+            c2.preconnect = true
+            c2.stage = .Tls
+            c2.host = "b.test"
+            c2.port = 443
+            c2.secure = true
+            let _ = io.conn_place(move c2, NONE)
+            let before_cap = io.open
+            io.preconnect("http://127.0.0.1:8080/")
+            let capped = io.open == before_cap
+            if page >= 0 { std.sys.Net.close_quiet(std.os.from_raw(page)) }
+            desk.release_mutex_with({ move d => d.close() })
+            [after_bad, after_private, after_exposed, after_blocked, capped]
+        })
+        assert got == [true, true, true, true, true]
+    }
+}

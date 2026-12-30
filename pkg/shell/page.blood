@@ -113,6 +113,10 @@ priv enum Ask {
     ClipboardCopy
     /// Right-click DOM hit-test reply.
     ContextHit { css_x: f32, css_y: f32 }
+    /// Link-hover DOM hit-test reply for speculative preconnect.
+    HoverLink { gen: u64 }
+    /// Speculative `Network.preconnect` reply (releases its in-flight slot).
+    Preconnect { cmd_id: u64 }
     /// DevTools REPL `Runtime.evaluate` reply.
     DevToolsEval
     /// DevTools REPL `Runtime.callFunctionOn` reply for bounded object preview enrichment.
@@ -221,6 +225,8 @@ pub struct Browser {
     pub downloads_dir: str = ""
     /// Active and recent downloads observed via CDP events.
     pub downloads: Vec<DownloadItem> = []
+    /// Speculative address-bar & link-hover preconnect scheduler (per active Profile).
+    pub preconnect: PreconnectScheduler = PreconnectScheduler {}
     /// Currently displayed download toast item, if any.
     pub active_download: Option<DownloadItem> = .None
     /// Completed download file paths awaiting macOS `com.apple.quarantine` xattr in `Shown.turn`.
@@ -442,6 +448,37 @@ pub fn Browser.request_context_menu(mut b: Browser, x: f32, y: f32) {
     b.tell("Runtime.evaluate", eval_params(context_hit_test_js(css_x, css_y)), .ContextHit { css_x, css_y })
 }
 
+/// Emits a speculative `Network.preconnect` for a normalized `http(s)` origin on the active live page.
+/// Never sends an HTTP request or cookies.
+pub fn Browser.send_preconnect(mut b: Browser, origin: str, now_ns: u64) {
+    if b.gone != "" || !(b.page.state is .Live) || !b.preconnect.enabled { return }
+    let cmd_id = b.next_id
+    b.preconnect.record_inflight(cmd_id, now_ns)
+    b.tell("Network.preconnect", "{\"url\":${quoted(origin)}}", .Preconnect { cmd_id })
+}
+
+/// Advances address-bar and link-hover preconnect debounce timers at monotonic timestamp `now_ns`.
+/// Emits `Network.preconnect` for due address-bar origins and `Runtime.evaluate` for due hover hits.
+pub fn Browser.tick_preconnect(mut b: Browser, now_ns: u64) {
+    if b.gone != "" || !b.preconnect.enabled { return }
+    if b.preconnect.poll_address(now_ns) is .Some(origin) {
+        b.send_preconnect(origin, now_ns)
+    }
+    if b.page.state is .Live && b.failure.is_none() && b.page.pdf.is_none() && b.page.url != "" && b.page.url != BLANK {
+        if b.preconnect.poll_hover(now_ns) is .Some((css_x, css_y, gen)) {
+            b.tell("Runtime.evaluate", eval_params(hover_link_hit_test_js(css_x, css_y)), .HoverLink { gen })
+        }
+    }
+}
+
+/// Handles a `HoverLink` hit-test reply at monotonic timestamp `now_ns` (separated for deterministic tests).
+pub fn Browser.handle_hover_link(mut b: Browser, gen: u64, href: str, now_ns: u64) {
+    if b.gone != "" || !(b.page.state is .Live) || b.aside { return }
+    if b.preconnect.on_hover_link(gen, href, now_ns) is .Some(origin) {
+        b.send_preconnect(origin, now_ns)
+    }
+}
+
 priv fn Browser.devtools_enable_domains(mut b: Browser) {
     if !b.devtools.open || b.gone != "" || !(b.page.state is .Live) || b.page.devtools_enabled { return }
     b.page.devtools_enabled = true
@@ -531,6 +568,8 @@ fn Browser.settle_color_scheme(mut b: Browser) {
 /// Opens an address that `read_address` let through. Before the page is there, it waits for it.
 pub fn Browser.go(mut b: Browser, url: str) {
     if b.gone != "" { return }
+    b.preconnect.cancel_address()
+    b.preconnect.cancel_hover()
     b.hint = ""
     b.failure = .None
     b.asked = url.clone()
@@ -737,6 +776,13 @@ pub fn Browser.act(mut b: Browser, a: Act) {
         return
     }
     let scaled = if b.device_on() { a.clone() } else { scale_act_for_zoom(a.clone(), b.page.zoom_pct) }
+    match scaled {
+        .Move { x, y, .. } => if b.preconnect.enabled && b.page.url != BLANK {
+            b.preconnect.on_pointer_move(x, y, std.perf.now_ns())
+        }
+        .Press { .. } | .Leave | .Cancel | .Wheel { .. } | .Blur => b.preconnect.cancel_hover()
+        _ => {}
+    }
     if scaled is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = ""; b.gesture = true }
     // The person has gone elsewhere on the page by now.
     if scaled is .Press { .. } | .Key { .. } | .Wheel { .. } { b.page.back_to = .None }
@@ -819,6 +865,7 @@ priv fn Browser.heard(mut b: Browser, move note: Note) {
                 .SeedStorage { profile } => b.seed_replied(profile, failed)
                 .SaveCookiesChunk { profile, seq } => b.chunk_came(profile, true, seq, failed, body)
                 .SaveStorageChunk { profile, seq } => b.chunk_came(profile, false, seq, failed, body)
+                .Preconnect { cmd_id } => b.preconnect.finish_inflight(cmd_id)
                 // What a closed tab asked for is nobody's any more.
                 _ => { let _ = b.at_tab(w.tab, { mut b => b.answered(w.ask, failed, body) }) }
             }
@@ -932,6 +979,14 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
                 b.pending_context_menu = .Some(info)
             }
         }
+        .HoverLink { gen } => {
+            if !b.aside && !failed {
+                if eval_string_value(body) is .Some(href) && href != "" {
+                    b.handle_hover_link(gen, href, std.perf.now_ns())
+                }
+            }
+        }
+        .Preconnect { cmd_id } => b.preconnect.finish_inflight(cmd_id)
         .DevToolsEval => {
             if !b.aside {
                 let entry_id = b.devtools.on_eval_reply(failed, body)
