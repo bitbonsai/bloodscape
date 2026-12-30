@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Builds out/libdatachannel.dylib, the WebRTC transport that the window loads when a page starts a call.
+
+    python3 pkg/webrtc/build_lib.py [--out DIR]
+
+The sources are fetched with git into third_party/checkouts and pinned by commit. Everything that isn't part of macOS
+(libjuice, usrsctp, libSRTP, Mbed TLS) is linked in statically, so the result depends on system libraries only. It
+exports the calls of shim.cpp and nothing else.
+CMake is taken from PATH, or run through `uvx` when there is none. Nothing gets installed.
+"""
+import argparse
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+CHECKOUTS = ROOT / "third_party/checkouts"
+WORK = ROOT / "target/webrtc"
+SOURCES = {
+    "libdatachannel": ("https://github.com/paullouisageneau/libdatachannel", "v0.25.0", "af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc"),
+    "mbedtls": ("https://github.com/Mbed-TLS/mbedtls", "v3.6.5", "e185d7fd85499c8ce5ca2a54f5cf8fe7dbe3f8df"),
+}
+# Mbed TLS leaves both out by default: DTLS-SRTP carries the media keys, and calls use several threads.
+MBEDTLS_CONFIG = """#define MBEDTLS_SSL_DTLS_SRTP
+#define MBEDTLS_THREADING_C
+#define MBEDTLS_THREADING_PTHREAD
+"""
+
+
+def run(*args, cwd=None):
+    subprocess.run([str(a) for a in args], cwd=cwd, check=True)
+
+
+def fetch(name):
+    url, tag, commit = SOURCES[name]
+    where = CHECKOUTS / name
+    if not where.exists():
+        CHECKOUTS.mkdir(parents=True, exist_ok=True)
+        run("git", "clone", "--quiet", "--depth", "1", "--branch", tag, "--recurse-submodules", "--shallow-submodules", url, where)
+    head = subprocess.run(["git", "-C", str(where), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    if head != commit:
+        sys.exit(f"{where} is at {head}, not at the pinned {commit}")
+    print(name, head)
+    return where
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", type=pathlib.Path, default=ROOT / "out")
+    out = ap.parse_args().out.resolve()
+    if sys.platform != "darwin":
+        sys.exit("WebRTC is for the macOS window only")
+    cmake = [shutil.which("cmake")] if shutil.which("cmake") else ["uvx", "--from", "cmake", "cmake"]
+    jobs = str(max(1, (os.cpu_count() or 4) // 2))
+    rtc, tls = fetch("libdatachannel"), fetch("mbedtls")
+    WORK.mkdir(parents=True, exist_ok=True)
+    config = WORK / "mbedtls_user_config.h"
+    config.write_text(MBEDTLS_CONFIG)
+    prefix = WORK / "prefix"
+    common = ["-DCMAKE_BUILD_TYPE=MinSizeRel", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"]
+    run(*cmake, "-S", tls, "-B", WORK / "mbedtls", *common, f"-DCMAKE_INSTALL_PREFIX={prefix}", "-DENABLE_PROGRAMS=OFF", "-DENABLE_TESTING=OFF",
+        f"-DMBEDTLS_USER_CONFIG_FILE={config}")
+    run(*cmake, "--build", WORK / "mbedtls", "--target", "install", "-j", jobs)
+    run(*cmake, "-S", rtc, "-B", WORK / "libdatachannel", *common, f"-DCMAKE_PREFIX_PATH={prefix}", "-DUSE_MBEDTLS=ON", "-DNO_WEBSOCKET=ON",
+        "-DNO_EXAMPLES=ON", "-DNO_TESTS=ON", "-DBUILD_SHARED_LIBS=OFF", f"-DCMAKE_C_FLAGS=-DMBEDTLS_USER_CONFIG_FILE='\"{config}\"'",
+        f"-DCMAKE_CXX_FLAGS=-DMBEDTLS_USER_CONFIG_FILE='\"{config}\"'")
+    run(*cmake, "--build", WORK / "libdatachannel", "--target", "datachannel-static", "-j", jobs)
+    parts = sorted((WORK / "libdatachannel").rglob("*.a")) + [prefix / "lib" / f"lib{n}.a" for n in ("mbedtls", "mbedx509", "mbedcrypto")]
+    out.mkdir(parents=True, exist_ok=True)
+    lib = out / "libdatachannel.dylib"
+    run("xcrun", "clang++", "-std=c++17", "-Os", "-fvisibility=hidden", "-mmacosx-version-min=13.0", "-Wall", "-Wextra", "-Wno-unused-parameter",
+        "-DRTC_STATIC", "-DRTC_ENABLE_MEDIA=1", "-DRTC_ENABLE_WEBSOCKET=0", f"-I{rtc / 'include'}", "-dynamiclib", "-Wl,-dead_strip",
+        "-Wl,-exported_symbol,_bsrtc_*", "-install_name", "@loader_path/libdatachannel.dylib", HERE / "shim.cpp", *parts, "-o", lib)
+    run("strip", "-x", lib)
+    run("codesign", "--force", "--sign", "-", lib)
+    texts = [rtc / "LICENSE", *(rtc / "deps" / d / f for d, f in (("libjuice", "LICENSE"), ("usrsctp", "LICENSE.md"), ("libsrtp", "LICENSE"), ("plog", "LICENSE"))), tls / "LICENSE"]
+    (out / "libdatachannel-licenses.txt").write_text("\n\n".join(f"==== {t.parent.name} ====\n\n{t.read_text()}" for t in texts))
+    needs = subprocess.run(["otool", "-L", str(lib)], check=True, capture_output=True, text=True).stdout.splitlines()[2:]
+    if any(not n.strip().startswith(("/usr/lib/", "/System/")) for n in needs):
+        sys.exit("it needs more than the system has:\n" + "\n".join(needs))
+    print(f"{lib}: {lib.stat().st_size / 1e6:.1f} MB")
+
+
+if __name__ == "__main__":
+    main()

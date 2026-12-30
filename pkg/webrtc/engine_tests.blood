@@ -1,0 +1,241 @@
+namespace webrtc
+
+/// Built by build_lib.py. The tests that need it fail without it rather than pass unseen.
+priv const LIB: str = "out/libdatachannel.dylib"
+
+priv fn library_for_tests() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("BLOODSCAPE_RTC_LIB") ?? ""
+    if root != "" { root } else { "${std.sys.Env.var("PWD") ?? "."}/$LIB" }
+}
+
+priv fn op(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+priv fn event(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+
+/// A page with one connection: what it heard, and what it passes on to the other one.
+priv struct Side { e: Engine, heard: Vec<str> = [], cands: Vec<(str, str)> = [] }
+
+priv fn Side.has(s: Side, part: str) -> bool { s.heard.any({ h => h.contains(part) }) }
+priv fn Side.find(s: Side, part: str) -> std.json.Value {
+    for h in s.heard { if h.contains(part) { return event(h) } }
+    .Null
+}
+
+priv fn Side.look(mut s: Side) needs { Native, audio.Native } {
+    for x in s.e.poll() {
+        if x.starts_with("{\"ev\":\"cand\"") { let v = event(x); s.cands.push((text(v, "cand"), text(v, "mid"))) }
+        s.heard.push(x.clone())
+    }
+}
+
+/// Lets both look until `done`, for at most `secs`.
+priv fn run(mut a: Side, mut b: Side, secs: u64, done: (mut Side, mut Side) -> bool) -> bool needs { Native, audio.Native, std.sys.Clock } {
+    let end = Native.now() + secs * 1_000_000_000
+    while Native.now() < end {
+        a.look()
+        b.look()
+        for c in std.mem.take(mut a.cands) { b.e.apply(op("{\"op\":\"cand\",\"pc\":1,\"req\":90,\"cand\":${q(c.0)},\"mid\":${q(c.1)}}")) }
+        for c in std.mem.take(mut b.cands) { a.e.apply(op("{\"op\":\"cand\",\"pc\":1,\"req\":90,\"cand\":${q(c.0)},\"mid\":${q(c.1)}}")) }
+        if done(mut a, mut b) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// The answer to request `req`, which has to be there already.
+priv fn Side.answer(mut s: Side, req: u32) -> std.json.Value needs { Native, audio.Native } {
+    s.look()
+    s.find("{\"ev\":\"done\",\"req\":$req,")
+}
+
+/// Offer and answer, as two pages would do it.
+priv fn agree(mut a: Side, mut b: Side, req: u32) -> bool needs { Native, audio.Native } {
+    a.e.apply(op("{\"op\":\"offer\",\"pc\":1,\"req\":$req}"))
+    let offer = text(a.answer(req), "sdp")
+    a.e.apply(op("{\"op\":\"local\",\"pc\":1,\"req\":${req + 1},\"type\":\"offer\",\"sdp\":${q(offer)}}"))
+    b.e.apply(op("{\"op\":\"remote\",\"pc\":1,\"req\":${req + 1},\"type\":\"offer\",\"sdp\":${q(offer)}}"))
+    b.e.apply(op("{\"op\":\"answer\",\"pc\":1,\"req\":${req + 2}}"))
+    let answer = text(b.answer(req + 2), "sdp")
+    b.e.apply(op("{\"op\":\"local\",\"pc\":1,\"req\":${req + 3},\"type\":\"answer\",\"sdp\":${q(answer)}}"))
+    a.e.apply(op("{\"op\":\"remote\",\"pc\":1,\"req\":${req + 3},\"type\":\"answer\",\"sdp\":${q(answer)}}"))
+    flag(a.answer(req + 1), "ok") && flag(a.answer(req + 3), "ok") && flag(b.answer(req + 1), "ok") && flag(b.answer(req + 3), "ok")
+}
+
+priv fn side() -> Side needs { std.sys.Env, Native, audio.Native } {
+    let s = Side { e: Engine.new(library_for_tests()) }
+    s.e.near = true
+    s.e.apply(op("{\"op\":\"pc\",\"pc\":1,\"ice\":[],\"relay\":false}"))
+    s
+}
+
+@target(os: "macos")
+test "two connections open data channels over loopback and carry text and bytes both ways" {
+    provide { Native, audio.Native, std.sys.Host } {
+        let a = side()
+        let b = side()
+        assert !a.has("failed")
+        a.e.apply(op("{\"op\":\"dc\",\"pc\":1,\"dc\":1,\"label\":\"chat ✓\",\"protocol\":\"p1\",\"ordered\":true,\"life\":-1,\"retx\":-1,\"id\":-1,\"negotiated\":false}"))
+        a.look()
+        assert a.has("\"ev\":\"need\"")
+        assert agree(mut a, mut b, 10)
+        assert run(mut a, mut b, 15) { mut a, mut b => a.has("\"ev\":\"dcopen\"") && b.has("\"ev\":\"dcopen\"") }
+        let got = b.find("\"ev\":\"dc\"")
+        assert text(got, "label") == "chat ✓" && text(got, "protocol") == "p1" && flag(got, "ordered")
+        let dc = id_of(got, "dc")
+        assert dc >= OURS
+        a.e.apply(op("{\"op\":\"send\",\"dc\":1,\"bin\":false,\"data\":\"${std.enc.base64_str(std.bytes.of_str("héllo"), .Standard)}\"}"))
+        b.e.apply(op("{\"op\":\"send\",\"dc\":$dc,\"bin\":true,\"data\":\"AAEC/w==\"}"))
+        assert run(mut a, mut b, 10) { mut a, mut b => a.has("\"dcmsg\"") && b.has("\"dcmsg\"") }
+        let hello = b.find("\"dcmsg\"")
+        assert !flag(hello, "bin") && text(hello, "data") == std.enc.base64_str(std.bytes.of_str("héllo"), .Standard)
+        let raw = a.find("\"dcmsg\"")
+        assert flag(raw, "bin") && text(raw, "data") == "AAEC/w==" && id_of(raw, "dc") == 1
+        // The largest message there is.
+        let big: Vec<u8> = Vec.filled(262144, 7)
+        a.heard.clear()
+        b.heard.clear()
+        a.e.apply(op("{\"op\":\"send\",\"dc\":1,\"bin\":true,\"data\":\"${std.enc.base64_str(big, .Standard)}\"}"))
+        assert run(mut a, mut b, 10) { mut a, mut b => b.has("\"dcmsg\"") }
+        assert (std.enc.base64_decode_vec(std.bytes.of_str(text(b.find("\"dcmsg\""), "data")), .Standard) ?? []) == big
+        // No page learned an address of this machine.
+        for h in a.heard { assert !h.contains("192.168.") && !h.contains("\"10.") }
+        a.e.apply(op("{\"op\":\"stats\",\"pc\":1,\"req\":50}"))
+        let stats = a.answer(50)
+        assert flag(stats, "ok") && a.has("\"candidate-pair\"")
+        a.e.apply(op("{\"op\":\"dcclose\",\"dc\":1}"))
+        assert run(mut a, mut b, 10) { mut a, mut b => a.has("\"dcclosed\"") && b.has("\"dcclosed\"") }
+        a.e.close()
+        assert !a.e.busy()
+        a.e.close()
+        assert run(mut a, mut b, 40) { mut a, mut b => b.has("\"value\":\"disconnected\"") || b.has("\"value\":\"failed\"") || b.has("\"value\":\"closed\"") }
+        b.e.close()
+    }
+}
+
+priv fn card(w: u64, h: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..w * h { out.push(b); out.push(g); out.push(r); out.push(255) }
+    out
+}
+priv fn close_to(a: u32, b: u32) -> bool { std.num.max(a, b) - std.num.min(a, b) < 24 }
+
+@target(os: "macos")
+test "sound and pictures go both ways through Opus and H.264" {
+    provide { Native, audio.Native, std.sys.Host } {
+        let a = side()
+        let b = side()
+        // Drawn sources stand in for a camera and a microphone.
+        let eye = Native.drawn(a.e.context, 1)
+        let ear = Native.drawn(a.e.context, 0)
+        let back = Native.drawn(b.e.context, 1)
+        a.e.locals.push(Local { src: eye, video: true })
+        a.e.locals.push(Local { src: ear, video: false })
+        b.e.locals.push(Local { src: back, video: true })
+        a.e.apply(op("{\"op\":\"track\",\"pc\":1,\"tr\":1,\"kind\":\"audio\",\"dir\":\"sendrecv\",\"src\":$ear,\"stream\":\"me\",\"id\":\"voice\"}"))
+        a.e.apply(op("{\"op\":\"track\",\"pc\":1,\"tr\":2,\"kind\":\"video\",\"dir\":\"sendrecv\",\"src\":$eye,\"stream\":\"me\",\"id\":\"face\"}"))
+        // The one that answers had its track before the offer came, and takes the offer's m-line for it.
+        b.e.apply(op("{\"op\":\"track\",\"pc\":1,\"tr\":1,\"kind\":\"video\",\"dir\":\"sendrecv\",\"src\":$back,\"stream\":\"you\",\"id\":\"smile\"}"))
+        assert agree(mut a, mut b, 10)
+        let voice = b.find("\"kind\":\"audio\",\"src\"")
+        let face = b.find("\"kind\":\"video\",\"src\"")
+        let smile = a.find("\"kind\":\"video\",\"src\"")
+        assert text(voice, "ev") == "track" && text(voice, "id") == "voice" && id_of(voice, "tr") >= OURS && text(voice, "dir") == "recvonly"
+        assert text(face, "ev") == "track" && text(face, "id") == "face" && id_of(face, "tr") == 1 && text(face, "dir") == "sendrecv"
+        assert text(smile, "id") == "smile" && id_of(smile, "tr") == 2
+        assert run(mut a, mut b, 15) { mut a, mut b => a.has("\"value\":\"connected\"") && b.has("\"value\":\"connected\"") }
+        let red = card(320, 240, 220, 30, 30)
+        let blue = card(320, 240, 30, 30, 220)
+        let tone: Vec<f32> = []
+        for i in 0..960 { tone.push((std.f64.sin(i.to_f64() * 2.0 * std.f64.PI * 440.0 / 48000.0) * 0.5).to_f32()) }
+        let seen: u32 = 0
+        let seen_back: u32 = 0
+        let loudest: f32 = 0.0
+        let end = Native.now() + 15_000_000_000
+        while Native.now() < end && (seen == 0 || seen_back == 0 || loudest < 0.2) {
+            Native.draw(eye, red, 320, 240)
+            Native.draw(back, blue, 320, 240)
+            Native.play(ear, tone)
+            std.sys.Clock.sleep(std.time.millis(20))
+            a.look()
+            b.look()
+            let f = b.e.frame(id_of(face, "src").to_u64())
+            if f.pixel != 0 { assert f.w == 320 && f.h == 240; seen = Native.middle(f.pixel) }
+            let g = a.e.frame(id_of(smile, "src").to_u64())
+            if g.pixel != 0 { seen_back = Native.middle(g.pixel) }
+            let pcm: Vec<f32> = Vec.filled(1920, 0.0)
+            let _ = Native.sound(id_of(voice, "src").to_i32(), mut pcm)
+            for x in pcm { loudest = std.f32.max(loudest, x) }
+        }
+        assert close_to(seen >> 16, 220) && close_to(seen & 255, 30)
+        assert close_to(seen_back >> 16, 30) && close_to(seen_back & 255, 220)
+        assert loudest > 0.2 && loudest < 0.8
+        assert b.has("\"ev\":\"size\"")
+        // Off: the others see black.
+        a.e.apply(op("{\"op\":\"enable\",\"src\":$eye,\"on\":false}"))
+        end = Native.now() + 5_000_000_000
+        while Native.now() < end && seen >> 16 > 40 {
+            Native.draw(eye, red, 320, 240)
+            std.sys.Clock.sleep(std.time.millis(20))
+            let f = b.e.frame(id_of(face, "src").to_u64())
+            if f.pixel != 0 { seen = Native.middle(f.pixel) }
+        }
+        assert seen >> 16 <= 40
+        // A page can't name what belongs to another.
+        assert b.e.frame(eye.to_u64()).pixel == 0
+        assert a.e.camera() && a.e.mic()
+        a.e.revoke()
+        a.look()
+        assert !a.e.camera() && !a.e.mic() && a.has("{\"ev\":\"ended\",\"src\":$eye}") && a.has("{\"ev\":\"ended\",\"src\":$ear}")
+        a.e.close()
+        b.e.close()
+    }
+}
+
+@target(os: "macos")
+test "an m-line without a codec of ours is refused and the rest goes on" {
+    provide { Native, audio.Native, std.sys.Host } {
+        let a = side()
+        let b = side()
+        a.e.apply(op("{\"op\":\"track\",\"pc\":1,\"tr\":1,\"kind\":\"audio\",\"dir\":\"sendrecv\",\"src\":0,\"stream\":\"me\",\"id\":\"voice\"}"))
+        a.e.apply(op("{\"op\":\"track\",\"pc\":1,\"tr\":2,\"kind\":\"video\",\"dir\":\"sendrecv\",\"src\":0,\"stream\":\"me\",\"id\":\"face\"}"))
+        a.e.apply(op("{\"op\":\"offer\",\"pc\":1,\"req\":1}"))
+        let offer = text(a.answer(1), "sdp").replace("H264/90000", "VP8/90000")
+        b.e.apply(op("{\"op\":\"remote\",\"pc\":1,\"req\":2,\"type\":\"offer\",\"sdp\":${q(offer)}}"))
+        b.e.apply(op("{\"op\":\"answer\",\"pc\":1,\"req\":3}"))
+        assert flag(b.answer(2), "ok") && flag(b.answer(3), "ok")
+        let parts = read_sdp(text(b.answer(3), "sdp")) ?? fail std.NotFound {}
+        assert parts.len() == 2 && !parts[0].gone && parts[1].gone && !b.has("\"kind\":\"video\",\"src\"")
+        a.e.close()
+        b.e.close()
+    }
+}
+
+@target(os: "macos")
+test "wrong ops are answered or dropped, never trusted" {
+    provide { Native, audio.Native, std.sys.Host } {
+        let a = side()
+        for bad in ["{}", "{\"op\":\"send\",\"dc\":9,\"data\":\"AA==\"}", "{\"op\":\"pc\",\"pc\":-1}", "{\"op\":\"pc\",\"pc\":1.5}", "{\"op\":\"track\",\"pc\":1,\"tr\":1,\"kind\":\"smell\",\"dir\":\"sendrecv\"}",
+            "{\"op\":\"track\",\"pc\":1,\"tr\":2000000,\"kind\":\"audio\",\"dir\":\"sendrecv\"}", "{\"op\":\"stop\",\"src\":1}", "{\"op\":\"hear\",\"src\":1,\"volume\":1}", "{\"op\":\"view\",\"slot\":5,\"src\":1}", "[]", "7"] {
+            a.e.apply(op(bad))
+        }
+        assert a.e.links.is_empty() && a.e.heard.is_empty() && a.e.shown.is_empty() && a.e.peers.len() == 1
+        a.e.apply(op("{\"op\":\"remote\",\"pc\":1,\"req\":1,\"type\":\"offer\",\"sdp\":\"nonsense\"}"))
+        a.e.apply(op("{\"op\":\"answer\",\"pc\":1,\"req\":2}"))
+        a.e.apply(op("{\"op\":\"offer\",\"pc\":8,\"req\":3}"))
+        a.e.apply(op("{\"op\":\"cand\",\"pc\":1,\"req\":4,\"cand\":\"nonsense\",\"mid\":\"0\"}"))
+        for req in [1u32, 2, 3, 4] { let v = a.answer(req); assert text(v, "ev") == "done" && !flag(v, "ok") && text(v, "error") != "" }
+        for i in 2..40 { a.e.apply(op("{\"op\":\"pc\",\"pc\":$i,\"ice\":[],\"relay\":false}")) }
+        assert a.e.peers.len() == MAX_PEERS
+        a.e.close()
+        // Without the library a page hears that calls don't work.
+        let none = Side { e: Engine.new("") }
+        none.e.apply(op("{\"op\":\"pc\",\"pc\":1}"))
+        assert none.e.busy()
+        none.look()
+        assert none.has("\"value\":\"failed\"") && !none.e.busy()
+    }
+}
+
+test "helpers' addresses are filtered" {
+    let v = op("{\"ice\":[{\"urls\":[\"stun:a.example:3478\",\"turns:b.example\",\"http://c\"],\"username\":\"\",\"credential\":\"\"},{\"urls\":[\"turn:d.example?transport=udp\",\"turn:e\\nstun:f\"],\"username\":\"u\",\"credential\":\"p\"}]}")
+    assert servers(v) == "stun:a.example:3478\t\t\nturn:d.example?transport=udp\tu\tp\n"
+}

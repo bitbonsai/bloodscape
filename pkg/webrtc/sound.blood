@@ -1,0 +1,56 @@
+namespace webrtc
+
+/// Frames the speakers are kept ahead of what they play. The window looks in every few ms, but it can be held up.
+priv const AHEAD: f64 = 3840.0
+priv const BLOCK: u64 = 480
+
+/// What the media elements of a page play of a call, mixed and handed to `pkg/audio`.
+struct Speakers {
+    out: Option<audio.AudioOutput> = .None
+    running: bool = false
+    /// Frames written and not played yet, reckoned at `at`.
+    ahead: f64 = 0.0
+    at: u64 = 0
+}
+
+struct Heard { src: i32, volume: f64 }
+
+fn Speakers.close(mut s: Speakers) needs { audio.Native } {
+    if std.mem.take(mut s.out) is .Some(o) { let gone = o; gone.close() }
+    s.running = false
+    s.ahead = 0.0
+}
+
+/// One block of all that is heard. A source without enough sound gives silence for the rest.
+priv fn mix(heard: [Heard]) -> Vec<f32> needs { Native } {
+    let sum: Vec<f32> = Vec.filled(BLOCK * 2, 0.0)
+    for h in heard {
+        let one: Vec<f32> = Vec.filled(BLOCK * 2, 0.0)
+        let n = Native.sound(h.src, mut one).to_u64() * 2
+        let volume = h.volume.to_f32()
+        for i in 0..std.num.min(n, BLOCK * 2) { sum[i] = sum[i] + one[i] * volume }
+    }
+    for i in 0..BLOCK * 2 { sum[i] = std.num.clamp(sum[i], -1.0, 1.0) }
+    sum
+}
+
+fn Speakers.turn(mut s: Speakers, heard: [Heard], now: u64) needs { Native, audio.Native } {
+    if heard.is_empty() { s.close(); return }
+    if s.out.is_none() {
+        // A machine without speakers is asked again once a second.
+        if s.at != 0 && now - s.at < 1_000_000_000 { return }
+        let o = audio.AudioOutput.open(48000.0, 2)
+        s.at = now
+        if !o.is_open() { return }
+        s.out = .Some(move o)
+    }
+    if s.running { s.ahead = std.f64.max(0.0, s.ahead - (now - s.at).to_f64() * 48000.0 / 1.0e9) }
+    s.at = now
+    while s.ahead < AHEAD {
+        let block = mix(heard)
+        let written = if s.out is .Some(o) { o.write(block).to_u64() } else { 0 }
+        if written < block.len() { s.close(); return }
+        s.ahead += BLOCK.to_f64()
+    }
+    if !s.running { if s.out is .Some(o) { o.set_running(true) }; s.running = true }
+}

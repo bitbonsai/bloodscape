@@ -1,0 +1,174 @@
+namespace webrtc
+
+/// One m-line with its attributes, as far as a call needs them.
+pub struct Section {
+    pub kind: str
+    /// Port 0: refused or over.
+    pub gone: bool = false
+    pub mid: str = ""
+    pub direction: str = "sendrecv"
+    /// The attributes without `a=`.
+    pub lines: Vec<str> = []
+}
+
+/// The m-lines of an SDP. None when it isn't one.
+pub fn read_sdp(text: str) -> Option<Vec<Section>> {
+    let out: Vec<Section> = []
+    let first = true
+    let direction = "sendrecv"
+    for raw in text.lines() {
+        let line = raw.trim()
+        if first { if line != "v=0" { return .None }; first = false; continue }
+        if line.starts_with("m=") {
+            let words = line[2..].clone().split(" ")
+            if words.len() < 4 || out.len() >= MAX_SECTIONS { return .None }
+            out.push(Section { kind: words[0].clone(), gone: words[1] == "0", direction: direction.clone() })
+            continue
+        }
+        if !line.starts_with("a=") { continue }
+        let a = line[2..].clone()
+        let way = a is "sendrecv" | "sendonly" | "recvonly" | "inactive"
+        if out.is_empty() { if way { direction = a }; continue }
+        let i = out.len() - 1
+        if way { out[i].direction = a.clone() }
+        else if a.starts_with("mid:") { out[i].mid = a[4..].clone() }
+        else if a == "bundle-only" { out[i].gone = false }
+        out[i].lines.push(a)
+    }
+    if first { return .None }
+    .Some(out)
+}
+
+priv const MAX_SECTIONS: u64 = 256
+
+/// What follows `name` and the payload type in a line such as `fmtp:102 packetization-mode=1`.
+priv fn Section.of_payload(s: Section, name: str, payload: u32) -> Vec<str> {
+    let lead = "$name:$payload "
+    let out: Vec<str> = []
+    for l in s.lines { if l.starts_with(lead) { out.push(l[lead.len()..].clone()) } }
+    out
+}
+
+/// The payload type of the codec we use, and its parameters: Opus, or H.264 in packets that may hold parts of a picture.
+/// Of several H.264 the plainest profile is taken, which every decoder knows.
+pub fn Section.codec(s: Section) -> Option<(u32, str)> {
+    let best: Option<(u32, str)> = .None
+    let score: u32 = 0
+    for l in s.lines {
+        if !l.starts_with("rtpmap:") { continue }
+        let words = l[7..].clone().split(" ")
+        if words.len() < 2 { continue }
+        let n = std.num.parse_u64(words[0]) ?? continue
+        if n > 127 { continue }
+        let payload = n.to_u32()
+        let name = std.text.ascii_lower_str(words[1])
+        let fmtp = std.text.join(s.of_payload("fmtp", payload), ";")
+        let worth: u32 = if s.kind == "audio" { if name.starts_with("opus/48000") { 1 } else { 0 } }
+            else if s.kind != "video" || name != "h264/90000" || !fmtp.contains("packetization-mode=1") { 0 }
+            else {
+                let profile = std.text.ascii_lower_str(fmtp)
+                if profile.contains("profile-level-id=42e0") { 3 } else if profile.contains("profile-level-id=42") { 2 } else { 1 }
+            }
+        if worth > score { score = worth; best = .Some((payload, fmtp)) }
+    }
+    best
+}
+
+/// The streams and the track that a section's `msid` names.
+pub fn Section.msid(s: Section) -> (Vec<str>, str) {
+    let streams: Vec<str> = []
+    let id = ""
+    for l in s.lines {
+        let rest = if l.starts_with("msid:") { l[5..].clone() }
+            else if l.starts_with("ssrc:") && l.contains(" msid:") { let at = l.find(" msid:") ?? continue; l[at + 6..].clone() }
+            else { continue }
+        let words = rest.split(" ")
+        if words[0] != "-" && words[0] != "" && !streams.contains(words[0]) { streams.push(words[0].clone()) }
+        if words.len() > 1 && id == "" { id = words[1].clone() }
+    }
+    (streams, id)
+}
+
+pub fn sends(direction: str) -> bool { direction is "sendrecv" | "sendonly" }
+pub fn receives(direction: str) -> bool { direction is "sendrecv" | "recvonly" }
+priv fn direction_of(send: bool, receive: bool) -> str {
+    if send { if receive { "sendrecv" } else { "sendonly" } } else if receive { "recvonly" } else { "inactive" }
+}
+/// What is left of what we want when the other side said `theirs`.
+pub fn agreed(ours: str, theirs: str) -> str { direction_of(sends(ours) && receives(theirs), receives(ours) && sends(theirs)) }
+
+/// Our side of one m-line.
+pub struct Offer {
+    pub kind: str
+    pub mid: str
+    pub direction: str
+    pub payload: u32
+    pub fmtp: str
+    pub ssrc: u32
+    pub cname: str
+    pub stream: str
+    pub track: str
+}
+
+/// Text from a page that goes into a line of SDP: one word without control characters.
+pub fn token(s: str, fallback: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(s) {
+        if out.len() < 128 && c > 32 && c < 127 { out.push_byte(c) }
+    }
+    if out == "" { fallback.clone() } else { out }
+}
+
+pub fn Offer.sdp(o: Offer) -> str {
+    let video = o.kind == "video"
+    let out = "m=${o.kind} 9 UDP/TLS/RTP/SAVPF ${o.payload}\r\na=mid:${o.mid}\r\na=${o.direction}\r\n"
+    out.push("a=rtpmap:${o.payload} ${if video { "H264/90000" } else { "opus/48000/2" }}\r\n")
+    if o.fmtp != "" { out.push("a=fmtp:${o.payload} ${o.fmtp}\r\n") }
+    if video { for f in ["nack", "nack pli", "ccm fir", "goog-remb"] { out.push("a=rtcp-fb:${o.payload} $f\r\n") } }
+    if sends(o.direction) {
+        let msid = "${o.stream} ${o.track}"
+        out.push("a=msid:$msid\r\na=ssrc:${o.ssrc} cname:${o.cname}\r\na=ssrc:${o.ssrc} msid:$msid\r\n")
+    }
+    out
+}
+
+pub const OPUS_FMTP: str = "minptime=10;useinbandfec=1"
+pub const H264_FMTP: str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+
+/// A candidate line as a page may see it: `name` gives the word that stands for an address of this machine.
+pub fn hide_candidate(line: str, name: str -> str) -> str {
+    let words = line.split(" ")
+    if words.len() < 8 { return line.clone() }
+    if words[7] == "host" { words[4] = name(words[4]) }
+    for i in 8..words.len() - 1 {
+        if words[i] == "raddr" { words[i + 1] = "0.0.0.0" }
+        if words[i] == "rport" { words[i + 1] = "0" }
+    }
+    std.text.join(words, " ")
+}
+
+/// The same for a whole description, which also names the machine's address in its `c=` lines.
+pub fn hide_sdp(sdp: str, name: str -> str) -> str {
+    let out = ""
+    for raw in sdp.lines() {
+        let line = raw.trim()
+        if line == "" { continue }
+        if line.starts_with("a=candidate:") { out.push("a=${hide_candidate(line[2..].clone(), name)}") }
+        else if line.starts_with("c=IN ") { out.push("c=IN IP4 0.0.0.0") }
+        else if line.starts_with("m=") {
+            let words = line.split(" ")
+            if words.len() > 1 && words[1] != "0" { words[1] = "9" }
+            out.push(std.text.join(words, " "))
+        }
+        else { out.push(line) }
+        out.push("\r\n")
+    }
+    out
+}
+
+/// A candidate line whose name of ours is an address again.
+pub fn show_candidate(line: str, address: str -> str) -> str {
+    let words = line.split(" ")
+    if words.len() > 4 && words[4].ends_with(".local") { words[4] = address(words[4]) }
+    std.text.join(words, " ")
+}
