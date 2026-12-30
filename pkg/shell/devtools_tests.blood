@@ -129,34 +129,6 @@ test "DevToolsState parses Network lifecycle events and enforces DEVTOOLS_MAX_NE
     assert dt.selected_request == "" // evicted selection cleared
 }
 
-test "DevToolsState parses DOM.getDocument tree and lazily expands via DOM.setChildNodes" {
-    let dt = DevToolsState {}
-    let doc = json_of("{\"root\":{\"nodeId\":1,\"nodeType\":9,\"nodeName\":\"#document\",\"childNodeCount\":1,\"children\":[{\"nodeId\":2,\"nodeType\":1,\"localName\":\"html\",\"nodeName\":\"HTML\",\"childNodeCount\":1,\"children\":[{\"nodeId\":3,\"nodeType\":1,\"localName\":\"body\",\"nodeName\":\"BODY\",\"attributes\":[\"id\",\"main\",\"class\",\"dark wide\",\"href\",\"/home\"],\"childNodeCount\":2}]}]}}")
-    dt.on_dom_document(doc)
-    let .Some(root) = dt.dom_root else { assert false; return }
-    let rows = flatten_dom_tree(root, 50)
-    assert rows.len() == 3
-    assert rows[0].label == "#document"
-    assert rows[1].label == "<html>"
-    assert rows[2].label == "<body#main.dark.wide href=\"/home\">"
-    assert rows[2].has_children && !rows[2].expanded
-
-    // First toggle on unloaded node requests child nodes
-    assert dt.toggle_dom_node(3)
-    // Supply children via DOM.setChildNodes
-    assert dt.on_cdp_event("DOM.setChildNodes", json_of("{\"parentId\":3,\"nodes\":[{\"nodeId\":4,\"nodeType\":1,\"localName\":\"h1\",\"nodeName\":\"H1\",\"childNodeCount\":0},{\"nodeId\":5,\"nodeType\":3,\"nodeName\":\"#text\",\"nodeValue\":\"Hello\"}]}"))
-    let .Some(root2) = dt.dom_root else { assert false; return }
-    let rows2 = flatten_dom_tree(root2, 50)
-    assert rows2.len() == 5
-    assert rows2[3].label == "<h1>"
-    assert rows2[4].label == "\"Hello\""
-
-    // Collapsing does not request child nodes
-    assert !dt.toggle_dom_node(3)
-    let .Some(root3) = dt.dom_root else { assert false; return }
-    assert flatten_dom_tree(root3, 50).len() == 3
-}
-
 test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect flow" {
     assert window_key(.F { n: 12 }, ui.Mods {}) is .Some(.DevToolsToggle)
     assert window_key(.Char { ch: 'i' }, ui.Mods { cmd: true, opt: true }) is .Some(.DevToolsToggle)
@@ -168,7 +140,7 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     // Zero DevTools CDP subscriptions when closed
     assert !attach_out.contains("Runtime.enable")
     assert !attach_out.contains("Network.enable")
-    assert !attach_out.contains("DOM.enable")
+    assert !attach_out.contains("Page.createIsolatedWorld")
     let attach_rid = id_of(attach_out, "Emulation.setDeviceMetricsOverride")
     heard(mut s, "{\"id\":$attach_rid,\"result\":{}}")
     commit(mut s, "https://example.com/")
@@ -186,13 +158,14 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"ignored\"}]}")
     assert s.browser.devtools.console.is_empty()
 
-    // Toggle open: enables Runtime/Network/DOM and shrinks page viewport
+    // Toggle open: enables Runtime/Network and shrinks page viewport
     does(mut s, .DevToolsToggle)
     assert s.browser.devtools.open
     let open_out = sent(mut s)
     assert open_out.contains("Runtime.enable")
     assert open_out.contains("Network.enable")
-    assert open_out.contains("DOM.enable")
+    // The Console shows, so nothing is drawn over the page.
+    assert !open_out.contains("Page.createIsolatedWorld")
     assert open_out.contains("Emulation.setDeviceMetricsOverride")
     let open_rid = id_of(open_out, "Emulation.setDeviceMetricsOverride")
     heard(mut s, "{\"id\":$open_rid,\"result\":{}}")
@@ -210,11 +183,11 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     assert s.browser.devtools.console[0].level == .Input && s.browser.devtools.console[0].text == "2 + 2"
     assert s.browser.devtools.console[1].level == .Result && s.browser.devtools.console[1].text == "4"
 
-    // Inspect switches to Elements tab and fetches DOM.getDocument
+    // Inspect switches to the Elements tab, which sets up its half in the page
     does(mut s, .DevToolsInspect)
     assert s.browser.devtools.tab == .Elements
     let dom_out = sent(mut s)
-    assert dom_out.contains("DOM.getDocument")
+    assert dom_out.contains("Page.createIsolatedWorld")
 
     // Close disables domains and restores full page viewport
     does(mut s, .DevToolsClose)
@@ -222,17 +195,16 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     let close_out = sent(mut s)
     assert close_out.contains("Runtime.disable")
     assert close_out.contains("Network.disable")
-    assert close_out.contains("DOM.disable")
     assert close_out.contains("Emulation.setDeviceMetricsOverride")
     assert s.page_view().h == full_h
 }
 
-test "DevTools close clears console/network/DOM while preserving REPL history so reopen does not duplicate" {
+test "DevTools close clears console/network/edits while preserving REPL history so reopen does not duplicate" {
     let s = at("https://example.com/")
     does(mut s, .DevToolsToggle)
     let _ = sent(mut s)
 
-    // Populate console, network, DOM, and REPL history
+    // Populate console, network, the tree, and REPL history
     event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"boot\"}]}")
     event(mut s, "Network.requestWillBeSent", "{\"requestId\":\"r1\",\"timestamp\":1.0,\"type\":\"Document\",\"request\":{\"url\":\"https://example.com/\",\"method\":\"GET\"}}")
     s.browser.devtools.selected_request = "r1"
@@ -241,11 +213,13 @@ test "DevTools close clears console/network/DOM while preserving REPL history so
     let eval_id = id_of(sent(mut s), "Runtime.evaluate")
     heard(mut s, "{\"id\":$eval_id,\"result\":{\"result\":{\"type\":\"number\",\"description\":\"3\"}}}")
     does(mut s, .DevToolsTab(.Elements))
-    let dom_id = id_of(sent(mut s), "DOM.getDocument")
-    heard(mut s, "{\"id\":$dom_id,\"result\":{\"root\":{\"nodeId\":1,\"nodeType\":9,\"nodeName\":\"#document\",\"childNodeCount\":0}}}")
+    let world_id = id_of(sent(mut s), "Page.createIsolatedWorld")
+    heard(mut s, "{\"id\":$world_id,\"result\":{\"executionContextId\":7}}")
+    let said_id = id_of(sent(mut s), "Runtime.evaluate")
+    heard(mut s, "{\"id\":$said_id,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"{\\\"sel\\\":0,\\\"rows\\\":[[1,0,\\\"e\\\",\\\"html\\\",[],0,\\\"\\\"]]}\"}}}")
     assert s.browser.devtools.console.len() == 3
     assert s.browser.devtools.network.len() == 1
-    assert s.browser.devtools.dom_root.is_some()
+    assert s.browser.devtools.edit.rows.len() == 1
     assert s.browser.devtools.repl_history.len() == 1
 
     // Close clears per-tab state but keeps REPL command history
@@ -254,14 +228,14 @@ test "DevTools close clears console/network/DOM while preserving REPL history so
     assert s.browser.devtools.console.is_empty()
     assert s.browser.devtools.network.is_empty()
     assert s.browser.devtools.selected_request == ""
-    assert s.browser.devtools.dom_root.is_none()
+    assert s.browser.devtools.edit.rows.is_empty() && s.browser.devtools.edit.world == 0
     assert s.browser.devtools.repl_history.len() == 1
 
-    // Reopen re-enables domains, fetches fresh DOM (still on Elements), and replayed log is not duplicated
+    // Reopen re-enables domains, sets up a fresh tree (still on Elements), and replayed log is not duplicated
     does(mut s, .DevToolsToggle)
     let reopen_out = sent(mut s)
     assert reopen_out.contains("Runtime.enable")
-    assert reopen_out.contains("DOM.getDocument")
+    assert reopen_out.contains("Page.createIsolatedWorld")
     event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"boot\"}]}")
     assert s.browser.devtools.console.len() == 1
     assert s.browser.devtools.console[0].text == "boot"
@@ -285,7 +259,6 @@ test "DevTools disables outgoing tab domains and resets state on tab switch and 
     let out_b = sent(mut s)
     assert out_b.contains("Runtime.disable")
     assert out_b.contains("Network.disable")
-    assert out_b.contains("DOM.disable")
     assert s.browser.devtools.console.is_empty()
     assert s.browser.devtools.network.is_empty()
     assert s.browser.held.len() == 1
@@ -296,7 +269,6 @@ test "DevTools disables outgoing tab domains and resets state on tab switch and 
     let out_back = sent(mut s)
     assert out_back.contains("Runtime.enable")
     assert out_back.contains("Network.enable")
-    assert out_back.contains("DOM.enable")
     assert s.browser.page.devtools_enabled
 }
 

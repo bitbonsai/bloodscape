@@ -1,0 +1,1996 @@
+/// Live editing in the Elements tab: the tree, the Styles, HTML and Diff panes, and what the person changed.
+///
+/// Two halves work together. A script in a world of its own inside the page (`devtools_edit_js.blood`) reads the document, draws
+/// over it and carries changes out. Everything else is here: what a declaration, a colour or a line of markup is, what
+/// changed, and how it is told. Nothing is ever written to a disk, and all of it goes when DevTools closes.
+namespace shell
+
+/// The name of our world in the page, and of the function in it that reaches the window. The page has neither.
+pub const EDIT_WORLD: str = "bloodscape-devtools"
+pub const EDIT_BINDING: str = "__bsEvent"
+
+// ---- Colours
+
+@derive(Copy, Eq, Show)
+pub enum ColorFormat { Hex, Rgb, Hsl, Oklch }
+
+/// Red, green and blue from 0 to 255, and how opaque from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Rgba { pub r: f64, pub g: f64, pub b: f64, pub a: f64 = 1.0 }
+
+/// A hue in degrees, the rest from 0 to 1. What the picker's square and bars show.
+@derive(Copy, Eq, Show)
+pub struct Hsva { pub h: f64, pub s: f64, pub v: f64, pub a: f64 = 1.0 }
+
+/// `x` with at most `places` decimals and no zeros at the end.
+pub fn trimmed(x: f64, places: u32) -> str {
+    if !x.is_finite() { return "0" }
+    if std.f64.abs(x) > 1.0e12 { return number(x) }
+    let scale: f64 = 1.0
+    for _ in 0u32..places { scale = scale * 10.0f64 }
+    let n = std.f64.round(std.f64.abs(x) * scale).to_u64()
+    let unit = scale.to_u64()
+    let out = if x < 0.0 && n > 0 { "-" } else { "" }
+    out.push("${n / unit}")
+    let rest = n % unit
+    if rest > 0 {
+        // With a one in front, so the zeros after the point stay.
+        let digits = "${unit + rest}"
+        let end = digits.len()
+        while end > 1 && digits.byte(end - 1) == 48 { end -= 1 }
+        out.push(".${digits[1..end]}")
+    }
+    move out
+}
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+priv fn hex_of(n: u64, width: u64) -> str {
+    let digits: Vec<u8> = []
+    let x = n
+    while x > 0 || digits.len() < width { digits.push(HEX_DIGITS.byte(x % 16)); x /= 16 }
+    let out = ""
+    let i = digits.len()
+    while i > 0 { i -= 1; out.push_scalar(digits[i].to_u32()) }
+    move out
+}
+
+priv fn hex_value(c: u8) -> Option<u64> {
+    if c >= 48 && c <= 57 { return .Some((c - 48).to_u64()) }
+    if c >= 97 && c <= 102 { return .Some((c - 87).to_u64()) }
+    if c >= 65 && c <= 70 { return .Some((c - 55).to_u64()) }
+    .None
+}
+
+/// The hue of a colour whose channels go from 0 to 1.
+priv fn hue_of(r: f64, g: f64, b: f64, max: f64, d: f64) -> f64 {
+    if d <= 0.0 { return 0.0 }
+    let h = if max == r { (g - b) / d } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    std.f64.rem_euclid(h * 60.0, 360.0)
+}
+
+pub fn rgb_to_hsv(c: Rgba) -> Hsva {
+    let (r, g, b) = (c.r / 255.0, c.g / 255.0, c.b / 255.0)
+    let max = std.f64.max(r, std.f64.max(g, b))
+    let d = max - std.f64.min(r, std.f64.min(g, b))
+    Hsva { h: hue_of(r, g, b, max, d), s: if max > 0.0 { d / max } else { 0.0 }, v: max, a: c.a }
+}
+
+pub fn hsv_to_rgb(c: Hsva) -> Rgba {
+    let h = std.f64.rem_euclid(c.h, 360.0) / 60.0
+    let top = c.v * c.s
+    let x = top * (1.0 - std.f64.abs(std.f64.rem_euclid(h, 2.0) - 1.0))
+    let (r, g, b): (f64, f64, f64) = if h < 1.0 { (top, x, 0.0) } else if h < 2.0 { (x, top, 0.0) } else if h < 3.0 { (0.0, top, x) } else if h < 4.0 { (0.0, x, top) } else if h < 5.0 { (x, 0.0, top) } else { (top, 0.0, x) }
+    let m = c.v - top
+    Rgba { r: std.f64.round((r + m) * 255.0), g: std.f64.round((g + m) * 255.0), b: std.f64.round((b + m) * 255.0), a: c.a }
+}
+
+/// Hue in degrees, saturation and lightness from 0 to 1.
+pub fn rgb_to_hsl(c: Rgba) -> (f64, f64, f64) {
+    let (r, g, b) = (c.r / 255.0, c.g / 255.0, c.b / 255.0)
+    let max = std.f64.max(r, std.f64.max(g, b))
+    let min = std.f64.min(r, std.f64.min(g, b))
+    let d = max - min
+    let l = (max + min) / 2.0
+    let s = if d <= 0.0 { 0.0 } else if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) }
+    (hue_of(r, g, b, max, d), s, l)
+}
+
+pub fn hsl_to_rgb(h: f64, s: f64, l: f64, a: f64) -> Rgba {
+    let v = l + s * std.f64.min(l, 1.0 - l)
+    hsv_to_rgb(Hsva { h, s: if v > 0.0 { 2.0 * (1.0 - l / v) } else { 0.0 }, v, a })
+}
+
+priv fn to_linear(c: f64) -> f64 {
+    let x = c / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+priv fn from_linear(x: f64) -> f64 {
+    let y = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+    std.f64.round(std.f64.clamp(y, 0.0, 1.0) * 255.0)
+}
+
+/// Lightness from 0 to 1, chroma, and hue in degrees.
+pub fn rgb_to_oklch(c: Rgba) -> (f64, f64, f64) {
+    let (r, g, b) = (to_linear(c.r), to_linear(c.g), to_linear(c.b))
+    let l = std.f64.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = std.f64.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = std.f64.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    let light = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+    let x = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+    let y = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    let chroma = std.f64.hypot(x, y)
+    // Greys have no hue, only what rounding left of one.
+    if chroma < 0.0005 { return (light, 0.0, 0.0) }
+    (light, chroma, std.f64.rem_euclid(std.f64.atan2(y, x) * 180.0 / std.f64.PI, 360.0))
+}
+
+/// The nearest colour a screen can show.
+pub fn oklch_to_rgb(light: f64, chroma: f64, hue: f64, a: f64) -> Rgba {
+    let (sin, cos) = std.f64.sin_cos(hue * std.f64.PI / 180.0)
+    let (x, y) = (chroma * cos, chroma * sin)
+    let l = light + 0.3963377774 * x + 0.2158037573 * y
+    let m = light - 0.1055613458 * x - 0.0638541728 * y
+    let s = light - 0.0894841775 * x - 1.2914855480 * y
+    let (l3, m3, s3) = (l * l * l, m * m * m, s * s * s)
+    Rgba {
+        r: from_linear(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3)
+        g: from_linear(2.6097574011 * m3 - 1.2684380046 * l3 - 0.3413193965 * s3)
+        b: from_linear(1.7076147010 * s3 - 0.0041960863 * l3 - 0.7034186147 * m3)
+        a
+    }
+}
+
+pub fn format_color(c: Rgba, f: ColorFormat) -> str {
+    let alpha = std.f64.round(std.f64.clamp(c.a, 0.0, 1.0) * 100.0) / 100.0
+    let tail = if alpha < 1.0 { " / ${trimmed(alpha, 2)}" } else { "" }
+    match f {
+        .Hex => {
+            let out = "#"
+            for x in [c.r, c.g, c.b] { out.push(hex_of(std.f64.round(std.f64.clamp(x, 0.0, 255.0)).to_u64(), 2)) }
+            if alpha < 1.0 { out.push(hex_of(std.f64.round(alpha * 255.0).to_u64(), 2)) }
+            move out
+        }
+        .Rgb => {
+            let all = "${trimmed(c.r, 0)}, ${trimmed(c.g, 0)}, ${trimmed(c.b, 0)}"
+            if alpha < 1.0 { "rgba($all, ${trimmed(alpha, 2)})" } else { "rgb($all)" }
+        }
+        .Hsl => {
+            let (h, s, l) = rgb_to_hsl(c)
+            "hsl(${trimmed(h, 0)} ${trimmed(s * 100.0, 0)}% ${trimmed(l * 100.0, 0)}%$tail)"
+        }
+        .Oklch => {
+            let (l, ch, h) = rgb_to_oklch(c)
+            "oklch(${trimmed(l * 100.0, 1)}% ${trimmed(ch, 3)} ${trimmed(h, 0)}$tail)"
+        }
+    }
+}
+
+pub fn format_name(f: ColorFormat) -> str { match f { .Hex => "hex", .Rgb => "rgb", .Hsl => "hsl", .Oklch => "oklch" } }
+
+pub fn read_format(name: str) -> ColorFormat { match name { "rgb" => .Rgb, "hsl" => .Hsl, "oklch" => .Oklch, _ => .Hex } }
+
+/// The format a colour is written in, so an edit keeps it.
+pub fn format_of(text: str) -> ColorFormat {
+    let t = lower(text)
+    if t.starts_with("rgb") { .Rgb } else if t.starts_with("hsl") { .Hsl } else if t.starts_with("oklch") { .Oklch } else { .Hex }
+}
+
+priv fn lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_scalar(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    move out
+}
+
+/// One part of a colour function: a number, or `percent` for each per cent of it.
+priv fn color_part(text: str, percent: f64) -> Option<f64> {
+    if text == "none" { return .Some(0.0) }
+    let share = text.ends_with("%")
+    let digits: str = if share { text[..text.len() - 1].clone() } else { text.clone() }
+    let x = std.num.parse_f64(digits) catch { _ => return .None }
+    if !x.is_finite() { return .None }
+    .Some(if share { x * percent } else { x })
+}
+
+priv fn color_angle(text: str) -> Option<f64> {
+    let units: [(str, f64); 4] = [("deg", 1.0), ("grad", 0.9), ("rad", 180.0 / std.f64.PI), ("turn", 360.0)]
+    for (unit, by) in units {
+        if text.ends_with(unit) { return .Some(color_part(text[..text.len() - unit.len()].clone(), 1.0)? * by) }
+    }
+    color_part(text, 3.6)
+}
+
+/// Reads a colour as CSS writes it. None for one that depends on the page, such as `var(--x)` or `currentcolor`.
+pub fn parse_css_color(text: str) -> Option<Rgba> {
+    let t = lower(text.trim())
+    if t == "transparent" { return .Some(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+    if t.starts_with("#") {
+        let d: Vec<u64> = []
+        for i in 1..t.len() { d.push(hex_value(t.byte(i))?) }
+        if d.len() == 3 || d.len() == 4 {
+            return .Some(Rgba { r: (d[0] * 17).to_f64(), g: (d[1] * 17).to_f64(), b: (d[2] * 17).to_f64(), a: if d.len() == 4 { (d[3] * 17).to_f64() / 255.0 } else { 1.0 } })
+        }
+        if d.len() == 6 || d.len() == 8 {
+            return .Some(Rgba { r: (d[0] * 16 + d[1]).to_f64(), g: (d[2] * 16 + d[3]).to_f64(), b: (d[4] * 16 + d[5]).to_f64(), a: if d.len() == 8 { (d[6] * 16 + d[7]).to_f64() / 255.0 } else { 1.0 } })
+        }
+        return .None
+    }
+    let at = t.find("(") catch { _ => return named_color(t) }
+    if !t.ends_with(")") { return .None }
+    let kind: str = t[..at].clone()
+    let inside: str = t[at + 1..t.len() - 1].clone()
+    inside = inside.replace(",", " ")
+    inside = inside.replace("/", " ")
+    let p: Vec<str> = []
+    for x in inside.split(" ") { if x.trim() != "" { p.push(x.trim().clone()) } }
+    // What the engine calls a colour that was mixed. Its parts go to 1, not to 255.
+    let mixed = kind == "color" && !p.is_empty() && p[0] == "srgb"
+    if mixed { let _ = try p.remove(0) }
+    if p.len() != 3 && p.len() != 4 { return .None }
+    let a = if p.len() == 4 { std.f64.clamp(color_part(p[3], 0.01)?, 0.0, 1.0) } else { 1.0 }
+    if mixed || kind == "rgb" || kind == "rgba" {
+        let c: Vec<f64> = []
+        for i in 0..3 {
+            let x = if mixed { color_part(p[i], 0.01)? * 255.0 } else { color_part(p[i], 2.55)? }
+            c.push(std.f64.round(std.f64.clamp(x, 0.0, 255.0)))
+        }
+        return .Some(Rgba { r: c[0], g: c[1], b: c[2], a })
+    }
+    // Here CSS takes 40 for 40%.
+    if kind == "hsl" || kind == "hsla" {
+        let s = std.f64.clamp(color_part(p[1], 1.0)? / 100.0, 0.0, 1.0)
+        let l = std.f64.clamp(color_part(p[2], 1.0)? / 100.0, 0.0, 1.0)
+        return .Some(hsl_to_rgb(color_angle(p[0])?, s, l, a))
+    }
+    if kind == "oklch" { return .Some(oklch_to_rgb(std.f64.clamp(color_part(p[0], 0.01)?, 0.0, 1.0), std.f64.max(color_part(p[1], 0.004)?, 0.0), color_angle(p[2])?, a)) }
+    .None
+}
+
+priv fn named_color(name: str) -> Option<Rgba> {
+    if name == "" { return .None }
+    let key = " $name="
+    let at = COLOR_NAMES.find(key) catch { _ => return .None }
+    parse_css_color("#${COLOR_NAMES[at + key.len()..at + key.len() + 6]}")
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c >= 128 }
+
+/// Past the end of the string that starts at `at`, or of all of it when nothing ends it.
+priv fn after_string(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() {
+        if text.byte(i) == 92 { i += 2; continue }
+        if text.byte(i) == text.byte(at) { return i + 1 }
+        i += 1
+    }
+    text.len()
+}
+
+/// Past the bracket that closes the one at `at`.
+priv fn after_bracket(text: str, at: u64) -> u64 {
+    let deep = 0u64
+    let i = at
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 34 || c == 39 { i = after_string(text, i); continue }
+        if c == 40 { deep += 1 }
+        if c == 41 { deep -= 1; if deep == 0 { return i + 1 } }
+        i += 1
+    }
+    text.len()
+}
+
+priv fn takes_color(name: str) -> bool {
+    if name.starts_with("--") || name == "fill" || name == "stroke" || name == "filter" || name == "mask" { return true }
+    for part in ["color", "background", "border", "outline", "shadow", "image", "decoration", "rule"] { if name.contains(part) { return true } }
+    false
+}
+
+/// Where the first colour in the value of `name` is, for its swatch.
+pub fn find_color(name: str, value: str) -> Option<(u64, u64)> {
+    if !takes_color(name) { return .None }
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 34 || c == 39 { i = after_string(value, i); continue }
+        if c != 35 && !is_word(c) { i += 1; continue }
+        let from = i
+        i += 1
+        while i < value.len() && is_word(value.byte(i)) { i += 1 }
+        let word = lower(value[from..i])
+        if i < value.len() && value.byte(i) == 40 {
+            let end = after_bracket(value, i)
+            if word == "url" || word == "var" { i = end; continue }
+            if parse_css_color(value[from..end]).is_some() { return .Some((from, end)) }
+            i += 1
+            continue
+        }
+        if parse_css_color(word).is_some() { return .Some((from, i)) }
+    }
+    .None
+}
+
+// ---- Declarations
+
+@derive(Eq, Show)
+pub struct Decl {
+    pub name: str
+    pub value: str
+    pub on: bool = true
+}
+
+fn Decl.blank(d: Decl) -> bool { d.name.trim() == "" && d.value.trim() == "" }
+
+/// Splits what CSS writes between two braces into its declarations.
+pub fn parse_decls(text: str) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    let from = 0u64
+    let colon: Option<u64> = .None
+    let i = 0u64
+    while i <= text.len() {
+        let c: u8 = if i < text.len() { text.byte(i) } else { 59 }
+        if c == 34 || c == 39 { i = after_string(text, i); continue }
+        if c == 40 { i = after_bracket(text, i); continue }
+        if c == 58 && colon.is_none() { colon = .Some(i) }
+        if c == 59 {
+            if colon is .Some(at) {
+                let name: str = text[from..at].trim().clone()
+                if name != "" { out.push(Decl { name, value: text[at + 1..std.num.min(i, text.len())].trim().clone() }) }
+            }
+            from = i + 1
+            colon = .None
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether `value` stays within its declaration: nothing in it may end that, or the rule around it.
+pub fn is_whole_value(value: str) -> bool {
+    let round = 0i64
+    let curly = 0i64
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 34 || c == 39 {
+            let end = after_string(value, i)
+            if end - i < 2 || value.byte(end - 1) != c { return false }
+            i = end
+            continue
+        }
+        if c == 92 { i += 2; continue }
+        if c == 40 { round += 1 }
+        if c == 41 { round -= 1 }
+        if c == 123 { curly += 1 }
+        if c == 125 { curly -= 1 }
+        if round < 0 || curly < 0 || (c == 59 && round == 0 && curly == 0) { return false }
+        i += 1
+    }
+    i == value.len() && round == 0 && curly == 0
+}
+
+priv fn is_name(name: str) -> bool {
+    if name == "" { return false }
+    for i in 0..name.len() { if !is_word(name.byte(i)) { return false } }
+    true
+}
+
+/// Whether it reaches the page.
+fn Decl.counts(d: Decl) -> bool { d.on && is_name(d.name.trim()) && d.value.trim() != "" && is_whole_value(d.value) }
+
+priv fn Decl.css(d: Decl) -> str { "${d.name.trim()}: ${d.value.trim()};" }
+
+/// The declarations that are switched on, as CSS.
+pub fn css_text(decls: Vec<Decl>) -> str {
+    let parts: Vec<str> = []
+    for d in decls { if d.counts() { parts.push(d.css()) } }
+    std.text.join(parts, " ")
+}
+
+/// One rule that matches the element, or its own style, which has the id 0.
+@derive(Eq)
+pub struct StyleBlock {
+    pub id: u64
+    pub selector: str
+    /// The at-rules around it, the outermost first.
+    pub wraps: Vec<str> = []
+    pub source: str = ""
+    /// It is in a sheet of another site. Such a sheet can't be written to.
+    pub foreign: bool = false
+    pub matches: u64 = 0
+    pub before: Vec<Decl> = []
+    pub decls: Vec<Decl> = []
+}
+
+pub fn StyleBlock.changed(b: StyleBlock) -> bool { css_text(b.before) != css_text(b.decls) }
+
+/// Rules of our own that stand in for the changes to foreign ones. Each says only what is different. What was switched off
+/// falls back to the browser's own value, as there is no way to take a declaration out of a sheet of another site.
+pub fn override_css(rules: Vec<StyleBlock>) -> str {
+    let out = ""
+    for b in rules {
+        if !b.foreign || !b.changed() || !is_whole_value(b.selector) || b.selector.contains("{") { continue }
+        if b.wraps.any({ w => !is_whole_value(w) || w.contains("{") }) { continue }
+        let lines: Vec<str> = []
+        for d in b.before { if d.counts() && !b.decls.any({ x => x.counts() && x.name.trim() == d.name.trim() }) { lines.push("${d.name.trim()}: revert;") } }
+        for d in b.decls { if d.counts() && !b.before.any({ x => x.counts() && x.css() == d.css() }) { lines.push(d.css()) } }
+        if lines.is_empty() { continue }
+        for w in b.wraps { out.push("$w { ") }
+        out.push("${b.selector} { ${std.text.join(lines, " ")} }")
+        for _ in b.wraps { out.push(" }") }
+        out.push("\n")
+    }
+    move out
+}
+
+/// Names that begin with what was typed, the usual ones first. None when it is a whole name already.
+pub fn suggest_names(typed: str, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = lower(typed.trim())
+    if t == "" { return [] }
+    for n in CSS_NAMES.split(" ") {
+        if n == t { return [] }
+        if n.starts_with(t) && out.len() < max { out.push(n.clone()) }
+    }
+    out
+}
+
+/// Whether numbers stand without a unit in it.
+priv fn is_unitless(name: str) -> bool {
+    if name.starts_with("--") || name.starts_with("grid-") || name.starts_with("flex") || name.ends_with("opacity") || name.ends_with("count") { return true }
+    for n in ["line-height", "z-index", "order", "font-weight", "orphans", "widows", "scale", "zoom", "columns", "tab-size", "aspect-ratio", "font-size-adjust"] { if name == n { return true } }
+    false
+}
+
+priv fn is_digit(text: str, at: u64) -> bool { at < text.len() && text.byte(at) >= 48 && text.byte(at) <= 57 }
+
+/// Moves the number at `caret`, or the first one, up or down: by 1, by 10 with Shift, by 0.1 with Option or when it has a
+/// fraction already. Gives the new value and where the number is in it.
+pub fn nudge_value(name: str, value: str, caret: u64, up: bool, shift: bool, alt: bool) -> Option<(str, u64, u64)> {
+    let hit: Option<(u64, u64, u64, bool)> = .None
+    let deep = 0u64
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 34 || c == 39 { i = after_string(value, i); continue }
+        if c == 40 { deep += 1 }
+        if c == 41 && deep > 0 { deep -= 1 }
+        let first = if c == 45 || c == 43 { i + 1 } else { i }
+        if is_digit(value, first) || (first < value.len() && value.byte(first) == 46 && is_digit(value, first + 1)) {
+            let end = first
+            let dot = false
+            while is_digit(value, end) || (!dot && end < value.len() && value.byte(end) == 46 && is_digit(value, end + 1)) {
+                if value.byte(end) == 46 { dot = true }
+                end += 1
+            }
+            let unit = end
+            while unit < value.len() && value.byte(unit) != 45 && (is_word(value.byte(unit)) || value.byte(unit) == 37) { unit += 1 }
+            let here = caret >= i && caret <= unit
+            if hit.is_none() || here { hit = .Some((i, end, unit, deep == 0)) }
+            if here { break }
+            i = unit
+            continue
+        }
+        // Digits in a name or in #336699 are no numbers.
+        if c == 35 || is_word(c) {
+            let from = i
+            i += 1
+            while i < value.len() && is_word(value.byte(i)) { i += 1 }
+            if i < value.len() && value.byte(i) == 40 && lower(value[from..i]) == "url" { i = after_bracket(value, i) }
+            continue
+        }
+        i += 1
+    }
+    let (from, end, unit_end, bare) = hit?
+    let digits: str = value[from..end].clone()
+    if digits.starts_with("+") { digits = digits[1..].clone() }
+    let was = std.num.parse_f64(digits) catch { _ => return .None }
+    let unit: str = value[end..unit_end].clone()
+    let by = if shift { 10.0 } else if alt || digits.contains(".") || (unit == "" && name.ends_with("opacity")) { 0.1 } else { 1.0 }
+    // From a plain 0 there has to be a unit, or the length means nothing.
+    if unit == "" && bare && was == 0.0 && !is_unitless(name) { unit = "px" }
+    let next = "${trimmed(if up { was + by } else { was - by }, 3)}$unit"
+    .Some(("${value[..from]}$next${value[unit_end..]}", from, from + next.len()))
+}
+
+// ---- Markup
+
+/// One line of the HTML pane.
+@derive(Eq, Show)
+pub struct HtmlLine {
+    pub text: str
+    pub indent: u64 = 0
+    /// White space stood before it in the page. Without any, none may come in: it would show.
+    pub space: bool = false
+    /// The rest of something whose lines matter, as in `pre`.
+    pub raw: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum HtmlPart { Text, Open, Close, Whole }
+
+priv struct HtmlToken { part: HtmlPart, text: str, name: str = "" }
+
+priv fn is_space(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 13 || c == 12 }
+
+/// Past the end of the tag whose name is at `at`. An end in quotes doesn't count.
+priv fn after_tag(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let c = s.byte(i)
+        if (c == 34 || c == 39) && s.byte(i - 1) == 61 {
+            i += 1
+            while i < s.len() && s.byte(i) != c { i += 1 }
+        } else if c == 62 { return i + 1 }
+        i += 1
+    }
+    s.len()
+}
+
+/// Runs of white space become one space.
+priv fn squash(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let was = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !is_space(c) { out.push_byte(c); was = false } else if !was { out.push_byte(32); was = true }
+    }
+    out.to_str() ?? ""
+}
+
+/// Characters that turn the direction of text around become references. They would make markup look like something else.
+priv fn spell_out(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let turns = c == 0x061C || c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+        if turns { out.push("&#x${hex_of(c.to_u64(), 4)};") } else { out.push_scalar(c) }
+    }
+    move out
+}
+
+priv fn tag_name(tag: str) -> str {
+    let from: u64 = if tag.starts_with("</") { 2 } else { 1 }
+    let i = from
+    while i < tag.len() && !is_space(tag.byte(i)) && tag.byte(i) != 62 && tag.byte(i) != 47 { i += 1 }
+    lower(tag[from..i])
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) }
+
+priv fn one_of(name: str, list: str) -> bool { name != "" && list.contains(" $name ") }
+
+priv const VERBATIM: str = " pre textarea script style "
+priv const VOID: str = " area base br col embed hr img input link meta source track wbr "
+/// What may stand on one line with the text around it.
+priv const INLINE: str = " a abbr b br cite code em i img kbd mark q s small span strong sub sup time u var "
+priv const HTML_WIDTH: u64 = 80
+
+priv fn html_tokens(s: str) -> Vec<HtmlToken> {
+    let out: Vec<HtmlToken> = []
+    let i = 0u64
+    while i < s.len() {
+        if s[i..].starts_with("<!--") {
+            let end = match try s.find_from("-->", i) { .Ok(at) => at + 3, .Err(_) => s.len() }
+            out.push(HtmlToken { part: .Whole, text: s[i..end].clone() })
+            i = end
+            continue
+        }
+        let next: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 32 }
+        if s.byte(i) == 60 && (next == 33 || next == 47 || next == 63 || is_letter(next)) {
+            let end = after_tag(s, i + 1)
+            let text: str = s[i..end].clone()
+            let name = tag_name(text)
+            if next == 47 { out.push(HtmlToken { part: .Close, text, name }); i = end; continue }
+            if one_of(name, VERBATIM) {
+                end = match try s.find_from("</$name", end) { .Ok(at) => after_tag(s, at + 2), .Err(_) => s.len() }
+                out.push(HtmlToken { part: .Whole, text: s[i..end].clone(), name })
+                i = end
+                continue
+            }
+            let alone = next == 33 || next == 63 || text.ends_with("/>") || one_of(name, VOID)
+            out.push(HtmlToken { part: if alone { .Whole } else { .Open }, text: squash(text), name })
+            i = end
+            continue
+        }
+        let end = i + 1
+        while end < s.len() && s.byte(end) != 60 { end += 1 }
+        let last = out.len()
+        if last > 0 && out[last - 1].part == .Text { out[last - 1].text.push(s[i..end]) } else { out.push(HtmlToken { part: .Text, text: s[i..end].clone() }) }
+        i = end
+    }
+    out
+}
+
+/// Lays markup out for reading. `html_source` gives back the same document.
+pub fn format_html(src: str) -> Vec<HtmlLine> {
+    let t = html_tokens(spell_out(src))
+    let out: Vec<HtmlLine> = []
+    let indent = 0u64
+    let space = false
+    let i = 0u64
+    while i < t.len() {
+        match t[i].part {
+            .Text => {
+                let text = squash(t[i].text)
+                if text.starts_with(" ") { space = true }
+                let body: str = text.trim().clone()
+                if body != "" {
+                    out.push(HtmlLine { text: body, indent, space })
+                    space = text.ends_with(" ")
+                }
+            }
+            .Whole => {
+                let first = true
+                for line in t[i].text.replace("\r", "").split("\n") {
+                    out.push(HtmlLine { text: line.clone(), indent: if first { indent } else { 0 }, space: first && space, raw: !first })
+                    first = false
+                }
+                space = false
+            }
+            .Close => {
+                if indent > 0 { indent -= 1 }
+                out.push(HtmlLine { text: t[i].text.clone(), indent, space })
+                space = false
+            }
+            .Open => {
+                // Short and without blocks inside, it is one line.
+                let line = t[i].text.clone()
+                let deep = 1u64
+                let k = i + 1
+                while k < t.len() && deep > 0 && line.len() <= HTML_WIDTH {
+                    if t[k].part == .Close { deep -= 1 }
+                    if t[k].part != .Text && deep > 0 && !one_of(t[k].name, INLINE) { break }
+                    if t[k].part == .Open { deep += 1 }
+                    line.push(squash(t[k].text))
+                    k += 1
+                }
+                if deep == 0 && line.len() <= HTML_WIDTH {
+                    out.push(HtmlLine { text: line, indent, space })
+                    i = k - 1
+                } else {
+                    out.push(HtmlLine { text: t[i].text.clone(), indent, space })
+                    indent += 1
+                }
+                space = false
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The markup the lines stand for.
+pub fn html_source(lines: Vec<HtmlLine>) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 && (lines[i].raw || lines[i].space) { out.push("\n") }
+        out.push(lines[i].text)
+    }
+    move out
+}
+
+@derive(Copy, Eq, Show)
+pub enum HtmlInk { Text, Tag, Attr, Value, Mark, Comment }
+
+/// Where the line before ended.
+@derive(Copy, Eq, Show)
+pub enum HtmlMode { Text, Tag, Comment }
+
+/// Colours one line of markup.
+pub fn highlight_html(line: str, mut mode: HtmlMode) -> Vec<(HtmlInk, str)> {
+    let out: Vec<(HtmlInk, str)> = []
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        let from = i
+        let c = line.byte(i)
+        match mode {
+            .Comment => {
+                match try line.find_from("-->", i) { .Ok(at) => { i = at + 3; mode = .Text }, .Err(_) => i = n }
+                out.push((.Comment, line[from..i].clone()))
+            }
+            .Text => {
+                let next: u8 = if i + 1 < n { line.byte(i + 1) } else { 32 }
+                if line[i..].starts_with("<!--") { mode = .Comment; continue }
+                if c == 60 && (next == 47 || next == 33 || is_letter(next)) {
+                    i += if next == 47 { 2 } else { 1 }
+                    out.push((.Mark, line[from..i].clone()))
+                    let name = i
+                    while i < n && !is_space(line.byte(i)) && line.byte(i) != 62 && line.byte(i) != 47 { i += 1 }
+                    if i > name { out.push((.Tag, line[name..i].clone())) }
+                    mode = .Tag
+                    continue
+                }
+                i += 1
+                while i < n && line.byte(i) != 60 { i += 1 }
+                out.push((.Text, line[from..i].clone()))
+            }
+            .Tag => {
+                if c == 62 {
+                    i += 1
+                    out.push((.Mark, ">"))
+                    mode = .Text
+                } else if c == 61 {
+                    i += 1
+                    out.push((.Mark, "="))
+                    let at = i
+                    if i < n && (line.byte(i) == 34 || line.byte(i) == 39) {
+                        i += 1
+                        while i < n && line.byte(i) != line.byte(at) { i += 1 }
+                        i = std.num.min(i + 1, n)
+                    } else {
+                        while i < n && !is_space(line.byte(i)) && line.byte(i) != 62 { i += 1 }
+                    }
+                    if i > at { out.push((.Value, line[at..i].clone())) }
+                } else if is_space(c) || c == 47 {
+                    i += 1
+                    while i < n && is_space(line.byte(i)) { i += 1 }
+                    out.push((.Mark, line[from..i].clone()))
+                } else {
+                    i += 1
+                    while i < n && !is_space(line.byte(i)) && line.byte(i) != 61 && line.byte(i) != 62 && line.byte(i) != 47 { i += 1 }
+                    out.push((.Attr, line[from..i].clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- Differences
+
+@derive(Copy, Eq, Show)
+pub enum DiffSign { Same, Gone, New, Gap, Title }
+
+@derive(Eq, Show)
+pub struct DiffLine { pub sign: DiffSign, pub text: str }
+
+/// What turns `a` into `b`, line by line, with two lines of what stayed around each change.
+pub fn diff_lines(a: Vec<str>, b: Vec<str>) -> Vec<DiffLine> {
+    let head = 0u64
+    while head < a.len() && head < b.len() && a[head] == b[head] { head += 1 }
+    let tail = 0u64
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    let n = a.len() - head - tail
+    let m = b.len() - head - tail
+    let all: Vec<DiffLine> = []
+    for i in 0..head { all.push(DiffLine { sign: .Same, text: a[i].clone() }) }
+    let i = 0u64
+    let k = 0u64
+    if n * m <= 1_000_000 {
+        // From each pair of lines on, how many lines the rests have in common.
+        let w = m + 1
+        let t: Vec<u32> = Vec.filled<u32>((n + 1) * w, 0u32)
+        for x in 1..n + 1 {
+            for y in 1..m + 1 {
+                let at = (n - x) * w + (m - y)
+                t[at] = if a[head + n - x] == b[head + m - y] { t[at + w + 1] + 1 } else { std.num.max(t[at + w], t[at + 1]) }
+            }
+        }
+        while i < n && k < m {
+            if a[head + i] == b[head + k] { all.push(DiffLine { sign: .Same, text: a[head + i].clone() }); i += 1; k += 1 }
+            else if t[(i + 1) * w + k] >= t[i * w + k + 1] { all.push(DiffLine { sign: .Gone, text: a[head + i].clone() }); i += 1 }
+            else { all.push(DiffLine { sign: .New, text: b[head + k].clone() }); k += 1 }
+        }
+    }
+    while i < n { all.push(DiffLine { sign: .Gone, text: a[head + i].clone() }); i += 1 }
+    while k < m { all.push(DiffLine { sign: .New, text: b[head + k].clone() }); k += 1 }
+    for j in 0..tail { all.push(DiffLine { sign: .Same, text: a[a.len() - tail + j].clone() }) }
+    let out: Vec<DiffLine> = []
+    for j in 0..all.len() {
+        let near = false
+        for q in (if j > 2 { j - 2 } else { 0 })..std.num.min(j + 3, all.len()) { if all[q].sign != .Same { near = true } }
+        if near { out.push(all[j].clone()) } else if !out.is_empty() && out[out.len() - 1].sign != .Gap { out.push(DiffLine { sign: .Gap, text: "…" }) }
+    }
+    if !out.is_empty() && out[out.len() - 1].sign == .Gap { let _ = try out.pop() }
+    out
+}
+
+/// An element whose markup changed.
+pub struct NodeDiff { pub label: str, pub before: str, pub after: str }
+
+priv fn spaces(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(" ") }
+    move s
+}
+
+priv fn html_text(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in format_html(src) { out.push("${spaces(l.indent * 2)}${l.text}") }
+    out
+}
+
+priv fn rule_text(b: StyleBlock, decls: Vec<Decl>) -> Vec<str> {
+    let out: Vec<str> = []
+    let deep = 0u64
+    for w in b.wraps { out.push("${spaces(deep)}$w {"); deep += 2 }
+    out.push("${spaces(deep)}${b.selector} {")
+    for d in decls { if d.counts() { out.push("${spaces(deep + 2)}${d.css()}") } }
+    out.push("${spaces(deep)}}")
+    while deep > 0 { deep -= 2; out.push("${spaces(deep)}}") }
+    out
+}
+
+pub fn diff_of(nodes: Vec<NodeDiff>, rules: Vec<StyleBlock>) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    for n in nodes {
+        out.push(DiffLine { sign: .Title, text: "HTML ${n.label}" })
+        for l in diff_lines(html_text(n.before), html_text(n.after)) { out.push(l.clone()) }
+    }
+    for b in rules {
+        // An element's own style is part of its markup, which is compared above.
+        if b.id == 0 || !b.changed() { continue }
+        let from = if b.source == "" { "" } else { " (${b.source})" }
+        out.push(DiffLine { sign: .Title, text: "CSS ${b.selector}$from" })
+        for l in diff_lines(rule_text(b, b.before), rule_text(b, b.decls)) { out.push(l.clone()) }
+    }
+    out
+}
+
+/// For the clipboard.
+pub fn diff_text(lines: Vec<DiffLine>) -> str {
+    let out = ""
+    for l in lines {
+        if l.sign == .Title && out != "" { out.push("\n") }
+        out.push(match l.sign { .Title => "// ", .Gone => "- ", .New => "+ ", .Same | .Gap => "  " })
+        out.push(l.text)
+        out.push("\n")
+    }
+    move out
+}
+
+// ---- What the person sees and does
+
+@derive(Copy, Eq, Show)
+pub enum EditPane { Styles, Html, Diff }
+
+@derive(Copy, Eq, Show)
+pub enum CellSide { Name, Value }
+
+/// The name or value of one declaration.
+@derive(Copy, Eq, Show)
+pub struct Cell { pub block: u64, pub ix: u64, pub side: CellSide }
+
+@derive(Copy, Eq, Show)
+pub enum RowKind { Element, Close, Text, Comment }
+
+/// One row of the tree.
+@derive(Eq, Show)
+pub struct TreeRow {
+    pub id: u64
+    pub depth: u64
+    pub kind: RowKind
+    pub tag: str = ""
+    pub attrs: Vec<(str, str)> = []
+    pub children: bool = false
+    pub open: bool = false
+    pub edited: bool = false
+    /// There is more of the text than the row has, so it can't be edited here.
+    pub long: bool = false
+    pub text: str = ""
+}
+
+/// What a colour that is being picked goes to.
+@derive(Eq)
+pub enum PickTarget {
+    Decl { block: u64, ix: u64 }
+    Prop { node: u64, name: str }
+}
+
+@derive(Eq)
+pub struct Picker {
+    pub target: PickTarget
+    pub color: Rgba
+    pub format: ColorFormat
+}
+
+/// An element's own style as it was typed, and what the page made of it.
+priv struct OwnStyle { node: u64, now: str, decls: Vec<Decl> }
+
+@derive(Copy, Eq)
+pub enum EditFocus { Cell(Cell), Line(u64), Text(u64), Page, Nobody }
+
+pub enum EditMsg {
+    Pick
+    /// Escape, with the keyboard in the drawer.
+    Escape
+    Show(EditPane)
+    Select { id: u64 }
+    Toggle { id: u64 }
+    Hover { id: u64 }
+    HoverRule { id: u64 }
+    /// More rows of a long tree.
+    More { down: bool }
+    Text { id: u64 }
+    TextEdit(ui.FieldChange)
+    Filter(ui.FieldChange)
+    Cell(Cell)
+    CellEdit(ui.FieldChange)
+    CellNext
+    CellBack
+    CellErase
+    CellNudge { up: bool, shift: bool, alt: bool }
+    Hint { name: str }
+    Check { block: u64, ix: u64 }
+    AddDecl { block: u64 }
+    Swatch { block: u64, ix: u64 }
+    Line { ix: u64, column: u64 }
+    LineEdit(ui.FieldChange)
+    LineSplit
+    LineJoin
+    LineMove { down: bool }
+    /// Done with a field.
+    Leave
+    RevertNode
+    RevertAll
+    CopyDiff
+}
+
+pub struct EditState {
+    /// Our world in the page that shows, 0 for none.
+    pub world: u64 = 0
+    starting: bool = false
+    /// Goes up when the page goes. What the one before still says doesn't count.
+    pub gen: u64 = 0
+    /// The Elements tab shows.
+    awake: bool = true
+    pub pane: EditPane = .Styles
+    pub picking: bool = false
+    /// The element, 0 for none, and what it is called.
+    pub sel: u64 = 0
+    pub label: str = ""
+    pub rows: Vec<TreeRow> = []
+    pub above: u64 = 0
+    pub below: u64 = 0
+    /// Elements whose markup changed, and whether the one that is selected is one of them.
+    pub nodes: u64 = 0
+    pub own: bool = false
+    pub blocks: Vec<StyleBlock> = []
+    /// Every rule that was edited, also those that don't match the selected element.
+    pub rules: Vec<StyleBlock> = []
+    styles: Vec<OwnStyle> = []
+    pub filter: ui.TextField = ui.TextField {}
+    pub cell: Option<Cell> = .None
+    pub field: ui.TextField = ui.TextField {}
+    pub hint: u64 = 0
+    pub lines: Vec<HtmlLine> = []
+    /// The markup is too long to edit, or can't be.
+    pub big: bool = false
+    pub line_at: Option<u64> = .None
+    pub line: ui.TextField = ui.TextField {}
+    pub text_at: u64 = 0
+    pub text: ui.TextField = ui.TextField {}
+    pub diff: Vec<DiffLine> = []
+    pub picker: Option<Picker> = .None
+    format: ColorFormat = .Hex
+    hover: u64 = 0
+    hover_rule: u64 = 0
+    pub note: str = ""
+    /// Turns left to bring the selected row into view.
+    reveal: u64 = 0
+    /// Where the person asked to inspect, before our world was there.
+    look_at: Option<(f32, f32)> = .None
+    /// Sheets of other sites: whether the browser tells us of sheets, those it told of by id and address, the addresses our
+    /// half couldn't read, and those whose text was asked for.
+    sheets_on: bool = false
+    sheets: Vec<(str, str)> = []
+    missing: Vec<str> = []
+    asked: Vec<str> = []
+    /// For the page, and for the keyboard.
+    out: Vec<str> = []
+    focus: Option<EditFocus> = .None
+}
+
+/// Rows of the tree, declarations, lines of markup and of a diff that show at most.
+const EDIT_MAX_ROWS: u64 = 122
+priv const EDIT_MAX_LINES: u64 = 300
+priv const EDIT_MAX_TEXT: u64 = 65_536
+priv const EDIT_MAX_SHEET: u64 = 4_000_000
+
+priv fn flag_of(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(b) { b.as_bool() ?? false } else { false } }
+
+/// What goes in a field: all of it, but nothing that could make it look like something else.
+priv fn in_field(text: str) -> str { sanitize_devtools_text(text, EDIT_MAX_TEXT) }
+
+/// Asks for something without more to say about it.
+priv fn asks(what: str) -> str { "{\"c\":\"$what\"}" }
+priv fn asks_id(what: str, id: u64) -> str { "{\"c\":\"$what\",\"id\":$id}" }
+
+/// `Runtime.evaluate` for a command of ours in our world.
+pub fn edit_params(world: u64, cmd: str) -> str {
+    "{\"expression\":${quoted("__bsEdit.run($cmd)")},\"contextId\":$world,\"returnByValue\":true}"
+}
+
+/// The page went. The pane stays as the person chose it.
+pub fn EditState.forget(mut e: EditState) {
+    e = EditState { gen: e.gen + 1, pane: e.pane, format: e.format }
+}
+
+/// Everything that is different from the page as it came.
+pub fn EditState.changes(e: EditState) -> u64 {
+    let n = e.nodes
+    for b in e.rules { if b.changed() { n += 1 } }
+    n
+}
+
+/// Whether the element, or a rule that matches it, was edited.
+pub fn EditState.node_changed(e: EditState) -> bool { e.sel != 0 && (e.own || e.blocks.any({ b => b.id != 0 && b.changed() })) }
+
+priv fn EditState.block_ix(e: EditState, id: u64) -> Option<u64> { e.blocks.find_index({ b => b.id == id }) }
+
+priv fn count_at(v: std.json.Value, i: u64) -> u64 { if v.at_view(i) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+priv fn word_at(v: std.json.Value, i: u64, max: u64) -> str { if v.at_view(i) is .Some(x) { sanitize_devtools_text(x.as_str() ?? "", max) } else { "" } }
+
+priv fn read_row(v: std.json.Value) -> Option<TreeRow> {
+    if !v.is_array() || v.len() < 7 { return .None }
+    let kind: RowKind = match word_at(v, 2, 4) { "x" => .Close, "t" => .Text, "c" => .Comment, _ => .Element }
+    let attrs: Vec<(str, str)> = []
+    if v.at_view(4) is .Some(list) && list.is_array() {
+        for i in 0..std.num.min(list.len(), 8) {
+            let .Some(pair) = list.at_view(i) else { continue }
+            attrs.push((word_at(pair, 0, 40), word_at(pair, 1, 82)))
+        }
+    }
+    let flags = count_at(v, 5)
+    .Some(TreeRow {
+        id: count_at(v, 0), depth: std.num.min(count_at(v, 1), 64), kind, tag: word_at(v, 3, 80), attrs, text: word_at(v, 6, 2_000)
+        children: flags % 2 == 1, open: flags / 2 % 2 == 1, edited: flags / 4 % 2 == 1, long: flags / 8 % 2 == 1
+    })
+}
+
+/// What our half in the page said about it.
+pub fn EditState.hear(mut e: EditState, v: std.json.Value) {
+    let wrong = text_of(v, "error")
+    if wrong != "" { e.note = sanitize_devtools_text(wrong, 160); return }
+    let .Some(rows) = v.get_view("rows") else { return }
+    if !rows.is_array() { return }
+    let was = e.sel
+    e.note = ""
+    e.sel = number_of(v, "sel").to_u64()
+    e.label = sanitize_devtools_text(text_of(v, "label"), 160)
+    e.picking = flag_of(v, "pick")
+    e.above = number_of(v, "above").to_u64()
+    e.below = number_of(v, "below").to_u64()
+    e.own = flag_of(v, "own")
+    e.nodes = if v.get_view("nodes") is .Some(n) && n.is_array() { n.len() } else { 0 }
+    let all: Vec<TreeRow> = []
+    for i in 0..std.num.min(rows.len(), EDIT_MAX_ROWS) { if rows.at_view(i) is .Some(r) && read_row(r.to_owned()) is .Some(row) { all.push(row) } }
+    e.rows = move all
+    if flag_of(v, "reveal") { e.reveal = 4 }
+    match text_of(v, "pane") { "styles" => e.pane = .Styles, "html" => e.pane = .Html, "diff" => e.pane = .Diff, _ => {} }
+    if e.sel != was { e.cell = .None; e.line_at = .None; e.lines = []; e.diff = []; e.big = false }
+    if v.get_view("now") is .Some(now) && e.styles.find_index({ s => s.node == e.sel }) is .Some(i) { e.styles[i].now = now.as_str() ?? "" }
+    if v.get_view("css") is .Some(css) && css.is_array() { e.hear_rules(css.to_owned(), text_of(v, "style")) }
+    if v.get_view("html") is .Some(html) {
+        e.lines = format_html(html.as_str() ?? "")
+        e.big = flag_of(v, "big")
+        e.line_at = .None
+    }
+    if v.get_view("diff") is .Some(_) { e.diff = diff_of(read_diffs(v), e.blocks) }
+}
+
+priv fn read_diffs(v: std.json.Value) -> Vec<NodeDiff> {
+    let out: Vec<NodeDiff> = []
+    let list = part_of(v, "diff")
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(d) {
+            let own = d.to_owned()
+            out.push(NodeDiff { label: text_of(own, "label"), before: text_of(own, "before"), after: text_of(own, "after") })
+        }
+    }
+    out
+}
+
+priv fn EditState.hear_rules(mut e: EditState, css: std.json.Value, style: str) {
+    e.blocks = []
+    if e.sel == 0 { return }
+    // What was switched off, and what the page didn't take, is known only here.
+    let own = parse_decls(style)
+    if e.styles.find_index({ s => s.node == e.sel }) is .Some(i) {
+        if e.styles[i].now == style { own = e.styles[i].decls.clone() }
+        else { for d in e.styles[i].decls { if !d.on && !own.any({ x => x.name == d.name }) { own.push(d.clone()) } } }
+    }
+    e.blocks.push(StyleBlock { id: 0, selector: "element.style", decls: own })
+    for i in 0..std.num.min(css.len(), 60) {
+        let .Some(view_of_rule) = css.at_view(i) else { continue }
+        let r = view_of_rule.to_owned()
+        let id = number_of(r, "id").to_u64()
+        let matches = number_of(r, "n").to_u64()
+        if e.rules.find_index({ b => b.id == id }) is .Some(k) {
+            e.rules[k].matches = matches
+            e.blocks.push(e.rules[k].clone())
+            continue
+        }
+        let wraps: Vec<str> = []
+        if r.get_view("wrap") is .Some(w) && w.is_array() { for k in 0..w.len() { if w.at_view(k) is .Some(x) { wraps.push(x.as_str() ?? "") } } }
+        e.blocks.push(StyleBlock {
+            id, wraps, matches, selector: text_of(r, "sel"), source: text_of(r, "src"), foreign: flag_of(r, "far")
+            before: parse_decls(text_of(r, "was")), decls: parse_decls(text_of(r, "css"))
+        })
+    }
+    if e.cell is .Some(c) {
+        let stays = if e.block_ix(c.block) is .Some(b) { c.ix < e.blocks[b].decls.len() } else { false }
+        if !stays { e.cell = .None }
+    }
+}
+
+/// Carries what was done to a block out in the page.
+priv fn EditState.apply(mut e: EditState, b: u64) {
+    let block = e.blocks[b].clone()
+    if block.id == 0 {
+        let css = css_text(block.decls)
+        if e.styles.find_index({ s => s.node == e.sel }) is .Some(i) { e.styles[i].decls = block.decls.clone() }
+        else { e.styles.push(OwnStyle { node: e.sel, now: css.clone(), decls: block.decls.clone() }) }
+        e.out.push("{\"c\":\"style\",\"id\":${e.sel},\"css\":${quoted(css)}}")
+        return
+    }
+    let foreign = block.foreign
+    let id = block.id
+    let css = css_text(block.decls)
+    if e.rules.find_index({ r => r.id == id }) is .Some(i) { e.rules[i] = move block } else { e.rules.push(move block) }
+    e.out.push(if foreign { e.overrides() } else { "{\"c\":\"rule\",\"id\":$id,\"css\":${quoted(css)}}" })
+}
+
+priv fn EditState.overrides(e: EditState) -> str { "{\"c\":\"override\",\"css\":${quoted(override_css(e.rules))}}" }
+
+// ---- Declarations
+
+/// Leaves the field. A declaration without anything in it goes with it.
+priv fn EditState.leave_cell(mut e: EditState) {
+    let .Some(c) = std.mem.replace(mut e.cell, .None) else { return }
+    let .Some(b) = e.block_ix(c.block) else { return }
+    if c.ix < e.blocks[b].decls.len() && e.blocks[b].decls[c.ix].blank() { let _ = try e.blocks[b].decls.remove(c.ix) }
+}
+
+pub fn EditState.open_cell(mut e: EditState, c: Cell) {
+    let ix = c.ix
+    if e.cell is .Some(was) && (was.block != c.block || was.ix != c.ix) {
+        let n = if e.block_ix(was.block) is .Some(b) { e.blocks[b].decls.len() } else { 0 }
+        e.leave_cell()
+        let left = if e.block_ix(was.block) is .Some(b) { e.blocks[b].decls.len() } else { 0 }
+        if left < n && was.block == c.block && was.ix < ix { ix -= 1 }
+    }
+    let .Some(b) = e.block_ix(c.block) else { return }
+    if ix >= e.blocks[b].decls.len() { return }
+    let text = if c.side == .Name { in_field(e.blocks[b].decls[ix].name) } else { in_field(e.blocks[b].decls[ix].value) }
+    e.cell = .Some(Cell { block: c.block, ix, side: c.side })
+    e.field.set(text)
+    e.field.select_all()
+    e.hint = 0
+    e.focus = .Some(.Cell(Cell { block: c.block, ix, side: c.side }))
+}
+
+/// The field changed. A colon ends a name and a semicolon a value, as in a sheet.
+pub fn EditState.edit_cell(mut e: EditState, change: ui.FieldChange) {
+    let .Some(c) = e.cell else { return }
+    let .Some(b) = e.block_ix(c.block) else { return }
+    if e.field.apply_change(change) != .Changed { return }
+    let text = e.field.value.clone()
+    e.hint = 0
+    if c.side == .Name {
+        match try text.find(":") {
+            .Ok(at) => {
+                let tail: str = text[at + 1..].trim().clone()
+                if tail.ends_with(";") { tail = tail[..tail.len() - 1].trim().clone() }
+                e.blocks[b].decls[c.ix].name = text[..at].trim().clone()
+                if tail != "" { e.blocks[b].decls[c.ix].value = tail }
+                e.open_cell(Cell { block: c.block, ix: c.ix, side: .Value })
+            }
+            .Err(_) => e.blocks[b].decls[c.ix].name = text
+        }
+        e.apply(b)
+        return
+    }
+    let ends = text.ends_with(";") && !is_whole_value(text) && is_whole_value(text[..text.len() - 1])
+    e.blocks[b].decls[c.ix].value = if ends { text[..text.len() - 1].clone() } else { text }
+    e.apply(b)
+    if ends { e.next_cell() }
+}
+
+/// The names that fit what is being typed.
+pub fn EditState.hints(e: EditState) -> Vec<str> { if e.cell is .Some(c) && c.side == .Name { suggest_names(e.field.value, 6) } else { [] } }
+
+pub fn EditState.take_hint(mut e: EditState, name: str) {
+    let .Some(c) = e.cell else { return }
+    let .Some(b) = e.block_ix(c.block) else { return }
+    e.blocks[b].decls[c.ix].name = name.clone()
+    e.apply(b)
+    e.open_cell(Cell { block: c.block, ix: c.ix, side: .Value })
+}
+
+/// Enter or Tab: from a name to its value, and from there to the next name or a new row.
+pub fn EditState.next_cell(mut e: EditState) {
+    let .Some(c) = e.cell else { return }
+    let .Some(b) = e.block_ix(c.block) else { return }
+    let d = e.blocks[b].decls[c.ix].clone()
+    if c.side == .Name {
+        let hints = e.hints()
+        if !hints.is_empty() { e.take_hint(hints[std.num.min(e.hint, hints.len() - 1)]); return }
+        if d.blank() { e.leave_cell(); e.focus = .Some(.Nobody); return }
+        e.open_cell(Cell { block: c.block, ix: c.ix, side: .Value })
+        return
+    }
+    if d.blank() { e.leave_cell(); e.focus = .Some(.Nobody); return }
+    if c.ix + 1 < e.blocks[b].decls.len() { e.open_cell(Cell { block: c.block, ix: c.ix + 1, side: .Name }) } else { e.add_decl(c.block) }
+}
+
+pub fn EditState.back_cell(mut e: EditState) {
+    let .Some(c) = e.cell else { return }
+    if c.side == .Value { e.open_cell(Cell { block: c.block, ix: c.ix, side: .Name }) }
+    else if c.ix > 0 { e.open_cell(Cell { block: c.block, ix: c.ix - 1, side: .Value }) }
+}
+
+/// Backspace in an empty field: back to the name, and from an empty name the declaration goes.
+pub fn EditState.erase_cell(mut e: EditState) {
+    let .Some(c) = e.cell else { return }
+    if e.field.value != "" { return }
+    let .Some(b) = e.block_ix(c.block) else { return }
+    if c.side == .Value { e.open_cell(Cell { block: c.block, ix: c.ix, side: .Name }); return }
+    if !e.blocks[b].decls[c.ix].blank() { return }
+    e.cell = .None
+    let _ = try e.blocks[b].decls.remove(c.ix)
+    e.apply(b)
+    if c.ix > 0 { e.open_cell(Cell { block: c.block, ix: c.ix - 1, side: .Value }) } else { e.focus = .Some(.Nobody) }
+}
+
+/// Up and Down: through the names that fit, or on the number.
+pub fn EditState.nudge_cell(mut e: EditState, up: bool, shift: bool, alt: bool) {
+    let .Some(c) = e.cell else { return }
+    let .Some(b) = e.block_ix(c.block) else { return }
+    if c.side == .Name {
+        let n = e.hints().len()
+        if n > 0 { e.hint = if up { (e.hint + n - 1) % n } else { (e.hint + 1) % n } }
+        return
+    }
+    let .Some((text, from, to)) = nudge_value(e.blocks[b].decls[c.ix].name.trim(), e.field.value, e.field.selection.caret, up, shift, alt) else { return }
+    e.field.set(text)
+    e.field.select(from, to)
+    e.blocks[b].decls[c.ix].value = text
+    e.apply(b)
+}
+
+pub fn EditState.add_decl(mut e: EditState, block: u64) {
+    e.leave_cell()
+    let .Some(b) = e.block_ix(block) else { return }
+    e.filter.set("")
+    e.blocks[b].decls.push(Decl { name: "", value: "" })
+    e.open_cell(Cell { block, ix: e.blocks[b].decls.len() - 1, side: .Name })
+}
+
+pub fn EditState.check(mut e: EditState, block: u64, ix: u64) {
+    let .Some(b) = e.block_ix(block) else { return }
+    if ix >= e.blocks[b].decls.len() { return }
+    e.blocks[b].decls[ix].on = !e.blocks[b].decls[ix].on
+    e.apply(b)
+}
+
+// ---- Colours
+
+/// What the picker shows: each way to write the colour, and the colour without what lets the page through.
+priv fn color_words(c: Rgba) -> str {
+    let solid = Rgba { a: 1.0, ..c }
+    "{\"hex\":\"${format_color(c, .Hex)}\",\"rgb\":\"${format_color(c, .Rgb)}\",\"hsl\":\"${format_color(c, .Hsl)}\",\"oklch\":\"${format_color(c, .Oklch)}\",\"solid\":\"${format_color(solid, .Rgb)}\"}"
+}
+
+priv fn thumbs(c: Hsva) -> str { "\"h\":${number(c.h)},\"s\":${number(c.s)},\"v\":${number(c.v)},\"a\":${number(c.a)}" }
+
+priv fn EditState.open_picker(mut e: EditState, move target: PickTarget, color: Rgba, format: ColorFormat, label: str) {
+    let pin = target is .Prop { .. }
+    // One that can't be seen would stay unseen whatever is picked.
+    let c = if color.a == 0.0 { Rgba { r: 255.0, g: 255.0, b: 255.0, a: 1.0 } } else { color }
+    e.picker = .Some(Picker { target: move target, color: c, format })
+    e.out.push("{\"c\":\"picker\",${thumbs(rgb_to_hsv(c))},\"fmt\":\"${format_name(format)}\",\"label\":${quoted(sanitize_devtools_text(label, 120))},\"pin\":$pin,\"f\":${color_words(c)}}")
+}
+
+pub fn EditState.open_swatch(mut e: EditState, block: u64, ix: u64) {
+    let .Some(b) = e.block_ix(block) else { return }
+    if ix >= e.blocks[b].decls.len() { return }
+    let d = e.blocks[b].decls[ix].clone()
+    let .Some((from, to)) = find_color(d.name, d.value) else { return }
+    let .Some(c) = parse_css_color(d.value[from..to]) else { return }
+    e.open_picker(.Decl { block, ix }, c, format_of(d.value[from..to]), d.name)
+}
+
+/// Writes the picked colour where it goes. `typed` names the field of the picker it was typed in, "" for none.
+priv fn EditState.pick_color(mut e: EditState, typed: str) {
+    let .Some(p) = std.mem.replace(mut e.picker, .None) else { return }
+    let text = format_color(p.color, p.format)
+    match p.target {
+        .Prop { node, name } => e.out.push("{\"c\":\"prop\",\"id\":$node,\"prop\":${quoted(name)},\"value\":\"$text\"}")
+        .Decl { block, ix } => if e.block_ix(block) is .Some(b) && ix < e.blocks[b].decls.len() {
+            let d = e.blocks[b].decls[ix].clone()
+            let value = if find_color(d.name, d.value) is .Some((from, to)) { "${d.value[..from]}$text${d.value[to..]}" } else { text }
+            if e.cell == .Some(Cell { block, ix, side: .Value }) { e.field.set(value) }
+            e.blocks[b].decls[ix].value = value
+            e.apply(b)
+        }
+    }
+    let at = if typed == "" { "" } else { ",\"typed\":\"$typed\",${thumbs(rgb_to_hsv(p.color))}" }
+    e.out.push("{\"c\":\"color\",\"fmt\":\"${format_name(p.format)}\",\"f\":${color_words(p.color)}$at}")
+    e.format = p.format
+    e.picker = .Some(move p)
+}
+
+priv fn share_of(v: std.json.Value, key: str) -> f64 { std.f64.clamp(number_of(v, key), 0.0, 1.0) }
+
+/// What the person did in the page. Gives what they want on the clipboard, "" for nothing.
+pub fn EditState.told(mut e: EditState, v: std.json.Value) -> str {
+    match text_of(v, "t") {
+        "state" => e.hear(part_of(v, "s"))
+        "open" => {
+            let c = parse_css_color(text_of(v, "color")) ?? Rgba { r: 255.0, g: 255.0, b: 255.0 }
+            let name = text_of(v, "prop")
+            if name == "color" || name == "background-color" { e.open_picker(.Prop { node: number_of(v, "id").to_u64(), name }, c, e.format, text_of(v, "label")) }
+        }
+        "color" => if e.picker.is_some() {
+            let c = hsv_to_rgb(Hsva { h: std.f64.clamp(number_of(v, "h"), 0.0, 360.0), s: share_of(v, "s"), v: share_of(v, "v"), a: share_of(v, "a") })
+            if std.mem.replace(mut e.picker, .None) is .Some(p) { p.color = c; e.picker = .Some(move p) }
+            e.pick_color("")
+        }
+        "typed" => {
+            let format = read_format(text_of(v, "fmt"))
+            if parse_css_color(text_of(v, "text")) is .Some(c) && std.mem.replace(mut e.picker, .None) is .Some(p) {
+                p.color = c
+                p.format = format
+                e.picker = .Some(move p)
+                e.pick_color(format_name(format))
+            }
+        }
+        "fmt" => {
+            if std.mem.replace(mut e.picker, .None) is .Some(p) { p.format = read_format(text_of(v, "fmt")); e.picker = .Some(move p) }
+            e.pick_color("")
+        }
+        "copy" => if e.picker is .Some(p) { return format_color(p.color, read_format(text_of(v, "fmt"))) }
+        "closed" => e.picker = .None
+        _ => {}
+    }
+    ""
+}
+
+// ---- Markup
+
+pub fn EditState.open_line(mut e: EditState, ix: u64, at: u64) {
+    if ix >= e.lines.len() { return }
+    e.line_at = .Some(ix)
+    e.line.set(in_field(e.lines[ix].text))
+    e.line.select(std.num.min(at, e.line.value.len()), std.num.min(at, e.line.value.len()))
+    e.focus = .Some(.Line(ix))
+}
+
+/// The byte of the `column`th character.
+priv fn byte_of(text: str, column: u64) -> u64 {
+    let at = 0u64
+    let n = 0u64
+    while at < text.len() && n < column { at += std.text.decode_char(text, at).len; n += 1 }
+    at
+}
+
+priv fn EditState.send_html(mut e: EditState) { e.out.push("{\"c\":\"html\",\"id\":${e.sel},\"html\":${quoted(html_source(e.lines))}}") }
+
+pub fn EditState.edit_line(mut e: EditState, change: ui.FieldChange) {
+    let .Some(ix) = e.line_at else { return }
+    if ix >= e.lines.len() || e.line.apply_change(change) != .Changed { return }
+    e.lines[ix].text = e.line.value.clone()
+    e.send_html()
+}
+
+pub fn EditState.split_line(mut e: EditState) {
+    let .Some(ix) = e.line_at else { return }
+    if ix >= e.lines.len() { return }
+    let at = e.line.selection.start()
+    let text = e.line.value.clone()
+    let raw = e.lines[ix].raw
+    // The space around the break may matter, so it stays as white space in the page.
+    let space = text[..at].ends_with(" ") || text[e.line.selection.end()..].starts_with(" ")
+    e.lines[ix].text = if raw { text[..at].clone() } else { text[..at].trim().clone() }
+    let rest: str = if raw { text[e.line.selection.end()..].clone() } else { text[e.line.selection.end()..].trim().clone() }
+    let next = HtmlLine { text: rest, indent: e.lines[ix].indent, space, raw }
+    let _ = try e.lines.insert(ix + 1, next)
+    e.open_line(ix + 1, 0)
+    e.send_html()
+}
+
+/// Backspace at the start of a line.
+pub fn EditState.join_line(mut e: EditState) {
+    let .Some(ix) = e.line_at else { return }
+    if ix == 0 || ix >= e.lines.len() || e.line.selection.caret != 0 || !e.line.selection.is_empty() { return }
+    let gone = e.lines[ix].clone()
+    let _ = try e.lines.remove(ix)
+    let at = e.lines[ix - 1].text.len()
+    if gone.space && gone.text != "" { e.lines[ix - 1].text.push(" "); at += 1 }
+    e.lines[ix - 1].text.push(gone.text)
+    e.open_line(ix - 1, at)
+    e.send_html()
+}
+
+pub fn EditState.move_line(mut e: EditState, down: bool) {
+    let .Some(ix) = e.line_at else { return }
+    if (down && ix + 1 >= e.lines.len()) || (!down && ix == 0) { return }
+    let at = e.line.selection.caret
+    let next = if down { ix + 1 } else { ix - 1 }
+    e.open_line(next, std.num.min(at, e.lines[next].text.len()))
+}
+
+pub fn EditState.open_text(mut e: EditState, id: u64) {
+    let .Some(i) = e.rows.find_index({ r => r.id == id && r.kind == .Text && !r.long }) else { return }
+    e.text_at = id
+    e.text.set(e.rows[i].text)
+    e.focus = .Some(.Text(id))
+}
+
+pub fn EditState.edit_text(mut e: EditState, change: ui.FieldChange) {
+    if e.text_at == 0 || e.text.apply_change(change) != .Changed { return }
+    e.out.push("{\"c\":\"text\",\"id\":${e.text_at},\"text\":${quoted(e.text.value)}}")
+}
+
+/// Undoes what was done to the element and to the rules that match it.
+pub fn EditState.revert_node(mut e: EditState) {
+    if e.sel == 0 { return }
+    let ids: Vec<str> = []
+    let foreign = false
+    for b in e.blocks { if b.id != 0 && e.rules.any({ r => r.id == b.id }) { ids.push("${b.id}"); if b.foreign { foreign = true } } }
+    let sel = e.sel
+    let gone = e.blocks.clone()
+    e.rules.retain { r => !gone.any({ b => b.id == r.id }) }
+    e.styles.retain { s => s.node != sel }
+    e.cell = .None
+    e.line_at = .None
+    if foreign { e.out.push(e.overrides()) }
+    e.out.push("{\"c\":\"revert\",\"id\":$sel,\"rules\":[${std.text.join(ids, ",")}]}")
+}
+
+pub fn EditState.revert_all(mut e: EditState) {
+    e.rules = []
+    e.styles = []
+    e.cell = .None
+    e.line_at = .None
+    e.out.push(asks("revertall"))
+}
+
+// ---- Between the window and the page
+
+/// Sets up our half in the page that shows, while the Elements tab does.
+fn Browser.edit_start(mut b: Browser) {
+    if !b.devtools.open || b.devtools.tab != .Elements || b.gone != "" || !(b.page.state is .Live) { return }
+    if b.devtools.edit.world != 0 {
+        if !b.devtools.edit.awake { b.devtools.edit.awake = true; b.devtools.edit.out.push("{\"c\":\"active\",\"on\":true}"); b.edit_flush() }
+        return
+    }
+    if b.devtools.edit.starting { return }
+    b.devtools.edit.starting = true
+    b.tell("Page.createIsolatedWorld", "{\"frameId\":${quoted(b.page.target)},\"worldName\":\"$EDIT_WORLD\"}", .EditWorld { gen: b.devtools.edit.gen })
+}
+
+/// Another tab of DevTools shows. What was changed stays, and nothing is drawn over the page.
+fn Browser.edit_rest(mut b: Browser) {
+    if b.devtools.edit.world == 0 || !b.devtools.edit.awake { return }
+    b.devtools.edit.awake = false
+    b.devtools.edit.out.push("{\"c\":\"active\",\"on\":false}")
+    b.edit_flush()
+}
+
+/// The page is as it was: nothing drawn over it, no sheet of ours, no edits, and no more messages from it.
+fn Browser.edit_stop(mut b: Browser) {
+    if b.devtools.edit.world != 0 && b.gone == "" && b.page.state is .Live {
+        b.tell("Runtime.evaluate", edit_params(b.devtools.edit.world, asks("stop")), .Nothing)
+        b.tell("Runtime.removeBinding", "{\"name\":\"$EDIT_BINDING\"}", .Nothing)
+        if b.devtools.edit.sheets_on { b.tell("CSS.disable", "{}", .Nothing) }
+    }
+    b.devtools.edit.forget()
+}
+
+fn Browser.edit_flush(mut b: Browser) {
+    let out = std.mem.take(mut b.devtools.edit.out)
+    b.devtools.dirty = true
+    if b.devtools.edit.world == 0 || !(b.page.state is .Live) { return }
+    for cmd in out { b.tell("Runtime.evaluate", edit_params(b.devtools.edit.world, cmd), .EditSaid { gen: b.devtools.edit.gen }) }
+}
+
+fn Browser.edit_answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.Value) {
+    let gen = b.devtools.edit.gen
+    match ask {
+        .EditWorld { gen: g } => {
+            if g != gen { return }
+            b.devtools.edit.starting = false
+            let world = number_of(body, "executionContextId").to_u64()
+            if failed || world == 0 { b.devtools.edit.note = "This page can't be edited"; b.devtools.dirty = true; return }
+            b.devtools.edit.world = world
+            b.devtools.edit.awake = true
+            // Only our world gets the function, so what comes through it is not from the page.
+            b.tell("Runtime.addBinding", "{\"name\":\"$EDIT_BINDING\",\"executionContextName\":\"$EDIT_WORLD\"}", .Nothing)
+            b.tell("Runtime.evaluate", "{\"expression\":${quoted(EDIT_JS)},\"contextId\":$world}", .Nothing)
+            b.devtools.edit.out.push("{\"c\":\"pane\",\"pane\":\"${pane_name(b.devtools.edit.pane)}\"}")
+            b.edit_flush()
+            b.edit_look_at()
+        }
+        .EditSaid { gen: g } => {
+            if g != gen { return }
+            if failed { b.devtools.edit.note = "The page didn't answer"; b.devtools.dirty = true; return }
+            let said = eval_string_value(body) ?? ""
+            if said == "" { return }
+            let v = std.json.decode_value_bytes(std.bytes.of_str(said), 16) catch { _ => return }
+            b.devtools.edit.hear(v)
+            b.edit_sheets(v)
+            b.edit_flush()
+        }
+        .EditDiff { gen: g } => {
+            if g != gen || failed { return }
+            let v = std.json.decode_value_bytes(std.bytes.of_str(eval_string_value(body) ?? ""), 16) catch { _ => return }
+            let text = diff_text(diff_of(read_diffs(v), b.devtools.edit.rules))
+            if text == "" { return }
+            b.pending_clipboard_write = .Some(text)
+            b.devtools.edit.note = "Diff copied"
+            b.devtools.dirty = true
+        }
+        .EditSheet { gen: g, ix } => {
+            if g != gen || ix >= b.devtools.edit.asked.len() { return }
+            let text = if failed { "" } else { text_of(body, "text") }
+            if text.len() > EDIT_MAX_SHEET { text = "" }
+            b.devtools.edit.out.push("{\"c\":\"sheet\",\"url\":${quoted(b.devtools.edit.asked[ix])},\"text\":${quoted(text)}}")
+            b.edit_flush()
+        }
+        _ => {}
+    }
+}
+
+/// A page can't read the sheets of other sites, but the browser hands them to DevTools.
+priv fn Browser.edit_sheets(mut b: Browser, v: std.json.Value) {
+    let missing = part_of(v, "missing")
+    if !missing.is_array() || missing.len() == 0 { return }
+    b.devtools.edit.missing = []
+    for i in 0..missing.len() { if missing.at_view(i) is .Some(x) { b.devtools.edit.missing.push(x.as_str() ?? "") } }
+    if !b.devtools.edit.sheets_on { b.devtools.edit.sheets_on = true; b.tell("CSS.enable", "{}", .Nothing) }
+    b.edit_ask_sheets()
+}
+
+priv fn Browser.edit_ask_sheets(mut b: Browser) {
+    let known = b.devtools.edit.sheets.clone()
+    for (id, url) in known {
+        if !b.devtools.edit.missing.contains(url) || b.devtools.edit.asked.contains(url) { continue }
+        b.devtools.edit.asked.push(url.clone())
+        b.tell("CSS.getStyleSheetText", "{\"styleSheetId\":${quoted(id)}}", .EditSheet { gen: b.devtools.edit.gen, ix: b.devtools.edit.asked.len() - 1 })
+    }
+}
+
+/// An event of the page that is ours. False for any other.
+fn Browser.edit_happened(mut b: Browser, method: str, params: std.json.Value) -> bool {
+    if method == "CSS.styleSheetAdded" {
+        let header = part_of(params, "header")
+        if b.devtools.edit.sheets.len() < 1_000 { b.devtools.edit.sheets.push((text_of(header, "styleSheetId"), text_of(header, "sourceURL"))) }
+        b.edit_ask_sheets()
+        return true
+    }
+    if method != "Runtime.bindingCalled" { return false }
+    let world = number_of(params, "executionContextId").to_u64()
+    if text_of(params, "name") != EDIT_BINDING || world == 0 || world != b.devtools.edit.world { return true }
+    let v = std.json.decode_value_bytes(std.bytes.of_str(text_of(params, "payload")), 16) catch { _ => return true }
+    let copy = b.devtools.edit.told(v)
+    if copy != "" { b.pending_clipboard_write = .Some(copy) }
+    if text_of(v, "t") == "state" { b.edit_sheets(part_of(v, "s")) }
+    b.edit_flush()
+    true
+}
+
+priv fn pane_name(p: EditPane) -> str { match p { .Styles => "styles", .Html => "html", .Diff => "diff" } }
+
+/// Selects what is at a place of the page, when our half is there.
+fn Browser.edit_look_at(mut b: Browser) {
+    if b.devtools.edit.world == 0 { return }
+    let .Some((x, y)) = std.mem.replace(mut b.devtools.edit.look_at, .None) else { return }
+    b.devtools.edit.out.push("{\"c\":\"at\",\"x\":${number(x.to_f64())},\"y\":${number(y.to_f64())}}")
+    b.edit_flush()
+}
+
+/// Carries out what the person did in the Elements tab. Gives where the keyboard goes, none to leave it.
+fn Browser.edit(mut b: Browser, move m: EditMsg) -> Option<EditFocus> {
+    let e = std.mem.replace(mut b.devtools.edit, EditState {})
+    let diff = false
+    match move m {
+        .Pick => {
+            e.out.push("{\"c\":\"pick\",\"on\":${!e.picking}}")
+            // Escape has to reach the page.
+            e.focus = .Some(.Page)
+        }
+        .Escape => {
+            if e.picker is .Some(_) { e.picker = .None; e.out.push(asks("unpick")) }
+            else if e.picking { e.out.push("{\"c\":\"pick\",\"on\":false}") }
+            else if e.sel != 0 { e.out.push(asks_id("select", 0)) }
+        }
+        .Show(p) => { e.leave_cell(); e.line_at = .None; e.pane = p; e.out.push("{\"c\":\"pane\",\"pane\":\"${pane_name(p)}\"}") }
+        .Select { id } => { e.leave_cell(); e.text_at = 0; if id != e.sel { e.out.push(asks_id("select", id)) } }
+        .Toggle { id } => e.out.push(asks_id("toggle", id))
+        .Hover { id } => { e.hover = id; e.out.push(asks_id("hover", id)) }
+        .HoverRule { id } => { e.hover_rule = id; e.out.push(asks_id("hits", id)) }
+        .More { down } => e.out.push("{\"c\":\"more\",\"down\":$down}")
+        .Text { id } => e.open_text(id)
+        .TextEdit(change) => e.edit_text(change)
+        .Filter(change) => { e.leave_cell(); let _ = e.filter.apply_change(change) }
+        .Cell(c) => e.open_cell(c)
+        .CellEdit(change) => e.edit_cell(change)
+        .CellNext => e.next_cell()
+        .CellBack => e.back_cell()
+        .CellErase => e.erase_cell()
+        .CellNudge { up, shift, alt } => e.nudge_cell(up, shift, alt)
+        .Hint { name } => e.take_hint(name)
+        .Check { block, ix } => e.check(block, ix)
+        .AddDecl { block } => e.add_decl(block)
+        .Swatch { block, ix } => e.open_swatch(block, ix)
+        .Line { ix, column } => { let at = if ix < e.lines.len() { byte_of(e.lines[ix].text, column) } else { 0 }; e.open_line(ix, at) }
+        .LineEdit(change) => e.edit_line(change)
+        .LineSplit => e.split_line()
+        .LineJoin => e.join_line()
+        .LineMove { down } => e.move_line(down)
+        .Leave => { e.leave_cell(); e.line_at = .None; e.text_at = 0; e.focus = .Some(.Nobody) }
+        .RevertNode => e.revert_node()
+        .RevertAll => e.revert_all()
+        .CopyDiff => if e.world != 0 { diff = true }
+    }
+    let focus = std.mem.replace(mut e.focus, .None)
+    b.devtools.edit = move e
+    b.edit_flush()
+    if diff { b.tell("Runtime.evaluate", edit_params(b.devtools.edit.world, asks("diff")), .EditDiff { gen: b.devtools.edit.gen }) }
+    focus
+}
+
+// ---- How it looks
+
+priv struct EditInks { tag: ui.Color, attr: ui.Color, value: ui.Color, quiet: ui.Color, amber: ui.Color, green: ui.Color, red: ui.Color, green_bg: ui.Color, red_bg: ui.Color }
+
+priv fn edit_inks(a: Appearance) -> EditInks {
+    let (green_bg, red_bg) = (ui.Color.from_rgb(0x46C98B, 0.14), ui.Color.from_rgb(0xFF5F57, 0.14))
+    match a {
+        .Dark => EditInks { tag: ui.Color.from_rgb(0x7CB7FF, 1.0), attr: ui.Color.from_rgb(0xD8A6FF, 1.0), value: ui.Color.from_rgb(0x9BE09B, 1.0), quiet: ui.Color.from_rgb(0x7C869A, 1.0), amber: ui.Color.from_rgb(0xF0B44C, 1.0), green: ui.Color.from_rgb(0x7EE7B2, 1.0), red: ui.Color.from_rgb(0xFF8B94, 1.0), green_bg, red_bg }
+        .Light => EditInks { tag: ui.Color.from_rgb(0x1D5FBF, 1.0), attr: ui.Color.from_rgb(0x8A3FC4, 1.0), value: ui.Color.from_rgb(0x2B7A34, 1.0), quiet: ui.Color.from_rgb(0x7A8194, 1.0), amber: ui.Color.from_rgb(0xB26A00, 1.0), green: ui.Color.from_rgb(0x13713F, 1.0), red: ui.Color.from_rgb(0xB3202E, 1.0), green_bg, red_bg }
+    }
+}
+
+const EDIT_ROW: f32 = 20.0
+/// Wider than any drawer. What stands in a row this wide keeps its own width, and the edge of the drawer cuts it off.
+priv const EDIT_WIDE: f32 = 8_000.0
+
+priv fn mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+
+fn edit_id() -> ui.Id { main_id().child("devtools").child("dt_edit") }
+fn edit_tree_id() -> ui.Id { edit_id().child("tree") }
+
+/// What the keyboard can go to.
+fn edit_focus_id(f: EditFocus) -> ui.Id {
+    match f {
+        .Cell(c) => edit_id().child("side").child("rules").child("block").index(c.block).child("decl").index(c.ix).child(if c.side == .Name { "name_in" } else { "value_in" })
+        .Line(ix) => edit_id().child("side").child("html").child("line").index(ix).child("stack").child("in")
+        .Text(id) => edit_tree_id().child("text").index(id).child("in")
+        .Page => page_id()
+        .Nobody => ui.NO_KEY
+    }
+}
+
+/// Pick, on the left of the tabs.
+fn draw_edit_pick(s: Scene, mut v: ui.View<Msg>, on: ui.StyleId, off: ui.StyleId) {
+    v.button_box("dt_pick", "⌖ Pick", .Fixed(60.0), .Fixed(22.0), if s.browser.devtools.edit.picking { on } else { off }, .DevToolsEdit(.Pick))
+}
+
+/// How much was changed, and what can be done about it.
+fn draw_edit_tools(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, action: ui.StyleId) {
+    let e = s.browser.devtools.edit
+    let ink = edit_inks(s.theme)
+    let n = e.changes()
+    let status = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if n > 0 { ink.amber } else { t.muted }) })
+    let off = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(t.subtle.with_alpha(0.5)), radius: 5.0 })
+    v.text("dt_status", if e.note != "" { e.note } else if n == 0 { "No temp edits" } else if n == 1 { "1 temp edit" } else { "$n temp edits" }, status)
+    if n > 0 {
+        v.button_box("dt_revert_all", "Revert All", .Fixed(72.0), .Fixed(22.0), action, .DevToolsEdit(.RevertAll))
+        v.button_box("dt_copy_diff", "Copy Diff", .Fixed(70.0), .Fixed(22.0), action, .DevToolsEdit(.CopyDiff))
+    } else {
+        v.text_box("dt_revert_all_off", "Revert All", .Fixed(72.0), .Fixed(16.0), off)
+        v.text_box("dt_copy_diff_off", "Copy Diff", .Fixed(70.0), .Fixed(16.0), off)
+    }
+}
+
+/// The tree on the left, and what can be edited of the selected element on the right.
+fn draw_edit(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
+    let wide = if s.wide > 0.0 { if s.sidebar { s.wide - SIDEBAR } else { s.wide } } else { START_W - SIDEBAR }
+    let left = std.f32.max(160.0, (wide / 2.25).round())
+    let side = v.style(ui.Style { border_w: 1.0, border: .Some(t.border), clip_children: true })
+    v.row("dt_edit", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.browser.devtools.edit.sel != 0 || s.browser.devtools.edit.picker.is_some() || s.browser.devtools.edit.picking { v.key(.Escape, ui.Mods {}, .DevToolsEdit(.Escape)) }
+        draw_edit_tree(s, mut v, t, left)
+        v.col("side", ui.Box { w: .Fill, h: .Fill, style: side }) { mut v => draw_edit_side(s, mut v, t, wide - left) }
+    }
+}
+
+/// Tells the page what the pointer is over in the drawer, once.
+priv fn hover_reply(kind: ui.InputKind, now: u64, id: u64, move over: Msg, move out: Msg) -> ui.Reply<Msg> {
+    if kind is .Move && now != id { return .Send(move over) }
+    if kind is .Leave && now == id { return .Send(move out) }
+    .Pass
+}
+
+priv fn draw_edit_tree(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, wide: f32) {
+    let e = s.browser.devtools.edit
+    let ink = edit_inks(s.theme)
+    let plain = v.style(ui.Style { hover_bg: .Some(t.border.with_alpha(0.4)), pad: ui.Insets { left: 6.0, right: 8.0 }, clip_children: true })
+    let picked = v.style(ui.Style { bg: .Some(t.accent.with_alpha(if s.theme == .Dark { 0.1 } else { 0.16 })), pad: ui.Insets { left: 6.0, right: 8.0 }, clip_children: true })
+    let tag = v.style(ui.Style { font: mono(12.0), color: .Some(ink.tag) })
+    let attr = v.style(ui.Style { font: mono(12.0), color: .Some(ink.attr) })
+    let value = v.style(ui.Style { font: mono(12.0), color: .Some(ink.value) })
+    let text = v.style(ui.Style { font: mono(12.0), color: .Some(t.text) })
+    let quiet = v.style(ui.Style { font: mono(12.0), color: .Some(ink.quiet) })
+    let words = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let twist = v.style(ui.Style { font: mono(10.0), text_align: .Some(.Center), color: .Some(t.muted), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 3.0, pad: ui.Insets.zero() })
+    let badge = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(ink.amber) })
+    let field = v.style(ui.Style { font: mono(12.0), color: .Some(t.text), bg: .Some(t.bg), radius: 3.0, border_w: 1.0, border: .Some(t.accent), pressed_border: .Some(t.accent), pad: ui.Insets { left: 3.0, right: 3.0 } })
+    let over = ui.InputMask.of(.Move).with(.Leave).with(.Down)
+    v.scroll("tree", ui.Box { w: .Fixed(wide), h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 0.0 } }) { mut v =>
+        if e.rows.is_empty() {
+            v.row("none", ui.Box { h: .Fixed(26.0), align: .Center, style: plain }) { mut v => v.text("msg", if e.note != "" { e.note } else { "Reading the page…" }, words) }
+        }
+        if e.above > 0 { v.button_box("above", "▴ ${e.above} more", .Fill, .Fixed(EDIT_ROW), words, .DevToolsEdit(.More { down: false })) }
+        for r in e.rows {
+            let name = match r.kind { .Element => "node", .Close => "close", .Text => "text", .Comment => "comment" }
+            let id = r.id
+            let indent = std.f32.min(r.depth.to_f32() * 14.0, 210.0)
+            v.row_at(name, id, ui.Box { h: .Fixed(EDIT_ROW), align: .Center, style: if id == e.sel && r.kind == .Element { picked } else { plain } }) { mut v =>
+                v.on_click(.DevToolsEdit(if r.kind == .Text && !r.long { .Text { id } } else { .Select { id } }))
+                if indent > 0.0 { v.spacer("ind", .Fixed(indent), .Fixed(1.0)) }
+                if r.children { v.button_box("twist", if r.open { "▾" } else { "▸" }, .Fixed(16.0), .Fixed(16.0), twist, .DevToolsEdit(.Toggle { id })) } else { v.spacer("twist_off", .Fixed(16.0), .Fixed(1.0)) }
+                if r.kind == .Text && e.text_at == id {
+                    v.text_field("in", "Text", e.text, ui.FieldSpec { h: .Fixed(18.0), style: field }, { move c => .DevToolsEdit(.TextEdit(c)) })
+                    v.on_key(.Enter, ui.Mods {}, .DevToolsEdit(.Leave))
+                    v.on_key(.Escape, ui.Mods {}, .DevToolsEdit(.Leave))
+                    return
+                }
+                v.row("what", ui.Box { w: .Fixed(EDIT_WIDE), h: .Fixed(EDIT_ROW), align: .Center }) { mut v => match r.kind {
+                    .Element => {
+                        v.text("open", "<${r.tag}", tag)
+                        for i in 0..r.attrs.len() {
+                            v.text("a$i", " ${r.attrs[i].0}", attr)
+                            if r.attrs[i].1 != "" { v.text("e$i", "=", quiet); v.text("v$i", "\"${r.attrs[i].1}\"", value) }
+                        }
+                        v.text("end", ">", tag)
+                        if r.children && !r.open { v.text("dots", "…", quiet) }
+                        if !r.open { v.text("shut", "</${r.tag}>", quiet) }
+                        if r.edited { v.text("edited", "  edited", badge) }
+                    }
+                    .Close => v.text("shut", "</${r.tag}>", quiet)
+                    .Comment => v.text("words", "<!-- ${sanitize_devtools_text(r.text, 160)} -->", quiet)
+                    .Text => v.text("words", sanitize_devtools_text(r.text, 240), text)
+                } }
+            }
+            v.on_input_masked(over, { move ev =>
+                if ev.kind is .Down { button: .Left, clicks: 2 } && r.children { return .Send(.DevToolsEdit(.Toggle { id })) }
+                hover_reply(ev.kind, e.hover, id, .DevToolsEdit(.Hover { id }), .DevToolsEdit(.Hover { id: 0 }))
+            })
+        }
+        if e.below > 0 { v.button_box("below", "▾ ${e.below} more", .Fill, .Fixed(EDIT_ROW), words, .DevToolsEdit(.More { down: true })) }
+        // A click beside the tree selects nothing.
+        v.row("beside", ui.Box { h: .Fixed(64.0) }) { mut v => v.on_click(.DevToolsEdit(.Select { id: 0 })) }
+    }
+}
+
+priv fn draw_edit_side(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, wide: f32) {
+    let e = s.browser.devtools.edit
+    let ink = edit_inks(s.theme)
+    let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: 10.0, right: 8.0 }, clip_children: true })
+    let name = v.style(ui.Style { font: mono(12.0), color: .Some(ink.tag), clip_children: true })
+    let on = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.text), bg: .Some(t.border), radius: 4.0 })
+    let off = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(t.muted), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border.with_alpha(0.5)), radius: 4.0 })
+    let push = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(t.text), bg: .Some(t.bg), hover_bg: .Some(t.border), radius: 4.0, border_w: 1.0, border: .Some(t.border) })
+    let idle = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(t.subtle.with_alpha(0.5)) })
+    let words = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    if e.sel == 0 {
+        v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+            v.text("words", "No element selected. Double-click any text on the page to edit it.", words)
+            v.button_box("pick", "⌖ Pick Element", .Fixed(120.0), .Fixed(24.0), push, .DevToolsEdit(.Pick))
+        }
+        return
+    }
+    v.row("bar", ui.Box { h: .Fixed(30.0), align: .Center, gap: 4.0, style: bar }) { mut v =>
+        v.row("who", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v =>
+            v.text_box("label", e.label, .Fill, .Fixed(18.0), name)
+        }
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), { move ev => hover_reply(ev.kind, e.hover, e.sel, .DevToolsEdit(.Hover { id: e.sel }), .DevToolsEdit(.Hover { id: 0 })) })
+        for (word, p) in [("Styles", EditPane.Styles), ("HTML", EditPane.Html), ("Diff", EditPane.Diff)] { v.button_box(word, word, .Fixed(58.0), .Fixed(20.0), if e.pane == p { on } else { off }, .DevToolsEdit(.Show(p))) }
+        // Always there, so nothing moves under the pointer when it has something to do.
+        if e.node_changed() { v.button_box("revert", "Revert Node", .Fixed(90.0), .Fixed(20.0), push, .DevToolsEdit(.RevertNode)) } else { v.text_box("revert_off", "Revert Node", .Fixed(90.0), .Fixed(15.0), idle) }
+    }
+    match e.pane {
+        .Styles => draw_edit_styles(s, mut v, t, push)
+        .Html => draw_edit_html(s, mut v, t, wide)
+        .Diff => draw_edit_diff(s, mut v, t)
+    }
+}
+
+priv fn Decl.fits(d: Decl, q: str) -> bool { q == "" || lower(d.name).contains(q) || lower(d.value).contains(q) }
+
+priv fn draw_edit_styles(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, push: ui.StyleId) {
+    let e = s.browser.devtools.edit
+    let ink = edit_inks(s.theme)
+    let strip = v.style(ui.Style { pad: ui.Insets { left: 10.0, right: 8.0 } })
+    let find = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), bg: .Some(t.bg), radius: 4.0, border_w: 1.0, border: .Some(t.border), pressed_border: .Some(t.accent), pad: ui.Insets { left: 6.0, right: 6.0 } })
+    let rule = v.style(ui.Style { pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 }, clip_children: true })
+    let line = v.style(ui.Style { bg: .Some(t.border) })
+    let head = v.style(ui.Style { font: mono(12.0), color: .Some(t.text), clip_children: true })
+    let quiet = v.style(ui.Style { font: mono(11.0), color: .Some(ink.quiet) })
+    let brace = v.style(ui.Style { font: mono(12.0), color: .Some(t.muted) })
+    let name = v.style(ui.Style { font: mono(12.0), color: .Some(ink.tag), hover_bg: .Some(t.border.with_alpha(0.5)), radius: 3.0, pad: ui.Insets { left: 4.0, right: 4.0 }, clip_children: true })
+    let value = v.style(ui.Style { font: mono(12.0), color: .Some(t.text), hover_bg: .Some(t.border.with_alpha(0.5)), radius: 3.0, pad: ui.Insets { left: 4.0, right: 4.0 }, clip_children: true })
+    let dead = v.style(ui.Style { font: mono(12.0), color: .Some(t.subtle.with_alpha(0.55)), hover_bg: .Some(t.border.with_alpha(0.5)), radius: 3.0, pad: ui.Insets { left: 4.0, right: 4.0 }, clip_children: true })
+    let field = v.style(ui.Style { font: mono(12.0), color: .Some(t.text), bg: .Some(t.surface), radius: 3.0, border_w: 1.0, border: .Some(t.accent), pressed_border: .Some(t.accent), pad: ui.Insets { left: 3.0, right: 3.0 } })
+    let box_on = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_BOLD), text_align: .Some(.Center), color: .Some(t.muted), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 3.0, border_w: 1.0, border: .Some(t.border), pad: ui.Insets.zero() })
+    let dot = v.style(ui.Style { bg: .Some(ink.amber), radius: 3.0 })
+    let add = v.style(ui.Style { font: mono(11.0), text_align: .Some(.Center), color: .Some(ink.quiet), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 3.0 })
+    let hint_on = v.style(ui.Style { font: mono(11.0), text_align: .Some(.Center), color: .Some(t.text), bg: .Some(t.accent.with_alpha(0.25)), radius: 3.0, pad: ui.Insets { left: 5.0, right: 5.0 } })
+    let hint_off = v.style(ui.Style { font: mono(11.0), text_align: .Some(.Center), color: .Some(t.muted), bg: .Some(t.surface), hover_bg: .Some(t.border), radius: 3.0, pad: ui.Insets { left: 5.0, right: 5.0 } })
+    let q = lower(e.filter.value.trim())
+    let hints = e.hints()
+    v.row("find", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0, style: strip }) { mut v =>
+        v.text_field("filter", "Filter styles (font, color, margin…)", e.filter, ui.FieldSpec { h: .Fixed(22.0), style: find }, { move c => .DevToolsEdit(.Filter(c)) })
+        v.on_key(.Escape, ui.Mods {}, .DevToolsEdit(.Leave))
+        v.button_box("add", "+ Style", .Fixed(58.0), .Fixed(22.0), push, .DevToolsEdit(.AddDecl { block: 0 }))
+    }
+    v.scroll("rules", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let shown = 0u64
+        for b in e.blocks {
+            if (q != "" && b.id != 0 && !b.decls.any({ d => d.fits(q) })) || shown > 160 { continue }
+            v.col_at("block", b.id, ui.Box { w: .Fill, h: .Hug, style: rule }) { mut v =>
+                for i in 0..b.wraps.len() { v.text_box("w$i", sanitize_devtools_text(b.wraps[i], 160), .Fill, .Fixed(16.0), quiet) }
+                v.row("head", ui.Box { h: .Fixed(EDIT_ROW), align: .Center, gap: 5.0 }) { mut v =>
+                    if b.id != 0 && b.changed() { v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot }) }
+                    v.text_box("sel", "${sanitize_devtools_text(b.selector, 200)} {", .Fill, .Fixed(18.0), head)
+                    v.text("from", if b.id == 0 { "inline" } else { "${sanitize_devtools_text(b.source, 40)} · ${b.matches} ${if b.matches == 1 { "match" } else { "matches" }}" }, quiet)
+                }
+                v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), { move ev =>
+                    if b.id == 0 { return hover_reply(ev.kind, e.hover, e.sel, .DevToolsEdit(.Hover { id: e.sel }), .DevToolsEdit(.Hover { id: 0 })) }
+                    hover_reply(ev.kind, e.hover_rule, b.id, .DevToolsEdit(.HoverRule { id: b.id }), .DevToolsEdit(.HoverRule { id: 0 }))
+                })
+                for i in 0..b.decls.len() {
+                    let d = b.decls[i]
+                    if !d.fits(q) { continue }
+                    shown += 1
+                    let at: Option<CellSide> = if e.cell is .Some(c) && c.block == b.id && c.ix == i { .Some(c.side) } else { .None }
+                    v.row_at("decl", i, ui.Box { h: .Fixed(EDIT_ROW), align: .Center, gap: 3.0 }) { mut v =>
+                        v.spacer("in", .Fixed(8.0), .Fixed(1.0))
+                        v.button_box("on", if d.on { "✓" } else { "" }, .Fixed(13.0), .Fixed(13.0), box_on, .DevToolsEdit(.Check { block: b.id, ix: i }))
+                        if at == .Some(CellSide.Name) { draw_edit_cell(e, mut v, "name_in", "property", .Fixed(156.0), field) }
+                        else { v.button_box("name", sanitize_devtools_text(d.name, 80), .Fixed(156.0), .Fixed(18.0), if d.on { name } else { dead }, .DevToolsEdit(.Cell(Cell { block: b.id, ix: i, side: .Name }))) }
+                        v.text("colon", ":", brace)
+                        if find_color(d.name, d.value) is .Some((from, to)) && parse_css_color(d.value[from..to]) is .Some(c) {
+                            let chip = v.style(ui.Style { bg: .Some(ui.Color.srgb(c.r.to_u8(), c.g.to_u8(), c.b.to_u8(), c.a.to_f32())), radius: 3.0, border_w: 1.0, border: .Some(ink.quiet), pad: ui.Insets.zero() })
+                            v.button_box("swatch", "", .Fixed(13.0), .Fixed(13.0), chip, .DevToolsEdit(.Swatch { block: b.id, ix: i }))
+                            v.describe_click_label("Pick a color")
+                        }
+                        if at == .Some(CellSide.Value) { draw_edit_cell(e, mut v, "value_in", "value", .Fill, field) }
+                        else { v.button_box("value", sanitize_devtools_text(d.value, 300), .Fill, .Fixed(18.0), if d.on { value } else { dead }, .DevToolsEdit(.Cell(Cell { block: b.id, ix: i, side: .Value }))) }
+                    }
+                    if at == .Some(CellSide.Name) && !hints.is_empty() {
+                        v.row("hints", ui.Box { h: .Fixed(22.0), align: .Center, gap: 4.0 }) { mut v =>
+                            v.spacer("in", .Fixed(27.0), .Fixed(1.0))
+                            for k in 0..hints.len() { v.button_box("h$k", hints[k], .Hug, .Fixed(18.0), if k == e.hint { hint_on } else { hint_off }, .DevToolsEdit(.Hint { name: hints[k].clone() })) }
+                        }
+                    }
+                }
+                v.row("foot", ui.Box { h: .Fixed(18.0), align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("brace", "}", brace)
+                    v.button_box("more", "+ add declaration", .Fixed(150.0), .Fixed(16.0), add, .DevToolsEdit(.AddDecl { block: b.id }))
+                }
+            }
+            v.row_at("line", b.id, ui.Box { h: .Fixed(1.0), style: line }) { mut _v => }
+        }
+    }
+}
+
+/// The field a name or value is edited in.
+priv fn draw_edit_cell(e: EditState, mut v: ui.View<Msg>, key: str, what: str, wide: ui.Sizing, field: ui.StyleId) {
+    v.text_field(key, what, e.field, ui.FieldSpec { w: wide, h: .Fixed(18.0), style: field }, { move c => .DevToolsEdit(.CellEdit(c)) })
+    v.on_key(.Enter, ui.Mods {}, .DevToolsEdit(.CellNext))
+    v.on_key(.Tab, ui.Mods {}, .DevToolsEdit(.CellNext))
+    v.on_key(.Tab, ui.Mods { shift: true }, .DevToolsEdit(.CellBack))
+    v.on_key(.Escape, ui.Mods {}, .DevToolsEdit(.Leave))
+    if e.field.value == "" { v.on_key(.Backspace, ui.Mods {}, .DevToolsEdit(.CellErase)) }
+    for (arrow, up) in [(ui.KeyIn.Up, true), (ui.KeyIn.Down, false)] {
+        v.on_key(arrow, ui.Mods {}, .DevToolsEdit(.CellNudge { up, shift: false, alt: false }))
+        v.on_key(arrow, ui.Mods { shift: true }, .DevToolsEdit(.CellNudge { up, shift: true, alt: false }))
+        v.on_key(arrow, ui.Mods { opt: true }, .DevToolsEdit(.CellNudge { up, shift: false, alt: true }))
+    }
+}
+
+priv fn draw_edit_html(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, wide: f32) {
+    let e = s.browser.devtools.edit
+    let ink = edit_inks(s.theme)
+    let words = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted), pad: ui.Insets { left: 10.0, right: 10.0 } })
+    let bare = v.style(ui.Style { pad: ui.Insets { left: 10.0, right: 0.0 }, clip_children: true })
+    let here = v.style(ui.Style { bg: .Some(t.border.with_alpha(0.45)), pad: ui.Insets { left: 10.0, right: 0.0 }, clip_children: true })
+    let ink_of: Vec<ui.StyleId> = []
+    for c in [t.text, ink.tag, ink.attr, ink.value, ink.quiet, ink.quiet] { ink_of.push(v.style(ui.Style { font: mono(12.0), color: .Some(c) })) }
+    // The coloured line shows through the field above it. One that scrolls sideways can't line up, so there the field shows itself.
+    let through = v.style(ui.Style { font: mono(12.0), color: .Some(ui.Color.clear()), caret_ink: .Some(t.accent), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let solid = v.style(ui.Style { font: mono(12.0), color: .Some(t.text), caret_ink: .Some(t.accent), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let cw = v.measure_text("0000000000", mono(12.0)) / 10.0
+    v.scroll("html", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 24.0 } }) { mut v =>
+        if e.big { v.text_box("big", "This element is too big to edit as HTML. Select one inside it.", .Fill, .Fixed(EDIT_ROW), words) }
+        let mode: HtmlMode = .Text
+        for i in 0..std.num.min(e.lines.len(), EDIT_MAX_LINES) {
+            let l = e.lines[i]
+            let mine = e.line_at == .Some(i)
+            let indent = (l.indent * 2).to_f32() * cw
+            let long = l.text.len().to_f32() * cw > wide - indent - 40.0
+            let parts = highlight_html(l.text, mut mode)
+            v.row_at("line", i, ui.Box { h: .Fixed(18.0), align: .Center, style: if mine { here } else { bare } }) { mut v =>
+                if indent > 0.0 { v.spacer("ind", .Fixed(indent), .Fixed(1.0)) }
+                v.stack("stack", ui.Box { w: .Fill, h: .Fixed(18.0) }) { mut v =>
+                    if !(mine && long) {
+                        v.row("ink", ui.Box { w: .Fixed(EDIT_WIDE), h: .Fixed(18.0), align: .Center }) { mut v =>
+                            for k in 0..std.num.min(parts.len(), 40) {
+                                let of = match parts[k].0 { .Text => 0u64, .Tag => 1u64, .Attr => 2u64, .Value => 3u64, .Mark => 4u64, .Comment => 5u64 }
+                                v.text("p$k", sanitize_devtools_text(parts[k].1, 1_000), ink_of[of])
+                            }
+                        }
+                    }
+                    if mine {
+                        v.text_field("in", "", e.line, ui.FieldSpec { h: .Fixed(18.0), style: if long { solid } else { through } }, { move c => .DevToolsEdit(.LineEdit(c)) })
+                        v.on_key(.Enter, ui.Mods {}, .DevToolsEdit(.LineSplit))
+                        v.on_key(.Escape, ui.Mods {}, .DevToolsEdit(.Leave))
+                        v.on_key(.Up, ui.Mods {}, .DevToolsEdit(.LineMove { down: false }))
+                        v.on_key(.Down, ui.Mods {}, .DevToolsEdit(.LineMove { down: true }))
+                        if i > 0 && e.line.selection.is_empty() && e.line.selection.caret == 0 { v.on_key(.Backspace, ui.Mods {}, .DevToolsEdit(.LineJoin)) }
+                    }
+                }
+            }
+            if !mine {
+                v.on_input_masked(ui.InputMask.of(.Down), { move ev => if ev.kind is .Down { button: .Left, .. } {
+                    let x = std.f32.max(0.0, ev.x - 10.0 - indent)
+                    .Send(.DevToolsEdit(.Line { ix: i, column: if cw > 0.0 { (x / cw + 0.5).to_u64() } else { 0 } }))
+                } else { .Pass } })
+            }
+        }
+        if e.lines.len() > EDIT_MAX_LINES { v.text_box("more", "${e.lines.len() - EDIT_MAX_LINES} more lines. Select an element inside this one to edit them.", .Fill, .Fixed(EDIT_ROW), words) }
+    }
+}
+
+priv fn draw_edit_diff(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
+    let e = s.browser.devtools.edit
+    let ink = edit_inks(s.theme)
+    let pad = ui.Insets { left: 10.0, right: 10.0 }
+    let same = v.style(ui.Style { font: mono(12.0), color: .Some(t.muted), pad, clip_children: true })
+    let title = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text), pad, clip_children: true })
+    let gone = v.style(ui.Style { font: mono(12.0), color: .Some(ink.red), bg: .Some(ink.red_bg), pad, clip_children: true })
+    let new = v.style(ui.Style { font: mono(12.0), color: .Some(ink.green), bg: .Some(ink.green_bg), pad, clip_children: true })
+    v.scroll("diff", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 16.0 } }) { mut v =>
+        if e.diff.is_empty() { v.text_box("none", "No changes on this element yet. Edit its styles, HTML or text to see them here.", .Fill, .Fixed(EDIT_ROW), same) }
+        for i in 0..std.num.min(e.diff.len(), EDIT_MAX_LINES) {
+            let l = e.diff[i]
+            let (sign, st) = match l.sign { .Title => ("", title), .Gone => ("- ", gone), .New => ("+ ", new), .Same | .Gap => ("  ", same) }
+            v.text_box("d$i", "$sign${sanitize_devtools_text(l.text, 400)}", .Fill, .Fixed(18.0), st)
+        }
+    }
+}
+
+/// Brings the selected row into view, once it is drawn.
+fn Shown.turn_edit(mut w: Shown) -> bool {
+    let e = w.scene.browser.devtools.edit
+    if e.reveal == 0 { return false }
+    let id = e.sel
+    w.scene.browser.devtools.edit.reveal -= 1
+    let .Some(ix) = w.runner.find_slot(.Main) else { return false }
+    let .Some(slot) = w.runner.take_slot(ix) else { return false }
+    if slot.session.scene.rect_of(edit_tree_id()) is .Some(all) && slot.session.scene.rect_of(edit_tree_id().child("node").index(id)) is .Some(row) {
+        w.scene.browser.devtools.edit.reveal = 0
+        if row.y < all.y || row.y + row.h > all.y + all.h {
+            let dy = row.y - all.y - all.h / 3.0
+            slot.session.scene.input_with(mut w.scene, .Wheel { x: all.x + all.w / 2.0, y: all.y + all.h / 2.0, dy }, draw_scene, { mut s, move m, move c => update_scene(mut s, move m, mut c); move c })
+        }
+    }
+    w.runner.restore_slot(ix, move slot)
+    true
+}
+
+// ---- Tables
+
+/// Each with a space before it.
+priv const COLOR_NAMES: str = " aliceblue=f0f8ff antiquewhite=faebd7 aqua=00ffff aquamarine=7fffd4 azure=f0ffff beige=f5f5dc bisque=ffe4c4 black=000000 blanchedalmond=ffebcd blue=0000ff blueviolet=8a2be2 brown=a52a2a burlywood=deb887 cadetblue=5f9ea0 chartreuse=7fff00 chocolate=d2691e coral=ff7f50 cornflowerblue=6495ed cornsilk=fff8dc crimson=dc143c cyan=00ffff darkblue=00008b darkcyan=008b8b darkgoldenrod=b8860b darkgray=a9a9a9 darkgreen=006400 darkgrey=a9a9a9 darkkhaki=bdb76b darkmagenta=8b008b darkolivegreen=556b2f darkorange=ff8c00 darkorchid=9932cc darkred=8b0000 darksalmon=e9967a darkseagreen=8fbc8f darkslateblue=483d8b darkslategray=2f4f4f darkslategrey=2f4f4f darkturquoise=00ced1 darkviolet=9400d3 deeppink=ff1493 deepskyblue=00bfff dimgray=696969 dimgrey=696969 dodgerblue=1e90ff firebrick=b22222 floralwhite=fffaf0 forestgreen=228b22 fuchsia=ff00ff gainsboro=dcdcdc ghostwhite=f8f8ff gold=ffd700 goldenrod=daa520 gray=808080 green=008000 greenyellow=adff2f grey=808080 honeydew=f0fff0 hotpink=ff69b4 indianred=cd5c5c indigo=4b0082 ivory=fffff0 khaki=f0e68c lavender=e6e6fa lavenderblush=fff0f5 lawngreen=7cfc00 lemonchiffon=fffacd lightblue=add8e6 lightcoral=f08080 lightcyan=e0ffff lightgoldenrodyellow=fafad2 lightgray=d3d3d3 lightgreen=90ee90 lightgrey=d3d3d3 lightpink=ffb6c1 lightsalmon=ffa07a lightseagreen=20b2aa lightskyblue=87cefa lightslategray=778899 lightslategrey=778899 lightsteelblue=b0c4de lightyellow=ffffe0 lime=00ff00 limegreen=32cd32 linen=faf0e6 magenta=ff00ff maroon=800000 mediumaquamarine=66cdaa mediumblue=0000cd mediumorchid=ba55d3 mediumpurple=9370db mediumseagreen=3cb371 mediumslateblue=7b68ee mediumspringgreen=00fa9a mediumturquoise=48d1cc mediumvioletred=c71585 midnightblue=191970 mintcream=f5fffa mistyrose=ffe4e1 moccasin=ffe4b5 navajowhite=ffdead navy=000080 oldlace=fdf5e6 olive=808000 olivedrab=6b8e23 orange=ffa500 orangered=ff4500 orchid=da70d6 palegoldenrod=eee8aa palegreen=98fb98 paleturquoise=afeeee palevioletred=db7093 papayawhip=ffefd5 peachpuff=ffdab9 peru=cd853f pink=ffc0cb plum=dda0dd powderblue=b0e0e6 purple=800080 rebeccapurple=663399 red=ff0000 rosybrown=bc8f8f royalblue=4169e1 saddlebrown=8b4513 salmon=fa8072 sandybrown=f4a460 seagreen=2e8b57 seashell=fff5ee sienna=a0522d silver=c0c0c0 skyblue=87ceeb slateblue=6a5acd slategray=708090 slategrey=708090 snow=fffafa springgreen=00ff7f steelblue=4682b4 tan=d2b48c teal=008080 thistle=d8bfd8 tomato=ff6347 turquoise=40e0d0 violet=ee82ee wheat=f5deb3 white=ffffff whitesmoke=f5f5f5 yellow=ffff00 yellowgreen=9acd32"
+
+/// The names of properties, those that are used most first.
+priv const CSS_NAMES: str = "color background background-color font-size font-weight font-family line-height letter-spacing text-align margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left gap display flex flex-direction align-items justify-content grid-template-columns border border-radius border-color box-shadow opacity width max-width min-width height max-height min-height position top right bottom left z-index overflow transform transition accent-color align-content align-self anchor-name anchor-scope animation animation-composition animation-delay animation-direction animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility background-attachment background-blend-mode background-clip background-image background-origin background-position background-repeat background-size block-size border-block-end-color border-block-end-style border-block-end-width border-block-start-color border-block-start-style border-block-start-width border-bottom border-bottom-color border-bottom-left-radius border-bottom-right-radius border-bottom-style border-bottom-width border-collapse border-end-end-radius border-end-start-radius border-image-outset border-image-repeat border-image-slice border-image-source border-image-width border-inline-end-color border-inline-end-style border-inline-end-width border-inline-start-color border-inline-start-style border-inline-start-width border-left border-left-color border-left-style border-left-width border-right border-right-color border-right-style border-right-width border-start-end-radius border-start-start-radius border-style border-top border-top-color border-top-left-radius border-top-right-radius border-top-style border-top-width border-width box-decoration-break box-sizing break-after break-before break-inside caption-side caret-color clear clip clip-path clip-rule color-scheme column-count column-fill column-gap column-rule column-rule-color column-rule-style column-rule-width column-span column-width columns contain container container-name container-type content content-visibility counter-increment counter-reset counter-set cursor direction empty-cells field-sizing fill fill-opacity fill-rule filter flex-basis flex-flow flex-grow flex-shrink flex-wrap float font font-feature-settings font-kerning font-stretch font-style forced-color-adjust grid grid-area grid-auto-columns grid-auto-flow grid-auto-rows grid-column grid-column-end grid-column-start grid-row grid-row-end grid-row-start grid-template grid-template-areas grid-template-rows hyphens image-orientation image-rendering inline-size inset inset-block-end inset-block-start inset-inline-end inset-inline-start isolation justify-items justify-self line-break list-style list-style-image list-style-position list-style-type margin-block margin-block-end margin-block-start margin-inline margin-inline-end margin-inline-start mask mask-clip mask-composite mask-image mask-origin mask-position mask-repeat mask-size max-block-size max-inline-size min-block-size min-inline-size mix-blend-mode object-fit object-position order orphans outline outline-color outline-offset outline-style outline-width overflow-anchor overflow-wrap overflow-x overflow-y overlay overscroll-behavior-x overscroll-behavior-y padding-block padding-block-end padding-block-start padding-inline padding-inline-end padding-inline-start paint-order perspective perspective-origin place-content place-items place-self pointer-events print-color-adjust quotes resize rotate row-gap scale scroll-behavior scroll-margin scroll-margin-block-end scroll-margin-block-start scroll-margin-bottom scroll-margin-inline-end scroll-margin-inline-start scroll-margin-left scroll-margin-right scroll-margin-top scroll-padding scroll-padding-block-end scroll-padding-block-start scroll-padding-bottom scroll-padding-inline-end scroll-padding-inline-start scroll-padding-left scroll-padding-right scroll-padding-top scroll-snap-align scroll-snap-stop scroll-snap-type scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width tab-size table-layout text-align-last text-anchor text-decoration text-decoration-color text-decoration-line text-decoration-skip-ink text-decoration-style text-decoration-thickness text-indent text-justify text-orientation text-overflow text-rendering text-shadow text-transform text-underline-offset text-underline-position text-wrap-mode text-wrap-style touch-action transform-box transform-origin transform-style transition-behavior transition-delay transition-duration transition-property transition-timing-function translate unicode-bidi user-select vector-effect vertical-align visibility white-space-collapse widows will-change word-break word-spacing writing-mode zoom"

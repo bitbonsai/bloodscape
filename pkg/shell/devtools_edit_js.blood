@@ -1,0 +1,640 @@
+/// The half of live editing that runs in the page, in a world of its own: it reads the document, draws over it and carries
+/// out what `devtools_edit.blood` asks for. It is told so in JSON, and tells the window what the person did in the page.
+///
+/// It trusts nothing there. What it draws is in a closed shadow root, text from the page goes in as text, and events that a
+/// page made up don't count. `stop` puts the page back as it was.
+namespace shell
+
+pub const EDIT_JS: str = r#"(function () {
+  'use strict';
+  var G = globalThis, D = document;
+  if (G.__bsEdit) G.__bsEdit.run({ c: 'stop' });
+
+  var ROWS = 120, STEP = 80, TEXT = 2000, HTML = 200000, HITS = 200;
+  var MONO = 'ui-monospace,Menlo,Monaco,monospace', SANS = '-apple-system,BlinkMacSystemFont,sans-serif';
+
+  // ---- Names for nodes and rules. The page never sees them.
+  var ids = new WeakMap(), refs = new Map(), last = 0;
+  function idOf(x) { var i = ids.get(x); if (!i) { i = ++last; ids.set(x, i); refs.set(i, new WeakRef(x)); } return i; }
+  function name(i, x) { ids.set(x, i); refs.set(i, new WeakRef(x)); }
+  function get(i) { var r = refs.get(i); return (r && r.deref()) || null; }
+
+  var edges = new WeakMap(), open = new WeakSet(), sel = null, pane = 'styles', active = true, picking = false, top = 0;
+  var editing = null, recs = [], rules = new Map(), foreign = new Map(), sent = '', stopped = false;
+
+  function out(e) { try { G.__bsEvent(JSON.stringify(e)); } catch (x) {} }
+  function tagOf(e) { return String(e.localName || '').slice(0, 80); }
+  function classes(e) { return String(e.getAttribute('class') || '').trim().split(/\s+/).filter(Boolean); }
+  function label(e) {
+    if (!e) return '';
+    var s = '<' + tagOf(e), id = e.getAttribute('id'), c = classes(e).slice(0, 2);
+    if (id) s += '#' + id.slice(0, 60);
+    if (c.length) s += '.' + c.join('.').slice(0, 80);
+    return s + '>';
+  }
+  function squash(s) { return s.replace(/\s+/g, ' '); }
+  // Markup as the page wrote it, without what we add to it.
+  function markup(e) {
+    if (!e) return '';
+    var on = editing && (e === editing.el || e.contains(editing.el)), own = e.contains(host) || (layer && e.contains(layer));
+    if (!on && !own) return e.outerHTML;
+    if (on) { if (editing.was === null) editing.el.removeAttribute('contenteditable'); else editing.el.setAttribute('contenteditable', editing.was); }
+    var copy = e.cloneNode(true);
+    if (on) editing.el.setAttribute('contenteditable', 'true');
+    if (own) for (var k of copy.querySelectorAll('bloodscape-overlay,style[data-bloodscape-override]')) k.remove();
+    return copy.outerHTML;
+  }
+
+  // ---- What the person changed, in order, each with its way back.
+  function recOf(e) { for (var r of recs) if (r.el === e) return r; return null; }
+  function touch(e) {
+    var r = recOf(e);
+    if (!r) { r = { el: e, id: idOf(e), before: markup(e), undo: [], style: false, text: false, html: false }; recs.push(r); }
+    return r;
+  }
+  function changed(r) { return squash(markup(r.el)) !== squash(r.before); }
+  function snapshot(e) {
+    var list = [];
+    (function walk(n) {
+      if (n === host || n === layer) return;
+      if (n.nodeType === 1) { var k = Array.from(n.childNodes); list.push([n, k]); k.forEach(walk); } else list.push([n, n.nodeValue]);
+    })(e);
+    return function () {
+      for (var p of list) {
+        var n = p[0], was = p[1];
+        if (typeof was === 'string' || was === null) { if (n.nodeValue !== was) n.nodeValue = was; continue; }
+        var now = n.childNodes, same = now.length === was.length;
+        for (var i = 0; same && i < was.length; i++) same = now[i] === was[i];
+        if (!same) n.replaceChildren.apply(n, was);
+      }
+    };
+  }
+  function setStyle(e, css, prop, val) {
+    var r = touch(e);
+    if (!r.style) {
+      var was = e.getAttribute('style');
+      r.style = true;
+      r.undo.push(function () { if (was === null) e.removeAttribute('style'); else e.style.cssText = was; });
+    }
+    if (prop) e.style.setProperty(prop, val); else e.style.cssText = css;
+    if (!e.style.cssText) e.removeAttribute('style');
+  }
+  function keepText(e) { var r = touch(e); if (!r.text) { r.text = true; r.undo.push(snapshot(e)); } }
+  // The copy takes over the names of the original, so the tree stays as it was.
+  function mirror(a, b) {
+    name(idOf(a), b);
+    if (open.has(a)) open.add(b);
+    var x = Array.from(a.childNodes), y = Array.from(b.childNodes);
+    if (x.length !== y.length) { x = Array.from(a.children || []); y = Array.from(b.children || []); }
+    for (var i = 0; i < x.length && i < y.length; i++) if (x[i].nodeName === y[i].nodeName) mirror(x[i], y[i]);
+  }
+  function rename(e) { if (ids.has(e)) name(ids.get(e), e); for (var k of e.childNodes) rename(k); }
+  function parse(e, html) {
+    if (e === D.body) { var d = new DOMParser().parseFromString(html, 'text/html'); return d.body && D.adoptNode(d.body); }
+    var t = D.createElement('template'), svg = e.namespaceURI === 'http://www.w3.org/2000/svg' && tagOf(e) !== 'svg';
+    t.innerHTML = svg ? '<svg>' + html + '</svg>' : html;
+    var n = t.content.firstElementChild;
+    return svg && n ? n.firstElementChild : n;
+  }
+  function fixed(e) { return e === D.documentElement || e === D.head || !e.parentNode; }
+  function setHtml(e, html) {
+    if (fixed(e)) return false;
+    var n = parse(e, html);
+    if (!n) return false;
+    var r = recOf(e), id = idOf(e);
+    // What we answer with has the new state. Telling the old one first would undo what is being typed.
+    endEdit(true);
+    if (r && r.html) {
+      // What was done inside is in the new markup, and goes back with the original.
+      recs = recs.filter(function (q) { return q === r || !e.contains(q.el); });
+      mirror(e, n); e.replaceWith(n); r.el = n; sel = n;
+      return true;
+    }
+    mirror(e, n);
+    e.replaceWith(n);
+    // The original leaves the page as it came, so all that was done inside it is part of this one change.
+    undo(function (q) { return q.el === e || e.contains(q.el); });
+    r = { el: n, id: id, before: markup(e), undo: [], html: true };
+    r.undo.push(function () { r.el.replaceWith(e); rename(e); });
+    recs.push(r);
+    sel = n;
+    return true;
+  }
+  function undo(which) {
+    for (var i = recs.length - 1; i >= 0; i--) {
+      if (!which(recs[i])) continue;
+      var r = recs.splice(i, 1)[0];
+      for (var k = r.undo.length - 1; k >= 0; k--) try { r.undo[k](); } catch (x) {}
+    }
+  }
+  function outer() { return recs.filter(function (r, i) { return changed(r) && !recs.some(function (q, j) { return j < i && q.el.contains(r.el); }); }); }
+
+  // ---- Rules. A sheet of another site can't be read from here: the window hands its text over, and what changes in it
+  // goes to a sheet of our own.
+  var layer = null, spare = null, blocked = false;
+  function override(css) {
+    if (layer && (!css || blocked)) { layer.remove(); layer = null; }
+    if (spare) { D.adoptedStyleSheets = Array.from(D.adoptedStyleSheets).filter(function (s) { return s !== spare; }); spare = null; }
+    if (!css) return;
+    if (!blocked) {
+      if (!layer) { layer = D.createElement('style'); layer.setAttribute('data-bloodscape-override', ''); }
+      layer.textContent = css;
+      if (!layer.isConnected) D.documentElement.appendChild(layer);
+      if (layer.sheet) return;
+      // The page's own policy refuses inline sheets. A constructed one is not inline.
+      blocked = true; layer.remove(); layer = null;
+    }
+    spare = new CSSStyleSheet();
+    spare.replaceSync(css);
+    D.adoptedStyleSheets = Array.from(D.adoptedStyleSheets).concat([spare]);
+  }
+  function resolve(s, up) { return !up ? s : s.indexOf('&') >= 0 ? s.replace(/&/g, ':is(' + up + ')') : s.split(',').map(function (x) { return ':is(' + up + ') ' + x.trim(); }).join(','); }
+  function holds(kind, r) {
+    try {
+      if (kind === 'media') return matchMedia(r.media.mediaText).matches;
+      if (kind === 'supports') return CSS.supports(r.conditionText);
+    } catch (x) {}
+    return true;
+  }
+  function walk(list, ctx, found, e) {
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i], c = ctx;
+      if (r.selectorText !== undefined && r.style) {
+        var s = resolve(r.selectorText, ctx.up), hit = false;
+        try { hit = e.matches(s); } catch (x) {}
+        if (hit && (r.style.length || rules.has(idOf(r)))) found.push({ r: r, s: s, wrap: ctx.wrap, src: ctx.src, far: ctx.far, n: found.length });
+        if (r.cssRules && r.cssRules.length) walk(r.cssRules, { up: s, wrap: ctx.wrap, src: ctx.src, far: ctx.far }, found, e);
+        continue;
+      }
+      if (r.styleSheet) { sheet(r.styleSheet, ctx, found, e, r.href); continue; }
+      if (!r.cssRules) continue;
+      var kind = ((/^@([a-z-]+)/i.exec(r.cssText || '') || [])[1] || '').toLowerCase(), pre = '';
+      if (/keyframes|font-face|page|property/.test(kind) || !holds(kind, r)) continue;
+      if (kind === 'media') pre = '@media ' + r.media.mediaText;
+      else if (kind === 'supports') pre = '@supports ' + r.conditionText;
+      else if (kind === 'layer') pre = r.name ? '@layer ' + r.name : '';
+      else if (kind === 'container') pre = '@container ' + (r.conditionText || '');
+      if (pre) c = { up: ctx.up, wrap: ctx.wrap.concat([pre]), src: ctx.src, far: ctx.far };
+      walk(r.cssRules, c, found, e);
+    }
+  }
+  var missing = [];
+  function sheet(s, ctx, found, e, href) {
+    if (!s || s === spare || s.disabled || (layer && s.ownerNode === layer)) return;
+    try { if (s.media && s.media.mediaText && !matchMedia(s.media.mediaText).matches) return; } catch (x) {}
+    var url = s.href || href || '', list = null, far = false;
+    try { list = s.cssRules; } catch (x) {
+      far = true;
+      var own = foreign.get(url);
+      if (own) list = own.cssRules; else if (url && !foreign.has(url) && missing.indexOf(url) < 0) missing.push(url);
+    }
+    if (!list) return;
+    var file = url ? url.split(/[?#]/)[0].split('/').pop() || url : '<style>';
+    walk(list, { up: ctx.up, wrap: ctx.wrap, src: file, far: far || ctx.far }, found, e);
+  }
+  // How strongly a selector counts, near enough to put the winner first.
+  function weight(s) {
+    s = s.replace(/:where\([^)]*\)/g, '').replace(/:(is|not|has)\(/g, '(');
+    var a = (s.match(/#[\w-]+/g) || []).length, b = (s.match(/\.[\w-]+|\[[^\]]*\]|:(?!:)[\w-]+/g) || []).length;
+    var t = (s.replace(/[#.:][\w-]+|\[[^\]]*\]/g, ' ').match(/[a-z][\w-]*/gi) || []).length;
+    return a * 10000 + b * 100 + t;
+  }
+  function matched(e) {
+    var found = [], ctx = { up: '', wrap: [], src: '', far: false };
+    missing = [];
+    for (var s of D.styleSheets) sheet(s, ctx, found, e);
+    if (D.adoptedStyleSheets) for (s of D.adoptedStyleSheets) sheet(s, ctx, found, e);
+    found.forEach(function (f) { f.w = weight(f.s); f.l = f.wrap.some(function (x) { return x.indexOf('@layer') === 0; }) ? 0 : 1; });
+    found.sort(function (a, b) { return b.l - a.l || b.w - a.w || b.n - a.n; });
+    return found.slice(0, 60).map(function (f) {
+      var i = idOf(f.r), n = 0;
+      if (!rules.has(i)) rules.set(i, { rule: f.r, was: f.r.style.cssText });
+      rules.get(i).sel = f.s;
+      try { n = D.querySelectorAll(f.s).length; } catch (x) {}
+      return { id: i, sel: f.s.slice(0, 4000), wrap: f.wrap, src: f.src.slice(0, 80), far: f.far, n: n, was: rules.get(i).was, css: f.r.style.cssText };
+    });
+  }
+
+  // ---- The tree, as rows.
+  function kids(n) {
+    var k = [];
+    for (var c of n.childNodes) {
+      if (c === host || c === layer) continue;
+      if (c.nodeType === 1 || c.nodeType === 8 || (c.nodeType === 3 && c.nodeValue.trim())) k.push(c);
+    }
+    return k;
+  }
+  function attrs(e) {
+    var a = [], n = 0;
+    for (var x of e.attributes) {
+      if (editing && e === editing.el && x.name === 'contenteditable') continue;
+      if (n++ >= 6) { a.push(['…', '']); break; }
+      a.push([x.name.slice(0, 40), x.value.slice(0, 80) + (x.value.length > 80 ? '…' : '')]);
+    }
+    return a;
+  }
+  var seen = false;
+  function tree() {
+    var rows = [], dirty = new Set();
+    if (!seen && D.body) { seen = true; open.add(D.body); }
+    for (var r of recs) if (changed(r)) dirty.add(r.el);
+    (function add(n, d) {
+      if (rows.length > 20000) return;
+      if (n.nodeType !== 1) { rows.push([idOf(n), d, n.nodeType === 3 ? 't' : 'c', '', [], n.nodeValue.length > TEXT ? 8 : 0, squash(n.nodeValue.slice(0, TEXT)).trim()]); return; }
+      var k = d < 64 ? kids(n) : [], o = k.length > 0 && open.has(n);
+      rows.push([idOf(n), d, 'e', tagOf(n), attrs(n), (k.length ? 1 : 0) | (o ? 2 : 0) | (dirty.has(n) ? 4 : 0), '']);
+      if (!o) return;
+      k.forEach(function (c) { add(c, d + 1); });
+      rows.push([idOf(n), d, 'x', tagOf(n), [], 0, '']);
+    })(D.documentElement, 0);
+    return rows;
+  }
+  function found() { if (sel && !sel.isConnected) { sel = get(idOf(sel)); if (sel && !sel.isConnected) sel = null; } }
+  function state(how) {
+    how = how || {};
+    found();
+    var rows = tree(), i = sel ? idOf(sel) : 0;
+    if (how.reveal && i) { var at = rows.findIndex(function (r) { return r[0] === i; }); if (at < top || at >= top + ROWS - 10) top = Math.max(0, at - 30); }
+    top = Math.max(0, Math.min(top, rows.length - ROWS));
+    var list = outer();
+    var s = {
+      sel: i, label: label(sel), pick: picking, rows: rows.slice(top, top + ROWS), above: top, below: Math.max(0, rows.length - top - ROWS),
+      nodes: list.map(function (r) { return { id: r.id, label: label(r.el) }; }), own: !!sel && list.some(near)
+    };
+    if (how.reveal) s.reveal = true;
+    if (how.now) s.now = sel && sel.style ? sel.style.cssText : '';
+    if (how.full) {
+      s.style = sel && sel.style ? sel.style.cssText : '';
+      s.css = sel ? matched(sel) : [];
+      s.missing = missing.slice(0, 20);
+    }
+    if (how.full || how.html) {
+      if (pane === 'html' && sel) { var h = fixed(sel) ? '' : markup(sel); s.html = h.length > HTML ? '' : h; s.big = !s.html; }
+      if (pane === 'diff' && sel) s.diff = diff(near);
+    }
+    if (how.pane) s.pane = how.pane;
+    return s;
+  }
+  function near(r) { return r.el === sel || sel.contains(r.el) || r.el.contains(sel); }
+  function diff(which) {
+    return outer().filter(which || Boolean).map(function (r) { return { label: label(r.el), before: r.before.slice(0, HTML), after: markup(r.el).slice(0, HTML) }; });
+  }
+  function push(how) { var s = state(how), t = JSON.stringify(s); if (t === sent) return; sent = t; out({ t: 'state', s: s }); }
+  function reply(how) { return sent = JSON.stringify(state(how)); }
+
+  // The page goes on changing by itself.
+  var due = 0, watch = new MutationObserver(function (list) {
+    if (due || !list.some(function (m) { return m.target !== host && m.target !== layer; })) return;
+    due = setTimeout(function () { due = 0; if (active && !stopped) push(); }, 250);
+  });
+  function look() { watch.observe(D, { childList: true, subtree: true, attributes: true, characterData: true }); }
+
+  // ---- What we draw over the page. Closed, so the page can't reach in, and its styles stay out.
+  var host = D.createElement('bloodscape-overlay');
+  host.style.cssText = 'all:initial!important;position:fixed!important;left:0!important;top:0!important;width:0!important;height:0!important;display:block!important;visibility:visible!important;opacity:1!important;transform:none!important;z-index:2147483647!important;pointer-events:none!important';
+  var root = host.attachShadow({ mode: 'closed' }), paint = new CSSStyleSheet();
+  paint.replaceSync([
+    '*{box-sizing:border-box}',
+    '.box,.hit,.pen{position:fixed;display:none;pointer-events:none;border-radius:3px}',
+    '.box{border:2px solid #e14b5a;background:rgba(225,75,90,.12)}',
+    '.box>b{position:absolute;left:-2px;top:-20px;background:#e14b5a;color:#fff;font:600 10px/12px ' + MONO + ';padding:4px 6px;border-radius:4px 4px 0 0;white-space:nowrap}',
+    '.box.low>b{top:0;border-radius:0 0 4px 0}',
+    '.hit{display:block;border:1.5px dashed #f0b44c;background:rgba(240,180,76,.1)}',
+    '.pen{border:2px solid #46c98b}',
+    '.net{position:fixed;left:0;top:0;width:100vw;height:100vh;display:none;cursor:crosshair;pointer-events:auto;background:rgba(0,0,0,0)}',
+    '.dot{position:fixed;display:none;width:22px;height:22px;margin:-11px 0 0 -11px;cursor:pointer;pointer-events:auto}',
+    '.dot>i{position:absolute;left:6px;top:6px;width:10px;height:10px;border-radius:50%;background:#e14b5a;border:2px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35)}',
+    '.dot.soft>i{opacity:.55}.dot:hover>i,.dot.on>i{opacity:1;left:4px;top:4px;width:14px;height:14px}',
+    '.hud,.pick{position:fixed;display:none;pointer-events:auto;background:#141821;color:#e6eaf2;border:1px solid #303746;border-radius:10px;font:12px/16px ' + SANS + ';box-shadow:0 12px 32px rgba(0,0,0,.48);cursor:default;user-select:none;-webkit-user-select:none}',
+    '.hud{width:260px;padding:10px 11px}',
+    '.head{display:flex;align-items:center;gap:6px;margin-bottom:8px;padding-bottom:7px;border-bottom:1px solid #2a303c}',
+    '.tag{font:600 12px/16px ' + MONO + ';color:#7cb7ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.dim{margin-left:auto;font:500 11px/16px ' + MONO + ';color:#8b95a7;flex-shrink:0}',
+    '.line{display:flex;gap:8px;height:18px;align-items:center;font-size:11px}',
+    '.line>span:first-child{width:62px;flex-shrink:0;color:#8b95a7}',
+    '.val{flex:1;min-width:0;font-family:' + MONO + ';overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.line.ink{cursor:pointer;border-radius:4px}.line.ink:hover{background:rgba(255,255,255,.07)}',
+    '.chip{display:inline-block;width:12px;height:12px;margin-right:5px;vertical-align:-2px;border-radius:3px;border:1px solid rgba(255,255,255,.35)}',
+    '.acts{display:flex;gap:5px;margin-top:9px}',
+    'button{all:unset;box-sizing:border-box;cursor:pointer;text-align:center}',
+    '.acts>button{flex:1;padding:5px 6px;font:500 11px/14px ' + SANS + ';border:1px solid #2a303c;background:#1e222b;border-radius:6px}',
+    '.acts>button:hover{background:#262c38}.acts>button.main{background:#e14b5a;border-color:#e14b5a;color:#fff}',
+    '.pick{width:312px;padding:10px}',
+    '.name{font:11px/14px ' + MONO + ';color:#8b95a7;margin-bottom:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.sv{position:relative;height:124px;border-radius:7px;margin-bottom:9px;cursor:crosshair;overflow:hidden}',
+    '.sv>u{position:absolute;left:0;top:0;right:0;bottom:0}',
+    '.sv>u:nth-child(1){background:linear-gradient(to right,#fff,rgba(255,255,255,0))}.sv>u:nth-child(2){background:linear-gradient(to top,#000,rgba(0,0,0,0))}',
+    '.at{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.6);pointer-events:none}',
+    '.bars{display:flex;gap:8px;align-items:center;margin-bottom:9px}.bars>div:last-child{flex:1}',
+    '.well{width:24px;height:24px;border-radius:6px;border:1px solid rgba(255,255,255,.25)}',
+    '.bar{position:relative;height:10px;border-radius:5px;margin:4px 0;cursor:pointer}.bar>.at{top:5px}',
+    '.hue{background:linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)}',
+    '.row{display:flex;align-items:center;gap:5px;height:26px}',
+    '.twist,.copy{width:18px;height:22px;color:#8b95a7;border-radius:4px;flex-shrink:0}.twist{font:11px/22px ' + MONO + '}',
+    '.copy{width:34px;font:500 10px/22px ' + SANS + '}',
+    '.twist:hover,.copy:hover{background:rgba(255,255,255,.1);color:#e6eaf2}',
+    '.fmt{width:46px;flex-shrink:0;border:1px solid #2a303c;background:#10131a;color:#8b95a7;font:600 10px/20px ' + MONO + ';border-radius:5px}',
+    '.fmt.on{background:rgba(225,75,90,.16);border-color:#e14b5a;color:#ff99a3}',
+    'input{all:unset;box-sizing:border-box;flex:1;min-width:0;height:24px;background:#0d1016;color:#e6eaf2;border:1px solid #2a303c;border-radius:5px;padding:0 7px;font:11px/22px ' + MONO + ';cursor:text}',
+    'input:focus{border-color:#e14b5a}'
+  ].join('\n'));
+  root.adoptedStyleSheets = [paint];
+  function el(tag, cls, text) { var e = D.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+  function add(p) { for (var i = 1; i < arguments.length; i++) p.appendChild(arguments[i]); return p; }
+  var net = el('div', 'net'), box = el('div', 'box'), boxTag = el('b'), hits = el('div'), pen = el('div', 'pen'), dot = el('div', 'dot'), hud = el('div', 'hud'), pick = el('div', 'pick');
+  add(box, boxTag); add(dot, el('i')); add(root, hits, box, pen, net, dot, hud, pick);
+
+  function put(b, r) { b.style.left = r.left + 'px'; b.style.top = r.top + 'px'; b.style.width = r.width + 'px'; b.style.height = r.height + 'px'; b.style.display = 'block'; }
+  function rect(n) { if (n.nodeType === 1) return n.getBoundingClientRect(); var g = D.createRange(); g.selectNode(n); return g.getBoundingClientRect(); }
+  var marked = null;
+  function mark(n) {
+    marked = n;
+    if (!n || !n.isConnected || n.nodeType === 8) { box.style.display = 'none'; return; }
+    var r = rect(n), e = n.nodeType === 1 ? n : n.parentElement;
+    put(box, r);
+    box.className = r.top < 22 ? 'box low' : 'box';
+    boxTag.textContent = label(e) + '  ' + Math.round(r.width) + '×' + Math.round(r.height);
+  }
+  function showHits(s) {
+    hits.replaceChildren();
+    if (!s) return;
+    var n = 0, list = [];
+    try { list = D.querySelectorAll(s); } catch (x) {}
+    for (var e of list) {
+      var r = e.getBoundingClientRect();
+      if ((!r.width && !r.height) || r.bottom < 0 || r.right < 0 || r.top > innerHeight || r.left > innerWidth) continue;
+      if (++n > HITS) break;
+      var b = el('div', 'hit'); hits.appendChild(b); put(b, r);
+    }
+  }
+  // Beside what it belongs to, and always whole within the page.
+  function place(b, r) {
+    b.style.display = 'block';
+    var w = b.offsetWidth, h = b.offsetHeight, x = r.right + 10, y = r.bottom - 10;
+    if (x + w > innerWidth - 8) x = r.left - w - 10 >= 8 ? r.left - w - 10 : Math.min(r.right, innerWidth) - w - 10;
+    if (y + h > innerHeight - 8) y = innerHeight - h - 8;
+    b.style.left = Math.max(8, x) + 'px';
+    b.style.top = Math.max(8, y) + 'px';
+  }
+
+  // ---- The dot in the corner, and what it tells.
+  var over = null, timer = 0;
+  function keep() { clearTimeout(timer); timer = 0; }
+  function hide() { keep(); over = null; dot.style.display = 'none'; dot.classList.remove('on'); hud.style.display = 'none'; if (!picking) mark(null); }
+  function later() { if (picker && picker.pin) return; keep(); timer = setTimeout(hide, 180); }
+  function showDot(e) {
+    keep();
+    if (over !== e) { over = e; hud.style.display = 'none'; dot.classList.remove('on'); mark(null); }
+    var r = e.getBoundingClientRect();
+    if (!r.width && !r.height) { hide(); return; }
+    dot.style.left = Math.max(8, Math.min(r.right, innerWidth - 8)) + 'px';
+    dot.style.top = Math.max(8, Math.min(r.bottom, innerHeight - 8)) + 'px';
+    dot.style.display = 'block';
+    dot.classList.toggle('soft', e !== sel);
+  }
+  function showHud() {
+    if (!over || !over.isConnected) return;
+    keep();
+    var e = over, r = e.getBoundingClientRect(), c = getComputedStyle(e), chips = [];
+    function line(k, v, prop) {
+      var l = el('div', prop ? 'line ink' : 'line'), t = el('span', 'val');
+      if (prop) { var s = el('i', 'chip'); chips.push([s, v]); t.appendChild(s); }
+      t.appendChild(D.createTextNode(v));
+      if (prop) l.addEventListener('click', function (ev) { if (ev.isTrusted) out({ t: 'open', id: idOf(e), prop: prop, color: v, label: label(e) + ' · ' + prop }); });
+      return add(l, el('span', '', k), t);
+    }
+    function act(text, cls, run) { var b = el('button', cls, text); b.addEventListener('click', function (ev) { if (ev.isTrusted) run(); }); return b; }
+    var bg = c.backgroundColor === 'rgba(0, 0, 0, 0)' ? 'transparent' : c.backgroundColor;
+    hud.replaceChildren(
+      add(el('div', 'head'), el('span', 'tag', label(e)), el('span', 'dim', Math.round(r.width) + '×' + Math.round(r.height))),
+      line('Font', c.fontFamily.split(',')[0].replace(/['\x22]/g, '') + ' · ' + c.fontSize), line('Color', c.color, 'color'), line('Bg', bg, 'background-color'),
+      line('Padding', c.padding), line('Radius', c.borderRadius),
+      add(el('div', 'acts'),
+        act('Styles', 'main', function () { jump(e, 'styles'); }), act('HTML', '', function () { jump(e, 'html'); }), act('Edit Text', '', function () { startEdit(e); })));
+    // In the page first: a strict page policy drops the style of what isn't.
+    chips.forEach(function (x) { x[0].style.background = x[1]; });
+    dot.classList.add('on');
+    mark(e);
+    place(hud, { left: 0, right: Math.min(r.right, innerWidth), bottom: Math.min(r.bottom, innerHeight) });
+  }
+  function jump(e, p) { closePick(); pane = p; select(e); hide(); push({ full: true, reveal: true, pane: p }); }
+  function select(e) {
+    sel = e || null;
+    for (var p = sel && sel.parentElement; p; p = p.parentElement) open.add(p);
+  }
+
+  // ---- Writing on the page itself.
+  function startEdit(e) {
+    endEdit();
+    closePick();
+    select(e);
+    keepText(e);
+    editing = { el: e, was: e.getAttribute('contenteditable') };
+    e.setAttribute('contenteditable', 'true');
+    hide();
+    e.focus();
+    put(pen, e.getBoundingClientRect());
+    push({ full: true, reveal: true });
+  }
+  function endEdit(quiet) {
+    if (!editing) return;
+    var x = editing;
+    editing = null;
+    if (x.was === null) x.el.removeAttribute('contenteditable'); else x.el.setAttribute('contenteditable', x.was);
+    pen.style.display = 'none';
+    try { x.el.blur(); } catch (y) {}
+    if (!stopped && !quiet) push({ html: true });
+  }
+
+  // ---- The colour picker. The window does the arithmetic: we say where the thumbs are, and it says what that is called.
+  var picker = null, ORDER = ['hex', 'rgb', 'hsl', 'oklch'], all = false, busy = false, next = null, rowsOf = {};
+  function say(e) {
+    if (busy) { next = e; return; }
+    busy = true;
+    out(e);
+    setTimeout(function () { if (busy) done(); }, 300);
+  }
+  function done() { busy = false; if (next) { var e = next; next = null; say(e); } }
+  function closePick(quiet) { if (!picker) return; picker = null; next = null; busy = false; pick.style.display = 'none'; if (!quiet) out({ t: 'closed' }); }
+  function drag(e, run) {
+    var down = false;
+    function at(v) { var r = e.getBoundingClientRect(); run(Math.max(0, Math.min(1, (v.clientX - r.left) / r.width)), Math.max(0, Math.min(1, (v.clientY - r.top) / r.height))); }
+    e.addEventListener('pointerdown', function (v) { if (!v.isTrusted) return; v.preventDefault(); down = true; try { e.setPointerCapture(v.pointerId); } catch (x) {} at(v); });
+    e.addEventListener('pointermove', function (v) { if (down && v.isTrusted) at(v); });
+    e.addEventListener('pointerup', function () { down = false; });
+    e.addEventListener('pointercancel', function () { down = false; });
+  }
+  function tell() { thumbs(); say({ t: 'color', h: picker.h, s: picker.s, v: picker.v, a: picker.a }); }
+  function thumbs() {
+    var p = picker, w = p.view;
+    w.sv.style.background = 'hsl(' + p.h + ',100%,50%)';
+    w.at.style.left = p.s * 100 + '%'; w.at.style.top = (1 - p.v) * 100 + '%';
+    w.hue.style.left = p.h / 3.6 + '%'; w.alpha.style.left = p.a * 100 + '%';
+  }
+  function words(skip) {
+    var p = picker;
+    for (var k in rowsOf) { rowsOf[k].pill.classList.toggle('on', k === p.fmt); if (k !== skip) rowsOf[k].field.value = p.f[k] || ''; }
+    p.view.well.style.background = p.f.rgb;
+    p.view.track.style.background = 'linear-gradient(to right,rgba(0,0,0,0),' + p.f.solid + '),repeating-linear-gradient(90deg,#3a4150 0,#3a4150 5px,#1c202a 5px,#1c202a 10px)';
+  }
+  function build() {
+    var p = picker, w = p.view = {};
+    w.sv = el('div', 'sv'); w.at = el('div', 'at'); w.well = el('div', 'well'); w.hue = el('div', 'at'); w.alpha = el('div', 'at'); w.track = el('div', 'bar');
+    add(w.sv, el('u'), el('u'), w.at);
+    var hue = add(el('div', 'bar hue'), w.hue), rows = el('div');
+    add(w.track, w.alpha);
+    drag(w.sv, function (x, y) { p.s = x; p.v = 1 - y; tell(); });
+    drag(hue, function (x) { p.h = Math.round(x * 360); tell(); });
+    drag(w.track, function (x) { p.a = Math.round(x * 100) / 100; tell(); });
+    rowsOf = {};
+    (all ? [p.fmt].concat(ORDER.filter(function (k) { return k !== p.fmt; })) : [p.fmt]).forEach(function (k, i) {
+      var twist = el(i ? 'span' : 'button', 'twist', i ? '' : all ? '▾' : '▸'), pill = el('button', 'fmt', k.toUpperCase()), field = el('input'), copy = el('button', 'copy', 'Copy');
+      field.spellcheck = false;
+      if (!i) twist.addEventListener('click', function (v) { if (v.isTrusted) { all = !all; build(); fit(); } });
+      pill.addEventListener('click', function (v) { if (v.isTrusted) { p.fmt = all ? k : ORDER[(ORDER.indexOf(p.fmt) + 1) % 4]; if (!all) build(); words(); out({ t: 'fmt', fmt: p.fmt }); } });
+      field.addEventListener('input', function (v) { if (v.isTrusted) say({ t: 'typed', fmt: k, text: field.value.slice(0, 200) }); });
+      copy.addEventListener('click', function (v) { if (v.isTrusted) { out({ t: 'copy', fmt: k }); copy.textContent = '✓'; setTimeout(function () { copy.textContent = 'Copy'; }, 900); } });
+      rowsOf[k] = { pill: pill, field: field };
+      add(rows, add(el('div', 'row'), twist, pill, field, copy));
+    });
+    pick.replaceChildren(el('div', 'name', p.label), w.sv, add(el('div', 'bars'), w.well, add(el('div'), hue, w.track)), rows);
+    thumbs(); words();
+  }
+  function fit() { var r = pick.getBoundingClientRect(); if (r.bottom > innerHeight - 8) pick.style.top = Math.max(8, innerHeight - r.height - 8) + 'px'; }
+  function openPick(m) {
+    picker = { h: m.h, s: m.s, v: m.v, a: m.a, f: m.f, fmt: m.fmt, label: m.label, pin: !!m.pin };
+    busy = false; next = null;
+    build();
+    var by = picker.pin && hud.style.display === 'block' ? hud : sel && sel.isConnected ? sel : null, r = by ? by.getBoundingClientRect() : { left: 0, right: 0, bottom: 0 };
+    place(pick, { left: r.left, right: Math.max(0, Math.min(r.right, innerWidth)), bottom: Math.max(0, Math.min(r.bottom, innerHeight)) });
+  }
+
+  // ---- What the person does on the page. A page can make events up, but those don't count.
+  var heard = [];
+  function on(name, run) { var f = function (e) { if (e.isTrusted && active && !stopped) run(e); }; window.addEventListener(name, f, { capture: true, passive: false }); heard.push([name, f]); }
+  function eat(e) { e.preventDefault(); e.stopImmediatePropagation(); }
+  function element(e) { var t = e.target; if (t && t.nodeType === 3) t = t.parentElement; return t && t.nodeType === 1 && t !== host ? t : null; }
+  function under(x, y) { for (var e of D.elementsFromPoint(x, y)) if (e !== host) return e; return null; }
+  function setPick(v) { picking = v; net.style.display = v ? 'block' : 'none'; if (v) { endEdit(); closePick(); hide(); } mark(null); }
+  net.addEventListener('mousemove', function (e) { if (e.isTrusted) mark(under(e.clientX, e.clientY)); });
+  net.addEventListener('mousedown', function (e) { e.preventDefault(); });
+  net.addEventListener('click', function (e) {
+    if (!e.isTrusted || !picking) return;
+    var t = under(e.clientX, e.clientY);
+    setPick(false);
+    select(t);
+    push({ full: true, reveal: true });
+  });
+  dot.addEventListener('mouseenter', function (e) { if (e.isTrusted) showHud(); });
+  dot.addEventListener('mouseleave', later);
+  dot.addEventListener('click', function (e) { if (!e.isTrusted || !over) return; select(over); dot.classList.remove('soft'); push({ full: true, reveal: true }); });
+  hud.addEventListener('mouseenter', keep);
+  hud.addEventListener('mouseleave', later);
+  // What happens in our own boxes is not the page's to hear.
+  ['click', 'dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'pointermove', 'mousemove', 'keydown', 'keypress', 'keyup', 'input', 'change', 'beforeinput', 'contextmenu'].forEach(function (t) { root.addEventListener(t, function (e) { e.stopPropagation(); }); });
+  on('mousemove', function (e) {
+    if (picking || (picker && picker.pin)) return;
+    var t = element(e);
+    if (!t) return;
+    if (t === D.documentElement || t === D.body || (editing && editing.el.contains(t))) { if (over && !timer) later(); return; }
+    showDot(t);
+  });
+  on('mousedown', function (e) { if (picker && e.target !== host) { var pin = picker.pin; closePick(); if (pin) hide(); } });
+  on('click', function (e) { if (editing && element(e) && editing.el.contains(element(e))) e.preventDefault(); });
+  on('dblclick', function (e) {
+    var t = element(e);
+    if (picking || !t || t === D.documentElement || t === D.body || /^(input|textarea|select|video|audio|canvas|iframe|img)$/.test(tagOf(t)) || (editing && editing.el.contains(t))) return;
+    eat(e);
+    startEdit(t);
+  });
+  on('input', function (e) { if (editing && editing.el.contains(e.target)) { put(pen, editing.el.getBoundingClientRect()); push({ html: true }); } });
+  on('blur', function (e) { if (editing && e.target === editing.el) endEdit(); });
+  on('keydown', function (e) {
+    if (e.key === 'Escape') {
+      if (picker) { closePick(); hide(); } else if (picking) { setPick(false); push(); } else if (editing) endEdit(); else if (sel && (D.activeElement === D.body || !D.activeElement)) { select(null); push({ full: true }); } else return;
+      eat(e);
+      return;
+    }
+    if (editing && editing.el.contains(e.target)) e.stopImmediatePropagation();
+  });
+  on('scroll', function () { closePick(); hide(); showHits(''); if (editing) put(pen, editing.el.getBoundingClientRect()); });
+  on('resize', function () { hide(); showHits(''); if (editing) put(pen, editing.el.getBoundingClientRect()); });
+
+  function revertAll() {
+    endEdit();
+    for (var r of rules.values()) if (r.edited) { try { r.rule.style.cssText = r.was; } catch (x) {} r.edited = false; }
+    override('');
+    undo(function () { return true; });
+    found();
+  }
+  function stop() {
+    stopped = true;
+    setPick(false); endEdit(); closePick(true); keep(); clearTimeout(due); watch.disconnect();
+    for (var h of heard) window.removeEventListener(h[0], h[1], { capture: true });
+    revertAll();
+    host.remove();
+    delete G.__bsEdit;
+  }
+  function run(m) {
+    var e = m.id ? get(m.id) : null, r;
+    switch (m.c) {
+      case 'stop': stop(); return '';
+      case 'active': active = !!m.on; watch.disconnect(); if (active) { look(); return reply({ full: true }); } setPick(false); endEdit(); closePick(); hide(); showHits(''); return '';
+      case 'state': return reply({ full: true });
+      case 'at': select(under(m.x, m.y)); return reply({ full: true, reveal: true });
+      case 'pick': setPick(!!m.on); return reply();
+      case 'pane': pane = m.pane; return reply({ full: true });
+      case 'select': closePick(); select(e && e.nodeType !== 1 ? e.parentElement : e); return reply({ full: true });
+      case 'toggle': if (e) { if (open.has(e)) open.delete(e); else open.add(e); } return reply();
+      case 'more': top += m.down ? STEP : -STEP; return reply();
+      case 'hover': mark(e); return '';
+      case 'hits': showHits(m.id ? (rules.get(m.id) || {}).sel : ''); return '';
+      case 'text':
+        if (!e || e.nodeType !== 3 || !e.parentElement) return '';
+        keepText(e.parentElement);
+        // The white space around it isn't in the tree, so it stays.
+        if (!edges.has(e)) edges.set(e, [/^\s*/.exec(e.nodeValue)[0], /\s*$/.exec(e.nodeValue)[0]]);
+        r = edges.get(e);
+        e.nodeValue = r[0] + m.text + r[1];
+        return reply({ html: true });
+      case 'style': if (e && e.style) setStyle(e, m.css); return reply({ now: true });
+      case 'prop': if (e && e.style) setStyle(e, '', m.prop, m.value); return reply({ full: e === sel });
+      case 'rule': r = rules.get(m.id); if (r) { r.rule.style.cssText = m.css; r.edited = true; } return '';
+      case 'override': override(m.css); return '';
+      case 'sheet':
+        r = null;
+        if (m.text) try { r = new CSSStyleSheet(); r.replaceSync(m.text); } catch (x) { r = null; }
+        foreign.set(m.url, r);
+        return reply({ full: true });
+      case 'html': return e && setHtml(e, m.html) ? reply() : '';
+      case 'revert':
+        endEdit();
+        if (e) undo(function (q) { return q.el === e || e.contains(q.el) || q.el.contains(e); });
+        for (var i of m.rules || []) { r = rules.get(i); if (r && r.edited) { r.rule.style.cssText = r.was; r.edited = false; } }
+        return reply({ full: true });
+      case 'revertall': revertAll(); return reply({ full: true });
+      case 'diff': return JSON.stringify({ diff: diff() });
+      case 'picker': openPick(m); return '';
+      case 'color':
+        if (!picker) return '';
+        picker.f = m.f; picker.fmt = m.fmt;
+        if (m.typed) { picker.h = m.h; picker.s = m.s; picker.v = m.v; picker.a = m.a; thumbs(); }
+        words(m.typed);
+        if (picker.pin && over) showHud();
+        done();
+        return '';
+      case 'unpick': closePick(true); return '';
+    }
+    return '';
+  }
+  G.__bsEdit = { run: function (m) {
+    var r = '';
+    try { if (!host.isConnected) D.documentElement.appendChild(host); r = run(m); if (marked) mark(marked); } catch (x) { r = JSON.stringify({ error: String((x && x.message) || x).slice(0, 200) }); }
+    watch.takeRecords();
+    return r;
+  } };
+
+  D.documentElement.appendChild(host);
+  open.add(D.documentElement);
+  look();
+})()"#
