@@ -201,8 +201,10 @@ fn draw_pdf_bar(s: Scene, p: PdfPage, mut v: ui.View<Msg>) {
 }
 
 /// Puts `bytes` in `dir` under `name`, or the next free name like it. Never over another file, nor through a link.
-fn save_pdf(dir: str, name: str, bytes: [u8]) -> str needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return "" }
+/// The file has its quarantine mark before its first byte, so not even a crash leaves one without. Gives its path,
+/// "" when it couldn't be written, and whether macOS took the mark.
+fn save_pdf(dir: str, name: str, bytes: [u8], now_secs: u64) -> (str, bool) needs { std.sys.Fs, MacXattr } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return ("", false) }
     let clean = sanitize_download_name(name)
     if !clean.ascii_lower_str().ends_with(".pdf") { clean.push(".pdf") }
     let taken: Vec<str> = []
@@ -210,22 +212,23 @@ fn save_pdf(dir: str, name: str, bytes: [u8]) -> str needs { std.sys.Fs } {
         let leaf = unique_download_name(clean, taken)
         let path = std.path.join(dir, leaf)
         let fd = std.sys.Fs.open(path, .CreateNew) catch {
-            std.sys.IoError { kind, .. } => if kind is .Exists { taken.push(leaf); continue } else { return "" }
+            std.sys.IoError { kind, .. } => if kind is .Exists { taken.push(leaf); continue } else { return ("", false) }
         }
+        let marked = apply_quarantine_mark(path, now_secs)
         let wrote = (try std.sys.Fs.write_all(fd, bytes)).is_ok()
         let closed = (try std.sys.Fs.close(move fd)).is_ok()
-        if wrote && closed { return path }
+        if wrote && closed { return (path, marked) }
         let _ = try std.sys.Fs.remove(path)
-        return ""
+        return ("", false)
     }
-    ""
+    ("", false)
 }
 
 /// The open PDF, and which fetch it came from.
 pub struct PdfReader { fetch: u64, pub viewer: pdf.Viewer }
 
 /// Opens, draws, saves and closes the PDF of the tab on show. True when the window must redraw.
-fn Shown.turn_pdf(mut w: Shown, mut took: Option<f64>) -> bool needs { pdf.Native, ui.WindowHost, std.sys.Fs, std.sys.Env } {
+fn Shown.turn_pdf(mut w: Shown, mut took: Option<f64>) -> bool needs { pdf.Native, MacXattr, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let now = std.perf.now_ns()
     w.scene.pdf_at = 0
     let wanted = if w.scene.browser.gone == "" && w.scene.browser.page.pdf is .Some(p) && p.step is .Here | .Open { p.fetch } else { 0 }
@@ -263,17 +266,15 @@ fn Shown.turn_pdf(mut w: Shown, mut took: Option<f64>) -> bool needs { pdf.Nativ
         if std.mem.replace(mut p.save, false) {
             let dir = if w.scene.browser.downloads_dir == "" { default_downloads_dir() } else { w.scene.browser.downloads_dir.clone() }
             let bytes = r.viewer.file()
-            let path = save_pdf(dir, p.name, bytes)
+            let wall = std.sys.Clock.wall().ns
+            let (path, quarantined) = save_pdf(dir, p.name, bytes, if wall > 0 { (wall / 1_000_000_000).to_u64() } else { 0 })
             let name = if path == "" { sanitize_download_name(p.name) } else { path[(path.rfind("/") ?? 0) + 1..].clone() }
             let item = DownloadItem {
                 guid: "pdf-${p.fetch}-$now", filename: name, file_path: path.clone(), received: bytes.len(), total: bytes.len()
-                state: if path == "" { .Canceled } else { .Completed }
+                state: if path == "" { .Canceled } else { .Completed }, quarantined
             }
             w.scene.browser.downloads.push(item.clone())
             w.scene.browser.active_download = .Some(item)
-            if path != "" { w.scene.browser.pending_quarantine.push(path) }
-            // The mark is for the next turn.
-            w.scene.pdf_at = now + 1
             changed = true
         }
         if r.viewer.busy() { w.scene.pdf_at = now + PDF_SOON }

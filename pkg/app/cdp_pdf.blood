@@ -41,13 +41,18 @@ priv fn tell_pdf(mut c: Cdp) {
 priv fn drop_pdf(mut c: Cdp, mut p: web.Page) {
     let .Some(f) = std.mem.replace(mut c.pdf, .None) else { return }
     let _ = c.streams.remove(f.stream)
-    if c.downloads.find_index({ d => d.req == f.req }) is .Some(i) {
-        let id = net.ReqId { raw: f.req }
-        p.host.io.drop_response(id)
-        p.host.io.send(.Cancel(id))
-        let _ = try c.downloads.remove(i)
-        net_modes(mut c, mut p)
-    }
+    cancel_pdf(mut c, mut p, f.req)
+}
+
+/// Stops the request that brings the file, and lets go of what it has brought.
+priv fn cancel_pdf(mut c: Cdp, mut p: web.Page, req: u64) {
+    let i = c.downloads.find_index({ d => d.view && d.req == req }) ?? return
+    let _ = try c.downloads.remove(i)
+    let id = net.ReqId { raw: req }
+    p.host.io.drop_response(id)
+    p.host.io.send(.Cancel(id))
+    request_failed(mut c, req, "net::ERR_ABORTED", true)
+    net_modes(mut c, mut p)
 }
 
 /// The answer to navigation `nav` is a PDF: show an empty document for it and keep its body.
@@ -70,9 +75,15 @@ priv fn show_pdf(mut c: Cdp, mut p: web.Page, head: net.Head, nav: Nav) {
     tell_pdf(mut c)
 }
 
-/// More of the file is here. Clients hear of it every quarter of a megabyte.
-priv fn pdf_grew(mut c: Cdp, received: u64) {
+/// More of the file is here. Clients hear of it every quarter of a megabyte. A server that names no length, or a
+/// wrong one, may send without end: at the limit it is cut off.
+priv fn pdf_grew(mut c: Cdp, mut p: web.Page, received: u64) {
     let .Some(f) = c.pdf.clone() else { return }
+    if received > MAX_PDF {
+        cancel_pdf(mut c, mut p, f.req)
+        pdf_ended(mut c, std.bytes.Bytes.new(), true)
+        return
+    }
     if received < f.received + 262_144 { return }
     f.received = received
     c.pdf = .Some(move f)
