@@ -2,8 +2,8 @@
 
 *Living index — updated whenever we check `anomalyco/blood` releases/packages, macOS frameworks, or memory-saving patterns. Check this before building new subsystems so we reuse Blood's std/pkg libraries and avoid Chromium-scale bloat.*
 
-**Last updated:** 2026-12-29  
-**Navita Blood toolchain:** **`v0.0.26`** (published 2026-12-28, the latest upstream release on the date above — releases drop roughly daily!).
+**Last updated:** 2026-12-30  
+**Navita Blood toolchain:** **`v0.0.28`** (published 2026-12-30, the latest upstream release on the date above — releases drop roughly daily!).
 
 ---
 
@@ -29,6 +29,26 @@ Blood bundles first-party libraries directly in `anomalyco/blood/pkg/` (no exter
 | **`pkg/crypto`** (new in `v0.0.26`) | Swappable `crypto.Crypto` service with no capabilities: AES-GCM, Ed25519, HMAC, PBKDF2, Argon2 | Candidate for encrypting Profile data with a Keychain-held key *(unaudited, upstream says not for production)* |
 | **`pkg/mcp`, `pkg/jsonrpc`, `pkg/http`, `pkg/tls`, `pkg/watch`** | Networking, RPC, MCP, file watching | Agent space MCP control, local IPC, live config reload *(note: `pkg/tls` is unaudited — borrow macOS `SecTrust`/Network for real accounts)* |
 
+### New in `v0.0.27` and `v0.0.28`
+
+Checked against the release notes of [`v0.0.27`](https://github.com/anomalyco/blood/releases/tag/v0.0.27) and [`v0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28), their `UPGRADE.md` and the source at the tag. Speedups are upstream's claims, not measured here.
+
+| Addition | What it is | For Navita |
+|---|---|---|
+| **`tls.awslc`, `crypto.awslc`** (`v0.0.28`) | AWS-LC linked statically, as a backend for `tls.Tls` and `crypto.Crypto`. Runs on macOS too, and replaces `tls.openssl` and `crypto.openssl`. Needs `allow_ffi` | Not used. The network process does TLS in `pkg/tls12`. `tls.awslc` speaks TLS 1.3 only, so it can't replace that alone: sites on TLS 1.2 would stop loading |
+| **`motion.WheelEase`** (`v0.0.28`) | Smooth scrolling for wheels that turn in notches. `ui.Scroll` and `ui.List` use it by themselves; `ui.Input.Wheel` gains `notch` and `page` | The window's own lists get it for free. Pages still get raw wheel steps: easing them would be work in `pkg/shell` |
+| **1024 uploaded image slots in `ui`** (`v0.0.27`) | A higher limit on images held by a window | More favicons and previews at once |
+| **2 and 4 shard `Release` builds** (`v0.0.27`) | Small apps rebuild only the part that was edited | Helps small tools and probes, not `app.main` |
+| **`pkg/mcp/*`** (`v0.0.27`) | Eight packages: `client`, `testing`, `http`, `oauth`, `process`, `skills`, `events`, `tasks` | Candidates for the MCP server and Agent space, which have their own code today |
+| **`pkg/text/font`** (`v0.0.27`) | TrueType and OpenType parser with no capabilities. No variable fonts yet | Compare with `pkg/fonts` before growing that. Not a replacement while variable fonts are missing |
+| **`bsqlite` speedups** (both) | Less overhead in small commits, inserts, row lookups and long values; full-text search streams its tokens | Profile databases get it without changes |
+
+What this upgrade asked of our code, and will ask of new code:
+- **Every root `Grant` names its `source`**, such as `.Blood`.
+- **`bsqlite` needs the `.Random` capability.** SQL `random()` and `randomblob()` fail until the database is seeded. Navita calls neither.
+- **Code that uses `http`'s client or `tls.io` must declare `needs { tls.Tls }`** and pick a backend at `main`. Navita uses only their parsers, HTTP/2 headers and WebSocket framing, so nothing changed.
+- **`Vec.filled` and the like need `T: std.Clone`**, and a typed C pointer must come from `std.ffi`.
+
 ### New in `v0.0.26`
 
 Checked against the [release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.26), its `api-diff.txt` and the source at the tag. Navita uses none of it yet.
@@ -39,7 +59,6 @@ Checked against the [release notes](https://github.com/anomalyco/blood/releases/
 | **`View.on_right_click`** (with `ui.engine.Action.Secondary`) | A right-click handler on any view, with a route of its own apart from the primary action | Right-click on sidebar tabs and toolbar buttons |
 | **`ui.terminal.DragState.Overlay`** | Pointer capture on the find and paste boxes of Blood's *terminal* widget | None. It isn't drag and drop for tabs |
 | **`tls.Tls`, `http.ClientTls`** | TLS as a service with swappable layers, also under the HTTP client | A seam for another TLS backend in the network process |
-| **`tls.openssl`, `crypto.openssl`** | OpenSSL 3.0+ backends for those services. **Linux only**, need `allow_ffi` | Only for a Linux build. On macOS keep to `SecTrust` |
 | **`image` TIFF, TGA, `Image16`** | Two more formats, and 16 bits per channel for PNG and TIFF | Pages must not get the new decoders: `paint.probe` refuses both, as Chrome doesn't show them |
 | **`brotli.compress`** | Brotli encoder, quality and window as options | Small tab-state and cache files |
 | **`std.NonEmptyVec`, `Option.cloned`, `Bytes.with_vec`** | Std helpers | Use where they fit |
@@ -52,7 +71,7 @@ What the upgrade asked of our code, and will ask of new code:
 - **`{ CONST }` in a pattern always binds a new name, silently.** Write `{ name: CONST }` to compare.
 - **`wyhash` digests changed and `kv` files of older versions are refused.** Navita stores neither.
 
-**Watchlist for upcoming Blood releases (`v0.0.27+`):**
+**Watchlist for upcoming Blood releases (`v0.0.29+`):**
 - `pkg/ui`: extra accessibility roles (links, headings, tables), file drop, custom macOS menus, Linux IME/Wayland improvements.
 - Compiler / runtime: incremental build speed & build-RAM reductions (currently ~16–20 GB for `app.main`), arena/allocator tuning.
 - New `pkg/` additions: check `gh api repos/anomalyco/blood/contents/pkg` and `gh api 'repos/anomalyco/blood/releases?per_page=5'` before each major wave.
