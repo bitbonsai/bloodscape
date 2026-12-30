@@ -438,3 +438,61 @@ test "preconnect enforces http(s)-only, home-network isolation, blocklist, and i
         assert got == [true, true, true, true, true]
     }
 }
+
+test "closing a secure preconnect never pools a plaintext socket or underflows io.open" {
+    provide { std.sys.Host } {
+        let got = with_still_io({ mut io =>
+            let desk = test_desk(mut io) ?? return []
+            let page = io.seat(desk)
+            let (near, far) = test_pair() ?? { desk.release_mutex_with({ move d => d.close() }); return [] }
+            let seed: [u8; 32] = [1u8; 32]
+            let hello = std.bytes.Bytes.new()
+            let client = tls12.Client.new(tls.TrustStore.new(), tls12.Options {})
+            let .Ok(t) = move (try Tls.client(TlsOptions { host: "a.test", alpn: ["http/1.1"], seed, now: 1_700_000_000 }, mut client, mut hello)) else {
+                std.sys.Net.close_quiet(std.os.from_raw(near))
+                std.sys.Net.close_quiet(std.os.from_raw(far))
+                if page >= 0 { std.sys.Net.close_quiet(std.os.from_raw(page)) }
+                desk.release_mutex_with({ move d => d.close() })
+                return []
+            }
+            t.step = .Open
+            let c = Conn.empty(0)
+            c.live = true
+            c.stage = .Ready
+            c.secure = true
+            c.preconnect = true
+            c.host = "a.test"
+            c.port = 443
+            c.site = "https://a.test"
+            c.fd.push_linear(std.os.from_raw(near))
+            c.inner.push(move t)
+            // Unsolicited bytes in rx prevent conn_lend in conn_ready and drive conn_process -> h1_read -> conn_shut(ci, true).
+            c.rx.push_bytes(b"HTTP/1.1 200 OK\r\n\r\n")
+            let ci = io.conn_place(move c, NONE)
+            let token = conn_token(ci, 0, MAIN_ATTEMPT)
+            let reg = (try std.sys.Poll.register_fd(mut io.poller, io.conns[ci.to_u64()].fd[0].borrow(), token, std.sys.Interest.of(.Readable))).is_ok()
+            let refused_with_rx = !io.conn_lend(ci)
+            io.conn_process(ci)
+            let closed = !io.conns[ci.to_u64()].live && io.open == 0 && io.free_conns.len() == 1
+            let none_pooled = desk.with_mutex({ d => d.spare.is_empty_linear() })
+            // Defense-in-depth: conn_lend / conn_spare also rejects any secure connection without an active TLS layer.
+            let (near2, far2) = test_pair() ?? { std.sys.Net.close_quiet(std.os.from_raw(far)); if page >= 0 { std.sys.Net.close_quiet(std.os.from_raw(page)) }; desk.release_mutex_with({ move d => d.close() }); return [] }
+            let plain_sec = Conn.empty(0)
+            plain_sec.live = true
+            plain_sec.stage = .Ready
+            plain_sec.secure = true
+            plain_sec.used = true
+            plain_sec.site = "https://a.test"
+            plain_sec.fd.push_linear(std.os.from_raw(near2))
+            let ci2 = io.conn_place(move plain_sec, NONE)
+            let rejected_no_tls = !io.conn_lend(ci2)
+            io.conn_shut(ci2, false)
+            std.sys.Net.close_quiet(std.os.from_raw(far2))
+            std.sys.Net.close_quiet(std.os.from_raw(far))
+            if page >= 0 { std.sys.Net.close_quiet(std.os.from_raw(page)) }
+            desk.release_mutex_with({ move d => d.close() })
+            [reg, refused_with_rx, closed, none_pooled, rejected_no_tls, io.open == 0]
+        })
+        assert got == [true, true, true, true, true, true]
+    }
+}
