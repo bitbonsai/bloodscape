@@ -1,0 +1,706 @@
+/// Pure Blood Web Audio DSP graph, node processors, mixing, and render quantum loop.
+namespace audio
+
+pub const RENDER_QUANTUM: u32 = 128
+
+@derive(Copy)
+pub enum NodeKind {
+    Destination,
+    Gain,
+    Oscillator,
+    BufferSource,
+    BiquadFilter,
+    Analyser,
+    StereoPanner,
+    DynamicsCompressor,
+    Delay,
+}
+
+@derive(Copy)
+pub enum OscType {
+    Sine,
+    Square,
+    Sawtooth,
+    Triangle,
+}
+
+@derive(Copy)
+pub enum ParamSlot {
+    Gain,
+    Frequency,
+    Detune,
+    Q,
+    PlaybackRate,
+    Pan,
+    Threshold,
+    Knee,
+    Ratio,
+    Attack,
+    Release,
+    DelayTime,
+}
+
+pub struct BufferData {
+    pub sample_rate: f64 = 44100.0
+    pub channels: u32 = 0
+    pub length: u32 = 0
+    pub data: Vec<Vec<f32>> = []
+}
+
+pub struct ParamLink {
+    pub source: u32 = 0
+    pub slot: ParamSlot = .Gain
+}
+
+pub struct Node {
+    pub kind: NodeKind = .Gain
+    pub active: bool = true
+    pub inputs: Vec<u32> = []
+    pub param_inputs: Vec<ParamLink> = []
+
+    // AudioParams (each node uses the subset relevant to its kind).
+    pub gain: Param = Param.new(1.0, -3.4028234663852886e38, 3.4028234663852886e38)
+    pub frequency: Param = Param.new(440.0, -24000.0, 24000.0)
+    pub detune: Param = Param.new(0.0, -153600.0, 153600.0)
+    pub q: Param = Param.new(1.0, -3.4028234663852886e38, 3.4028234663852886e38)
+    pub playback_rate: Param = Param.new(1.0, -3.4028234663852886e38, 3.4028234663852886e38)
+    pub pan: Param = Param.new(0.0, -1.0, 1.0)
+    pub threshold: Param = Param.new(-24.0, -100.0, 0.0)
+    pub knee: Param = Param.new(30.0, 0.0, 40.0)
+    pub ratio: Param = Param.new(12.0, 1.0, 20.0)
+    pub attack: Param = Param.new(0.003, 0.0, 1.0)
+    pub release: Param = Param.new(0.25, 0.0, 1.0)
+    pub delay_time: Param = Param.new(0.0, 0.0, 1.0)
+
+    // Oscillator state
+    pub osc_type: OscType = .Sine
+    pub phase: f64 = 0.0
+
+    // Scheduled source state (Oscillator & BufferSource)
+    pub started: bool = false
+    pub start_time: f64 = 0.0
+    pub stop_time: Option<f64> = .None
+    pub ended: bool = false
+    pub ended_notified: bool = false
+
+    // BufferSource state
+    pub buffer: Option<BufferData> = .None
+    pub offset: f64 = 0.0
+    pub duration: Option<f64> = .None
+    pub looping: bool = false
+    pub loop_start: f64 = 0.0
+    pub loop_end: f64 = 0.0
+    pub read_pos: f64 = 0.0
+    pub pos_init: bool = false
+    pub played_frames: f64 = 0.0
+
+    // BiquadFilter state
+    pub biquad_type: BiquadType = .Lowpass
+    pub biquad_ch: Vec<BiquadChannel> = []
+
+    // Analyser state
+    pub analyser: AnalyserState = AnalyserState {}
+
+    // DynamicsCompressor state
+    pub compressor: CompressorState = CompressorState {}
+
+    // Delay state
+    pub max_delay: f64 = 1.0
+    pub delay_buf: Vec<Vec<f32>> = []
+    pub delay_write: u64 = 0
+
+    // Per-quantum render cache
+    pub rendered_epoch: u64 = 0
+    pub visiting: bool = false
+    pub out_buf: Vec<Vec<f32>> = []
+}
+
+pub struct Graph {
+    pub sample_rate: f64 = 48000.0
+    pub channels: u32 = 2
+    pub current_frame: u64 = 0
+    pub render_epoch: u64 = 0
+    pub destination: u32 = 0
+    pub nodes: Vec<Node> = []
+}
+
+pub fn Graph.new(sample_rate: f64, channels: u32) -> Graph {
+    let g = Graph { sample_rate, channels }
+    let dest = Node { kind: .Destination }
+    g.nodes.push(move dest)
+    g.destination = 0
+    move g
+}
+
+pub fn Graph.current_time(g: Graph) -> f64 {
+    g.current_frame.to_f64() / g.sample_rate
+}
+
+pub fn Graph.add_node(mut g: Graph, move node: Node) -> u32 {
+    let id = g.nodes.len().to_u32()
+    g.nodes.push(move node)
+    id
+}
+
+pub fn Graph.add_gain(mut g: Graph, gain_val: f64) -> u32 {
+    let n = Node { kind: .Gain }
+    n.gain = Param.new(1.0, -3.4028234663852886e38, 3.4028234663852886e38)
+    n.gain.set_value(gain_val)
+    g.add_node(move n)
+}
+
+pub fn Graph.add_oscillator(mut g: Graph, osc_type: OscType, freq: f64, detune: f64) -> u32 {
+    let nyq = g.sample_rate * 0.5
+    let n = Node { kind: .Oscillator, osc_type }
+    n.frequency = Param.new(440.0, 0.0 - nyq, nyq)
+    n.frequency.set_value(freq)
+    n.detune = Param.new(0.0, -153600.0, 153600.0)
+    n.detune.set_value(detune)
+    g.add_node(move n)
+}
+
+pub fn Graph.add_buffer_source(mut g: Graph) -> u32 {
+    let n = Node { kind: .BufferSource }
+    n.playback_rate = Param.new(1.0, -3.4028234663852886e38, 3.4028234663852886e38)
+    n.detune = Param.new(0.0, -153600.0, 153600.0)
+    g.add_node(move n)
+}
+
+pub fn Graph.add_biquad(mut g: Graph, biquad_type: BiquadType, freq: f64, q: f64, gain_db: f64) -> u32 {
+    let nyq = g.sample_rate * 0.5
+    let n = Node { kind: .BiquadFilter, biquad_type }
+    n.frequency = Param.new(350.0, 0.0, nyq)
+    n.frequency.set_value(freq)
+    n.detune = Param.new(0.0, -153600.0, 153600.0)
+    n.q = Param.new(1.0, -3.4028234663852886e38, 3.4028234663852886e38)
+    n.q.set_value(q)
+    n.gain = Param.new(0.0, -40.0, 40.0)
+    n.gain.set_value(gain_db)
+    g.add_node(move n)
+}
+
+pub fn Graph.add_analyser(mut g: Graph, fft_size: u32) -> u32 {
+    let n = Node { kind: .Analyser, analyser: AnalyserState.new(fft_size) }
+    g.add_node(move n)
+}
+
+pub fn Graph.add_stereo_panner(mut g: Graph, pan_val: f64) -> u32 {
+    let n = Node { kind: .StereoPanner }
+    n.pan = Param.new(0.0, -1.0, 1.0)
+    n.pan.set_value(pan_val)
+    g.add_node(move n)
+}
+
+pub fn Graph.add_compressor(mut g: Graph) -> u32 {
+    let n = Node { kind: .DynamicsCompressor }
+    n.threshold = Param.new(-24.0, -100.0, 0.0)
+    n.knee = Param.new(30.0, 0.0, 40.0)
+    n.ratio = Param.new(12.0, 1.0, 20.0)
+    n.attack = Param.new(0.003, 0.0, 1.0)
+    n.release = Param.new(0.25, 0.0, 1.0)
+    g.add_node(move n)
+}
+
+pub fn Graph.add_delay(mut g: Graph, max_delay: f64) -> u32 {
+    let md = clamp_f64(max_delay, 0.0001, 180.0)
+    let n = Node { kind: .Delay, max_delay: md }
+    n.delay_time = Param.new(0.0, 0.0, md)
+    g.add_node(move n)
+}
+
+pub fn Graph.connect(mut g: Graph, src: u32, dst: u32) {
+    if src.to_u64() >= g.nodes.len() || dst.to_u64() >= g.nodes.len() { return }
+    if !g.nodes[dst.to_u64()].inputs.contains(src) {
+        g.nodes[dst.to_u64()].inputs.push(src)
+    }
+}
+
+pub fn Graph.connect_param(mut g: Graph, src: u32, dst: u32, slot: ParamSlot) {
+    if src.to_u64() >= g.nodes.len() || dst.to_u64() >= g.nodes.len() { return }
+    g.nodes[dst.to_u64()].param_inputs.push(ParamLink { source: src, slot })
+}
+
+pub fn Graph.disconnect_all(mut g: Graph, src: u32) {
+    for i in 0u64..g.nodes.len() {
+        let kept: Vec<u32> = []
+        for x in g.nodes[i].inputs {
+            if x != src { kept.push(x) }
+        }
+        g.nodes[i].inputs = move kept
+        let kept_p: Vec<ParamLink> = []
+        for lk in g.nodes[i].param_inputs {
+            if lk.source != src { kept_p.push(lk.clone()) }
+        }
+        g.nodes[i].param_inputs = move kept_p
+    }
+}
+
+pub fn Graph.disconnect_node(mut g: Graph, src: u32, dst: u32) {
+    if dst.to_u64() >= g.nodes.len() { return }
+    let kept: Vec<u32> = []
+    for x in g.nodes[dst.to_u64()].inputs {
+        if x != src { kept.push(x) }
+    }
+    g.nodes[dst.to_u64()].inputs = move kept
+}
+
+priv fn zero_block(channels: u32, frames: u32) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for _ in 0u32..channels {
+        let ch: Vec<f32> = []
+        for _ in 0u32..frames { ch.push(0.0) }
+        out.push(move ch)
+    }
+    move out
+}
+
+/// Mix `src` into `dst` applying Web Audio speaker up-mix / down-mix rules.
+priv fn mix_into(mut dst: Vec<Vec<f32>>, src: Vec<Vec<f32>>, frames: u32) {
+    let out_ch = dst.len()
+    let in_ch = src.len()
+    if out_ch == 0 || in_ch == 0 { return }
+    let f_len = frames.to_u64()
+    if in_ch == out_ch {
+        for ch in 0u64..out_ch {
+            let n = std.num.min(f_len, std.num.min(dst[ch].len(), src[ch].len()))
+            for i in 0u64..n { dst[ch][i] = dst[ch][i] + src[ch][i] }
+        }
+    } else if in_ch == 1 && out_ch == 2 {
+        let n = std.num.min(f_len, std.num.min(dst[0].len(), src[0].len()))
+        for i in 0u64..n {
+            let s = src[0][i]
+            dst[0][i] = dst[0][i] + s
+            dst[1][i] = dst[1][i] + s
+        }
+    } else if in_ch == 2 && out_ch == 1 {
+        let n = std.num.min(f_len, std.num.min(dst[0].len(), std.num.min(src[0].len(), src[1].len())))
+        for i in 0u64..n {
+            dst[0][i] = dst[0][i] + 0.5 * (src[0][i] + src[1][i])
+        }
+    } else if in_ch == 1 {
+        let n = std.num.min(f_len, std.num.min(dst[0].len(), src[0].len()))
+        for ch in 0u64..out_ch {
+            for i in 0u64..n { dst[ch][i] = dst[ch][i] + src[0][i] }
+        }
+    } else {
+        let m = std.num.min(in_ch, out_ch)
+        for ch in 0u64..m {
+            let n = std.num.min(f_len, std.num.min(dst[ch].len(), src[ch].len()))
+            for i in 0u64..n { dst[ch][i] = dst[ch][i] + src[ch][i] }
+        }
+    }
+}
+
+priv fn slot_eq(a: ParamSlot, b: ParamSlot) -> bool {
+    match (a, b) {
+        (.Gain, .Gain) | (.Frequency, .Frequency) | (.Detune, .Detune) | (.Q, .Q) |
+        (.PlaybackRate, .PlaybackRate) | (.Pan, .Pan) | (.Threshold, .Threshold) |
+        (.Knee, .Knee) | (.Ratio, .Ratio) | (.Attack, .Attack) | (.Release, .Release) |
+        (.DelayTime, .DelayTime) => true
+        _ => false
+    }
+}
+
+priv fn eval_param_mod(mut g: Graph, node_id: u32, slot: ParamSlot, frames: u32) -> Vec<f32> {
+    let links = g.nodes[node_id.to_u64()].param_inputs.clone()
+    let mod_buf: Vec<f32> = []
+    let has_any = false
+    for lk in links {
+        if slot_eq(lk.slot, slot) {
+            if !has_any {
+                for _ in 0u32..frames { mod_buf.push(0.0) }
+                has_any = true
+            }
+            let src_out = eval_node(mut g, lk.source, frames)
+            if !src_out.is_empty() {
+                let n = std.num.min(frames.to_u64(), src_out[0].len())
+                for i in 0u64..n {
+                    let s = if src_out.len() >= 2 { 0.5 * (src_out[0][i] + src_out[1][i]) } else { src_out[0][i] }
+                    mod_buf[i] = mod_buf[i] + s
+                }
+            }
+        }
+    }
+    move mod_buf
+}
+
+priv fn eval_inputs(mut g: Graph, node_id: u32, target_channels: u32, frames: u32) -> Vec<Vec<f32>> {
+    let inputs = g.nodes[node_id.to_u64()].inputs.clone()
+    let sum = zero_block(target_channels, frames)
+    for src in inputs {
+        let src_out = eval_node(mut g, src, frames)
+        mix_into(mut sum, src_out, frames)
+    }
+    move sum
+}
+
+priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
+    let idx = node_id.to_u64()
+    if idx >= g.nodes.len() { return zero_block(g.channels, frames) }
+    if g.nodes[idx].rendered_epoch == g.render_epoch {
+        return g.nodes[idx].out_buf.clone()
+    }
+    if g.nodes[idx].visiting {
+        return zero_block(g.channels, frames)
+    }
+    g.nodes[idx].visiting = true
+
+    let sr = g.sample_rate
+    let t0 = g.current_frame.to_f64() / sr
+    let inv_sr = 1.0 / sr
+    let kind = g.nodes[idx].kind
+
+    let out: Vec<Vec<f32>> = match kind {
+        .Destination => {
+            eval_inputs(mut g, node_id, g.channels, frames)
+        }
+        .Gain => {
+            let buf = eval_inputs(mut g, node_id, g.channels, frames)
+            let mod_g = eval_param_mod(mut g, node_id, .Gain, frames)
+            let has_mod = !mod_g.is_empty()
+            let p = g.nodes[idx].gain.clone()
+            for f in 0u32..frames {
+                let t = t0 + f.to_f64() * inv_sr
+                let gv = p.value_at(t) + if has_mod { mod_g[f.to_u64()].to_f64() } else { 0.0 }
+                let gf = gv.to_f32()
+                for ch in 0u64..buf.len() {
+                    buf[ch][f.to_u64()] = buf[ch][f.to_u64()] * gf
+                }
+            }
+            move buf
+        }
+        .Oscillator => {
+            let buf = zero_block(1, frames)
+            let mod_f = eval_param_mod(mut g, node_id, .Frequency, frames)
+            let mod_d = eval_param_mod(mut g, node_id, .Detune, frames)
+            let has_mf = !mod_f.is_empty()
+            let has_md = !mod_d.is_empty()
+            let n: view Node = g.nodes[idx]
+            if n.started && !n.ended {
+                let osc_type = n.osc_type
+                let start_t = n.start_time
+                let stop_t = n.stop_time
+                let p_freq = n.frequency.clone()
+                let p_det = n.detune.clone()
+                let phase = n.phase
+                let ended_now = false
+                for f in 0u32..frames {
+                    let t = t0 + f.to_f64() * inv_sr
+                    if t < start_t { continue }
+                    if stop_t is .Some(st) && t >= st {
+                        ended_now = true
+                        break
+                    }
+                    let freq = p_freq.value_at(t) + if has_mf { mod_f[f.to_u64()].to_f64() } else { 0.0 }
+                    let det = p_det.value_at(t) + if has_md { mod_d[f.to_u64()].to_f64() } else { 0.0 }
+                    let eff_freq = if det != 0.0 { freq * pow(2.0, det / 1200.0) } else { freq }
+                    let sample = match osc_type {
+                        .Sine => std.f64.sin(TAU * phase)
+                        .Square => if phase < 0.5 { 1.0 } else { -1.0 }
+                        .Sawtooth => 2.0 * phase - 1.0
+                        .Triangle => {
+                            if phase < 0.25 { 4.0 * phase }
+                            else if phase < 0.75 { 2.0 - 4.0 * phase }
+                            else { 4.0 * phase - 4.0 }
+                        }
+                    }
+                    buf[0][f.to_u64()] = sample.to_f32()
+                    phase += eff_freq * inv_sr
+                    phase -= std.f64.floor(phase)
+                }
+                g.nodes[idx].phase = phase
+                if ended_now { g.nodes[idx].ended = true }
+            }
+            move buf
+        }
+        .BufferSource => {
+            let mod_r = eval_param_mod(mut g, node_id, .PlaybackRate, frames)
+            let mod_d = eval_param_mod(mut g, node_id, .Detune, frames)
+            let has_mr = !mod_r.is_empty()
+            let has_md = !mod_d.is_empty()
+            let out_ch = match g.nodes[idx].buffer {
+                .Some(b) => if b.channels > 0 { b.channels } else { g.channels }
+                .None => g.channels
+            }
+            let buf = zero_block(out_ch, frames)
+            if g.nodes[idx].started && !g.nodes[idx].ended && g.nodes[idx].buffer is .Some(b) && b.length > 0 && b.channels > 0 {
+                let start_t = g.nodes[idx].start_time
+                let stop_t = g.nodes[idx].stop_time
+                let looping = g.nodes[idx].looping
+                let p_rate = g.nodes[idx].playback_rate.clone()
+                let p_det = g.nodes[idx].detune.clone()
+                let buf_sr = b.sample_rate
+                let buf_len = b.length.to_f64()
+                let loop_s = if looping { clamp_f64(g.nodes[idx].loop_start * buf_sr, 0.0, buf_len) } else { 0.0 }
+                let loop_e = if looping {
+                    let le = g.nodes[idx].loop_end * buf_sr
+                    if le > loop_s && le <= buf_len { le } else { buf_len }
+                } else { buf_len }
+                if !g.nodes[idx].pos_init {
+                    g.nodes[idx].read_pos = clamp_f64(g.nodes[idx].offset * buf_sr, 0.0, buf_len)
+                    g.nodes[idx].pos_init = true
+                }
+                let rpos = g.nodes[idx].read_pos
+                let played = g.nodes[idx].played_frames
+                let max_play = match g.nodes[idx].duration {
+                    .Some(d) => d * buf_sr
+                    .None => -1.0
+                }
+                let ended_now = false
+                for f in 0u32..frames {
+                    let t = t0 + f.to_f64() * inv_sr
+                    if t < start_t { continue }
+                    if stop_t is .Some(st) && t >= st {
+                        ended_now = true
+                        break
+                    }
+                    if max_play >= 0.0 && played >= max_play {
+                        ended_now = true
+                        break
+                    }
+                    if rpos >= buf_len || rpos < 0.0 {
+                        if looping && loop_e > loop_s {
+                            rpos = loop_s + (rpos - loop_s) - std.f64.floor((rpos - loop_s) / (loop_e - loop_s)) * (loop_e - loop_s)
+                        } else {
+                            ended_now = true
+                            break
+                        }
+                    }
+                    let i0 = std.f64.floor(rpos).to_u64()
+                    let frac = (rpos - i0.to_f64()).to_f32()
+                    let i1 = if i0 + 1 < b.length.to_u64() { i0 + 1 } else if looping { std.f64.floor(loop_s).to_u64() } else { i0 }
+                    for ch in 0u64..b.channels.to_u64() {
+                        let s0 = b.data[ch][i0]
+                        let s1 = b.data[ch][i1]
+                        buf[ch][f.to_u64()] = s0 + (s1 - s0) * frac
+                    }
+                    let pr = p_rate.value_at(t) + if has_mr { mod_r[f.to_u64()].to_f64() } else { 0.0 }
+                    let det = p_det.value_at(t) + if has_md { mod_d[f.to_u64()].to_f64() } else { 0.0 }
+                    let eff_rate = if det != 0.0 { pr * pow(2.0, det / 1200.0) } else { pr }
+                    let step = eff_rate * (buf_sr * inv_sr)
+                    rpos += step
+                    played += if step >= 0.0 { step } else { 0.0 - step }
+                    if looping && loop_e > loop_s && rpos >= loop_e {
+                        rpos = loop_s + (rpos - loop_e)
+                    }
+                }
+                g.nodes[idx].read_pos = rpos
+                g.nodes[idx].played_frames = played
+                if ended_now { g.nodes[idx].ended = true }
+            }
+            move buf
+        }
+        .BiquadFilter => {
+            let buf = eval_inputs(mut g, node_id, g.channels, frames)
+            let mod_f = eval_param_mod(mut g, node_id, .Frequency, frames)
+            let mod_d = eval_param_mod(mut g, node_id, .Detune, frames)
+            let mod_q = eval_param_mod(mut g, node_id, .Q, frames)
+            let mod_g = eval_param_mod(mut g, node_id, .Gain, frames)
+            let has_mf = !mod_f.is_empty()
+            let has_md = !mod_d.is_empty()
+            let has_mq = !mod_q.is_empty()
+            let has_mg = !mod_g.is_empty()
+            while g.nodes[idx].biquad_ch.len() < buf.len() {
+                g.nodes[idx].biquad_ch.push(BiquadChannel {})
+            }
+            let btype = g.nodes[idx].biquad_type
+            let p_freq = g.nodes[idx].frequency.clone()
+            let p_det = g.nodes[idx].detune.clone()
+            let p_q = g.nodes[idx].q.clone()
+            let p_gain = g.nodes[idx].gain.clone()
+            let ch_states = g.nodes[idx].biquad_ch.clone()
+            let dynamic = has_mf || has_md || has_mq || has_mg || !p_freq.events.is_empty() || !p_det.events.is_empty() || !p_q.events.is_empty() || !p_gain.events.is_empty()
+            let static_c = biquad_coeffs(btype, sr, p_freq.value_at(t0) * pow(2.0, p_det.value_at(t0) / 1200.0), p_q.value_at(t0), p_gain.value_at(t0))
+            for f in 0u32..frames {
+                let c = if dynamic {
+                    let t = t0 + f.to_f64() * inv_sr
+                    let fr = p_freq.value_at(t) + if has_mf { mod_f[f.to_u64()].to_f64() } else { 0.0 }
+                    let dt = p_det.value_at(t) + if has_md { mod_d[f.to_u64()].to_f64() } else { 0.0 }
+                    let eff_f = if dt != 0.0 { fr * pow(2.0, dt / 1200.0) } else { fr }
+                    let qv = p_q.value_at(t) + if has_mq { mod_q[f.to_u64()].to_f64() } else { 0.0 }
+                    let gv = p_gain.value_at(t) + if has_mg { mod_g[f.to_u64()].to_f64() } else { 0.0 }
+                    biquad_coeffs(btype, sr, eff_f, qv, gv)
+                } else {
+                    static_c
+                }
+                for ch in 0u64..buf.len() {
+                    let st = ch_states[ch]
+                    let y = biquad_step(mut st, c, buf[ch][f.to_u64()].to_f64())
+                    ch_states[ch] = st
+                    buf[ch][f.to_u64()] = y.to_f32()
+                }
+            }
+            g.nodes[idx].biquad_ch = move ch_states
+            move buf
+        }
+        .Analyser => {
+            let buf = eval_inputs(mut g, node_id, g.channels, frames)
+            let ch_count = buf.len()
+            let inv_ch = if ch_count > 0 { 1.0 / ch_count.to_f32() } else { 1.0 }
+            for f in 0u32..frames {
+                let sum: f32 = 0.0
+                for ch in 0u64..ch_count { sum = sum + buf[ch][f.to_u64()] }
+                g.nodes[idx].analyser.push_mono(sum * inv_ch)
+            }
+            move buf
+        }
+        .StereoPanner => {
+            // StereoPanner always outputs 2 channels (stereo).
+            let inputs = g.nodes[idx].inputs.clone()
+            let mod_p = eval_param_mod(mut g, node_id, .Pan, frames)
+            let has_mp = !mod_p.is_empty()
+            let p_pan = g.nodes[idx].pan.clone()
+            let mono_in = zero_block(1, frames)
+            let stereo_in = zero_block(2, frames)
+            let any_stereo = false
+            for src in inputs {
+                let s = eval_node(mut g, src, frames)
+                if s.len() >= 2 {
+                    any_stereo = true
+                    mix_into(mut stereo_in, s, frames)
+                } else {
+                    mix_into(mut mono_in, s, frames)
+                }
+            }
+            let out_s = zero_block(2, frames)
+            for f in 0u32..frames {
+                let t = t0 + f.to_f64() * inv_sr
+                let pv = clamp_f64(p_pan.value_at(t) + if has_mp { mod_p[f.to_u64()].to_f64() } else { 0.0 }, -1.0, 1.0)
+                let fi = f.to_u64()
+                // Mono panning contribution.
+                let m = mono_in[0][fi].to_f64()
+                let (gl, gr) = stereo_pan_gains(pv)
+                let ol = m * gl
+                let or_val = m * gr
+                // Stereo panning contribution per W3C StereoPanner spec.
+                if any_stereo {
+                    let il = stereo_in[0][fi].to_f64()
+                    let ir = stereo_in[1][fi].to_f64()
+                    let x = if pv <= 0.0 { pv + 1.0 } else { pv }
+                    let gls = std.f64.cos(x * PI * 0.5)
+                    let grs = std.f64.sin(x * PI * 0.5)
+                    if pv <= 0.0 {
+                        ol += il + ir * gls
+                        or_val += ir * grs
+                    } else {
+                        ol += il * gls
+                        or_val += ir + il * grs
+                    }
+                }
+                out_s[0][fi] = ol.to_f32()
+                out_s[1][fi] = or_val.to_f32()
+            }
+            move out_s
+        }
+        .DynamicsCompressor => {
+            let buf = eval_inputs(mut g, node_id, g.channels, frames)
+            let p_th = g.nodes[idx].threshold.clone()
+            let p_kn = g.nodes[idx].knee.clone()
+            let p_ra = g.nodes[idx].ratio.clone()
+            let p_at = g.nodes[idx].attack.clone()
+            let p_re = g.nodes[idx].release.clone()
+            let st = g.nodes[idx].compressor
+            for f in 0u32..frames {
+                let t = t0 + f.to_f64() * inv_sr
+                let fi = f.to_u64()
+                let peak = 0.0
+                for ch in 0u64..buf.len() {
+                    let a = std.f64.abs(buf[ch][fi].to_f64())
+                    if a > peak { peak = a }
+                }
+                let gain = compressor_gain(mut st, sr, peak, p_th.value_at(t), p_kn.value_at(t), p_ra.value_at(t), p_at.value_at(t), p_re.value_at(t)).to_f32()
+                for ch in 0u64..buf.len() {
+                    buf[ch][fi] = buf[ch][fi] * gain
+                }
+            }
+            g.nodes[idx].compressor = st
+            move buf
+        }
+        .Delay => {
+            let buf = eval_inputs(mut g, node_id, g.channels, frames)
+            let mod_dt = eval_param_mod(mut g, node_id, .DelayTime, frames)
+            let has_md = !mod_dt.is_empty()
+            let p_dt = g.nodes[idx].delay_time.clone()
+            let max_samples = std.num.max(1u64, std.f64.ceil(g.nodes[idx].max_delay * sr).to_u64() + 1)
+            while g.nodes[idx].delay_buf.len() < buf.len() {
+                let ring: Vec<f32> = []
+                for _ in 0u64..max_samples { ring.push(0.0) }
+                g.nodes[idx].delay_buf.push(move ring)
+            }
+            let wpos = g.nodes[idx].delay_write
+            for f in 0u32..frames {
+                let t = t0 + f.to_f64() * inv_sr
+                let fi = f.to_u64()
+                let dt = clamp_f64(p_dt.value_at(t) + if has_md { mod_dt[fi].to_f64() } else { 0.0 }, 0.0, g.nodes[idx].max_delay)
+                let d_samp = dt * sr
+                let d0 = std.f64.floor(d_samp).to_u64()
+                let frac = (d_samp - d0.to_f64()).to_f32()
+                for ch in 0u64..buf.len() {
+                    let x = buf[ch][fi]
+                    g.nodes[idx].delay_buf[ch][wpos] = x
+                    let r0 = (wpos + max_samples - (d0 % max_samples)) % max_samples
+                    let r1 = (r0 + max_samples - 1) % max_samples
+                    let y0 = g.nodes[idx].delay_buf[ch][r0]
+                    let y1 = g.nodes[idx].delay_buf[ch][r1]
+                    buf[ch][fi] = y0 + (y1 - y0) * frac
+                }
+                wpos = (wpos + 1) % max_samples
+            }
+            g.nodes[idx].delay_write = wpos
+            move buf
+        }
+    }
+
+    g.nodes[idx].visiting = false
+    g.nodes[idx].rendered_epoch = g.render_epoch
+    g.nodes[idx].out_buf = out.clone()
+    move out
+}
+
+/// Render one block of `frames` samples (typically 128), advancing `current_frame`.
+/// Returns planar channel buffers `[channel][frame]`.
+pub fn Graph.render_block(mut g: Graph, frames: u32) -> Vec<Vec<f32>> {
+    if frames == 0 { return zero_block(g.channels, 0) }
+    g.render_epoch += 1
+    let out = eval_node(mut g, g.destination, frames)
+    // Also evaluate any AnalyserNode that isn't connected to destination so get*Data still works.
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].kind is .Analyser && g.nodes[i].rendered_epoch != g.render_epoch {
+            let _ = eval_node(mut g, i.to_u32(), frames)
+        }
+    }
+    g.current_frame += frames.to_u64()
+    move out
+}
+
+/// Render `total_frames` in 128-frame quanta into planar channel buffers.
+pub fn Graph.render_offline(mut g: Graph, total_frames: u32) -> Vec<Vec<f32>> {
+    let out = zero_block(g.channels, total_frames)
+    let done: u32 = 0
+    while done < total_frames {
+        let chunk = std.num.min(RENDER_QUANTUM, total_frames - done)
+        let block = g.render_block(chunk)
+        for ch in 0u64..out.len() {
+            if ch < block.len() {
+                for i in 0u32..chunk {
+                    out[ch][(done + i).to_u64()] = block[ch][i.to_u64()]
+                }
+            }
+        }
+        done += chunk
+    }
+    move out
+}
+
+/// Render `total_frames` into interleaved float32 PCM (`[L0, R0, L1, R1, ...]`) for live output.
+pub fn Graph.render_interleaved(mut g: Graph, total_frames: u32) -> Vec<f32> {
+    let planar = g.render_offline(total_frames)
+    let chs = planar.len()
+    let out: Vec<f32> = []
+    for f in 0u64..total_frames.to_u64() {
+        for ch in 0u64..chs {
+            out.push(clamp_f32(planar[ch][f], -1.0, 1.0))
+        }
+    }
+    move out
+}

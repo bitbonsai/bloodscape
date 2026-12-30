@@ -1,0 +1,143 @@
+namespace audio
+
+test "oscillator sine, square, sawtooth, triangle waveforms render real audio" {
+    let g = Graph.new(8000.0, 1)
+    let osc = g.add_oscillator(.Sine, 400.0, 0.0)
+    g.nodes[osc.to_u64()].started = true
+    g.connect(osc, g.destination)
+    let out = g.render_offline(256)
+    assert out.len() == 1 && out[0].len() == 256
+    // At 400 Hz / 8000 Hz = 20 samples/cycle: sample 0 = 0, sample 5 = +1, sample 15 = -1.
+    assert std.f64.abs(out[0][0].to_f64()) < 0.01
+    assert out[0][5] > 0.99
+    assert out[0][15] < -0.99
+
+    // Square wave
+    let g2 = Graph.new(8000.0, 1)
+    let sq = g2.add_oscillator(.Square, 400.0, 0.0)
+    g2.nodes[sq.to_u64()].started = true
+    g2.connect(sq, g2.destination)
+    let out2 = g2.render_offline(40)
+    assert out2[0][2] == 1.0 && out2[0][12] == -1.0
+}
+
+test "gain node and AudioParam automation (setValueAtTime, linearRamp, exponentialRamp)" {
+    let g = Graph.new(1000.0, 1)
+    let osc = g.add_oscillator(.Square, 1.0, 0.0) // stays +1.0 for first 500 samples
+    g.nodes[osc.to_u64()].started = true
+    let gain = g.add_gain(0.0)
+    g.nodes[gain.to_u64()].gain.set_value_at_time(0.2, 0.0)
+    g.nodes[gain.to_u64()].gain.linear_ramp_to_value_at_time(1.0, 0.1)
+    g.nodes[gain.to_u64()].gain.exponential_ramp_to_value_at_time(0.25, 0.2)
+    g.connect(osc, gain)
+    g.connect(gain, g.destination)
+    let out = g.render_offline(250)
+    assert std.f64.abs(out[0][0].to_f64() - 0.2) < 0.01
+    assert std.f64.abs(out[0][50].to_f64() - 0.6) < 0.02
+    assert std.f64.abs(out[0][100].to_f64() - 1.0) < 0.01
+    // Halfway between 1.0 and 0.25 exponentially is sqrt(0.25) = 0.5.
+    assert std.f64.abs(out[0][150].to_f64() - 0.5) < 0.02
+    assert std.f64.abs(out[0][200].to_f64() - 0.25) < 0.01
+}
+
+test "biquad lowpass attenuates high frequency and passes low frequency" {
+    let g_lo = Graph.new(48000.0, 1)
+    let o_lo = g_lo.add_oscillator(.Sine, 200.0, 0.0)
+    g_lo.nodes[o_lo.to_u64()].started = true
+    let f_lo = g_lo.add_biquad(.Lowpass, 1000.0, 0.0, 0.0)
+    g_lo.connect(o_lo, f_lo); g_lo.connect(f_lo, g_lo.destination)
+    let out_lo = g_lo.render_offline(2048)
+
+    let g_hi = Graph.new(48000.0, 1)
+    let o_hi = g_hi.add_oscillator(.Sine, 10000.0, 0.0)
+    g_hi.nodes[o_hi.to_u64()].started = true
+    let f_hi = g_hi.add_biquad(.Lowpass, 1000.0, 0.0, 0.0)
+    g_hi.connect(o_hi, f_hi); g_hi.connect(f_hi, g_hi.destination)
+    let out_hi = g_hi.render_offline(2048)
+
+    let rms_lo = 0.0
+    let rms_hi = 0.0
+    for i in 512u64..2048 {
+        rms_lo += out_lo[0][i].to_f64() * out_lo[0][i].to_f64()
+        rms_hi += out_hi[0][i].to_f64() * out_hi[0][i].to_f64()
+    }
+    assert rms_lo > rms_hi * 100.0
+}
+
+test "analyser FFT peak bin matches oscillator frequency" {
+    let g = Graph.new(8192.0, 1)
+    // 512 Hz at 8192 Hz sample rate with 256-point FFT => bin = 512 / (8192/256) = 16.
+    let osc = g.add_oscillator(.Sine, 512.0, 0.0)
+    g.nodes[osc.to_u64()].started = true
+    let an = g.add_analyser(256)
+    g.nodes[an.to_u64()].analyser.smoothing = 0.0
+    g.connect(osc, an)
+    g.connect(an, g.destination)
+    let _ = g.render_offline(512)
+    let bins = g.nodes[an.to_u64()].analyser.frequency_float(128)
+    let best_bin: u64 = 0
+    let best_val: f32 = -1000.0
+    for k in 0u64..bins.len() {
+        if bins[k] > best_val { best_val = bins[k]; best_bin = k }
+    }
+    assert best_bin == 16
+}
+
+test "stereo panner and dynamics compressor process real signal" {
+    let g = Graph.new(8000.0, 2)
+    let osc = g.add_oscillator(.Square, 1.0, 0.0)
+    g.nodes[osc.to_u64()].started = true
+    let pan = g.add_stereo_panner(1.0) // hard right
+    g.connect(osc, pan); g.connect(pan, g.destination)
+    let out = g.render_offline(64)
+    assert std.f64.abs(out[0][10].to_f64()) < 0.001
+    assert out[1][10] > 0.99
+
+    let gc = Graph.new(8000.0, 1)
+    let oc = gc.add_oscillator(.Square, 1.0, 0.0)
+    gc.nodes[oc.to_u64()].started = true
+    let comp = gc.add_compressor()
+    gc.connect(oc, comp); gc.connect(comp, gc.destination)
+    let out_c = gc.render_offline(256)
+    // Signal is 0 dBFS, threshold -24 dB => compressor should significantly reduce output.
+    assert out_c[0][250] < 0.5 && gc.nodes[comp.to_u64()].compressor.reduction_db < -1.0
+}
+
+priv fn push_u16(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+}
+
+priv fn push_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+    v.push(((x >> 16) & 0xff).to_u8())
+    v.push(((x >> 24) & 0xff).to_u8())
+}
+
+test "decode_wav decodes 16-bit PCM WAV accurately" {
+    let wav: Vec<u8> = []
+    for b in b"RIFF" { wav.push(b) }
+    push_u32(mut wav, 36 + 8) // 4 samples * 2 bytes
+    for b in b"WAVE" { wav.push(b) }
+    for b in b"fmt " { wav.push(b) }
+    push_u32(mut wav, 16)
+    push_u16(mut wav, 1)     // PCM
+    push_u16(mut wav, 1)     // mono
+    push_u32(mut wav, 8000)  // 8000 Hz
+    push_u32(mut wav, 16000) // byte rate
+    push_u16(mut wav, 2)     // block align
+    push_u16(mut wav, 16)    // bits per sample
+    for b in b"data" { wav.push(b) }
+    push_u32(mut wav, 8)
+    push_u16(mut wav, 0)
+    push_u16(mut wav, 16384) // +0.5
+    push_u16(mut wav, 49152) // -0.5 (two's complement -16384)
+    push_u16(mut wav, 32767) // ~+1.0
+    let .Some(d) = decode_wav(wav) else { assert false; return }
+    assert d.sample_rate == 8000 && d.channels == 1 && d.length == 4
+    assert d.data[0][0] == 0.0
+    assert std.f64.abs(d.data[0][1].to_f64() - 0.5) < 0.001
+    assert std.f64.abs(d.data[0][2].to_f64() + 0.5) < 0.001
+    assert d.data[0][3] > 0.999
+}

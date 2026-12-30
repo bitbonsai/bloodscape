@@ -1,0 +1,111 @@
+/// Web Audio AnalyserNode ring buffer, Blackman window, and FFT spectrum smoothing.
+namespace audio
+
+pub const ANALYSER_MAX_FFT: u32 = 32768
+
+pub struct AnalyserState {
+    pub fft_size: u32 = 2048
+    pub min_decibels: f64 = -100.0
+    pub max_decibels: f64 = -30.0
+    pub smoothing: f64 = 0.8
+    pub ring: Vec<f32> = []
+    pub write_pos: u64 = 0
+    pub prev_mag: Vec<f64> = []
+}
+
+pub fn AnalyserState.new(fft_size: u32) -> AnalyserState {
+    let ring: Vec<f32> = []
+    for _ in 0u32..ANALYSER_MAX_FFT { ring.push(0.0) }
+    AnalyserState { fft_size, ring: move ring }
+}
+
+pub fn AnalyserState.push_mono(mut a: AnalyserState, sample: f32) {
+    if a.ring.len() != ANALYSER_MAX_FFT.to_u64() {
+        a.ring.clear()
+        for _ in 0u32..ANALYSER_MAX_FFT { a.ring.push(0.0) }
+        a.write_pos = 0
+    }
+    a.ring[a.write_pos] = sample
+    a.write_pos = (a.write_pos + 1) % ANALYSER_MAX_FFT.to_u64()
+}
+
+pub fn AnalyserState.time_domain_float(a: AnalyserState, out_len: u64) -> Vec<f32> {
+    let n = std.num.min(out_len, a.fft_size.to_u64())
+    let out: Vec<f32> = []
+    let cap = a.ring.len()
+    if cap == 0 {
+        for _ in 0u64..n { out.push(0.0) }
+        return move out
+    }
+    let start = (a.write_pos + cap - a.fft_size.to_u64()) % cap
+    for i in 0u64..n {
+        out.push(a.ring[(start + i) % cap])
+    }
+    move out
+}
+
+pub fn AnalyserState.time_domain_byte(a: AnalyserState, out_len: u64) -> Vec<u8> {
+    let floats = a.time_domain_float(out_len)
+    let out: Vec<u8> = []
+    for s in floats {
+        let v = std.f64.floor(128.0 * (1.0 + s.to_f64()))
+        out.push(clamp_f64(v, 0.0, 255.0).to_u8())
+    }
+    move out
+}
+
+pub fn AnalyserState.frequency_float(mut a: AnalyserState, out_len: u64) -> Vec<f32> {
+    let n = a.fft_size.to_u64()
+    let bins = n >> 1
+    let count = std.num.min(out_len, bins)
+    let re: Vec<f64> = []
+    let im: Vec<f64> = []
+    let cap = a.ring.len()
+    let start = if cap == 0 { 0 } else { (a.write_pos + cap - n) % cap }
+    // Blackman window (alpha = 0.16 per Web Audio spec).
+    let a0 = 0.42
+    let a1 = 0.5
+    let a2 = 0.08
+    let denom = if n > 1 { (n - 1).to_f64() } else { 1.0 }
+    for i in 0u64..n {
+        let x = if cap == 0 { 0.0 } else { a.ring[(start + i) % cap].to_f64() }
+        let frac = i.to_f64() / denom
+        let w = a0 - a1 * std.f64.cos(TAU * frac) + a2 * std.f64.cos(2.0 * TAU * frac)
+        re.push(x * w)
+        im.push(0.0)
+    }
+    fft(mut re, mut im)
+    if a.prev_mag.len() != bins {
+        a.prev_mag.clear()
+        for _ in 0u64..bins { a.prev_mag.push(0.0) }
+    }
+    let inv_n = 1.0 / n.to_f64()
+    let smooth = clamp_f64(a.smoothing, 0.0, 1.0)
+    let out: Vec<f32> = []
+    for k in 0u64..bins {
+        let mag = std.f64.sqrt(re[k] * re[k] + im[k] * im[k]) * inv_n
+        let sm = smooth * a.prev_mag[k] + (1.0 - smooth) * mag
+        a.prev_mag[k] = sm
+        if k < count {
+            let db = if sm <= 0.0 { 0.0 - std.f64.INFINITY } else { 20.0 * log10(sm) }
+            out.push(db.to_f32())
+        }
+    }
+    move out
+}
+
+pub fn AnalyserState.frequency_byte(mut a: AnalyserState, out_len: u64) -> Vec<u8> {
+    let dbs = a.frequency_float(out_len)
+    let out: Vec<u8> = []
+    let range = a.max_decibels - a.min_decibels
+    for db in dbs {
+        let d = db.to_f64()
+        let scaled = if range <= 0.0 || !d.is_finite() {
+            if d > a.max_decibels { 255.0 } else { 0.0 }
+        } else {
+            255.0 * (d - a.min_decibels) / range
+        }
+        out.push(clamp_f64(std.f64.floor(scaled), 0.0, 255.0).to_u8())
+    }
+    move out
+}

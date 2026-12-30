@@ -1,0 +1,129 @@
+/// Pure Blood DSP math utilities and radix-2 Cooley-Tukey FFT.
+namespace audio
+
+pub const PI: f64 = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+pub const LN2: f64 = 0.69314718055994530942
+pub const LN10: f64 = 2.30258509299404568402
+pub const INV_LN2: f64 = 1.44269504088896340736
+pub const INV_LN10: f64 = 0.43429448190325182765
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn pow2_int(k: i32) -> f64 {
+    if k < -1022 { return 0.0 }
+    if k > 1023 { return std.f64.INFINITY }
+    std.f64.from_bits((k + 1023).to_i64().to_u64() << 52)
+}
+
+/// Accurate natural exponential e^x via range reduction + degree-7 minimax/Taylor polynomial.
+pub fn exp(x: f64) -> f64 {
+    if x.is_nan() { return x }
+    if x > 709.78 { return std.f64.INFINITY }
+    if x < -745.0 { return 0.0 }
+    let k = std.f64.round(x * INV_LN2)
+    let r = x - k * LN2
+    let r2 = r * r
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * (0.008333333333333333 + r * (0.001388888888888889 + r * 0.0001984126984126984))))))
+    let _ = r2
+    p * pow2_int(k.to_i32())
+}
+
+/// Natural logarithm ln(x) for x > 0 via IEEE 754 exponent extraction + atanh series.
+pub fn ln(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return 0.0 - std.f64.INFINITY }
+    if !x.is_finite() { return x }
+    let bits = x.to_bits()
+    let exp_bits = ((bits >> 52) & 0x7ff).to_i32() - 1023
+    let mant_bits = (bits & 0x000fffffffffffff) | 0x3ff0000000000000
+    let m = std.f64.from_bits(mant_bits)
+    // Bring m into [sqrt(0.5), sqrt(2)] for rapid convergence.
+    let e = exp_bits.to_f64()
+    if m > 1.4142135623730951 {
+        m *= 0.5
+        e += 1.0
+    }
+    let t = (m - 1.0) / (m + 1.0)
+    let t2 = t * t
+    let sum = t * (2.0 + t2 * (0.6666666666666666 + t2 * (0.4 + t2 * (0.2857142857142857 + t2 * (0.2222222222222222 + t2 * (0.18181818181818182 + t2 * 0.15384615384615385))))))
+    e * LN2 + sum
+}
+
+pub fn log10(x: f64) -> f64 { ln(x) * INV_LN10 }
+
+pub fn pow(base: f64, exponent: f64) -> f64 {
+    if exponent == 0.0 { return 1.0 }
+    if base == 1.0 { return 1.0 }
+    if base == 0.0 { return if exponent > 0.0 { 0.0 } else { std.f64.INFINITY } }
+    if base < 0.0 {
+        let rounded = std.f64.round(exponent)
+        if rounded == exponent {
+            let mag = exp(exponent * ln(0.0 - base))
+            return if rounded.to_i64() % 2 != 0 { 0.0 - mag } else { mag }
+        }
+        return std.f64.NAN
+    }
+    exp(exponent * ln(base))
+}
+
+pub fn db_to_linear(db: f64) -> f64 { pow(10.0, db * 0.05) }
+
+pub fn linear_to_db(x: f64) -> f64 {
+    if x <= 0.0 { return -1000.0 }
+    20.0 * log10(x)
+}
+
+/// In-place radix-2 Cooley-Tukey FFT on complex arrays (re, im) of power-of-2 length n.
+pub fn fft(mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n = re.len()
+    if n <= 1 || im.len() < n { return }
+    // Bit-reversal permutation.
+    let j: u64 = 0
+    for i in 1u64..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    // Butterfly stages.
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let ang = (0.0 - TAU) / len.to_f64()
+        let wlen_r = std.f64.cos(ang)
+        let wlen_i = std.f64.sin(ang)
+        let i: u64 = 0
+        while i < n {
+            let wr = 1.0
+            let wi = 0.0
+            for k in 0u64..half {
+                let u_r = re[i + k]
+                let u_i = im[i + k]
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr
+                re[i + k] = u_r + v_r
+                im[i + k] = u_i + v_i
+                re[i + k + half] = u_r - v_r
+                im[i + k + half] = u_i - v_i
+                let next_wr = wr * wlen_r - wi * wlen_i
+                wi = wr * wlen_i + wi * wlen_r
+                wr = next_wr
+            }
+            i += len
+        }
+        len <<= 1
+    }
+}

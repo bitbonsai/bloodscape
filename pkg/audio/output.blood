@@ -1,0 +1,95 @@
+/// Minimal macOS CoreAudio/AudioQueue PCM output + ExtAudioFile fallback decoder.
+/// Cleanly stubbed (no-op) on non-macOS targets.
+namespace audio
+
+pub shareable extern service Native {
+    @target(os: "macos")
+    fn open(sample_rate: f64, channels: u32) -> u64 = "bloodscape_audio_open"
+    @target(os: "macos")
+    fn write(handle: u64, samples: [f32]) -> u32 = "bloodscape_audio_write"
+    @target(os: "macos")
+    fn set_running(handle: u64, running: u32) = "bloodscape_audio_set_running"
+    @target(os: "macos")
+    fn close(handle: u64) = "bloodscape_audio_close"
+    @target(os: "macos")
+    fn decode_open(bytes: [u8], mut out_rate: u32, mut out_channels: u32, mut out_frames: u32) -> u64 = "bloodscape_audio_decode_open"
+    @target(os: "macos")
+    fn decode_copy(handle: u64, mut dst: [f32]) -> u32 = "bloodscape_audio_decode_copy"
+    @target(os: "macos")
+    fn decode_close(handle: u64) = "bloodscape_audio_decode_close"
+}
+
+pub struct AudioOutput {
+    priv handle: u64 = 0
+    pub sample_rate: f64 = 48000.0
+    pub channels: u32 = 2
+}
+
+pub fn AudioOutput.open(sample_rate: f64, channels: u32) -> AudioOutput needs { Native } {
+    let h: u64 = 0
+    if std.os.target() is .MacOs {
+        h = Native.open(sample_rate, channels)
+    }
+    AudioOutput { handle: h, sample_rate, channels }
+}
+
+pub fn AudioOutput.is_open(o: AudioOutput) -> bool { o.handle != 0 }
+
+pub fn AudioOutput.write(o: AudioOutput, interleaved: [f32]) -> u32 needs { Native } {
+    if std.os.target() is .MacOs && o.handle != 0 && !interleaved.is_empty() {
+        return Native.write(o.handle, interleaved)
+    }
+    0
+}
+
+pub fn AudioOutput.set_running(o: AudioOutput, running: bool) needs { Native } {
+    if std.os.target() is .MacOs && o.handle != 0 {
+        Native.set_running(o.handle, if running { 1 } else { 0 })
+    }
+}
+
+pub fn AudioOutput.close(mut o: AudioOutput) needs { Native } {
+    if std.os.target() is .MacOs && o.handle != 0 {
+        Native.close(o.handle)
+    }
+    o.handle = 0
+}
+
+/// Optional macOS ExtAudioFile decoder for compressed formats (MP3/AAC/M4A/FLAC/AIFF).
+/// Note: requires `Native` only when called from unsandboxed contexts; returns None on Linux or sandboxed failure.
+pub fn decode_native_with(bytes: [u8]) -> Option<DecodedAudio> needs { Native } {
+    if !(std.os.target() is .MacOs) || bytes.is_empty() { return .None }
+    let rate: u32 = 0
+    let channels: u32 = 0
+    let frames: u32 = 0
+    let h = Native.decode_open(bytes, mut rate, mut channels, mut frames)
+    if h == 0 || channels == 0 || channels > 32 || frames == 0 || rate < 3000 || rate > 384000 {
+        if h != 0 { Native.decode_close(h) }
+        return .None
+    }
+    let total = frames.to_u64() * channels.to_u64()
+    if total > 16 * 1024 * 1024 {
+        Native.decode_close(h)
+        return .None
+    }
+    let interleaved: Vec<f32> = []
+    for _ in 0u64..total { interleaved.push(0.0) }
+    let copied = Native.decode_copy(h, mut interleaved)
+    Native.decode_close(h)
+    if copied == 0 { return .None }
+    let planar: Vec<Vec<f32>> = []
+    for _ in 0u32..channels {
+        let ch: Vec<f32> = []
+        planar.push(move ch)
+    }
+    for f in 0u64..frames.to_u64() {
+        let base = f * channels.to_u64()
+        for ch in 0u32..channels {
+            planar[ch.to_u64()].push(interleaved[base + ch.to_u64()])
+        }
+    }
+    .Some(DecodedAudio { sample_rate: rate, channels, length: frames, data: move planar })
+}
+
+/// Pure-Blood fallback when Native service is not provided (e.g. sandboxed page process).
+pub fn decode_native(_bytes: [u8]) -> Option<DecodedAudio> { .None }

@@ -1,0 +1,170 @@
+namespace web
+
+test "Web Audio: AudioContext lifecycle, states, aliases, and live PCM pump" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        var states = [];
+        var ctx = new AudioContext({ sampleRate: 44100 });
+        var aliasOk = (AudioContext === webkitAudioContext) && (OfflineAudioContext === webkitOfflineAudioContext);
+        ctx.addEventListener('statechange', () => states.push(ctx.state));
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.frequency.value = 440;
+        gain.gain.value = 0.5;
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(0);
+        var initOk = ctx.state === 'running' && ctx.sampleRate === 44100 && ctx.destination.maxChannelCount >= 2;
+    """)?
+    assert win_eval(mut rt, "aliasOk && initOk")? == js.TRUE
+    let chunks = rt.host.pump_audio(256)
+    assert chunks.len() == 1
+    assert chunks[0].sample_rate == 44100.0 && chunks[0].channels == 2 && chunks[0].samples.len() == 512
+    // Verify non-zero audio signal was rendered from the live AudioContext.
+    let peak: f32 = 0.0
+    for s in chunks[0].samples {
+        let a = if s < 0.0 { 0.0 - s } else { s }
+        if a > peak { peak = a }
+    }
+    assert peak > 0.4 && peak <= 0.51
+    assert win_eval(mut rt, "ctx.currentTime > 0")? == js.TRUE
+
+    let _ = win_eval(mut rt, """
+        var done = false;
+        ctx.suspend().then(() => ctx.resume()).then(() => ctx.close()).then(() => { done = true; });
+    """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "done && ctx.state === 'closed' && states.join(',') === 'suspended,running,closed'")? == js.TRUE
+    // Closed context produces no PCM chunks.
+    assert rt.host.pump_audio(128).is_empty()
+}
+
+test "Web Audio: OfflineAudioContext renders real Oscillator, Gain, AudioParam automation, and BiquadFilter" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        var outSine, outRamp, outFilter, completeBuf;
+        // 1. Sine oscillator -> Gain(0.5) -> destination
+        var c1 = new OfflineAudioContext(1, 256, 8000);
+        c1.addEventListener('complete', e => { completeBuf = e.renderedBuffer; });
+        var o1 = c1.createOscillator();
+        o1.type = 'sine';
+        o1.frequency.value = 400; // 20 samples per cycle at 8000 Hz
+        var g1 = c1.createGain();
+        g1.gain.value = 0.5;
+        o1.connect(g1).connect(c1.destination);
+        o1.start(0);
+        c1.startRendering().then(b => { outSine = b; });
+
+        // 2. Square wave + linear & exponential gain ramp
+        var c2 = new OfflineAudioContext({ numberOfChannels: 1, length: 1000, sampleRate: 4000 });
+        var o2 = c2.createOscillator();
+        o2.type = 'square';
+        o2.frequency.value = 1; // +1 for first 2000 samples
+        var g2 = c2.createGain();
+        g2.gain.setValueAtTime(0.2, 0.0);
+        g2.gain.linearRampToValueAtTime(1.0, 0.1);
+        g2.gain.exponentialRampToValueAtTime(0.25, 0.2);
+        o2.connect(g2).connect(c2.destination);
+        o2.start(0);
+        c2.startRendering().then(b => { outRamp = b; });
+
+        // 3. BiquadFilter lowpass attenuating 10kHz vs 200Hz + getFrequencyResponse
+        var c3 = new OfflineAudioContext(1, 1024, 48000);
+        var o3 = c3.createOscillator();
+        o3.frequency.value = 10000;
+        var f3 = c3.createBiquadFilter();
+        f3.type = 'lowpass';
+        f3.frequency.value = 500;
+        var freqs = new Float32Array([100, 10000]);
+        var mags = new Float32Array(2);
+        var phases = new Float32Array(2);
+        f3.getFrequencyResponse(freqs, mags, phases);
+        o3.connect(f3).connect(c3.destination);
+        o3.start(0);
+        c3.startRendering().then(b => { outFilter = b; });
+    """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, """
+        const d1 = outSine.getChannelData(0);
+        const ok1 = completeBuf === outSine && Math.abs(d1[0]) < 0.01 && Math.abs(d1[5] - 0.5) < 0.01 && Math.abs(d1[15] + 0.5) < 0.01;
+        const d2 = outRamp.getChannelData(0);
+        const ok2 = Math.abs(d2[0] - 0.2) < 0.02 && Math.abs(d2[200] - 0.6) < 0.03 && Math.abs(d2[400] - 1.0) < 0.02 && Math.abs(d2[600] - 0.5) < 0.03 && Math.abs(d2[800] - 0.25) < 0.02;
+        const d3 = outFilter.getChannelData(0);
+        let peakHi = 0;
+        for (let i = 256; i < 1024; i++) peakHi = Math.max(peakHi, Math.abs(d3[i]));
+        const ok3 = peakHi < 0.05 && mags[0] > 0.9 && mags[1] < 0.05;
+        ok1 && ok2 && ok3;
+    """)? == js.TRUE
+}
+
+test "Web Audio: AnalyserNode, StereoPannerNode, DynamicsCompressorNode, DelayNode, AudioBuffer copyFromChannel" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        var c = new OfflineAudioContext(2, 512, 8192);
+        var osc = c.createOscillator();
+        osc.frequency.value = 512; // bin 16 for 256-pt FFT at 8192 Hz
+        var an = c.createAnalyser();
+        an.fftSize = 256;
+        an.smoothingTimeConstant = 0;
+        var pan = c.createStereoPanner();
+        pan.pan.value = 1; // hard right
+        var comp = c.createDynamicsCompressor();
+        osc.connect(an).connect(pan).connect(comp).connect(c.destination);
+        osc.start(0);
+        var rendered;
+        c.startRendering().then(b => { rendered = b; });
+    """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, """
+        const freqData = new Float32Array(an.frequencyBinCount);
+        an.getFloatFrequencyData(freqData);
+        let bestBin = 0, bestVal = -Infinity;
+        for (let i = 0; i < freqData.length; i++) {
+            if (freqData[i] > bestVal) { bestVal = freqData[i]; bestBin = i; }
+        }
+        const byteTime = new Uint8Array(an.fftSize);
+        an.getByteTimeDomainData(byteTime);
+        const left = new Float32Array(512), right = new Float32Array(512);
+        rendered.copyFromChannel(left, 0);
+        rendered.copyFromChannel(right, 1);
+        let maxL = 0, maxR = 0;
+        for (let i = 0; i < 512; i++) { maxL = Math.max(maxL, Math.abs(left[i])); maxR = Math.max(maxR, Math.abs(right[i])); }
+        bestBin === 16 && maxL < 0.01 && maxR > 0.1 && byteTime.some(x => x !== 128);
+    """)? == js.TRUE
+}
+
+test "Web Audio: decodeAudioData decodes PCM WAV and detaches input ArrayBuffer" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        // Build a valid 16-bit mono 8000Hz WAV with 4 samples: [0, +0.5, -0.5, ~+1.0]
+        const buf = new ArrayBuffer(44 + 8);
+        const dv = new DataView(buf);
+        const str = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+        str(0, 'RIFF'); dv.setUint32(4, 44, true); str(8, 'WAVE');
+        str(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true);
+        dv.setUint16(22, 1, true); dv.setUint32(24, 8000, true); dv.setUint32(28, 16000, true);
+        dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+        str(36, 'data'); dv.setUint32(40, 8, true);
+        dv.setInt16(44, 0, true); dv.setInt16(46, 16384, true);
+        dv.setInt16(48, -16384, true); dv.setInt16(50, 32767, true);
+        var ctx = new AudioContext();
+        var decoded, cbDecoded, errCaught = false;
+        ctx.decodeAudioData(buf, b => { cbDecoded = b; }).then(b => { decoded = b; });
+        var detachedAfter = buf.byteLength === 0;
+        ctx.decodeAudioData(new ArrayBuffer(8)).catch(() => { errCaught = true; });
+    """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, """
+        const ch = decoded.getChannelData(0);
+        detachedAfter && errCaught && cbDecoded === decoded &&
+        decoded.sampleRate === 8000 && decoded.numberOfChannels === 1 && decoded.length === 4 &&
+        ch[0] === 0 && Math.abs(ch[1] - 0.5) < 0.001 && Math.abs(ch[2] + 0.5) < 0.001 && ch[3] > 0.999;
+    """)? == js.TRUE
+}
