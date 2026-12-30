@@ -338,6 +338,7 @@ int32_t bloodscape_webauthn_start_create(
                             if (cfErr) { CFRelease(cfErr); cfErr = NULL; }
                         }
                         if (!privKey) {
+                            // Tier 2: Keychain P-256 with kSecAttrAccessControl (userPresence)
                             SecAccessControlRef kcAcl = SecAccessControlCreateWithFlags(
                                 kCFAllocatorDefault,
                                 kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
@@ -345,23 +346,37 @@ int32_t bloodscape_webauthn_start_create(
                                 &cfErr
                             );
                             if (cfErr) { CFRelease(cfErr); cfErr = NULL; }
-                            NSMutableDictionary *kcPriv = [@{
-                                (id)kSecAttrIsPermanent: @YES,
-                                (id)kSecAttrApplicationTag: tag,
-                            } mutableCopy];
                             if (kcAcl) {
-                                kcPriv[(id)kSecAttrAccessControl] = (__bridge id)kcAcl;
-                            } else {
-                                kcPriv[(id)kSecAttrAccessible] = (id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
+                                NSMutableDictionary *kcPriv = [@{
+                                    (id)kSecAttrIsPermanent: @YES,
+                                    (id)kSecAttrApplicationTag: tag,
+                                    (id)kSecAttrAccessControl: (__bridge id)kcAcl,
+                                } mutableCopy];
+                                if (laCtx) kcPriv[(id)kSecUseAuthenticationContext] = laCtx;
+                                NSDictionary *kcAttrs = @{
+                                    (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
+                                    (id)kSecAttrKeySizeInBits: @256,
+                                    (id)kSecPrivateKeyAttrs: kcPriv,
+                                };
+                                privKey = SecKeyCreateRandomKey((__bridge CFDictionaryRef)kcAttrs, &cfErr);
+                                CFRelease(kcAcl);
+                                if (cfErr) { CFRelease(cfErr); cfErr = NULL; }
                             }
-                            if (laCtx) kcPriv[(id)kSecUseAuthenticationContext] = laCtx;
-                            NSDictionary *kcAttrs = @{
+                        }
+                        if (!privKey) {
+                            // Tier 3: Login Keychain software P-256 fallback (e.g. errSecMissingEntitlement / -34018
+                            // without keychain-access-groups entitlement). Still gated by mandatory parent LAContext
+                            // Touch ID verification before every create() and get().
+                            NSDictionary *plainAttrs = @{
                                 (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
                                 (id)kSecAttrKeySizeInBits: @256,
-                                (id)kSecPrivateKeyAttrs: kcPriv,
+                                (id)kSecPrivateKeyAttrs: @{
+                                    (id)kSecAttrIsPermanent: @YES,
+                                    (id)kSecAttrApplicationTag: tag,
+                                    (id)kSecAttrAccessible: (id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                },
                             };
-                            privKey = SecKeyCreateRandomKey((__bridge CFDictionaryRef)kcAttrs, &cfErr);
-                            if (kcAcl) CFRelease(kcAcl);
+                            privKey = SecKeyCreateRandomKey((__bridge CFDictionaryRef)plainAttrs, &cfErr);
                             if (cfErr) { CFRelease(cfErr); cfErr = NULL; }
                         }
                         if (acl) CFRelease(acl);
@@ -406,10 +421,15 @@ int32_t bloodscape_webauthn_start_create(
                     }
                 }
 
+                BOOL need_kc_delete = NO;
                 pthread_mutex_lock(&g_lock);
                 if (g_state.req_id == req_id) {
                     if (g_state.cancelled && rc == 65) {
-                        delete_key_internal(tag, ephemeral);
+                        if (ephemeral) {
+                            [ephemeral_dict_locked() removeObjectForKey:tag];
+                        } else {
+                            need_kc_delete = YES;
+                        }
                         rc = -3;
                     }
                     g_state.rc = rc;
@@ -421,6 +441,9 @@ int32_t bloodscape_webauthn_start_create(
                     g_state.done = 1;
                 }
                 pthread_mutex_unlock(&g_lock);
+                if (need_kc_delete) {
+                    delete_key_internal(tag, 0);
+                }
             }
         });
         return 0;

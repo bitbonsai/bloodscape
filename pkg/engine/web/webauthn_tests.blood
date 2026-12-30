@@ -242,7 +242,7 @@ test "WebAuthn bridge sends raw challenge, emits cancel on abort, and drops stal
     // Second message is webauthn_cancel for the aborted request
     assert msgs[1].contains("\"op\":\"webauthn_cancel\"")
 
-    // Start a request, then simulate navigation (platform_reset): cancel op emitted and routes cleared
+    // Start a request, mutate URL via same-document hash/pushState: route stays valid (origin unchanged)
     assert nav_gives(mut rt, """
         navigator.credentials.get({
             publicKey: { rpId: 'example.com', challenge: new Uint8Array([5, 6, 7, 8]) }
@@ -250,8 +250,28 @@ test "WebAuthn bridge sends raw challenge, emits cancel on abort, and drops stal
     """, "")?
     let _ = rt.host.take_webauthn_requests()
     assert rt.host.platform.webauthn_routes.len() == 1
+    assert rt.host.platform.webauthn_routes[0].nav_origin == "https://example.com"
+    rt.host.doc.url = "https://example.com/login#step2"
+    assert frame_origin(rt.host, rt.host.at) == rt.host.platform.webauthn_routes[0].nav_origin
+
+    // Real document navigation (platform_reset): cancel op emitted and routes cleared
     platform_reset(mut rt.host.platform)
     assert rt.host.platform.webauthn_routes.is_empty()
     let cancel_msgs = rt.host.take_webauthn_requests()
     assert cancel_msgs.len() == 1 && cancel_msgs[0].contains("\"op\":\"webauthn_cancel\"")
+}
+
+test "WebAuthn rejects cross-origin iframes even with allow attribute" {
+    let p = input_page("<iframe id=f allow=\"publickey-credentials-get 'none'\" sandbox='allow-scripts' srcdoc=\"<script>navigator.credentials.get({publicKey:{rpId:'example.com',challenge:new Uint8Array([1,2,3])}}).catch(e=>parent.postMessage('err:'+e.name,'*'))</script>\"></iframe>")?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    // Sandboxed iframe has opaque origin ("null") != parent origin -> rejected with NotAllowedError or SecurityError
+    let r = p.evaluate("""
+        new Promise(resolve => {
+            addEventListener('message', e => resolve(e.data), { once: true });
+            const f = document.getElementById('f');
+            if (!f) resolve('no-frame');
+        })
+    """)?
+    assert r.contains("err:SecurityError") || r.contains("err:NotAllowedError")
 }

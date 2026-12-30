@@ -56,17 +56,19 @@ priv fn webauthn_uvpaa_available() -> bool needs { webauthn.Native } {
 }
 
 /// Stable profile/context Keychain namespace + whether this context is private/ephemeral.
+/// Default context (index 0 with non-empty user_data_dir and non-private) uses stable `user_data_dir + ":default"`
+/// so passkeys persist across restarts. Every other context (WebDriver/BiDi/private) is ephemeral.
 priv fn webauthn_profile_scope(f: Front, t: u64) -> (str, bool) {
     let ctx_id = f.targets[t].ctx
     let ctx_ix = find_context(f, ctx_id)
-    let is_private = f.cfg.private_clients
-        || (if ctx_ix is .Some(ci) { f.contexts[ci].owner.is_some() } else { false })
-        || f.cfg.user_data_dir.is_empty()
-    // Stable tag: hash of user_data_dir + context id (or context id for ephemeral) so profiles never collide.
-    let raw = if f.cfg.user_data_dir.is_empty() { "ephemeral:${ctx_id}" } else { "${f.cfg.user_data_dir}:${ctx_id}" }
+    let is_default = !f.cfg.private_clients
+        && !f.cfg.user_data_dir.is_empty()
+        && (ctx_ix is .Some(0))
+        && f.contexts[0].owner.is_none()
+    let raw = if is_default { "${f.cfg.user_data_dir}:default" } else { "ephemeral:${ctx_id}" }
     let digest = std.crypto.sha256(raw)
     let prof_id = webauthn.base64url_encode(digest[0..12])
-    (prof_id, is_private)
+    (prof_id, !is_default)
 }
 
 priv fn send_webauthn_error(mut f: Front, target_host: u64, win: u32, req_id: u64, name: str, message: str) needs { std.sys.Poll, Sys } {
@@ -74,20 +76,35 @@ priv fn send_webauthn_error(mut f: Front, target_host: u64, win: u32, req_id: u6
     to_page(mut f, target_host, FRAME_CTL, win, reply)
 }
 
-/// Cancel any active WebAuthn request belonging to target `t` (called on navigation, close, crash).
+/// Cancel any active or queued next WebAuthn request belonging to target `t` (called on close/crash).
 priv fn cancel_webauthn_for_target(mut f: Front, t: u64) needs { webauthn.Native } {
+    if f.webauthn_next is .Some(nxt) && nxt.0 == t {
+        f.webauthn_next = .None
+    }
     if f.webauthn_active is .Some(active) && active.target == t {
         webauthn.platform_cancel(active.req_id)
-        f.webauthn_cancelled_ids.push(active.req_id)
+        if !f.webauthn_cancelled_ids.contains(active.req_id) {
+            f.webauthn_cancelled_ids.push(active.req_id)
+        }
     }
 }
 
 /// Handle a `webauthn_cancel` op from target `t`.
 priv fn front_webauthn_cancel(mut f: Front, t: u64, v: std.json.Value) needs { webauthn.Native } {
     let req_id = if v.get_view("id") is .Some(x) { (x.as_i64() ?? 0).to_u64() } else { 0u64 }
+    if f.webauthn_next is .Some(nxt) && nxt.0 == t {
+        let nv = (try std.json.decode_value_bytes(std.bytes.of_str(nxt.1), 32)).ok()
+        let nid = match nv {
+            .Some(jv) => if jv.get_view("id") is .Some(x) { (x.as_i64() ?? 0).to_u64() } else { 0u64 }
+            .None => 0u64
+        }
+        if req_id == 0 || nid == req_id { f.webauthn_next = .None }
+    }
     if f.webauthn_active is .Some(active) && active.target == t && (req_id == 0 || active.req_id == req_id) {
         webauthn.platform_cancel(active.req_id)
-        f.webauthn_cancelled_ids.push(active.req_id)
+        if !f.webauthn_cancelled_ids.contains(active.req_id) {
+            f.webauthn_cancelled_ids.push(active.req_id)
+        }
     }
 }
 
@@ -103,6 +120,18 @@ priv fn front_webauthn_start(mut f: Front, t: u64, v: std.json.Value) needs { st
     let timeout_ms: u32 = if raw_timeout < 1000 { 1000 } else if raw_timeout > 300000 { 300000 } else { raw_timeout.to_u32() }
     let target_host = host_of(f, t)
     let win = f.targets[t].win
+
+    // B2 defense-in-depth: refuse cross-origin iframes cleanly
+    if cross_origin {
+        send_webauthn_error(mut f, target_host, win, req_id, "NotAllowedError", "WebAuthn is not allowed in cross-origin iframes.")
+        return
+    }
+
+    // B1: When user_data_dir is empty, refuse create() with NotAllowedError so users never lose passkeys on quit.
+    if kind == "create" && f.cfg.user_data_dir.is_empty() {
+        send_webauthn_error(mut f, target_host, win, req_id, "NotAllowedError", "Persistent profile directory (--user-data-dir) is required to create passkeys.")
+        return
+    }
 
     // Enforce max 1 active request at a time
     if f.webauthn_active.is_some() {
@@ -220,7 +249,16 @@ priv fn tick_webauthn(mut f: Front) needs { std.sys.Host, std.sys.Poll, Sys, web
             if op == "webauthn_cancel" {
                 front_webauthn_cancel(mut f, t, v)
             } else if op == "webauthn_req" {
-                front_webauthn_start(mut f, t, v)
+                // B3: Hold one next request while a cancelled active request drains so immediate abort-then-retry succeeds.
+                let draining = match f.webauthn_active {
+                    .Some(a) => f.webauthn_cancelled_ids.contains(a.req_id)
+                    .None => false
+                }
+                if draining && f.webauthn_next.is_none() {
+                    f.webauthn_next = .Some((t, item.1.clone()))
+                } else {
+                    front_webauthn_start(mut f, t, v)
+                }
             }
         }
     }
@@ -229,47 +267,59 @@ priv fn tick_webauthn(mut f: Front) needs { std.sys.Host, std.sys.Poll, Sys, web
     if f.webauthn_active is .Some(active) {
         if std.perf.now_ns() >= active.deadline_ns {
             webauthn.platform_cancel(active.req_id)
-            f.webauthn_cancelled_ids.push(active.req_id)
+            if !f.webauthn_cancelled_ids.contains(active.req_id) {
+                f.webauthn_cancelled_ids.push(active.req_id)
+            }
         }
     }
 
     // 3. Non-blocking poll for completion of active async request
-    if f.webauthn_active.is_none() { return }
-    let .Some(outcome) = webauthn.platform_poll() else { return }
-    let .Some(active) = std.mem.take(mut f.webauthn_active) else { return }
+    if f.webauthn_active.is_some() {
+        if webauthn.platform_poll() is .Some(outcome) {
+            let .Some(active) = std.mem.take(mut f.webauthn_active) else { return }
 
-    let was_cancelled = f.webauthn_cancelled_ids.contains(active.req_id)
-    f.webauthn_cancelled_ids.retain { id => id != active.req_id }
-    let target_alive = active.target < f.targets.len() && f.targets[active.target].live
+            let was_cancelled = f.webauthn_cancelled_ids.contains(active.req_id)
+            f.webauthn_cancelled_ids.retain { id => id != active.req_id }
+            let target_alive = active.target < f.targets.len() && f.targets[active.target].live
 
-    if was_cancelled || !target_alive {
-        // Delete any key created after cancellation/navigation/close
-        if active.kind == "create" && outcome.rc == 65 {
-            webauthn.platform_delete_key(active.profile_id, active.ephemeral, active.rp_id, webauthn.base64url_encode(active.cred_id))
+            if was_cancelled || !target_alive {
+                // Delete any key created after cancellation/navigation/close
+                if active.kind == "create" && outcome.rc == 65 {
+                    webauthn.platform_delete_key(active.profile_id, active.ephemeral, active.rp_id, webauthn.base64url_encode(active.cred_id))
+                }
+                if target_alive {
+                    send_webauthn_error(mut f, active.target_host, active.win, active.req_id, "AbortError", "The WebAuthn operation was cancelled.")
+                }
+            } else if active.kind == "create" {
+                match try webauthn.finish_platform_create(active.rp_id, active.client_data_json, active.cred_id, outcome) {
+                    .Ok(res) => {
+                        let reply = "{\"op\":\"webauthn_res\",\"id\":${active.req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"clientDataJSON\":${q(res.client_data_json)},\"attestationObject\":${q(res.attestation_object_b64)},\"authData\":${q(res.auth_data_b64)},\"spki\":${q(res.spki_b64)},\"alg\":${res.alg},\"transports\":${wa_json_str_list(res.transports)},\"attachment\":${q(res.attachment)}}"
+                        to_page(mut f, active.target_host, FRAME_CTL, active.win, reply)
+                    }
+                    .Err(e) => send_webauthn_error(mut f, active.target_host, active.win, active.req_id, e.name, e.message)
+                }
+            } else {
+                match try webauthn.finish_platform_get(active.client_data_json, active.auth_data, outcome) {
+                    .Ok(res) => {
+                        let reply = "{\"op\":\"webauthn_res\",\"id\":${active.req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"clientDataJSON\":${q(res.client_data_json)},\"authData\":${q(res.auth_data_b64)},\"signature\":${q(res.signature_b64)},\"userHandle\":${q(res.user_handle_b64)},\"attachment\":${q(res.attachment)}}"
+                        to_page(mut f, active.target_host, FRAME_CTL, active.win, reply)
+                    }
+                    .Err(e) => send_webauthn_error(mut f, active.target_host, active.win, active.req_id, e.name, e.message)
+                }
+            }
+            flush_owed(mut f)
         }
-        if target_alive {
-            send_webauthn_error(mut f, active.target_host, active.win, active.req_id, "AbortError", "The WebAuthn operation was cancelled.")
-        }
-        flush_owed(mut f)
-        return
     }
 
-    if active.kind == "create" {
-        match try webauthn.finish_platform_create(active.rp_id, active.client_data_json, active.cred_id, outcome) {
-            .Ok(res) => {
-                let reply = "{\"op\":\"webauthn_res\",\"id\":${active.req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"clientDataJSON\":${q(res.client_data_json)},\"attestationObject\":${q(res.attestation_object_b64)},\"authData\":${q(res.auth_data_b64)},\"spki\":${q(res.spki_b64)},\"alg\":${res.alg},\"transports\":${wa_json_str_list(res.transports)},\"attachment\":${q(res.attachment)}}"
-                to_page(mut f, active.target_host, FRAME_CTL, active.win, reply)
+    // 4. If slot is now free and a retry request was held while the cancelled one drained, start it immediately.
+    if f.webauthn_active.is_none() && f.webauthn_next.is_some() {
+        let .Some(nxt) = std.mem.take(mut f.webauthn_next) else { return }
+        let t = nxt.0
+        if t < f.targets.len() && f.targets[t].live {
+            if (try std.json.decode_value_bytes(std.bytes.of_str(nxt.1), 32)).ok() is .Some(v) {
+                front_webauthn_start(mut f, t, v)
+                flush_owed(mut f)
             }
-            .Err(e) => send_webauthn_error(mut f, active.target_host, active.win, active.req_id, e.name, e.message)
-        }
-    } else {
-        match try webauthn.finish_platform_get(active.client_data_json, active.auth_data, outcome) {
-            .Ok(res) => {
-                let reply = "{\"op\":\"webauthn_res\",\"id\":${active.req_id},\"ok\":true,\"credId\":${q(res.cred_id_b64)},\"clientDataJSON\":${q(res.client_data_json)},\"authData\":${q(res.auth_data_b64)},\"signature\":${q(res.signature_b64)},\"userHandle\":${q(res.user_handle_b64)},\"attachment\":${q(res.attachment)}}"
-                to_page(mut f, active.target_host, FRAME_CTL, active.win, reply)
-            }
-            .Err(e) => send_webauthn_error(mut f, active.target_host, active.win, active.req_id, e.name, e.message)
         }
     }
-    flush_owed(mut f)
 }

@@ -53,7 +53,7 @@ pub struct PendingWebAuthn {
 pub struct WebAuthnRoute {
     pub req_id: u64 = 0
     pub doc: u32 = 0
-    pub nav_url: str = ""
+    pub nav_origin: str = ""
 }
 
 pub struct WebAuthnState {
@@ -451,30 +451,22 @@ priv fn wa_read_timeout_ms(mut rt: js.Runtime, pk: js.Value) -> u32 fails { js.T
     n.to_u32()
 }
 
-/// Compute whether the current document is cross-origin relative to any ancestor in the frame chain,
-/// and enforce Permissions Policy (`allow="publickey-credentials-create"` / `publickey-credentials-get`)
-/// on cross-origin iframes.
-priv fn wa_check_iframe_policy(mut rt: js.Runtime, is_create: bool) -> bool fails { js.Throw } {
+/// Walk the ancestor frame chain and refuse any cross-origin iframe with `NotAllowedError`.
+/// Same-origin iframes (and top-level documents) are permitted with `crossOrigin: false`.
+priv fn wa_check_iframe_policy(mut rt: js.Runtime, _is_create: bool) -> bool fails { js.Throw } {
     let doc = rt.host.at
     let my_origin = frame_origin(rt.host, doc)
-    let cross_origin = false
     let cur = doc
     for _i in 0..MAX_FRAME_DEPTH {
         let up = frame_view(rt.host, cur).parent
         if up == NO_SLOT { break }
         let anc_origin = frame_origin(rt.host, up)
         if anc_origin != my_origin || my_origin == "null" {
-            cross_origin = true
-            let owner = frame_view(rt.host, cur).owner
-            let feature = if is_create { "publickey-credentials-create" } else { "publickey-credentials-get" }
-            let allow_str = base.own(ha(frame_tree(rt.host, up), owner, "allow")).ascii_lower_str()
-            if !allow_str.contains(feature) {
-                fail win_error(mut rt, "NotAllowedError", "The '${feature}' feature is not enabled in this cross-origin frame.")
-            }
+            fail win_error(mut rt, "NotAllowedError", "WebAuthn is not allowed in cross-origin iframes.")
         }
         cur = up
     }
-    cross_origin
+    false
 }
 
 priv fn wa_cancel_route(mut h: Host, req_id: u64) {
@@ -635,7 +627,7 @@ pub fn CredentialsContainer_webauthn_create(mut rt: js.Runtime, options: js.Valu
         rt.host.platform.webauthn_routes.push(WebAuthnRoute {
             req_id
             doc
-            nav_url: rt.host.doc.url.clone()
+            nav_origin: origin.clone()
         })
         rt.host.platform.realm.webauthn.pending.push(PendingWebAuthn {
             id: req_id
@@ -725,7 +717,7 @@ pub fn CredentialsContainer_webauthn_get(mut rt: js.Runtime, options: js.Value) 
         rt.host.platform.webauthn_routes.push(WebAuthnRoute {
             req_id
             doc
-            nav_url: rt.host.doc.url.clone()
+            nav_origin: origin.clone()
         })
         rt.host.platform.realm.webauthn.pending.push(PendingWebAuthn {
             id: req_id
@@ -822,14 +814,15 @@ pub fn deliver_webauthn_reply(mut rt: js.Runtime, v: std.json.Value) {
 }
 
 /// Route a parent WebAuthn reply to the exact originating document/realm.
-/// Drops silently if the document retired, navigated away, or no longer exists.
+/// Drops silently if the document retired, navigated to a different origin, or no longer exists.
+/// Same-document URL mutations (pushState / #hash) keep the same document and origin and deliver normally.
 pub fn Page.deliver_webauthn_reply(mut p: Page, v: std.json.Value) {
     let req_id = if v.get_view("id") is .Some(x) { (x.as_i64() ?? 0).to_u64() } else { 0u64 }
     let r_idx = p.host.platform.webauthn_routes.find_index({ r => r.req_id == req_id }) ?? return
     let route = p.host.platform.webauthn_routes.remove(r_idx) ?? return
     if route.doc >= p.host.documents() { return }
     if frame_view(p.host, route.doc).retired { return }
-    if frame_tree(p.host, route.doc).url != route.nav_url { return }
+    if frame_origin(p.host, route.doc) != route.nav_origin { return }
     let .Some(h) = p.open_heap(route.doc) else { return }
     deliver_webauthn_reply(mut p.runtimes[h.ix], v)
     p.close_heap(h)
