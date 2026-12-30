@@ -9,16 +9,16 @@ pub const NAV_SWIPE_THRESHOLD: f32 = 80.0
 pub const NAV_SWIPE_FLICK: f32 = 136.0
 /// Ignore tiny horizontal jitter before showing the edge arrow indicator.
 priv const NAV_SWIPE_DEADZONE: f32 = 6.0
+/// Deadzone before horizontal sidebar jitter counts as an active Space/Profile drag.
+priv const SPACE_SWIPE_DEADZONE: f32 = 6.0
 /// Accumulated horizontal delta (in points) required to switch Spaces or Profiles.
 pub const SPACE_SWIPE_THRESHOLD: f32 = 48.0
 /// Maximum live drag offset (in points) applied to the sidebar before committing a Space/Profile switch.
 priv const SIDEBAR_DRAG_MAX: f32 = 28.0
 /// Idle pause after the last wheel event before ending an uncommitted gesture (or committing an armed one).
 pub const GESTURE_IDLE_NS: u64 = 100_000_000
-/// Pause that ends momentum-tail latching after a committed gesture.
+/// Quiet gap that ends momentum-tail latching after a committed gesture.
 pub const GESTURE_COOLDOWN_GAP_NS: u64 = 140_000_000
-/// Hard upper bound on post-trigger cooldown so continuous events cannot lock out gestures indefinitely.
-pub const GESTURE_COOLDOWN_MAX_NS: u64 = 650_000_000
 /// Spring that smoothly retracts the edge indicator or sidebar drag back to rest.
 priv const GESTURE_RETRACT_SPRING: motion.Spring = motion.Spring { duration: 0.18, bounce: 0.0 }
 priv const GESTURE_RETRACT_SETTLE: f32 = 0.24
@@ -26,6 +26,11 @@ priv const GESTURE_RETRACT_SETTLE: f32 = 0.24
 /// Whether a wheel delta is clearly horizontal rather than vertical scrolling.
 pub fn is_horizontal_swipe(dx: f32, dy: f32) -> bool {
     dx.abs() > 0.25 && dx.abs() > dy.abs() * 1.2
+}
+
+/// Whether a wheel delta is clearly vertical.
+priv fn is_vertical_scroll(dx: f32, dy: f32) -> bool {
+    dy.abs() > 0.25 && dy.abs() >= dx.abs()
 }
 
 /// What a page Back/Forward swipe step decided.
@@ -65,9 +70,10 @@ pub struct NavSwipeState {
     pub retracting: bool = false
     retract_seg: motion.Segment = motion.Segment { target: 0.0, x0: 0.0, v0: 0.0, form: .Rest }
     retract_start_ns: u64 = 0
-    /// Momentum-tail cooldown after triggering navigation.
+    /// Current wheel run started on the page (scrolling inside bounds or vertically); stays with the page until idle.
+    pub page_owned: bool = false
+    /// Momentum-tail cooldown after triggering navigation; ends only on a quiet gap (`GESTURE_COOLDOWN_GAP_NS`).
     pub cooldown: bool = false
-    cooldown_start_ns: u64 = 0
     /// Set when a wheel event arrives; stamped with `now_ns` on the next `step`.
     dirty_stamp: bool = false
     last_event_ns: u64 = 0
@@ -76,7 +82,7 @@ pub struct NavSwipeState {
 pub fn NavSwipeState.active(st: NavSwipeState) -> bool { !(st.dir is .None) }
 
 pub fn NavSwipeState.needs_tick(st: NavSwipeState) -> bool {
-    !(st.dir is .None) || st.retracting || st.cooldown
+    !(st.dir is .None) || st.retracting || st.cooldown || st.page_owned
 }
 
 pub fn NavSwipeState.reset(mut st: NavSwipeState) {
@@ -86,8 +92,11 @@ pub fn NavSwipeState.reset(mut st: NavSwipeState) {
     st.armed = false
     st.retracting = false
     st.retract_start_ns = 0
-    st.dirty_stamp = false
-    st.last_event_ns = 0
+    st.page_owned = false
+    if !st.cooldown {
+        st.dirty_stamp = false
+        st.last_event_ns = 0
+    }
 }
 
 priv fn NavSwipeState.begin_retract(mut st: NavSwipeState) {
@@ -109,7 +118,7 @@ priv fn NavSwipeState.begin_retract(mut st: NavSwipeState) {
 
 priv fn NavSwipeState.commit(mut st: NavSwipeState, forward: bool) -> NavSwipeAction {
     st.cooldown = true
-    st.cooldown_start_ns = 0
+    st.page_owned = false
     st.dirty_stamp = true
     st.begin_retract()
     .Trigger { forward }
@@ -139,15 +148,36 @@ pub fn NavSwipeState.feed(
         return .Pass
     }
 
-    // If not yet tracking a swipe, only begin on a clear horizontal overscroll in a navigable direction.
+    // If this wheel run started on the page (e.g. scrolling toward the edge or vertically),
+    // keep routing it to the page until the wheel run ends after a quiet gap.
+    if st.page_owned {
+        if dx.abs() > 0.01 || dy.abs() > 0.01 { st.dirty_stamp = true }
+        return .Pass
+    }
+
+    // If not yet tracking a swipe, decide on the first event of the run whether it belongs to nav or page.
     if st.dir is .None || st.retracting {
-        if !is_horizontal_swipe(dx, dy) { return .Pass }
+        if !is_horizontal_swipe(dx, dy) {
+            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                st.page_owned = true
+                st.dirty_stamp = true
+            }
+            return .Pass
+        }
         if dx < 0.0 {
-            if !can_back || !at_left_bound { return .Pass }
+            if !can_back || !at_left_bound {
+                st.page_owned = true
+                st.dirty_stamp = true
+                return .Pass
+            }
             st.dir = .Back
             st.accum = dx
         } else {
-            if !can_fwd || !at_right_bound { return .Pass }
+            if !can_fwd || !at_right_bound {
+                st.page_owned = true
+                st.dirty_stamp = true
+                return .Pass
+            }
             st.dir = .Forward
             st.accum = dx
         }
@@ -165,6 +195,8 @@ pub fn NavSwipeState.feed(
     // Already tracking an active overscroll gesture: allow smooth pull-back to cancel.
     if dy.abs() > dx.abs() * 2.5 && st.accum.abs() < NAV_SWIPE_DEADZONE * 2.0 {
         st.begin_retract()
+        st.page_owned = true
+        st.dirty_stamp = true
         return .Pass
     }
     st.dirty_stamp = true
@@ -198,15 +230,25 @@ pub fn NavSwipeState.step(mut st: NavSwipeState, now_ns: u64) -> NavSwipeAction 
     if st.dirty_stamp {
         st.dirty_stamp = false
         st.last_event_ns = now_ns
-        if st.cooldown && st.cooldown_start_ns == 0 { st.cooldown_start_ns = now_ns }
     }
     if st.cooldown {
-        if st.cooldown_start_ns == 0 { st.cooldown_start_ns = now_ns }
-        let gap = if now_ns > st.last_event_ns { now_ns - st.last_event_ns } else { 0 }
-        let total = if now_ns > st.cooldown_start_ns { now_ns - st.cooldown_start_ns } else { 0 }
-        if gap >= GESTURE_COOLDOWN_GAP_NS || total >= GESTURE_COOLDOWN_MAX_NS {
-            st.cooldown = false
-            st.cooldown_start_ns = 0
+        if st.last_event_ns == 0 {
+            st.last_event_ns = now_ns
+        } else {
+            let gap = if now_ns > st.last_event_ns { now_ns - st.last_event_ns } else { 0 }
+            if gap >= GESTURE_COOLDOWN_GAP_NS {
+                st.cooldown = false
+            }
+        }
+    }
+    if st.page_owned {
+        if st.last_event_ns == 0 {
+            st.last_event_ns = now_ns
+        } else {
+            let idle = if now_ns > st.last_event_ns { now_ns - st.last_event_ns } else { 0 }
+            if idle >= GESTURE_IDLE_NS {
+                st.page_owned = false
+            }
         }
     }
     if st.retracting {
@@ -251,14 +293,18 @@ pub fn NavSwipeState.step(mut st: NavSwipeState, now_ns: u64) -> NavSwipeAction 
     .Pass
 }
 
-/// Check horizontal scroll bounds for the current page at page-local `(x, y)`.
-/// Returns `(at_left_bound, at_right_bound)` — both `false` when the pointer is over an inner
-/// scrollable box (`LayerPort`) or when viewing a PDF (which pans horizontally itself).
+/// Check horizontal scroll bounds for the current page at page CSS coordinates `(x, y)`.
+/// Returns `(at_left_bound, at_right_bound)` — both `false` when the page handles wheels itself
+/// (`min == max` on both axes, e.g. maps/whiteboards/snap carousels), when compositor scroll bounds
+/// are unknown (picture fallback), when over an inner scrollable `LayerPort`, or when viewing a PDF.
 pub fn page_horizontal_bounds(b: Browser, x: f32, y: f32) -> (bool, bool) {
     if b.page.pdf.is_some() { return (false, false) }
+    if b.reading() != 0 { return (true, true) }
     if b.screen is .Some(s) {
         if s.state.offset(1) is .Some(at) && s.state.tree.scrolls.find_index({ sc => sc.id == 1 }) is .Some(ix) {
             let r = s.state.tree.scrolls[ix]
+            // Locked scroll (`min == max` on both axes): the page keeps wheels to itself.
+            if r.min_x == r.max_x && r.min_y == r.max_y { return (false, false) }
             for p in b.layer_ports {
                 let px = if p.fixed { x.to_f64() } else { x.to_f64() + at.x }
                 let py = if p.fixed { y.to_f64() } else { y.to_f64() + at.y }
@@ -271,7 +317,8 @@ pub fn page_horizontal_bounds(b: Browser, x: f32, y: f32) -> (bool, bool) {
             return (at_left, at_right)
         }
     }
-    (true, true)
+    // Without compositor scroll bounds (e.g. picture fallback), bounds are unknown.
+    (false, false)
 }
 
 /// Draw the subtle macOS-style edge arrow indicator on the left (Back) or right (Forward) edge of a pane.
@@ -349,8 +396,8 @@ pub struct SpaceSwipeState {
     pub retracting: bool = false
     retract_seg: motion.Segment = motion.Segment { target: 0.0, x0: 0.0, v0: 0.0, form: .Rest }
     retract_start_ns: u64 = 0
+    /// Momentum-tail cooldown after a Space/Profile switch; ends only on a quiet gap (`GESTURE_COOLDOWN_GAP_NS`).
     pub cooldown: bool = false
-    cooldown_start_ns: u64 = 0
     dirty_stamp: bool = false
     last_event_ns: u64 = 0
 }
@@ -365,8 +412,19 @@ pub fn SpaceSwipeState.reset(mut st: SpaceSwipeState) {
     st.drag_x = 0.0
     st.retracting = false
     st.retract_start_ns = 0
-    st.dirty_stamp = false
-    st.last_event_ns = 0
+    if !st.cooldown {
+        st.dirty_stamp = false
+        st.last_event_ns = 0
+    }
+}
+
+/// Whether a wheel event over the sidebar should be routed to the Space/Profile swipe handler
+/// instead of passing through to vertical tab-list scrolling.
+pub fn should_capture_sidebar_wheel(st: SpaceSwipeState, dx: f32, dy: f32, precise: bool) -> bool {
+    if !precise { return false }
+    if is_vertical_scroll(dx, dy) { return false }
+    if is_horizontal_swipe(dx, dy) { return true }
+    (st.active && st.accum.abs() >= SPACE_SWIPE_DEADZONE) || (st.cooldown && dx.abs() > 0.25)
 }
 
 priv fn SpaceSwipeState.begin_retract(mut st: SpaceSwipeState) {
@@ -396,10 +454,17 @@ pub fn SpaceSwipeState.feed(
     busy: bool,
 ) -> SpaceSwipeAction {
     if !precise { return .Pass }
+    // Never eat vertical scrolling during cooldown, transition, or pre-deadzone jitter.
+    if is_vertical_scroll(dx, dy) {
+        if st.active && st.accum.abs() < SPACE_SWIPE_DEADZONE * 2.0 {
+            st.begin_retract()
+        }
+        return .Pass
+    }
     if st.cooldown || busy {
-        if dx.abs() > 0.25 {
+        if is_horizontal_swipe(dx, dy) {
             st.dirty_stamp = true
-            if is_horizontal_swipe(dx, dy) { return .Consumed }
+            return .Consumed
         }
         return .Pass
     }
@@ -418,11 +483,16 @@ pub fn SpaceSwipeState.feed(
     st.accum += dx
     let forward = st.accum > 0.0
     let can_go = if forward { can_next } else { can_prev }
-    // Immediate live visual feedback in sidebar: content moves opposite to scroll delta (`-accum`).
+    // Immediate live visual feedback once past the deadzone: content moves opposite to scroll delta.
+    let past = std.f32.max(0.0, st.accum.abs() - SPACE_SWIPE_DEADZONE)
+    if past <= 0.0 {
+        st.drag_x = 0.0
+        return .Consumed
+    }
     let scale: f32 = if can_go { 0.55 } else { 0.18 }
     let limit: f32 = if can_go { SIDEBAR_DRAG_MAX } else { 10.0 }
-    let raw = (0.0 - st.accum) * scale
-    st.drag_x = std.f32.max(0.0 - limit, std.f32.min(limit, raw))
+    let signed = if forward { 0.0 - past } else { past }
+    st.drag_x = std.f32.max(0.0 - limit, std.f32.min(limit, signed * scale))
     if can_go && st.accum.abs() >= SPACE_SWIPE_THRESHOLD {
         st.active = false
         st.accum = 0.0
@@ -430,7 +500,6 @@ pub fn SpaceSwipeState.feed(
         st.retracting = false
         st.retract_start_ns = 0
         st.cooldown = true
-        st.cooldown_start_ns = 0
         st.dirty_stamp = true
         return .Trigger { target: st.target, forward }
     }
@@ -443,15 +512,15 @@ pub fn SpaceSwipeState.step(mut st: SpaceSwipeState, now_ns: u64) -> bool {
     if st.dirty_stamp {
         st.dirty_stamp = false
         st.last_event_ns = now_ns
-        if st.cooldown && st.cooldown_start_ns == 0 { st.cooldown_start_ns = now_ns }
     }
     if st.cooldown {
-        if st.cooldown_start_ns == 0 { st.cooldown_start_ns = now_ns }
-        let gap = if now_ns > st.last_event_ns { now_ns - st.last_event_ns } else { 0 }
-        let total = if now_ns > st.cooldown_start_ns { now_ns - st.cooldown_start_ns } else { 0 }
-        if gap >= GESTURE_COOLDOWN_GAP_NS || total >= GESTURE_COOLDOWN_MAX_NS {
-            st.cooldown = false
-            st.cooldown_start_ns = 0
+        if st.last_event_ns == 0 {
+            st.last_event_ns = now_ns
+        } else {
+            let gap = if now_ns > st.last_event_ns { now_ns - st.last_event_ns } else { 0 }
+            if gap >= GESTURE_COOLDOWN_GAP_NS {
+                st.cooldown = false
+            }
         }
     }
     if st.active {
@@ -494,6 +563,12 @@ pub fn SpaceSwipeState.step(mut st: SpaceSwipeState, now_ns: u64) -> bool {
 // Scene integration helpers
 // ---------------------------------------------------------------------------
 
+/// Cancel any in-progress page or sidebar swipe while preserving momentum cooldown latches.
+pub fn Scene.cancel_gestures(mut s: Scene) {
+    s.nav_swipe.reset()
+    s.space_swipe.reset()
+}
+
 /// Whether a previous / next Space exists in the active Profile.
 pub fn Scene.can_step_space(s: Scene) -> (bool, bool) {
     let all = s.space_order()
@@ -519,6 +594,7 @@ pub fn Scene.can_step_profile(s: Scene) -> (bool, bool) {
 
 /// Handle a Space or Profile horizontal trackpad swipe (from sidebar or modifier swipe over page).
 pub fn Scene.handle_space_swipe(mut s: Scene, target: SwipeTarget, dx: f32, dy: f32, precise: bool, mut cmds: ui.Cmds<Msg>) {
+    if s.menu.is_some() || s.palette.open { return }
     let (can_prev, can_next) = match target {
         .Space => s.can_step_space()
         .Profile => s.can_step_profile()
@@ -540,7 +616,7 @@ pub fn Scene.handle_space_swipe(mut s: Scene, target: SwipeTarget, dx: f32, dy: 
 /// 2. Horizontal overscroll past scroll bounds -> Back/Forward navigation with edge arrow indicator.
 /// 3. Everything else -> forwarded to the page as a normal `.Wheel` action.
 pub fn Scene.handle_page_wheel(mut s: Scene, right: bool, x: f32, y: f32, mods: ui.Mods, dx: f32, dy: f32, precise: bool, mut cmds: ui.Cmds<Msg>) {
-    if s.transition.active { return }
+    if s.transition.active || s.menu.is_some() || s.palette.open { return }
     if precise {
         if modifier_swipe_target(mods) is .Some(target) {
             let (can_prev, can_next) = match target {
@@ -564,27 +640,38 @@ pub fn Scene.handle_page_wheel(mut s: Scene, right: bool, x: f32, y: f32, mods: 
         let is_focused = !split || s.browser.on_right == right
         let can_back = false
         let can_fwd = false
-        let at_left = true
-        let at_right = true
+        let at_left = false
+        let at_right = false
         if is_focused {
             can_back = s.browser.can_back()
             can_fwd = s.browser.can_forward()
-            let (l, r) = page_horizontal_bounds(s.browser, x, y)
-            at_left = l
-            at_right = r
+            if s.browser.device_on() {
+                if map_device_point(s.device_frame(), x, y) is .Some((cx, cy)) {
+                    let (l, r) = page_horizontal_bounds(s.browser, cx, cy)
+                    at_left = l
+                    at_right = r
+                } else {
+                    return
+                }
+            } else {
+                let inv = 1.0 / zoom_factor(s.browser.page.zoom_pct)
+                let (l, r) = page_horizontal_bounds(s.browser, x * inv, y * inv)
+                at_left = l
+                at_right = r
+            }
         } else {
             s.browser.at_beside({ mut b =>
                 can_back = b.can_back()
                 can_fwd = b.can_forward()
-                let (l, r) = page_horizontal_bounds(b, x, y)
+                let inv = 1.0 / zoom_factor(b.page.zoom_pct)
+                let (l, r) = page_horizontal_bounds(b, x * inv, y * inv)
                 at_left = l
                 at_right = r
             })
         }
         match s.nav_swipe.feed(dx, dy, precise, can_back, can_fwd, at_left, at_right, right) {
             .Trigger { forward } => {
-                if split && !is_focused { s.turn_to(right) }
-                update_scene(mut s, if forward { .Forward } else { .Back }, mut cmds)
+                update_scene(mut s, .NavigatePane { right, forward }, mut cmds)
                 return
             }
             .Consumed => return
@@ -595,16 +682,28 @@ pub fn Scene.handle_page_wheel(mut s: Scene, right: bool, x: f32, y: f32, mods: 
     if s.browser.beside.is_some() { s.did_in(right, act) } else { s.did(act) }
 }
 
-/// Step gesture animations and idle commits for `now_ns` (used by tests and `Shown.turn`).
-pub fn Scene.step_gestures(mut s: Scene, now_ns: u64, mut cmds: ui.Cmds<Msg>) -> bool {
+/// Output of one gesture timer tick, shared by `Shown.turn` and `Scene.step_gestures`.
+@derive(Copy)
+pub struct GestureTick {
+    pub redraw: bool = false
+    pub nav: Option<(bool, bool)> = .None
+}
+
+/// Pure step of gesture state machines, shared by `Shown.turn` and `Scene.step_gestures`.
+pub fn Scene.tick_gestures(mut s: Scene, now_ns: u64) -> GestureTick {
     let nav_act = s.nav_swipe.step(now_ns)
     let sp_changed = s.space_swipe.step(now_ns)
     if nav_act is .Trigger { forward } {
-        if s.browser.beside.is_some() && s.browser.on_right != s.nav_swipe.pane_right {
-            s.turn_to(s.nav_swipe.pane_right)
-        }
-        update_scene(mut s, if forward { .Forward } else { .Back }, mut cmds)
-        return true
+        return GestureTick { redraw: true, nav: .Some((s.nav_swipe.pane_right, forward)) }
     }
-    nav_act is .Consumed || sp_changed
+    GestureTick { redraw: nav_act is .Consumed || sp_changed, nav: .None }
+}
+
+/// Step gesture animations and idle commits for `now_ns` (used by tests; shares `tick_gestures` and `.NavigatePane` with `Shown.turn`).
+pub fn Scene.step_gestures(mut s: Scene, now_ns: u64, mut cmds: ui.Cmds<Msg>) -> bool {
+    let res = s.tick_gestures(now_ns)
+    if res.nav is .Some((right, forward)) {
+        update_scene(mut s, .NavigatePane { right, forward }, mut cmds)
+    }
+    res.redraw
 }

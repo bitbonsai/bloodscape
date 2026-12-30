@@ -116,7 +116,10 @@ test "horizontal swipe respects page horizontal scroll bounds and inner LayerPor
     assert w2.contains("\"mouseWheel\"")
     ack_wheel(mut s, w2)
 
-    // At left bound (x = 0), swiping right (dx < 0) engages Back indicator.
+    // At left bound (x = 0), swiping right (dx < 0) engages Back indicator after previous wheel run ends.
+    let t: u64 = 1_500_000_000
+    let _ = step_g(mut s, t)
+    let _ = step_g(mut s, t + GESTURE_IDLE_NS)
     set_compositor_scroll(mut s, 0.0, 500.0, 0.0, 1200.0)
     feed_ui(mut w, mut s, .Wheel { x: 600.0, y: 400.0, dx: -50.0, dy: 0.0, precise: true })
     assert s.nav_swipe.dir is .Back && sent(mut s) == ""
@@ -147,6 +150,11 @@ test "non-precise wheel, vertical scroll, and pull-back cancel never navigate" {
     let w2 = sent(mut s)
     assert !s.nav_swipe.active() && w2.contains("\"mouseWheel\"")
     ack_wheel(mut s, w2)
+
+    // End the vertical scroll wheel run before starting a Back gesture.
+    let t0: u64 = 1_800_000_000
+    let _ = step_g(mut s, t0)
+    let _ = step_g(mut s, t0 + GESTURE_IDLE_NS)
 
     // Pull partway past deadzone, then pull back to cancel -> resets with no navigation.
     feed_ui(mut w, mut s, .Wheel { x: 600.0, y: 400.0, dx: -50.0, dy: 0.0, precise: true })
@@ -270,4 +278,304 @@ test "boundary swipe at first Space rubber-bands gently and retracts cleanly" {
     let _ = step_g(mut s, t + GESTURE_IDLE_NS + 10_000_000)
     let _ = step_g(mut s, t + GESTURE_IDLE_NS + 300_000_000)
     assert !s.space_swipe.retracting && s.space_swipe.drag_x == 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for t047 review blockers 1–7
+// ---------------------------------------------------------------------------
+
+test "blocker 1: Split View slow swipe on unfocused left pane navigates left pane via tick_gestures + NavigatePane" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    // Give the left pane (S0) history so it can go Back.
+    s.browser.page.history = [
+        HistoryEntry { id: 0, url: "https://left.example/1" },
+        HistoryEntry { id: 1, url: "https://left.example/2" },
+    ]
+    s.browser.page.history_index = .Some(1)
+    set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+    // Open Split View: right pane (S1) becomes focused.
+    does(mut s, .SplitToggle)
+    let _ = serve_panes(mut s)
+    let _ = f.serve(mut s)
+    assert s.browser.beside.is_some() && s.browser.on_right
+    // Give the right pane (S1) history too so we can distinguish which session gets navigated.
+    s.browser.page.url = "https://right.example/2"
+    s.browser.page.history = [
+        HistoryEntry { id: 10, url: "https://right.example/1" },
+        HistoryEntry { id: 11, url: "https://right.example/2" },
+    ]
+    s.browser.page.history_index = .Some(1)
+    set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+    let _ = sent(mut s)
+
+    // Slow 90pt swipe over the unfocused left pane (`right: false`), then idle via the exact Shown.turn path.
+    let t: u64 = 6_000_000_000
+    does(mut s, .PageWheel { right: false, x: 100.0, y: 200.0, mods: ui.Mods {}, dx: -90.0, dy: 0.0, precise: true })
+    assert s.nav_swipe.armed && !s.nav_swipe.pane_right
+    let r1 = s.tick_gestures(t)
+    assert r1.nav.is_none()
+    let r2 = s.tick_gestures(t + GESTURE_IDLE_NS)
+    assert r2.nav == .Some((false, false))
+    if r2.nav is .Some((pane_right, forward)) {
+        does(mut s, .NavigatePane { right: pane_right, forward })
+    }
+    let out = sent(mut s)
+    // Must navigate S0 (left pane, entryId 0), NOT S1 (right pane, entryId 10).
+    assert told(out, "S0", "\"method\":\"Page.navigateToHistoryEntry\",\"params\":{\"entryId\":0}") == 1
+    assert told(out, "S1", "navigateToHistoryEntry") == 0
+    assert !s.browser.on_right
+}
+
+test "blocker 2: locked/wheel-handled pages and picture fallback do not steal horizontal swipes" {
+    let (w, s) = gesture_scene()
+    defer w.close()
+    with_history(mut s)
+
+    // Case A: locked scroll (min == max on both axes, e.g. map/whiteboard at x=200).
+    set_compositor_scroll(mut s, 200.0, 200.0, 200.0, 0.0)
+    draw_ui(mut w, s)
+    assert page_horizontal_bounds(s.browser, 300.0, 300.0) == (false, false)
+    feed_ui(mut w, mut s, .Wheel { x: 600.0, y: 400.0, dx: -150.0, dy: 0.0, precise: true })
+    assert !s.nav_swipe.active()
+    let w1 = sent(mut s)
+    assert w1.contains("\"mouseWheel\"") && !w1.contains("navigateToHistoryEntry")
+    ack_wheel(mut s, w1)
+
+    // Case B: locked scroll at x=0 (min == max == 0 on both axes).
+    let t: u64 = 6_500_000_000
+    let _ = step_g(mut s, t)
+    let _ = step_g(mut s, t + GESTURE_IDLE_NS)
+    set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 0.0)
+    assert page_horizontal_bounds(s.browser, 300.0, 300.0) == (false, false)
+    feed_ui(mut w, mut s, .Wheel { x: 600.0, y: 400.0, dx: -150.0, dy: 0.0, precise: true })
+    assert !s.nav_swipe.active()
+    let w2 = sent(mut s)
+    assert w2.contains("\"mouseWheel\"") && !w2.contains("navigateToHistoryEntry")
+    ack_wheel(mut s, w2)
+
+    // Case C: unknown bounds (picture fallback, no compositor screen).
+    let _ = step_g(mut s, t + 500_000_000)
+    let _ = step_g(mut s, t + 500_000_000 + GESTURE_IDLE_NS)
+    s.browser.screen = .None
+    s.browser.layer_cast = false
+    assert page_horizontal_bounds(s.browser, 300.0, 300.0) == (false, false)
+    feed_ui(mut w, mut s, .Wheel { x: 600.0, y: 400.0, dx: -150.0, dy: 0.0, precise: true })
+    assert !s.nav_swipe.active()
+    let w3 = sent(mut s)
+    assert w3.contains("\"mouseWheel\"") && !w3.contains("navigateToHistoryEntry")
+}
+
+test "blocker 3: scrolling to horizontal edge never turns into Back in the same swipe" {
+    let (w, s) = gesture_scene()
+    defer w.close()
+    with_history(mut s)
+    // Start at x = 60 inside [0, 500].
+    set_compositor_scroll(mut s, 0.0, 500.0, 60.0, 1200.0)
+    draw_ui(mut w, s)
+
+    let t: u64 = 7_000_000_000
+    // Send 8 events of dx = -20 every 8ms: scrolls 60 -> 40 -> 20 -> 0 and keeps pushing past 0.
+    for i in 0u64..8 {
+        feed_ui(mut w, mut s, .Wheel { x: 600.0, y: 400.0, dx: -20.0, dy: 0.0, precise: true })
+        let out = sent(mut s)
+        assert !out.contains("navigateToHistoryEntry")
+        ack_wheel(mut s, out)
+        let _ = step_g(mut s, t + i * 8_000_000)
+        assert !s.nav_swipe.active() && s.nav_swipe.page_owned
+    }
+    // Even after idle, no navigation fires.
+    let _ = step_g(mut s, t + 64_000_000 + GESTURE_IDLE_NS)
+    assert sent(mut s) == "" && !s.nav_swipe.page_owned
+
+    // A fresh swipe started at x = 0 DOES engage Back.
+    feed_ui(mut w, mut s, .Wheel { x: 600.0, y: 400.0, dx: -50.0, dy: 0.0, precise: true })
+    assert s.nav_swipe.dir is .Back && sent(mut s) == ""
+}
+
+test "blocker 4: long momentum tail past 650ms never fires Back or Space switch twice" {
+    // Part A: Back/Forward momentum tail (24pt, 8ms apart, 2% decay for 160 events = 1.28s).
+    let (w, s) = gesture_scene()
+    defer w.close()
+    commit(mut s, "https://a.example/1")
+    reply_history(mut s, 1, ["about:blank", "https://a.example/1"])
+    commit(mut s, "https://a.example/2")
+    reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2"])
+    commit(mut s, "https://a.example/3")
+    reply_history(mut s, 3, ["about:blank", "https://a.example/1", "https://a.example/2", "https://a.example/3"])
+    let _ = sent(mut s)
+    set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+    draw_ui(mut w, s)
+
+    let t: u64 = 8_000_000_000
+    let mag: f32 = 24.0
+    let nav_count: u64 = 0
+    for i in 0u64..160 {
+        let now = t + i * 8_000_000
+        does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: 0.0 - mag, dy: 0.0, precise: true })
+        let _ = step_g(mut s, now)
+        let out = sent(mut s)
+        if out.contains("Page.navigateToHistoryEntry") {
+            nav_count += 1
+            // Simulate fast commit so can_back() stays true during the tail.
+            commit(mut s, "https://a.example/2")
+            reply_history(mut s, 2, ["about:blank", "https://a.example/1", "https://a.example/2", "https://a.example/3"])
+            let _ = sent(mut s)
+        }
+        mag = mag * 0.98
+    }
+    assert nav_count == 1 && s.nav_swipe.cooldown
+
+    // Part B: Space swipe momentum tail (24pt, 8ms apart, 2% decay for 160 events = 1.28s).
+    let sp1 = s.browser.workspace.active_space_id ?? 0
+    does(mut s, .NewSpace)
+    let sp2 = s.browser.workspace.active_space_id ?? 0
+    does(mut s, .NewSpace)
+    let _ = s.browser.workspace.active_space_id ?? 0
+    s.transition.active = false
+    does(mut s, .PickSpace { id: sp1 })
+    s.transition.active = false
+
+    let t2: u64 = 12_000_000_000
+    let mag2: f32 = 24.0
+    let switches: u64 = 0
+    let prev_sp = sp1
+    for i in 0u64..160 {
+        let now = t2 + i * 8_000_000
+        does(mut s, .SidebarSwipe { profile: false, dx: mag2, dy: 0.0, precise: true })
+        s.transition.active = false
+        let _ = step_g(mut s, now)
+        let cur_sp = s.browser.workspace.active_space_id ?? 0
+        if cur_sp != prev_sp {
+            switches += 1
+            prev_sp = cur_sp
+        }
+        mag2 = mag2 * 0.98
+    }
+    assert switches == 1 && prev_sp == sp2 && s.space_swipe.cooldown
+}
+
+test "blocker 5: sideways jitter and cooldown do not block vertical sidebar scrolling" {
+    let (w, s) = gesture_scene()
+    defer w.close()
+    // Create enough tabs in the active Space so the sidebar tab list actually scrolls vertically.
+    let first_sp = s.browser.workspace.active_space_id ?? 0
+    for _ in 0u64..40 { does(mut s, .NewTab) }
+    does(mut s, .NewSpace)
+    s.transition.active = false
+    does(mut s, .PickSpace { id: first_sp })
+    s.transition.active = false
+    draw_ui(mut w, s)
+
+    let tabs_scroll = ui.key("root").child("all").child("side").child("sidebar").child("profile_clip").child("profile_body").child("tabs")
+    let .Some(r) = w.rect_of(tabs_scroll) else { assert false; return }
+    let sx = r.x + r.w / 2.0
+    let sy = r.y + r.h / 2.0
+    assert w.scroll_of(tabs_scroll) == 0.0
+
+    // One tiny sideways jitter (dx 0.5, dy 0.2), then 40 vertical wheel events.
+    feed_ui(mut w, mut s, .Wheel { x: sx, y: sy, dx: 0.5, dy: 0.2, precise: true })
+    assert s.space_swipe.drag_x == 0.0
+    for _ in 0u64..40 {
+        feed_ui(mut w, mut s, .Wheel { x: sx, y: sy, dx: 0.0, dy: 10.0, precise: true })
+    }
+    let scrolled = w.scroll_of(tabs_scroll)
+    assert scrolled >= 100.0
+
+    // During cooldown after a Space switch, vertical scrolling still passes through immediately.
+    s.space_swipe.cooldown = true
+    for _ in 0u64..10 {
+        feed_ui(mut w, mut s, .Wheel { x: sx, y: sy, dx: 0.0, dy: -10.0, precise: true })
+    }
+    assert w.scroll_of(tabs_scroll) < scrolled
+}
+
+test "blocker 6: tab switch, blur, menu, and palette cancel armed gestures while keeping cooldown" {
+    let (w, s) = gesture_scene()
+    defer w.close()
+    with_history(mut s)
+    set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+    draw_ui(mut w, s)
+
+    // Arm a Back swipe, then blur window -> canceled, idle does not navigate.
+    let t: u64 = 15_000_000_000
+    does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: -90.0, dy: 0.0, precise: true })
+    assert s.nav_swipe.armed
+    does(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 2.0, focused: false }))
+    assert !s.nav_swipe.active() && !s.nav_swipe.armed
+    let _ = step_g(mut s, t)
+    let _ = step_g(mut s, t + GESTURE_IDLE_NS)
+    assert sent(mut s) == ""
+
+    // Refocus, arm Back swipe, open Command Palette -> canceled, idle does not navigate.
+    does(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 2.0, focused: true }))
+    does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: -90.0, dy: 0.0, precise: true })
+    assert s.nav_swipe.armed
+    does(mut s, .PaletteToggle)
+    assert s.palette.open && !s.nav_swipe.active() && !s.nav_swipe.armed
+    let _ = step_g(mut s, t + 500_000_000)
+    let _ = step_g(mut s, t + 500_000_000 + GESTURE_IDLE_NS)
+    assert sent(mut s) == ""
+    does(mut s, .PaletteClose)
+
+    // Arm Back swipe and sidebar drag, open tab menu -> both canceled.
+    does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: -90.0, dy: 0.0, precise: true })
+    does(mut s, .SidebarSwipe { profile: false, dx: 20.0, dy: 0.0, precise: true })
+    assert s.nav_swipe.armed && s.space_swipe.active
+    does(mut s, .Menu(TabMenu { tab: s.browser.tab, x: 50.0, y: 100.0 }))
+    assert !s.nav_swipe.active() && !s.space_swipe.active
+    does(mut s, .MenuGone)
+
+    // Arm Back swipe, switch to a new tab (with history) -> canceled, does not navigate new tab; cooldown preserved.
+    let tab1 = s.browser.tab
+    does(mut s, .NewTab)
+    let tab2 = s.browser.tab
+    s.browser.page.history = [HistoryEntry { id: 20, url: "https://t2.example/1" }, HistoryEntry { id: 21, url: "https://t2.example/2" }]
+    s.browser.page.history_index = .Some(1)
+    does(mut s, .PickTab { id: tab1 })
+    let _ = sent(mut s)
+    does(mut s, .PageWheel { right: false, x: 600.0, y: 400.0, mods: ui.Mods {}, dx: -90.0, dy: 0.0, precise: true })
+    s.space_swipe.cooldown = true
+    assert s.nav_swipe.armed
+    does(mut s, .PickTab { id: tab2 })
+    assert !s.nav_swipe.active() && s.space_swipe.cooldown
+    let _ = step_g(mut s, t + 1_000_000_000)
+    let _ = step_g(mut s, t + 1_000_000_000 + GESTURE_IDLE_NS)
+    assert !sent(mut s).contains("navigateToHistoryEntry")
+}
+
+test "blocker 7: Device Mode maps pane coordinates before checking layer_ports and drops matte swipes" {
+    let (w, s) = gesture_scene()
+    defer w.close()
+    with_history(mut s)
+    set_compositor_scroll(mut s, 0.0, 0.0, 0.0, 1200.0)
+    does(mut s, .DeviceToggle)
+    assert s.browser.device_on()
+    let frame = s.device_frame()
+    assert frame.x > 50.0 && frame.y >= DEVICE_BAR
+    // Put an inner scrollable carousel LayerPort in device CSS coordinates [20..220, 40..240].
+    s.browser.layer_ports.push(LayerPort { x: 20.0, y: 40.0, w: 200.0, h: 200.0, fixed: true })
+    let _ = sent(mut s)
+
+    // Swipe over the matte outside the device frame -> ignored (no Back, no mouseWheel).
+    does(mut s, .PageWheel { right: false, x: 5.0, y: frame.y + 50.0, mods: ui.Mods {}, dx: -150.0, dy: 0.0, precise: true })
+    assert !s.nav_swipe.active() && sent(mut s) == ""
+
+    // Swipe inside the device frame at the mapped pane coords of device CSS (100, 120) -> hits LayerPort -> goes to page!
+    let pane_x = frame.x + 100.0 * frame.scale
+    let pane_y = frame.y + 120.0 * frame.scale
+    does(mut s, .PageWheel { right: false, x: pane_x, y: pane_y, mods: ui.Mods {}, dx: -150.0, dy: 0.0, precise: true })
+    assert !s.nav_swipe.active()
+    let out = sent(mut s)
+    assert out.contains("\"mouseWheel\"") && !out.contains("navigateToHistoryEntry")
+    ack_wheel(mut s, out)
+
+    // After idle, swipe inside the device frame OUTSIDE the LayerPort (device CSS 300, 350) -> triggers Back!
+    let t: u64 = 18_000_000_000
+    let _ = step_g(mut s, t)
+    let _ = step_g(mut s, t + GESTURE_IDLE_NS)
+    let clear_x = frame.x + 300.0 * frame.scale
+    let clear_y = frame.y + 350.0 * frame.scale
+    does(mut s, .PageWheel { right: false, x: clear_x, y: clear_y, mods: ui.Mods {}, dx: -150.0, dy: 0.0, precise: true })
+    assert sent(mut s).contains("\"method\":\"Page.navigateToHistoryEntry\",\"params\":{\"entryId\":1}")
 }

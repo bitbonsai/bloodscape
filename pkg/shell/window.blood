@@ -131,6 +131,7 @@ pub enum Msg {
     /// macOS trackpad horizontal swipe gestures (page Back/Forward + Space/Profile swipe).
     PageWheel { right: bool, x: f32, y: f32, mods: ui.Mods, dx: f32, dy: f32, precise: bool }
     SidebarSwipe { profile: bool, dx: f32, dy: f32, precise: bool }
+    NavigatePane { right: bool, forward: bool }
     GestureAnim
     /// DevTools Mobile & Responsive Device Mode (`Cmd+Shift+M`, DevTools `📱`, Command Palette).
     DeviceToggle
@@ -931,17 +932,19 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
     match move m {
         // During a Profile or Space switch the person still sees the page before, or this one out of its place. What they do
         // is meant for neither, and a click must not land on something they didn't see there.
-        .Did(a) => s.did(a)
+        .Did(a) => { if a is .Blur { s.cancel_gestures() }; s.did(a) }
         // Without a split the page is where the left pane was.
-        .InPane { right, act } => if s.browser.beside.is_some() { s.did_in(right, act) } else if !right { s.did(act) }
+        .InPane { right, act } => { if act is .Blur { s.cancel_gestures() }; if s.browser.beside.is_some() { s.did_in(right, act) } else if !right { s.did(act) } }
         .FocusPane { right } => {
             let turns = s.browser.beside.is_some() && s.browser.on_right != right
+            if turns { s.cancel_gestures() }
             s.turn_to(right)
             s.leave_bar()
             s.finding = false
             if turns { cmds.focus(s.page_id()) }
         }
         .PaneContext { right, x, y } => {
+            s.cancel_gestures()
             s.turn_to(right)
             if s.browser.on_right == right { update_scene(mut s, .PageContext { x, y }, mut cmds) }
         }
@@ -955,6 +958,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.menu = .None
             s.fit_pages()
             let previous = std.mem.replace(mut s.focused, .Some(info.focused))
+            if !info.focused { s.cancel_gestures() }
             if previous == .Some(true) && !info.focused { s.browser.act(.Blur) }
             if s.follow_system && info.focused && previous != .Some(true) { s.check_theme = true }
             if previous.is_some() { return }
@@ -966,6 +970,10 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim | .GestureAnim => {}
         .PageWheel { right, x, y, mods, dx, dy, precise } => s.handle_page_wheel(right, x, y, mods, dx, dy, precise, mut cmds)
         .SidebarSwipe { profile, dx, dy, precise } => s.handle_space_swipe(if profile { .Profile } else { .Space }, dx, dy, precise, mut cmds)
+        .NavigatePane { right, forward } => {
+            if s.browser.beside.is_some() && s.browser.on_right != right { s.turn_to(right) }
+            update_scene(mut s, if forward { .Forward } else { .Back }, mut cmds)
+        }
         .CheckTheme => if s.follow_system { s.check_theme = true }
         .Locate => locate(mut s, mut cmds)
         .Edit(change) => {
@@ -1076,7 +1084,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Archive => s.archive_open = !s.archive_open
         // It comes back in the Space it was in.
         .Unarchive { id } => s.change_space(mut cmds, { mut b => b.restore_tab(id) })
-        .Menu(m) => s.menu = .Some(m)
+        .Menu(m) => { s.cancel_gestures(); s.menu = .Some(m) }
         .MenuGone => s.menu = .None
         .Sidebar => {
             s.menu = .None
@@ -1138,6 +1146,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Paste => s.pending_paste = true
         .SelectAll => s.browser.select_all()
         .PageContext { x, y } => {
+            s.cancel_gestures()
             s.menu = .None
             if !s.transition.active {
                 if s.browser.device_on() {
@@ -1347,6 +1356,7 @@ pub fn Scene.pick_profile_in_window(mut s: Scene, id: u64, mut cmds: ui.Cmds<Msg
 
 /// After the tabs changed: the bar follows the one on show, and the keyboard goes where the person goes on.
 fn Scene.settled(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    s.cancel_gestures()
     s.menu = .None
     s.save_due = true
     if s.browser.gone != "" { return }
@@ -1621,15 +1631,11 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         w.runner.invalidate(.Main)
     }
     if w.scene.nav_swipe.needs_tick() || w.scene.space_swipe.needs_tick() {
-        let now_ns = std.perf.now_ns()
-        let nav_act = w.scene.nav_swipe.step(now_ns)
-        let sp_changed = w.scene.space_swipe.step(now_ns)
-        if nav_act is .Trigger { forward } {
-            let _ = w.runner.send(mut w.scene, .Main, if forward { .Forward } else { .Back }, update_scene)
-            w.runner.invalidate(.Main)
-        } else if nav_act is .Consumed || sp_changed {
-            w.runner.invalidate(.Main)
+        let res = w.scene.tick_gestures(std.perf.now_ns())
+        if res.nav is .Some((right, forward)) {
+            let _ = w.runner.send(mut w.scene, .Main, .NavigatePane { right, forward }, update_scene)
         }
+        if res.redraw { w.runner.invalidate(.Main) }
     }
     if std.mem.replace(mut w.scene.check_theme, false) && w.scene.follow_system {
         if w.scene.set_theme(system_appearance()) { w.runner.invalidate(.Main) }
