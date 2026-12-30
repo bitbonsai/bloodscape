@@ -6,11 +6,9 @@
 /// suffixes (`notdoubleclick.com` -> `com.notdoubleclick.` has no prefix match).
 namespace net
 
-pub const BLOCKLIST_FILE: str = "blocklist.txt"
-
 /// Curated built-in ad network and tracker domains.
-/// Never includes core site CDNs, fonts, auth, or GitHub/Google/Apple login flows.
-priv const BUILTIN_BLOCKLIST: [str; 86] = [
+/// Never includes core site CDNs, fonts, auth, video player SDKs, or GitHub/Google/Apple login flows.
+priv const BUILTIN_BLOCKLIST: [str; 80] = [
     // Google Ads & Analytics (never accounts.google.com / gstatic.com / googleapis.com / fonts.*)
     "doubleclick.net"
     "doubleclick.com"
@@ -20,13 +18,10 @@ priv const BUILTIN_BLOCKLIST: [str; 86] = [
     "googletagmanager.com"
     "googletagservices.com"
     "adservice.google.com"
-    "pagead2.googlesyndication.com"
     "adsense.google.com"
     "2mdn.net"
     "ampproject.org.googleadservices.com"
-    "imasdk.googleapis.com"
-    // Meta / Social pixels (never facebook.com / instagram.com / fbcdn.net login/assets)
-    "connect.facebook.net"
+    // Meta / Social pixels (never facebook.com / connect.facebook.net / instagram.com / fbcdn.net)
     "pixel.facebook.com"
     "an.facebook.com"
     "analytics.tiktok.com"
@@ -34,7 +29,6 @@ priv const BUILTIN_BLOCKLIST: [str; 86] = [
     "ads.twitter.com"
     "analytics.twitter.com"
     "ads.linkedin.com"
-    "px.ads.linkedin.com"
     "snap.licdn.com"
     "tr.snapchat.com"
     "ct.pinterest.com"
@@ -45,7 +39,6 @@ priv const BUILTIN_BLOCKLIST: [str; 86] = [
     "adnxs.com"
     "adsrvr.org"
     "amazon-adsystem.com"
-    "aax-us-east.amazon-adsystem.com"
     "pubmatic.com"
     "rubiconproject.com"
     "openx.net"
@@ -87,7 +80,6 @@ priv const BUILTIN_BLOCKLIST: [str; 86] = [
     "hotjar.com"
     "hotjar.io"
     "mixpanel.com"
-    "api.mixpanel.com"
     "segment.io"
     "segment.com"
     "amplitude.com"
@@ -103,12 +95,22 @@ priv const BUILTIN_BLOCKLIST: [str; 86] = [
     "krxd.net"
 ]
 
+/// Parsed result of a single hosts-file or EasyList/Adblock domain line.
+@derive(Eq, Show)
+pub enum FilterRule {
+    Block(Vec<str>)
+    Allow(str)
+}
+
 /// Privacy-first native ad & tracker blocker.
-/// Stores only reversed domain rules in a radix trie, a per-site shields-off set,
+/// Defaults to `enabled = false` until explicitly enabled via API/config.
+/// Stores only reversed domain rules in radix tries, a per-site shields-off set,
 /// and per-page blocked request counts (no full URLs are ever retained).
 pub struct Blocklist {
-    enabled: bool = true
+    enabled: bool = false
     domains: trie.RadixSet
+    /// Plain `@@||host^` exception rules, stored as reversed-label keys.
+    exceptions: trie.RadixSet
     /// First-party hosts where blocking is disabled (shields off), stored as reversed-label keys.
     shields_off: trie.RadixSet
     /// Total requests blocked for the current page.
@@ -116,14 +118,21 @@ pub struct Blocklist {
 }
 
 pub fn Blocklist.empty() -> Blocklist {
-    Blocklist { enabled: true, domains: trie.RadixSet.new(), shields_off: trie.RadixSet.new(), page_blocked: 0 }
+    Blocklist {
+        enabled: false
+        domains: trie.RadixSet.new()
+        exceptions: trie.RadixSet.new()
+        shields_off: trie.RadixSet.new()
+        page_blocked: 0
+    }
 }
 
-/// Curated built-in ad & tracker list.
+/// Curated built-in ad & tracker list (disabled by default until enabled).
 pub fn Blocklist.builtin() -> Blocklist {
     let b = Blocklist {
-        enabled: true
+        enabled: false
         domains: trie.RadixSet.with_capacity(BUILTIN_BLOCKLIST.len())
+        exceptions: trie.RadixSet.new()
         shields_off: trie.RadixSet.new()
         page_blocked: 0
     }
@@ -133,13 +142,11 @@ pub fn Blocklist.builtin() -> Blocklist {
     b
 }
 
-/// Curated built-in list plus optional user `blocklist.txt` from `profile_dir`.
-pub fn Blocklist.for_profile(config: Config) -> Blocklist needs { std.sys.Fs } {
-    let b = Blocklist.builtin()
-    let bytes = load_profile(config, BLOCKLIST_FILE)
-    if !bytes.is_empty() {
-        let text = std.text.from_utf8_lossy(bytes)
-        let _ = b.load_text(text)
+/// Build a blocklist from hosts-file or EasyList lines (disabled by default).
+pub fn Blocklist.from_lines(lines: Vec<str>) -> Blocklist {
+    let b = Blocklist.empty()
+    for line in lines {
+        let _ = b.apply_rule_line(line)
     }
     b
 }
@@ -168,6 +175,18 @@ pub fn Blocklist.remove_domain(mut b: Blocklist, raw: str) -> bool {
     b.domains.remove(key)
 }
 
+/// Exempt a domain (and its subdomains) via an `@@||host^` exception rule.
+pub fn Blocklist.add_exception(mut b: Blocklist, raw: str) -> bool {
+    let .Some(key) = reverse_domain_key(raw) else { return false }
+    b.exceptions.insert(key)
+}
+
+/// Remove an exception rule for a domain.
+pub fn Blocklist.remove_exception(mut b: Blocklist, raw: str) -> bool {
+    let .Some(key) = reverse_domain_key(raw) else { return false }
+    b.exceptions.remove(key)
+}
+
 /// Disable blocking for requests made from first-party `site_host` (and its subdomains).
 pub fn Blocklist.disable_for_site(mut b: Blocklist, site_host: str) -> bool {
     let .Some(key) = reverse_domain_key(site_host) else { return false }
@@ -187,73 +206,152 @@ pub fn Blocklist.is_site_allowed(b: Blocklist, site_host: str) -> bool {
     b.shields_off.longest_prefix_len(key).is_some()
 }
 
-/// Whether `host` matches a blocked domain or any subdomain of one.
+/// Whether `host` matches a blocked domain (or any subdomain of one) and is not exempted.
 pub fn Blocklist.matches_host(b: Blocklist, host: str) -> bool {
     if !b.enabled || b.domains.is_empty() || host.is_empty() { return false }
     let .Some(key) = reverse_domain_key(host) else { return false }
+    if !b.exceptions.is_empty() && b.exceptions.longest_prefix_len(key).is_some() { return false }
     b.domains.longest_prefix_len(key).is_some()
 }
 
+/// Whether `target_host` and `site_host` share a registrable domain (PSL same-site).
+priv fn same_registrable_site(target_host: str, site_host: str) -> bool {
+    if target_host.is_empty() || site_host.is_empty() { return false }
+    let target = policy_host(bare_host(target_host))
+    let site = policy_host(bare_host(site_host))
+    if target.is_empty() || site.is_empty() { return false }
+    site_of(target) == site_of(site)
+}
+
 /// Decide whether a request to `target_host` from `site_host` should be blocked.
-/// Main document navigations (`Dest.Document`) are never blocked so a user can always
-/// navigate directly to a URL; subresources on a site with shields off are allowed.
+/// - Main document navigations (`Dest.Document`) are never blocked.
+/// - Same-site (first-party) requests sharing a registrable domain are never blocked,
+///   so product sites on the list (e.g. mixpanel.com, newrelic.com, segment.com) keep working.
+/// - Subresources on a site with shields off are allowed.
 pub fn Blocklist.should_block(b: Blocklist, target_host: str, site_host: str, dest: Dest) -> bool {
     if !b.enabled || dest == .Document { return false }
-    if !site_host.is_empty() && b.is_site_allowed(site_host) { return false }
+    if !site_host.is_empty() {
+        if b.is_site_allowed(site_host) { return false }
+        if same_registrable_site(target_host, site_host) { return false }
+    }
     b.matches_host(target_host)
 }
 
-/// Parse hosts-file or EasyList/Adblock domain lines (`0.0.0.0 ad.example`, `127.0.0.1 ad.example`,
-/// `||ad.example^`, `||ad.example^$third-party`, or bare `ad.example`) and add them to the trie.
-/// Exception rules (`@@...`), cosmetic filters (`##`, `#@#`), comments (`#`, `!`), and path/regex
-/// rules are ignored safely. Returns the number of newly added domains.
-pub fn Blocklist.load_text(mut b: Blocklist, text: str) -> u64 {
+priv fn Blocklist.apply_rule_line(mut b: Blocklist, line: str) -> u64 {
     let added: u64 = 0
-    for line in text.lines() {
-        if parse_filter_domain(line) is .Some(domain) {
-            if b.add_domain(domain) { added += 1 }
+    match parse_filter_rule(line) {
+        .Some(.Block(hosts)) => {
+            for host in hosts {
+                if b.add_domain(host) { added += 1 }
+            }
         }
+        .Some(.Allow(host)) => {
+            let _ = b.add_exception(host)
+        }
+        .None => {}
     }
     added
 }
 
-/// Extract a domain from one line of a hosts file or EasyList/Adblock filter list.
-pub fn parse_filter_domain(raw_line: str) -> Option<str> {
+/// Parse hosts-file or EasyList/Adblock domain rules and apply them to the blocklist.
+/// Honors `@@||host^` exceptions and rejects rules with unsupported `$options`.
+/// Returns the number of newly added blocked domains.
+pub fn Blocklist.add_rules(mut b: Blocklist, text: str) -> u64 {
+    let added: u64 = 0
+    for line in text.lines() {
+        added += b.apply_rule_line(line)
+    }
+    added
+}
+
+/// Parse one line of a hosts file or EasyList/Adblock filter list.
+/// - Accepts `||host^`, `||host^$third-party` (only if ALL `$options` are understood).
+/// - Accepts `@@||host^` (and `@@||host^$third-party`) as `.Allow(host)`.
+/// - Accepts hosts-file lines (`0.0.0.0 a.example b.example`) and bare domains.
+/// - Rejects rules with `domain=`, `popup`, resource types, unknown options, paths, wildcards,
+///   cosmetic filters (`##`, `#@#`, `#?#`), regexes, comments, localhost, and IP literals.
+pub fn parse_filter_rule(raw_line: str) -> Option<FilterRule> {
     let trimmed = raw_line.trim()
     if trimmed.is_empty() { return .None }
-    // EasyList comments, metadata headers, exceptions, cosmetic rules, regexes.
-    // Check cosmetic markers BEFORE stripping `#` comments so `example.com##.ad` isn't truncated to `example.com`.
-    if trimmed.starts_with("#") || trimmed.starts_with("!") || trimmed.starts_with("[") || trimmed.starts_with("@@") || trimmed.starts_with("/") { return .None }
+    // Check comments, metadata, cosmetic filters, and regexes BEFORE stripping `#`.
+    if trimmed.starts_with("#") || trimmed.starts_with("!") || trimmed.starts_with("[") || trimmed.starts_with("/") { return .None }
     if trimmed.contains("##") || trimmed.contains("#@#") || trimmed.contains("#?#") { return .None }
     let line = strip_comment(trimmed).trim()
     if line.is_empty() { return .None }
 
-    // EasyList domain anchor: `||example.com^` or `||example.com^$options`
-    if line.starts_with("||") {
-        let rest: view str = line[2..]
-        // Strip trailing `$options` if present.
-        if (try rest.find("$")).ok() is .Some(dollar) { rest = rest[0..dollar] }
-        // Only accept pure domain rules (optional trailing `^`, no path `/`, wildcard `*`, or query `?`).
-        if rest.ends_with("^") { rest = rest[0..rest.len() - 1] }
-        if rest.contains("/") || rest.contains("*") || rest.contains("?") || rest.contains("^") || rest.contains(":") { return .None }
-        return valid_domain_str(rest)
+    // Plain exception rule: `@@||example.com^` (optional supported `$options`).
+    if line.starts_with("@@") {
+        if !line.starts_with("@@||") { return .None }
+        let host = parse_adblock_host(line[4..]) ?? return .None
+        return .Some(.Allow(host))
     }
 
-    // Hosts file format: `0.0.0.0 host.example` or `127.0.0.1 host.example` or `:: host.example`
-    let first_ws = find_ascii_ws(line)
-    if first_ws is .Some(ws) {
+    // EasyList domain anchor: `||example.com^` (optional supported `$options`).
+    if line.starts_with("||") {
+        let host = parse_adblock_host(line[2..]) ?? return .None
+        return .Some(.Block([host]))
+    }
+
+    // Hosts file format: `0.0.0.0 host1.example host2.example`
+    if find_ascii_ws(line) is .Some(ws) {
         let ip = line[0..ws]
         if ip == "0.0.0.0" || ip == "127.0.0.1" || ip == "::" || ip == "::1" {
-            let after = line[ws..].trim()
-            let host_tok: view str = match find_ascii_ws(after) { .Some(end) => after[0..end], .None => after }
-            return valid_domain_str(host_tok)
+            let hosts: Vec<str> = []
+            let at: u64 = ws
+            while at < line.len() {
+                while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+                if at >= line.len() { break }
+                let start = at
+                while at < line.len() && line.byte(at) != ' ' && line.byte(at) != '\t' { at += 1 }
+                if valid_domain_str(line[start..at]) is .Some(d) { hosts.push(d) }
+            }
+            if hosts.is_empty() { return .None }
+            return .Some(.Block(move hosts))
         }
         return .None
     }
 
     // Bare domain line (e.g. `tracker.example.com`).
-    if line.contains("/") || line.contains("*") || line.contains("?") || line.contains("$") || line.contains(":") { return .None }
-    valid_domain_str(line)
+    if line.contains("/") || line.contains("*") || line.contains("?") || line.contains("$") || line.contains(":") || line.contains("^") || line.contains("@") {
+        return .None
+    }
+    let host = valid_domain_str(line) ?? return .None
+    .Some(.Block([host]))
+}
+
+/// Convenience wrapper returning the first blocked domain from a single line, if any.
+pub fn parse_filter_domain(raw_line: str) -> Option<str> {
+    match parse_filter_rule(raw_line) {
+        .Some(.Block(hosts)) => if hosts.is_empty() { .None } else { .Some(hosts[0].clone()) }
+        _ => .None
+    }
+}
+
+priv fn parse_adblock_host(raw: str) -> Option<str> {
+    let rest: view str = raw
+    if (try rest.find("$")).ok() is .Some(dollar) {
+        let opts = rest[dollar + 1..]
+        if !adblock_options_supported(opts) { return .None }
+        rest = rest[0..dollar]
+    }
+    if rest.ends_with("^") { rest = rest[0..rest.len() - 1] }
+    if rest.contains("/") || rest.contains("*") || rest.contains("?") || rest.contains("^") || rest.contains(":") || rest.contains("|") || rest.contains("@") {
+        return .None
+    }
+    valid_domain_str(rest)
+}
+
+/// Only accept EasyList options whose semantics are fully enforced by the host-level matcher.
+/// `third-party` / `3p` are enforced because `should_block` always allows same-site requests.
+/// Reject `domain=`, `popup`, resource types (`script`, `image`, ...), and any unknown option.
+priv fn adblock_options_supported(opts: str) -> bool {
+    let trimmed = opts.trim()
+    if trimmed.is_empty() { return false }
+    for part in trimmed.split(",") {
+        let opt = std.text.ascii_lower_str(part.trim())
+        if opt != "third-party" && opt != "3p" { return false }
+    }
+    true
 }
 
 priv fn strip_comment(s: str) -> view str {
@@ -336,6 +434,12 @@ pub fn Io.blocks_ad_tracker(mut io: Io, target_host: str, top: str, referrer: st
     }
     false
 }
+
+/// Enable or disable native ad/tracker blocking on this `Io` instance.
+pub fn Io.set_blocklist_enabled(mut io: Io, enabled: bool) { io.blocklist.set_enabled(enabled) }
+
+/// Whether native ad/tracker blocking is enabled on this `Io` instance.
+pub fn Io.is_blocklist_enabled(io: Io) -> bool { io.blocklist.is_enabled() }
 
 /// Number of ad/tracker requests blocked for the current page.
 pub fn Io.blocked_count(io: Io) -> u64 { io.blocklist.page_blocked_count() }
