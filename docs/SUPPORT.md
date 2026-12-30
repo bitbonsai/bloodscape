@@ -60,7 +60,7 @@ Not yet:
 - **What a connection can't change.** Its ICE servers, transport policy, certificates and bundle policy stay as they were when it was made, and ICE can't be restarted. `setConfiguration`, `restartIce` and `iceRestart` fail for anything else. A session description that a script has changed is refused with `InvalidModificationError`.
 - **What a sender can't change.** `setParameters` turns a sender on and off. A limit on bitrate, frame rate or size that the window wouldn't keep by itself fails with `NotSupportedError`, and so does another stream for a track.
 - **Relays.** TURN works over UDP. Addresses with `turns:` or TCP are skipped.
-- **Devices.** Only a page and its frames of the same origin can use or list cameras and microphones. A camera ignores an exact size or frame rate in `getUserMedia`; `getSettings` tells what came.
+- **Devices.** Only a page and its frames of the same origin can use or list cameras and microphones. A camera ignores an exact size or frame rate in `getUserMedia`; `getSettings` tells what came. A page loses them, and can't ask again before it is loaded anew, when a window that it opened in its own process goes to another site, or when it was left for another site and came back out of the history cache.
 
 ## Details
 
