@@ -162,21 +162,17 @@ pub fn Host.fonts_listed(mut h: Host, move files: Vec<net.FontFile>, move watch:
     h.font.files.clear()
     h.font.deferred.clear()
     let has_core = false
+    let now: Map<str, (u64, i64)> = Map.new()
     for f in move files {
         if is_font_path(f.path) {
             if std.os.target() is .MacOs && fonts.is_core_macos_font(f.path) { has_core = true }
+            now.insert(f.path.clone(), (f.size, f.mtime))
             h.font.files.push(move f)
         }
     }
     h.font.files.sort_by { a, b => a.path.cmp(b.path) }
     let watch_dirs = watch_dirs_of(h.font.watch.view_of())
-    let known: u64 = if !watch_dirs.is_empty() && h.db.load_index_trusted(saved, watch_dirs.view_of()) is .Some(k) {
-        k
-    } else {
-        let now: Map<str, (u64, i64)> = Map.new()
-        for f in h.font.files { now.insert(f.path.clone(), (f.size, f.mtime)) }
-        h.db.load_index(saved, now)
-    }
+    let known = h.db.load_index(saved, now)
     if h.o.timings {
         h.clock.add("font scan span", (listed - h.font.started) / 1000)
         h.clock.add("font decode", (std.perf.now_ns() - listed) / 1000)
@@ -329,21 +325,29 @@ pub fn Host.fonts_ready(mut h: Host) {
     h.clock.mark("font index")
 }
 
+/// Index any deferred Tier 2 macOS fonts on demand and wait for them to settle.
+priv fn load_deferred_fonts(mut h: Host) {
+    if h.font.deferred.is_empty() { return }
+    let deferred = std.mem.take(mut h.font.deferred)
+    h.clock.start()
+    h.font.phase = .Indexing
+    for ix in deferred {
+        if !h.db.has_file(h.font.files[ix].path) {
+            let sample = h.font.files[ix].size > FONT_HEAD + FONT_TAIL
+            read_font_file(mut h, ix, sample)
+        }
+    }
+    if h.font.reading > 0 { wait_fonts(mut h, true) }
+    else { finish_font_scan(mut h) }
+    h.clock.mark("font index")
+}
+
 /// Get the system files that the last layout found missing. True when it should run again.
 pub fn Host.load_missing_fonts(mut h: Host) -> bool {
-    if !h.font.deferred.is_empty() && h.db.take_missed_glyph() {
-        let deferred = std.mem.take(mut h.font.deferred)
-        h.clock.start()
-        h.font.phase = .Indexing
-        for ix in deferred {
-            if !h.db.has_file(h.font.files[ix].path) {
-                let sample = h.font.files[ix].size > FONT_HEAD + FONT_TAIL
-                read_font_file(mut h, ix, sample)
-            }
-        }
-        if h.font.reading > 0 { wait_fonts(mut h, true) }
-        else { finish_font_scan(mut h) }
-        h.clock.mark("font index")
+    let missed_glyph = h.db.take_missed_glyph()
+    let missed_family = h.db.take_missed_family()
+    if !h.font.deferred.is_empty() && (missed_glyph || missed_family) {
+        load_deferred_fonts(mut h)
         return true
     }
     let paths = h.db.missing()
@@ -476,6 +480,13 @@ priv fn next_source(mut h: Host, k: u32) {
             if h.db.local_web(id, local) {
                 h.view.layout_dirty = true
                 return
+            }
+            if !h.font.deferred.is_empty() {
+                load_deferred_fonts(mut h)
+                if h.db.local_web(id, local) {
+                    h.view.layout_dirty = true
+                    return
+                }
             }
             continue
         }

@@ -109,3 +109,66 @@ test "worker fonts: starting a second load replaces ready before the next frame"
         """)?
     assert worker_wait(mut p,"report === true")
 }
+
+test "cold Tier 1 page loads deferred Supplemental font on unknown family and matches warm layout width" {
+    provide { std.sys.SystemFs, std.sys.Poll.Test } {
+        let supp_bytes = std.sys.Fs.read("tests/corpus/assets/web.ttf")?
+        let core_path = "/System/Library/Fonts/Core.ttf"
+        let supp_path = "/System/Library/Fonts/Supplemental/LabWeb.ttf"
+
+        // Build Tier 1 (core-only) and complete (core + Supplemental) saved indexes.
+        let core_db = fonts.FontDb.new()
+        core_db.index_file(core_path, 4, 1, [0, 0, 0, 0])
+        let tier1_saved = core_db.save_index_with([], false)
+
+        let full_db = fonts.FontDb.new()
+        full_db.index_file(core_path, 4, 1, [0, 0, 0, 0])
+        full_db.index_file(supp_path, supp_bytes.len(), 5, supp_bytes.view_of())
+        full_db.normalize_order()
+        let full_saved = full_db.save_index_with([], true)
+
+        let html = "<!doctype html><style>span{font:40px LabWeb,monospace}</style><span id=s>WWWWWWWWWW</span>"
+
+        // Warm page: complete index already has Supplemental LabWeb.
+        let poller1 = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller1) ?? ()
+        let io1 = net.Handle.offline()?
+        let old1 = std.mem.replace(mut io1.waker, (try poller1.waker(std.sys.Token { raw: 1 })).ok())
+        if move old1 is .Some(w) { w.release() }
+        let warm = Page.open(move io1, PageOptions { scripts: true, visuals: true })
+        defer warm.close()
+        let warm_files: Vec<net.FontFile> = [
+            net.FontFile { path: core_path.clone(), size: 4, mtime: 1 }
+            net.FontFile { path: supp_path.clone(), size: supp_bytes.len(), mtime: 5 }
+        ]
+        warm.host.fonts_listed(move warm_files, [], false, full_saved)
+        assert warm.host.font.phase is .Ready && warm.host.font.deferred.is_empty()
+        warm.host.backlog.push(.Done { id: net.ReqId { raw: net.LOCAL_ID + warm.host.io.next_id + 1 }, bytes: supp_bytes.clone() })
+        let _ = warm.set_content(html, "https://font.test/")
+        let warm_width = warm.evaluate("s.getBoundingClientRect().width")?
+
+        // Cold page: Tier 1 index only; Supplemental LabWeb is deferred until requested.
+        let poller2 = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller2) ?? ()
+        let io2 = net.Handle.offline()?
+        let old2 = std.mem.replace(mut io2.waker, (try poller2.waker(std.sys.Token { raw: 2 })).ok())
+        if move old2 is .Some(w) { w.release() }
+        let cold = Page.open(move io2, PageOptions { scripts: true, visuals: true })
+        defer cold.close()
+        let cold_files: Vec<net.FontFile> = [
+            net.FontFile { path: core_path.clone(), size: 4, mtime: 1 }
+            net.FontFile { path: supp_path.clone(), size: supp_bytes.len(), mtime: 5 }
+        ]
+        cold.host.fonts_listed(move cold_files, [], false, tier1_saved)
+        if std.os.target() is .MacOs {
+            assert cold.host.font.phase is .Ready && cold.host.font.deferred.len() == 1
+            // 1st read indexes deferred Supplemental file; 2nd read loads its bytes for shaping.
+            cold.host.backlog.push(.Done { id: net.ReqId { raw: net.LOCAL_ID + cold.host.io.next_id + 1 }, bytes: supp_bytes.clone() })
+            cold.host.backlog.push(.Done { id: net.ReqId { raw: net.LOCAL_ID + cold.host.io.next_id + 2 }, bytes: supp_bytes.clone() })
+            let _ = cold.set_content(html, "https://font.test/")
+            let cold_width = cold.evaluate("s.getBoundingClientRect().width")?
+            assert cold.host.font.deferred.is_empty() && cold.host.db.has_file(supp_path)
+            assert cold_width == warm_width
+        }
+    }
+}

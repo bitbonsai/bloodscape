@@ -14,7 +14,7 @@ priv const FONT_TAIL: u64 = 524_288
 priv const NO_SANDBOX: u8 = 78
 
 @derive(Copy, Eq)
-priv enum FontIndexState { Fresh, CoreOnly, Stale }
+priv enum FontIndexState { Fresh, CoreOnly, StaleComplete, Missing }
 
 priv fn page_mode(args: Vec<str>) -> bool { args.len() > 0 && (args[0] == WORKER_ARG || args[0] == CDP_PAGE_ARG || args[0] == POOL_PAGE_ARG) }
 
@@ -108,7 +108,7 @@ priv fn read_font_bytes(path: str, size: u64, sample: bool) -> Option<Vec<u8>> n
 
 /// Index the installed fonts for all page processes, which may read the index but not write it.
 /// Runs inside the macOS sandbox with write access to the index cache folder only.
-/// `BLOOD_FONTS_TIER=core` indexes only top-level `/System/Library/Fonts/*` (<5 ms);
+/// `BLOOD_FONTS_TIER=core` indexes only top-level `/System/Library/Fonts/*`;
 /// otherwise merges any existing core index with Supplemental, `/Library/Fonts`, and `~/Library/Fonts`.
 priv fn index_fonts() -> u8 needs { std.sys.Host, std.tasks.Tasks, sandbox.Os } {
     let places = page_places()
@@ -190,33 +190,42 @@ priv fn index_fonts() -> u8 needs { std.sys.Host, std.tasks.Tasks, sandbox.Os } 
     0
 }
 
-/// Inspect the v3 header of `fonts.idx` (reading at most 8 KiB) to check whether
-/// watched font directories are unchanged and whether Tier 2 is already complete.
+/// Inspect the v3 header of `fonts.idx` (reading at most 8 KiB) to verify exact
+/// file length, watched directory stamps, and whether Tier 2 is already complete.
 priv fn fonts_state(c: net.Config) -> FontIndexState needs { std.sys.Fs } {
     let cache_path = std.path.join(c.profile_dir, net.FONT_CACHE)
-    let fd = std.sys.Fs.open(cache_path, .ReadNonBlock) ?? return .Stale
+    let fd = std.sys.Fs.open(cache_path, .ReadNonBlock) ?? return .Missing
     defer std.sys.Fs.close_quiet(move fd)
+    let made = std.sys.Fs.stat_fd(fd) ?? return .Missing
+    if !(made.kind is .File) || made.len == 0 { return .Missing }
     let prefix = std.bytes.Bytes.with_capacity(8192)
-    let _ = std.sys.Fs.read_at(fd, 0, 8192, mut prefix) ?? return .Stale
-    if fonts.index_header(prefix.view_of()) is .Some(hdr) && !hdr.dirs.is_empty() {
-        for d in hdr.dirs {
-            let st = std.sys.Fs.stat(d.path) catch {
-                std.sys.IoError { kind, .. } => {
-                    if d.ino == 0 && kind is .NotFound { continue }
-                    return .Stale
+    let _ = std.sys.Fs.read_at(fd, 0, 8192, mut prefix) ?? return .Missing
+    if fonts.index_header(prefix.view_of()) is .Some(hdr) {
+        if hdr.total_bytes != made.len { return .Missing }
+        let dirs_ok = !hdr.dirs.is_empty()
+        if dirs_ok {
+            for d in hdr.dirs {
+                let st = std.sys.Fs.stat(d.path) catch {
+                    std.sys.IoError { kind, .. } => {
+                        if d.ino == 0 && kind is .NotFound { continue }
+                        dirs_ok = false
+                        break
+                    }
+                }
+                if d.ino == 0 || st.dev != d.dev || st.inode != d.ino || st.changed.ns != d.ctime || st.modified.ns != d.mtime {
+                    dirs_ok = false
+                    break
                 }
             }
-            if d.ino == 0 || st.dev != d.dev || st.inode != d.ino || st.changed.ns != d.ctime || st.modified.ns != d.mtime {
-                return .Stale
-            }
         }
-        return if hdr.complete { .Fresh } else { .CoreOnly }
+        if dirs_ok { return if hdr.complete { .Fresh } else { .CoreOnly } }
+        return if hdr.complete { .StaleComplete } else { .Missing }
     }
+    if !fonts.old_index(prefix.view_of()) { return .Missing }
     // Older v1/v2 index: fall back to directory ctime vs cache mtime.
-    let made = std.sys.Fs.stat_fd(fd) ?? return .Stale
     for dir in ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts", "${c.home}/Library/Fonts"] {
         let st = std.sys.Fs.stat(dir) ?? continue
-        if st.changed.ns > made.modified.ns { return .Stale }
+        if st.changed.ns > made.modified.ns { return .StaleComplete }
     }
     .Fresh
 }
@@ -251,14 +260,15 @@ priv fn spawn_fonts_helper(tier: str, wait: bool) -> i32 needs { std.sys.Process
 }
 
 /// Bring the font index up to date before the first page process asks for it.
-/// Builds Tier 1 (core) synchronously (<5 ms) when stale, then spawns Tier 2 (full)
-/// asynchronously in the background without blocking startup.
+/// Builds Tier 1 (core) synchronously when missing or corrupt, then spawns Tier 2 (full)
+/// asynchronously in the background. Keeps an existing complete index intact while
+/// Tier 2 rebuilds on directory changes.
 priv fn prepare_fonts(c: net.Config) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
     if c.profile_dir.is_empty() { return 0 }
     match fonts_state(c) {
         .Fresh => 0
-        .CoreOnly => spawn_fonts_helper("full", false)
-        .Stale => {
+        .CoreOnly | .StaleComplete => spawn_fonts_helper("full", false)
+        .Missing => {
             std.sys.Fs.make_dir_all(c.profile_dir) ?? return 0
             let _ = spawn_fonts_helper("core", true)
             spawn_fonts_helper("full", false)
