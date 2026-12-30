@@ -66,7 +66,7 @@ pub fn Host.return_fonts(mut h: Host, mut cache: WorkerFonts) {
         cache.previous = std.mem.take(mut h.font.previous)
         return
     }
-    if h.font.watch.is_empty() || !cache.enabled || !(h.font.phase is .Ready) || h.font.reading != 0 { return }
+    if h.font.watch.is_empty() || !cache.enabled || !(h.font.phase is .Ready) || h.font.reading != 0 || !h.font.deferred.is_empty() { return }
     for f in h.font.files { if f.ino == 0 || f.ctime == 0 { return } }
     let db = std.mem.replace(mut h.db, fonts.FontDb.new())
     let clean = fonts.FontDb.into_installed(move db)
@@ -86,6 +86,8 @@ pub struct FontState {
     priv scan: Option<net.ReqId> = .None
     /// Files being read: path by index, for `Load.FontFile`.
     pub files: Vec<net.FontFile> = []
+    /// Tier 2 macOS font indices deferred past first paint.
+    priv deferred: Vec<u32> = []
     /// How many of them haven't come yet.
     pub reading: u32 = 0
     priv asked: Vec<Vec<fonts.FilePart>> = []
@@ -130,6 +132,14 @@ priv fn finish_font_scan(mut h: Host) {
     }
 }
 
+priv fn watch_dirs_of(watch: [net.FontFile]) -> Vec<fonts.WatchDir> {
+    let out: Vec<fonts.WatchDir> = Vec.with_capacity(watch.len())
+    for w in watch {
+        out.push(fonts.WatchDir { path: w.path.clone(), dev: w.dev, ino: w.ino, ctime: w.ctime, mtime: w.mtime })
+    }
+    out
+}
+
 /// The answer to `ListFonts`. Files the saved index doesn't know are read once.
 pub fn Host.fonts_listed(mut h: Host, move files: Vec<net.FontFile>, move watch: Vec<net.FontFile>, hit: bool, move saved: Vec<u8> = []) {
     let listed = now()
@@ -150,15 +160,23 @@ pub fn Host.fonts_listed(mut h: Host, move files: Vec<net.FontFile>, move watch:
         return
     }
     h.font.files.clear()
-    let now: Map<str, (u64, i64)> = Map.new()
+    h.font.deferred.clear()
+    let has_core = false
     for f in move files {
         if is_font_path(f.path) {
-            now.insert(f.path.clone(), (f.size, f.mtime))
+            if std.os.target() is .MacOs && fonts.is_core_macos_font(f.path) { has_core = true }
             h.font.files.push(move f)
         }
     }
     h.font.files.sort_by { a, b => a.path.cmp(b.path) }
-    let known = h.db.load_index(saved, now)
+    let watch_dirs = watch_dirs_of(h.font.watch.view_of())
+    let known: u64 = if !watch_dirs.is_empty() && h.db.load_index_trusted(saved, watch_dirs.view_of()) is .Some(k) {
+        k
+    } else {
+        let now: Map<str, (u64, i64)> = Map.new()
+        for f in h.font.files { now.insert(f.path.clone(), (f.size, f.mtime)) }
+        h.db.load_index(saved, now)
+    }
     if h.o.timings {
         h.clock.add("font scan span", (listed - h.font.started) / 1000)
         h.clock.add("font decode", (std.perf.now_ns() - listed) / 1000)
@@ -166,13 +184,17 @@ pub fn Host.fonts_listed(mut h: Host, move files: Vec<net.FontFile>, move watch:
     h.font.phase = .Indexing
     if known == h.font.files.len() {
         if known > 0 && fonts.old_index(saved) {
-            h.io.send(.SaveCache { name: net.FONT_CACHE, bytes: h.db.save_index() })
+            h.io.send(.SaveCache { name: net.FONT_CACHE, bytes: h.db.save_index_with(watch_dirs.view_of(), true) })
         }
         finish_font_scan(mut h)
         return
     }
     for i in 0..h.font.files.len() {
         if !h.db.has_file(h.font.files[i].path) {
+            if has_core && !fonts.is_core_macos_font(h.font.files[i].path) {
+                h.font.deferred.push(i.to_u32())
+                continue
+            }
             let sample = h.font.files[i].size > FONT_HEAD + FONT_TAIL
             read_font_file(mut h, i.to_u32(), sample)
         }
@@ -180,17 +202,12 @@ pub fn Host.fonts_listed(mut h: Host, move files: Vec<net.FontFile>, move watch:
     if h.font.reading == 0 { finish_font_scan(mut h) }
 }
 
-/// Every file is indexed: keep that for the next run. Loading it back puts the files in the same
-/// order that run will see, so both choose the same faces.
+/// Every file is indexed: sort in place to match path order and persist without
+/// re-decoding the entire index buffer back into `h.db`.
 priv fn save_fonts(mut h: Host) {
-    let bytes = h.db.save_index()
-    let now: Map<str, (u64, i64)> = Map.new()
-    for i in 0..h.font.files.len() { now.insert(h.font.files[i].path.clone(), (h.font.files[i].size, h.font.files[i].mtime)) }
-    let db = fonts.FontDb.new()
-    let _ = db.load_index(bytes, now)
-    h.db = move db
-    h.db.enter_document(h.at)
-    h.db.set_fixed_family(h.o.fixed_font)
+    h.db.normalize_order()
+    let watch_dirs = watch_dirs_of(h.font.watch.view_of())
+    let bytes = h.db.save_index_with(watch_dirs.view_of(), h.font.deferred.is_empty())
     h.io.send(.SaveCache { name: net.FONT_CACHE, bytes: move bytes })
     finish_font_scan(mut h)
 }
@@ -314,6 +331,21 @@ pub fn Host.fonts_ready(mut h: Host) {
 
 /// Get the system files that the last layout found missing. True when it should run again.
 pub fn Host.load_missing_fonts(mut h: Host) -> bool {
+    if !h.font.deferred.is_empty() && h.db.take_missed_glyph() {
+        let deferred = std.mem.take(mut h.font.deferred)
+        h.clock.start()
+        h.font.phase = .Indexing
+        for ix in deferred {
+            if !h.db.has_file(h.font.files[ix].path) {
+                let sample = h.font.files[ix].size > FONT_HEAD + FONT_TAIL
+                read_font_file(mut h, ix, sample)
+            }
+        }
+        if h.font.reading > 0 { wait_fonts(mut h, true) }
+        else { finish_font_scan(mut h) }
+        h.clock.mark("font index")
+        return true
+    }
     let paths = h.db.missing()
     if paths.is_empty() { return false }
     h.clock.start()

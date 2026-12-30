@@ -4,7 +4,25 @@ namespace fonts
 
 const SAVED_MAGIC: [u8; 6] = b"bbfont"
 /// Goes up whenever `FaceInfo` or the way it's filled in changes.
-const SAVED_VERSION: u8 = 2
+const SAVED_VERSION: u8 = 3
+
+/// A watched font directory (or config file) and its stat metadata at index time.
+@derive(Eq, bind.Pack)
+pub struct WatchDir {
+    pub path: str
+    pub dev: u64 = 0
+    pub ino: u64 = 0
+    pub ctime: i64 = 0
+    pub mtime: i64 = 0
+}
+
+/// Metadata stored at the front of a v3 font index so callers can validate
+/// watched directories and tier completeness without decoding all entries.
+@derive(bind.Pack)
+pub struct IndexHeader {
+    pub complete: bool = true
+    pub dirs: Vec<WatchDir> = []
+}
 
 @derive(bind.Pack)
 priv struct SavedFace { info: FaceInfo, at: u64 }
@@ -12,8 +30,20 @@ priv struct SavedFace { info: FaceInfo, at: u64 }
 @derive(bind.Pack)
 priv struct SavedFile { path: str, size: u64, mtime: i64, faces: Vec<SavedFace> }
 
+/// True for Tier 1 macOS core system fonts: direct children of `/System/Library/Fonts/`
+/// (excluding `/System/Library/Fonts/Supplemental/` and user/library font directories).
+pub fn is_core_macos_font(path: str) -> bool {
+    let prefix = "/System/Library/Fonts/"
+    if !path.starts_with(prefix) { return false }
+    let rest = path[prefix.len()..]
+    !rest.is_empty() && !rest.contains("/")
+}
+
 /// The index of every system file, in the order of their paths.
-pub fn FontDb.save_index(db: FontDb) -> Vec<u8> {
+pub fn FontDb.save_index(db: FontDb) -> Vec<u8> { db.save_index_with([], true) }
+
+/// The index of every system file with watched directory stamps and tier completeness.
+pub fn FontDb.save_index_with(db: FontDb, dirs: [WatchDir], complete: bool) -> Vec<u8> {
     let files: Vec<SavedFile> = []
     let slot: Vec<u32> = []
     for i in 0..db.files.len() {
@@ -27,6 +57,11 @@ pub fn FontDb.save_index(db: FontDb) -> Vec<u8> {
         if s != 0xFFFF_FFFF { files[s].faces.push(SavedFace { info: db.entries[i].info.clone(), at: db.entries[i].base }) }
     }
     files.sort_by { a, b => a.path.cmp(b.path) }
+    let watched: Vec<WatchDir> = []
+    for d in dirs {
+        watched.push(WatchDir { path: base.own(d.path), dev: d.dev, ino: d.ino, ctime: d.ctime, mtime: d.mtime })
+    }
+    watched.sort_by { a, b => a.path.cmp(b.path) }
     // Coverage dominates the index, especially with CJK. Store it as a
     // fixed-width trailer instead of decoding every code point as a varint
     // through the generic Pack reader at every process start.
@@ -41,41 +76,84 @@ pub fn FontDb.save_index(db: FontDb) -> Vec<u8> {
     let out: buf<u8> = std.buf.new()
     for b in SAVED_MAGIC { out.push(b) }
     out.push(SAVED_VERSION)
+    bind.Pack.pack(IndexHeader { complete, dirs: move watched }, mut out)
     bind.Pack.pack(files, mut out)
     let bytes = Vec { items: move out }
     bytes.push_bytes(ranges.view_of())
     move bytes
 }
 
-/// After a successful v1 read, refresh in the background rather than
+/// After a successful v1 or v2 read, refresh in the background rather than
 /// re-indexing all installed fonts just because the representation changed.
-pub fn old_index(bytes: [u8]) -> bool { bytes.len() > SAVED_MAGIC.len() && bytes[SAVED_MAGIC.len()] == 1 }
+pub fn old_index(bytes: [u8]) -> bool {
+    if bytes.len() <= SAVED_MAGIC.len() { return false }
+    let v = bytes[SAVED_MAGIC.len()]
+    v == 1 || v == 2
+}
 
-/// Take from a saved index the files that are still as they were. `now` gives size and time by path.
-/// Returns how many were taken; bytes that aren't an index give none.
-pub fn FontDb.load_index(mut db: FontDb, bytes: [u8], now: Map<str, (u64, i64)>) -> u64 {
+/// Decode only the v3 header (tier flag and watched directory stamps) without
+/// unpacking any font entries. Works on a prefix of `fonts.idx`.
+pub fn index_header(bytes: [u8]) -> Option<IndexHeader> {
+    let r = bind.reader_with_budget(0, 1_048_576, 65_536)
+    let hdr: IndexHeader = try {
+        bind.expect_header(bytes, mut r, SAVED_MAGIC, SAVED_VERSION)?
+        let h: IndexHeader = bind.Pack.unpack(bytes, mut r)?
+        move h
+    } catch { std.Malformed { .. } => return .None }
+    .Some(move hdr)
+}
+
+/// True when `saved` is non-empty and every watched directory matches `current`
+/// on `(path, dev, ino, ctime, mtime)` regardless of order.
+pub fn watch_dirs_match(saved: [WatchDir], current: [WatchDir]) -> bool {
+    if saved.is_empty() || saved.len() != current.len() { return false }
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..current.len() {
+        if by_path.contains_str(current[i].path) { return false }
+        by_path.insert(base.own(current[i].path), i)
+    }
+    for s in saved {
+        let .Some(ix) = by_path.lookup_str(s.path) else { return false }
+        let c = current[ix]
+        if s.ino == 0 {
+            if c.ino != 0 || c.dev != 0 || c.ctime != 0 || c.mtime != 0 { return false }
+        } else {
+            if s.dev != c.dev || s.ino != c.ino || s.ctime != c.ctime || s.mtime != c.mtime { return false }
+        }
+    }
+    true
+}
+
+priv fn unpack_index(bytes: [u8]) -> Option<(Option<IndexHeader>, Vec<SavedFile>)> {
+    if bytes.len() <= SAVED_MAGIC.len() { return .None }
+    let ver = bytes[SAVED_MAGIC.len()]
+    if ver != 1 && ver != 2 && ver != SAVED_VERSION { return .None }
     let r = bind.reader_with_budget(0, 268_435_456, 1_048_576)
-    let legacy = old_index(bytes)
+    let hdr: Option<IndexHeader> = .None
     let files: Vec<SavedFile> = try {
-        bind.expect_header(bytes, mut r, SAVED_MAGIC, if legacy { 1 } else { SAVED_VERSION })?
+        bind.expect_header(bytes, mut r, SAVED_MAGIC, ver)?
+        if ver == SAVED_VERSION {
+            let h: IndexHeader = bind.Pack.unpack(bytes, mut r)?
+            hdr = .Some(move h)
+        }
         let v: Vec<SavedFile> = bind.Pack.unpack(bytes, mut r)?
         move v
-    } catch { std.Malformed { .. } => return 0 }
+    } catch { std.Malformed { .. } => return .None }
     // A corrupt cache can encode wider offsets than an sfnt can ever supply.
     let at = r.at
     for file in mut files {
-        if file.faces.len() > 256 { return 0 }
+        if file.faces.len() > 256 { return .None }
         for face in mut file.faces {
-            if face.at > 0xFFFFFFFF || face.info.upem == 0 || face.info.upem > 65535 || face.info.axes.len() > 64 { return 0 }
-            if legacy {
-                if face.info.coverage.len() % 2 != 0 || face.info.coverage.len() > 2 * 1_114_112 { return 0 }
+            if face.at > 0xFFFFFFFF || face.info.upem == 0 || face.info.upem > 65535 || face.info.axes.len() > 64 { return .None }
+            if ver == 1 {
+                if face.info.coverage.len() % 2 != 0 || face.info.coverage.len() > 2 * 1_114_112 { return .None }
                 continue
             }
             // Check the whole trailer before installing any entries.
-            if !face.info.coverage.is_empty() || bytes.len() - at < 4 { return 0 }
+            if !face.info.coverage.is_empty() || bytes.len() - at < 4 { return .None }
             let count = std.bytes.load_u32_le(bytes, at).to_u64()
             at += 4
-            if count > 2 * 1_114_112 || count % 2 != 0 || count > (bytes.len() - at) / 4 { return 0 }
+            if count > 2 * 1_114_112 || count % 2 != 0 || count > (bytes.len() - at) / 4 { return .None }
             let ranges: Vec<u32> = Vec.with_capacity(count)
             for i in 0..count {
                 ranges.push(std.bytes.load_u32_le(bytes, at + i * 4))
@@ -84,7 +162,14 @@ pub fn FontDb.load_index(mut db: FontDb, bytes: [u8], now: Map<str, (u64, i64)>)
             face.info.coverage = move ranges
         }
     }
-    if at != bytes.len() { return 0 }
+    if at != bytes.len() { return .None }
+    .Some((move hdr, move files))
+}
+
+/// Take from a saved index the files that are still as they were. `now` gives size and time by path.
+/// Returns how many were taken; bytes that aren't an index give none.
+pub fn FontDb.load_index(mut db: FontDb, bytes: [u8], now: Map<str, (u64, i64)>) -> u64 {
+    let .Some((_, files)) = unpack_index(bytes) else { return 0 }
     let n: u64 = 0
     for f in move files {
         let same = false
@@ -102,6 +187,31 @@ pub fn FontDb.load_index(mut db: FontDb, bytes: [u8], now: Map<str, (u64, i64)>)
     }
     db_changed(mut db)
     n
+}
+
+/// Fast load when all watched directories in a v3 index match `current_dirs`.
+/// Skips per-file `(size, mtime)` verification. Returns `.None` on older formats,
+/// missing watch metadata, or any directory timestamp mismatch so callers can
+/// fall back to `load_index`.
+pub fn FontDb.load_index_trusted(mut db: FontDb, bytes: [u8], current_dirs: [WatchDir]) -> Option<u64> {
+    let .Some(hdr) = index_header(bytes) else { return .None }
+    if !watch_dirs_match(hdr.dirs.view_of(), current_dirs) { return .None }
+    let .Some((_, files)) = unpack_index(bytes) else { return .None }
+    let n: u64 = 0
+    for f in move files {
+        if db.by_path.contains_str(f.path) { continue }
+        let SavedFile { path, size, mtime, faces } = move f
+        let file = db.files.len().to_u32()
+        db.by_path.insert(base.own(path), file)
+        db.files.push(FontFile { path: move path, size, mtime, bad: faces.is_empty() })
+        for s in move faces {
+            let SavedFace { info, at } = move s
+            db_add_entry(mut db, move info, file, at)
+        }
+        n += 1
+    }
+    db_changed(mut db)
+    .Some(n)
 }
 
 /// Whether the index knows this file, usable or not.

@@ -58,3 +58,124 @@ test "the previous index upgrades without fetching unchanged font files" {
     let stale = FontDb.new()
     assert stale.load_index(bytes,stat(101)) == 0
 }
+
+test "v2 index upgrades cleanly to v3 and rejects trusted fast load" {
+    let a = FontDb.new()
+    a.index_file("/fix.ttf", 100, 7, fix(FIX_SIMPLE))
+    let info = a.entries[0].info.clone()
+    let cov = std.mem.take(mut info.coverage)
+    let old: Vec<SavedFile> = [SavedFile { path: "/fix.ttf", size: 100, mtime: 7, faces: [SavedFace { info: move info, at: a.entries[0].base }] }]
+    let legacy: buf<u8> = std.buf.new()
+    for b in SAVED_MAGIC { legacy.push(b) }
+    legacy.push(2)
+    bind.Pack.pack(old, mut legacy)
+    let bytes = Vec { items: move legacy }
+    let ranges = std.bytes.Bytes.new()
+    ranges.push_u32_le(cov.len().to_u32())
+    for p in cov { ranges.push_u32_le(p) }
+    bytes.push_bytes(ranges.view_of())
+
+    assert old_index(bytes) && index_header(bytes).is_none()
+    let dirs = [WatchDir { path: "/System/Library/Fonts", dev: 1, ino: 10, ctime: 100, mtime: 100 }]
+    let db = FontDb.new()
+    assert db.load_index_trusted(bytes, dirs).is_none()
+    assert db.load_index(bytes, stat(100)) == 1
+    assert !old_index(db.save_index()) && db.save_index() == a.save_index()
+}
+
+test "v3 watched directory stamps enable trusted fast load and invalidate on change" {
+    let db = FontDb.new()
+    db.index_file("/fix.ttf", 100, 7, fix(FIX_SIMPLE))
+    let dirs = [
+        WatchDir { path: "/Library/Fonts", dev: 1, ino: 20, ctime: 200, mtime: 190 }
+        WatchDir { path: "/System/Library/Fonts", dev: 1, ino: 10, ctime: 100, mtime: 90 }
+        WatchDir { path: "/Network/Library/Fonts", dev: 0, ino: 0, ctime: 0, mtime: 0 }
+    ]
+    let saved = db.save_index_with(dirs, true)
+
+    // Header can be decoded from a small prefix without unpacking entries.
+    let prefix = saved.view_of()[0..std.num.min(saved.len(), 256)]
+    let .Some(hdr) = index_header(prefix) else { assert false; return }
+    assert hdr.complete && hdr.dirs.len() == 3 && hdr.dirs[0].path == "/Library/Fonts"
+
+    // Order-independent match succeeds and skips per-file `now` map.
+    let reordered = [dirs[2].clone(), dirs[0].clone(), dirs[1].clone()]
+    assert watch_dirs_match(hdr.dirs.view_of(), reordered)
+    let fast = FontDb.new()
+    assert fast.load_index_trusted(saved, reordered) == .Some(1)
+    assert fast.has_file("/fix.ttf")
+
+    // Any ctime/mtime/ino/dev change or newly created missing dir invalidates.
+    let changed_ctime = [dirs[0].clone(), WatchDir { path: "/System/Library/Fonts", dev: 1, ino: 10, ctime: 101, mtime: 90 }, dirs[2].clone()]
+    let created_missing = [dirs[0].clone(), dirs[1].clone(), WatchDir { path: "/Network/Library/Fonts", dev: 1, ino: 30, ctime: 300, mtime: 300 }]
+    assert !watch_dirs_match(hdr.dirs.view_of(), changed_ctime)
+    assert !watch_dirs_match(hdr.dirs.view_of(), created_missing)
+    let miss = FontDb.new()
+    assert miss.load_index_trusted(saved, changed_ctime).is_none() && !miss.has_file("/fix.ttf")
+    assert miss.load_index_trusted(saved, created_missing).is_none()
+    assert miss.load_index_trusted(db.save_index(), dirs).is_none()
+}
+
+test "two-tier macOS classification, split, merge, and missed-glyph detection" {
+    assert is_core_macos_font("/System/Library/Fonts/Helvetica.ttc")
+    assert is_core_macos_font("/System/Library/Fonts/SFNS.ttf")
+    assert !is_core_macos_font("/System/Library/Fonts/")
+    assert !is_core_macos_font("/System/Library/Fonts/Supplemental/Arial.ttf")
+    assert !is_core_macos_font("/Library/Fonts/Custom.otf")
+    assert !is_core_macos_font("/Users/alice/Library/Fonts/Mono.ttf")
+
+    let core_path = "/System/Library/Fonts/Helvetica.ttc"
+    let supp_path = "/System/Library/Fonts/Supplemental/Arial.ttf"
+    let dirs = [WatchDir { path: "/System/Library/Fonts", dev: 1, ino: 10, ctime: 100, mtime: 90 }]
+
+    // Build Tier 1 only (complete = false).
+    let tier1 = FontDb.new()
+    tier1.index_file(core_path, 100, 7, fix(FIX_SIMPLE))
+    let tier1_bytes = tier1.save_index_with(dirs, false)
+    let .Some(h1) = index_header(tier1_bytes) else { assert false; return }
+    assert !h1.complete
+
+    // Uncovered non-PUA character triggers missed_glyph; PUA does not.
+    let _ = tier1.select(Query { families: ["fix sans"] }, 0xE001)
+    assert !tier1.has_missed_glyph()
+    let _ = tier1.select(Query { families: ["fix sans"] }, 0x05D0)
+    assert tier1.has_missed_glyph() && tier1.take_missed_glyph() && !tier1.has_missed_glyph()
+
+    // Load Tier 1, merge Tier 2, normalize in place, and save complete.
+    let merged = FontDb.new()
+    assert merged.load_index_trusted(tier1_bytes, dirs) == .Some(1)
+    merged.index_file(supp_path, 200, 9, fix(FIX_BOLD))
+    merged.normalize_order()
+    let merged_bytes = merged.save_index_with(dirs, true)
+
+    // Compare against single-pass full index built in reverse order.
+    let full = FontDb.new()
+    full.index_file(supp_path, 200, 9, fix(FIX_BOLD))
+    full.index_file(core_path, 100, 7, fix(FIX_SIMPLE))
+    full.normalize_order()
+    assert full.save_index_with(dirs, true) == merged_bytes
+}
+
+test "normalize_order sorts system files in place without losing loaded bytes or faces" {
+    let db = FontDb.new()
+    db.index_file("/z.ttf", 200, 9, fix(FIX_BOLD))
+    db.index_file("/a.ttf", 100, 7, fix(FIX_SIMPLE))
+    db.add_file("/a.ttf", fix(FIX_SIMPLE))
+    let f = db.select(Query { families: ["fix sans"] }, 'A')
+    assert db.path_of(f) == "/a.ttf"
+
+    db.normalize_order()
+    assert db.files[0].path == "/a.ttf" && db.files[1].path == "/z.ttf"
+    assert db.path_of(f) == "/a.ttf"
+    // Loaded bytes on /a.ttf were preserved (not dropped like a save+reload would).
+    assert db.missing().is_empty()
+    assert db.glyph(f, 'A') != 0
+
+    // Matches a fresh load_index(save_index()) in file and family order.
+    let now: Map<str, (u64, i64)> = Map.new()
+    now.insert("/a.ttf", (100, 7))
+    now.insert("/z.ttf", (200, 9))
+    let fresh = FontDb.new()
+    assert fresh.load_index(db.save_index(), now) == 2
+    assert fresh.save_index() == db.save_index()
+}
