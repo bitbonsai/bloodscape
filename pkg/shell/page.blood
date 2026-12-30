@@ -55,7 +55,7 @@ pub struct Page {
     pub scroll_y: f64 = 0.0
     /// Per-tab zoom level in percent (50..=300, default 100).
     pub zoom_pct: u32 = ZOOM_DEFAULT
-    /// Whether CDP `Runtime`/`Network`/`DOM` subscriptions are enabled for this tab's DevTools.
+    /// Whether CDP `Runtime`/`Network` subscriptions are enabled for this tab's DevTools.
     pub devtools_enabled: bool = false
     /// The PDF that shows in the document's place.
     pub pdf: Option<PdfPage> = .None
@@ -106,8 +106,11 @@ priv enum Ask {
     DevToolsEval
     /// DevTools REPL `Runtime.callFunctionOn` reply for bounded object preview enrichment.
     DevToolsPreview { entry_id: u64 }
-    /// DevTools Elements `DOM.getDocument` reply.
-    DevToolsDom
+    /// Our half of the Elements tab in the page: its world, what it said, what changed, and the text of a sheet.
+    EditWorld { gen: u64 }
+    EditSaid { gen: u64 }
+    EditDiff { gen: u64 }
+    EditSheet { gen: u64, ix: u64 }
     /// A piece of the PDF on show.
     PdfPart { fetch: u64 }
     /// The article of the page.
@@ -349,16 +352,13 @@ priv fn Browser.devtools_enable_domains(mut b: Browser) {
     b.page.devtools_enabled = true
     b.tell("Runtime.enable", "{}", .Nothing)
     b.tell("Network.enable", "{}", .Nothing)
-    b.tell("DOM.enable", "{}", .Nothing)
 }
 
-/// Lazily enables CDP `Runtime`, `Network`, and `DOM` domains on the active live tab when DevTools is open.
+/// Lazily enables CDP `Runtime` and `Network` domains on the active live tab when DevTools is open.
 pub fn Browser.devtools_sync_tab(mut b: Browser) {
     if !b.devtools.open || b.gone != "" || !(b.page.state is .Live) { return }
     b.devtools_enable_domains()
-    if b.devtools.tab is .Elements && b.devtools.dom_root.is_none() {
-        b.devtools_refresh_dom()
-    }
+    b.edit_start()
 }
 
 /// Opens the in-window DevTools drawer (optionally selecting a tab) and enables CDP subscriptions.
@@ -369,20 +369,20 @@ pub fn Browser.devtools_open_drawer(mut b: Browser, tab: Option<DevToolsTab>) {
     b.devtools_sync_tab()
 }
 
-/// Disables CDP `Runtime`, `Network`, and `DOM` domains on the active tab when enabled.
+/// Puts the page back as it was and disables CDP `Runtime` and `Network` domains on the active tab when enabled.
 pub fn Browser.devtools_disable_domains(mut b: Browser) {
+    b.edit_stop()
     if b.gone == "" && b.page.state is .Live && b.page.devtools_enabled {
         b.page.devtools_enabled = false
         b.tell("Runtime.disable", "{}", .Nothing)
         b.tell("Network.disable", "{}", .Nothing)
-        b.tell("DOM.disable", "{}", .Nothing)
     } else {
         b.page.devtools_enabled = false
     }
 }
 
 /// Closes the in-window DevTools drawer, disables CDP subscriptions, and clears per-tab data
-/// (keeping REPL command history) so reopening never duplicates replayed console entries or shows stale DOM.
+/// (keeping REPL command history) so reopening never duplicates replayed console entries or shows a stale tree.
 pub fn Browser.devtools_close_drawer(mut b: Browser) {
     if !b.devtools.open { return }
     b.devtools.open = false
@@ -401,22 +401,6 @@ pub fn Browser.devtools_eval(mut b: Browser, expr: str) {
     }
     b.devtools_sync_tab()
     b.tell("Runtime.evaluate", devtools_eval_params(trimmed), .DevToolsEval)
-}
-
-/// Fetches the active document's DOM tree (`depth: 2`) for the Elements tab.
-pub fn Browser.devtools_refresh_dom(mut b: Browser) {
-    if b.gone != "" || !(b.page.state is .Live) { return }
-    b.devtools_enable_domains()
-    b.tell("DOM.getDocument", "{\"depth\":2}", .DevToolsDom)
-}
-
-/// Expands or collapses a DOM node in the Elements tree, lazily requesting children via `DOM.requestChildNodes`.
-pub fn Browser.devtools_toggle_node(mut b: Browser, node_id: u64) {
-    if b.devtools.toggle_dom_node(node_id) {
-        if b.gone == "" && b.page.state is .Live {
-            b.tell("DOM.requestChildNodes", "{\"nodeId\":$node_id,\"depth\":1}", .Nothing)
-        }
-    }
 }
 
 /// Configures CDP `Browser.setDownloadBehavior` to save downloads into `dir` with progress events.
@@ -760,7 +744,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
                 b.tell("Page.navitaPdf", "{}", .Nothing)
             }
             b.request_history()
-            if !b.aside && b.devtools.open { b.devtools_sync_tab() }
+            if !b.aside && b.devtools.open { b.devtools.edit.forget(); b.devtools_sync_tab() }
         }
         .Frames => {
             let .Some(tree) = body.get_view("frameTree") else { return }
@@ -849,11 +833,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
                 let _ = b.devtools.apply_call_preview(entry_id, body)
             }
         }
-        .DevToolsDom => {
-            if !b.aside && !failed {
-                b.devtools.on_dom_document(body)
-            }
-        }
+        .EditWorld { .. } | .EditSaid { .. } | .EditDiff { .. } | .EditSheet { .. } => if !b.aside { b.edit_answered(ask, failed, body) }
         .PdfPart { fetch } => b.pdf_part_came(fetch, failed, body)
         .Reader { id } => b.article_came(id, failed, body)
         .Nothing | .Create | .Context { .. } | .SeedCookies { .. } | .SeedStorage { .. } | .SaveCookiesChunk { .. } | .SaveStorageChunk { .. } => {}
@@ -951,12 +931,7 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
     if method == "Page.navitaPorts" { b.hear_ports(params); return }
     if method == "Page.navitaPdf" { b.hear_pdf(params); return }
     if !b.aside && b.devtools.open {
-        if method == "DOM.documentUpdated" {
-            b.devtools.dom_root = .None
-            b.devtools.dirty = true
-            if b.devtools.tab is .Elements { b.devtools_refresh_dom() }
-            return
-        }
+        if b.edit_happened(method, params) { return }
         if b.devtools.on_cdp_event(method, params) { return }
     }
     if method == "Page.frameNavigated" {
@@ -971,6 +946,8 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
             if !b.aside { b.audio.next_page() }
             b.close_reader()
             b.arrived(url)
+            // What was edited went with the document.
+            if !b.aside && b.devtools.open { b.devtools.edit.forget(); b.devtools.dirty = true; b.edit_start() }
         }
         return
     }

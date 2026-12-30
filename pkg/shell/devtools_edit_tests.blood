@@ -1,0 +1,474 @@
+namespace shell
+
+priv fn near(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+priv fn json(raw: str) -> std.json.Value { std.json.decode_value_bytes(std.bytes.of_str(raw), 64) catch { _ => .Null } }
+
+/// Text typed into a field, over its selection.
+priv fn typed(f: ui.TextField, text: str) -> ui.FieldChange { ui.FieldChange { operation: .Type, selection: f.selection, text: text.clone() } }
+
+test "colours are written as HEX, RGB, HSL and OKLCH, with and without alpha" {
+    let red = Rgba { r: 225.0, g: 75.0, b: 90.0 }
+    assert format_color(red, .Hex) == "#e14b5a"
+    assert format_color(red, .Rgb) == "rgb(225, 75, 90)"
+    assert format_color(red, .Hsl) == "hsl(354 71% 59%)"
+    assert format_color(red, .Oklch).starts_with("oklch(6")
+    let half = Rgba { a: 0.5, ..red }
+    assert format_color(half, .Hex) == "#e14b5a80"
+    assert format_color(half, .Rgb) == "rgba(225, 75, 90, 0.5)"
+    assert format_color(half, .Hsl) == "hsl(354 71% 59% / 0.5)"
+    assert format_color(half, .Oklch).ends_with(" / 0.5)")
+    // Greys have no hue to show.
+    assert format_color(Rgba { r: 255.0, g: 255.0, b: 255.0 }, .Oklch) == "oklch(100% 0 0)"
+    assert format_color(Rgba { r: 0.0, g: 0.0, b: 0.0 }, .Hsl) == "hsl(0 0% 0%)"
+}
+
+test "known colours have their known OKLCH values" {
+    let (l, c, h) = rgb_to_oklch(Rgba { r: 255.0, g: 0.0, b: 0.0 })
+    assert near(l, 0.628, 0.001) && near(c, 0.2577, 0.001) && near(h, 29.23, 0.1)
+    let (l2, c2, h2) = rgb_to_oklch(Rgba { r: 0.0, g: 0.0, b: 255.0 })
+    assert near(l2, 0.452, 0.001) && near(c2, 0.3132, 0.001) && near(h2, 264.05, 0.1)
+}
+
+test "every way to write a colour reads back as the same colour" {
+    let steps: [f64; 5] = [0.0, 17.0, 128.0, 201.0, 255.0]
+    for r in steps { for g in steps { for b in steps {
+        let c = Rgba { r, g, b }
+        assert parse_css_color(format_color(c, .Hex)) == .Some(c)
+        assert parse_css_color(format_color(c, .Rgb)) == .Some(c)
+        assert hsv_to_rgb(rgb_to_hsv(c)) == c
+        let (h, s, l) = rgb_to_hsl(c)
+        assert hsl_to_rgb(h, s, l, 1.0) == c
+        let (light, chroma, hue) = rgb_to_oklch(c)
+        let back = oklch_to_rgb(light, chroma, hue, 1.0)
+        assert near(back.r, r, 1.0) && near(back.g, g, 1.0) && near(back.b, b, 1.0)
+    } } }
+}
+
+test "colours are read in the forms CSS has, and what depends on the page is none" {
+    assert parse_css_color("#FfF") == .Some(Rgba { r: 255.0, g: 255.0, b: 255.0 })
+    assert parse_css_color(" rgb(10 20 30 / 50%) ") == .Some(Rgba { r: 10.0, g: 20.0, b: 30.0, a: 0.5 })
+    assert parse_css_color("rgba(100%, 0%, 0%, .25)") == .Some(Rgba { r: 255.0, g: 0.0, b: 0.0, a: 0.25 })
+    assert parse_css_color("hsl(120deg 100% 50%)") == .Some(Rgba { r: 0.0, g: 255.0, b: 0.0 })
+    assert parse_css_color("hsl(0.5turn, 100%, 50%)") == .Some(Rgba { r: 0.0, g: 255.0, b: 255.0 })
+    assert parse_css_color("oklch(1 0 0)") == .Some(Rgba { r: 255.0, g: 255.0, b: 255.0 })
+    assert parse_css_color("color(srgb 1 0 0)") == .Some(Rgba { r: 255.0, g: 0.0, b: 0.0 })
+    assert parse_css_color("RebeccaPurple") == .Some(Rgba { r: 102.0, g: 51.0, b: 153.0 })
+    assert parse_css_color("transparent") == .Some(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+    for bad in ["", "#", "#12", "#12345", "#ggg", "red;", "re", "rgb(1, 2)", "rgb(1, 2, x)", "rgb(1,2,3", "var(--x)", "currentcolor", "rgb(nan, 0, 0)", "hsl()"] { assert parse_css_color(bad).is_none() }
+}
+
+test "a swatch goes to the first colour of a value that takes one" {
+    assert find_color("border", "1px solid #ccc") == .Some((10, 14))
+    assert find_color("box-shadow", "0 2px 10px rgba(0, 0, 0, 0.5), 0 0 red") == .Some((11, 29))
+    assert find_color("background", "url(red.png) blue") == .Some((13, 17))
+    assert find_color("background-image", "linear-gradient(tomato, blue)") == .Some((16, 22))
+    assert find_color("--brand", "gold") == .Some((0, 4))
+    assert find_color("color", "var(--x, red)").is_none()
+    assert find_color("animation-name", "red").is_none()
+    assert find_color("background", "\"red\" infrared").is_none()
+}
+
+test "declarations are split at the semicolons that end them" {
+    let d = parse_decls("color: red; background: url(data:image/png;base64,AA==) no-repeat; content: \"a;b:c\" ; margin:0 !important")
+    assert d.len() == 4
+    assert d[0] == Decl { name: "color", value: "red" }
+    assert d[1].value == "url(data:image/png;base64,AA==) no-repeat"
+    assert d[2] == Decl { name: "content", value: "\"a;b:c\"" }
+    assert d[3] == Decl { name: "margin", value: "0 !important" }
+    assert css_text(d) == "color: red; background: url(data:image/png;base64,AA==) no-repeat; content: \"a;b:c\"; margin: 0 !important;"
+    assert parse_decls("").is_empty() && parse_decls("nonsense").is_empty()
+}
+
+test "a value can't end its declaration or its rule" {
+    for bad in ["red; } body { display: none", "red }", "url(x", "\"open", "a)b", "red\\", "x; y: z"] {
+        assert !is_whole_value(bad)
+        assert css_text([Decl { name: "color", value: bad.clone() }]) == ""
+    }
+    assert css_text([Decl { name: "co{lor", value: "red" }, Decl { name: "", value: "red" }, Decl { name: "top", value: " " }, Decl { name: "left", value: "1px", on: false }]) == ""
+}
+
+test "changes to a foreign sheet become rules of our own that say only what is different" {
+    let foreign = StyleBlock {
+        id: 4, selector: ".x", foreign: true, wraps: ["@media (min-width: 10px)", "@layer base"]
+        before: parse_decls("color: red; margin: 0; top: 1px")
+        decls: [Decl { name: "color", value: "blue" }, Decl { name: "margin", value: "0", on: false }, Decl { name: "top", value: "1px" }, Decl { name: "gap", value: "4px" }]
+    }
+    assert override_css([foreign.clone()]) == "@media (min-width: 10px) { @layer base { .x { margin: revert; color: blue; gap: 4px; } } }\n"
+    // Untouched ones and those of the page's own sheets stay out.
+    let same = StyleBlock { id: 5, selector: ".y", foreign: true, before: parse_decls("top: 0"), decls: parse_decls("top: 0") }
+    let own = StyleBlock { id: 6, selector: ".z", decls: parse_decls("top: 0") }
+    assert override_css([same, own]) == ""
+    // A selector that would break out of its place is left out whole.
+    let hostile = StyleBlock { id: 7, selector: "a { } b", foreign: true, decls: parse_decls("top: 0") }
+    assert override_css([hostile, foreign]).starts_with("@media")
+}
+
+test "arrows nudge the number at the caret by 1, 10 with Shift and 0.1 with Option" {
+    assert nudge_value("width", "10px", 1, true, false, false) == .Some(("11px", 0, 4))
+    assert nudge_value("width", "10px", 1, false, true, false) == .Some(("0px", 0, 3))
+    assert nudge_value("width", "10px", 1, true, false, true) == .Some(("10.1px", 0, 6))
+    assert nudge_value("margin", "4px 8px auto", 5, true, false, false) == .Some(("4px 9px auto", 4, 7))
+    assert nudge_value("margin", "auto 8px", 0, false, false, false) == .Some(("auto 7px", 5, 8))
+    assert nudge_value("letter-spacing", "-.5em", 2, true, false, false) == .Some(("-0.4em", 0, 6))
+    assert nudge_value("line-height", "1.15", 0, true, false, false) == .Some(("1.25", 0, 4))
+    assert nudge_value("opacity", "1", 0, false, false, false) == .Some(("0.9", 0, 3))
+    assert nudge_value("z-index", "0", 0, true, false, false) == .Some(("1", 0, 1))
+    assert nudge_value("top", "0.3px", 0, true, false, true) == .Some(("0.4px", 0, 5))
+    // A length that was 0 needs a unit to mean anything.
+    assert nudge_value("margin", "0", 0, true, false, false) == .Some(("1px", 0, 3))
+    assert nudge_value("color", "rgb(0, 5, 0)", 7, true, false, false) == .Some(("rgb(0, 6, 0)", 7, 8))
+    // Neither the digits of a colour nor those of a name are numbers.
+    assert nudge_value("color", "#336699", 3, true, false, false).is_none()
+    assert nudge_value("grid-area", "col2", 3, true, false, false).is_none()
+    assert nudge_value("background", "url(a1.png)", 6, true, false, false).is_none()
+}
+
+test "names are suggested with the usual ones first, and not when one is whole" {
+    let s = suggest_names("col", 3)
+    assert s.len() == 3 && s[0] == "color"
+    assert suggest_names("COL", 1) == ["color"]
+    assert suggest_names("color", 6).is_empty()
+    assert suggest_names("", 6).is_empty() && suggest_names("zzz", 6).is_empty()
+}
+
+test "markup is laid out for reading and comes back without white space that wasn't there" {
+    let src = "<div class=\"a > b\" title=\"long enough for lines\"><p>Hi <b>there</b>!</p><img src=\"x\"><ul>\n  <li>one</li> <li>two</li></ul></div>"
+    let lines = format_html(src)
+    let shown: Vec<str> = []
+    for l in lines { shown.push("${l.indent}|${l.text}") }
+    assert shown == ["0|<div class=\"a > b\" title=\"long enough for lines\">", "1|<p>Hi <b>there</b>!</p>", "1|<img src=\"x\">", "1|<ul>", "2|<li>one</li>", "2|<li>two</li>", "1|</ul>", "0|</div>"]
+    assert html_source(lines) == "<div class=\"a > b\" title=\"long enough for lines\"><p>Hi <b>there</b>!</p><img src=\"x\"><ul>\n<li>one</li>\n<li>two</li></ul></div>"
+    // Lines that matter stay as they are.
+    let pre = "<pre>a\n    b\n\nc</pre>"
+    assert html_source(format_html(pre)) == pre
+    let script = "<script>if (a < b) {\n  x(\"</p>\")\n}</script>"
+    assert html_source(format_html(script)) == script
+    assert html_source(format_html("a < b & <!-- c --> d")) == "a < b &\n<!-- c -->\nd"
+    // Text can't be turned around to look like something else.
+    assert format_html("<i>\u{202E}x</i>")[0].text == "<i>&#x202e;x</i>"
+    for odd in ["", "<", "<a", "</", "<!--", "<a href=\"", "<pre>"] { let _ = format_html(odd) }
+}
+
+test "a line of markup is coloured, also when a comment goes on from the line before" {
+    let mode: HtmlMode = .Text
+    let parts = highlight_html("<a href=\"#x\" hidden>Go</a>", mut mode)
+    let want: Vec<(HtmlInk, str)> = [(.Mark, "<"), (.Tag, "a"), (.Mark, " "), (.Attr, "href"), (.Mark, "="), (.Value, "\"#x\""), (.Mark, " "), (.Attr, "hidden"), (.Mark, ">"), (.Text, "Go"), (.Mark, "</"), (.Tag, "a"), (.Mark, ">")]
+    assert parts == want && mode == .Text
+    let one = highlight_html("<!-- a", mut mode)
+    assert one.len() == 1 && one[0].0 == .Comment && mode == .Comment
+    let two = highlight_html("b --> c", mut mode)
+    assert two.len() == 2 && two[0].1 == "b -->" && two[1].0 == .Text && mode == .Text
+    // Nothing is lost, whatever is typed.
+    for odd in ["<", "<a b='", "a<b", "<div class=x/>", "=\"<>\"", "</ >"] {
+        let all = ""
+        let m: HtmlMode = .Text
+        for part in highlight_html(odd, mut m) { all.push(part.1) }
+        assert all == odd
+    }
+}
+
+test "a diff has the lines that changed and a little around them" {
+    let text = diff_text(diff_lines(["1", "2", "3", "4", "5", "6", "7", "8"], ["1", "2", "3", "x", "5", "6", "7", "8"]))
+    assert text == "  2\n  3\n- 4\n+ x\n  5\n  6\n"
+    assert diff_lines(["1", "2"], ["1", "2"]).is_empty()
+    assert diff_text(diff_lines([], ["n"])) == "+ n\n" && diff_text(diff_lines(["n"], [])) == "- n\n"
+    let gap = diff_text(diff_lines(["a", "1", "2", "3", "4", "5", "6", "b"], ["A", "1", "2", "3", "4", "5", "6", "B"]))
+    assert gap == "- a\n+ A\n  1\n  2\n  …\n  5\n  6\n- b\n+ B\n"
+}
+
+test "markup and rules go into one diff" {
+    let rule = StyleBlock { id: 3, selector: ".cta", source: "a.css", wraps: ["@media print"], before: parse_decls("color: red; top: 0"), decls: parse_decls("color: blue; top: 0") }
+    let text = diff_text(diff_of([NodeDiff { label: "<h1>", before: "<h1>Hi</h1>", after: "<h1>Yo</h1>" }], [rule]))
+    assert text == "// HTML <h1>\n- <h1>Hi</h1>\n+ <h1>Yo</h1>\n\n// CSS .cta (a.css)\n  @media print {\n    .cta {\n-     color: red;\n+     color: blue;\n      top: 0;\n    }\n"
+}
+
+// ---- With a page
+
+const STATE: str = r#"{"sel":9,"label":"<a.cta>","pick":false,"above":0,"below":3,"nodes":[],"own":false,"rows":[[1,0,"e","html",[],3,""],[9,1,"e","a",[["class","cta"]],1,""],[10,2,"t","",[],0,"Go"],[1,0,"x","html",[],0,""]],"style":"top: 1px;","css":[{"id":20,"sel":".cta","wrap":[],"src":"a.css","far":false,"n":2,"was":"color: red; margin: 0px;","css":"color: red; margin: 0px;"},{"id":21,"sel":".far","wrap":[],"src":"b.css","far":true,"n":1,"was":"gap: 1px;","css":"gap: 1px;"}],"missing":[]}"#
+
+priv fn selected() -> EditState {
+    let e = EditState {}
+    e.hear(json(STATE))
+    move e
+}
+
+priv fn told_page(mut e: EditState) -> str { std.text.join(std.mem.take(mut e.out), "\n") }
+
+test "the state of the page becomes rows and rules" {
+    let e = selected()
+    assert e.sel == 9 && e.label == "<a.cta>" && e.below == 3
+    assert e.rows.len() == 4
+    assert e.rows[0].children && e.rows[0].open && e.rows[3].kind == .Close
+    assert e.rows[1].attrs == [("class", "cta")] && e.rows[1].children && !e.rows[1].open
+    assert e.rows[2].kind == .Text && e.rows[2].text == "Go"
+    assert e.blocks.len() == 3
+    assert e.blocks[0].id == 0 && e.blocks[0].decls == [Decl { name: "top", value: "1px" }]
+    assert e.blocks[1].matches == 2 && e.blocks[1].decls.len() == 2 && e.blocks[2].foreign
+    assert e.changes() == 0 && !e.node_changed()
+}
+
+test "what a page calls itself can't reach the drawer unchecked" {
+    let e = EditState {}
+    e.hear(json("{\"sel\":1,\"label\":\"<a\u{202E}\\n>\",\"rows\":[[1,0,\"e\",\"a\u{202E}b\",[[\"x\\b\",\"\u{2066}y\"]],0,\"\"],[2,1,\"t\",\"\",[],0,\"a\u{202E}b\\nc\"],\"junk\",[]]}"))
+    assert e.label == "<a >"
+    assert e.rows.len() == 2
+    assert e.rows[0].tag == "ab" && e.rows[0].attrs == [("x ", "y")]
+    assert e.rows[1].text == "ab c"
+    // Neither can nonsense.
+    e.hear(json("[]"))
+    e.hear(json("{\"rows\":7}"))
+    assert e.rows.len() == 2
+}
+
+test "Enter and Tab go from a name to its value and on to a new row, and Backspace takes an empty one away" {
+    let e = selected()
+    e.open_cell(Cell { block: 20, ix: 1, side: .Name })
+    assert e.field.value == "margin" && e.focus == .Some(.Cell(Cell { block: 20, ix: 1, side: .Name }))
+    e.next_cell()
+    assert e.cell == .Some(Cell { block: 20, ix: 1, side: .Value }) && e.field.value == "0px"
+    e.next_cell()
+    assert e.blocks[1].decls.len() == 3 && e.cell == .Some(Cell { block: 20, ix: 2, side: .Name })
+    // An empty row is no change.
+    assert told_page(mut e) == "" && e.changes() == 0
+    e.erase_cell()
+    assert e.blocks[1].decls.len() == 2 && e.cell == .Some(Cell { block: 20, ix: 1, side: .Value })
+    e.back_cell()
+    assert e.cell == .Some(Cell { block: 20, ix: 1, side: .Name })
+    e.back_cell()
+    assert e.cell == .Some(Cell { block: 20, ix: 0, side: .Value })
+    // An empty row that is left goes too.
+    e.add_decl(20)
+    e.open_cell(Cell { block: 20, ix: 0, side: .Name })
+    assert e.blocks[1].decls.len() == 2 && e.cell == .Some(Cell { block: 20, ix: 0, side: .Name })
+}
+
+test "a colon ends a name, a semicolon ends a value, and a suggestion is taken with Enter" {
+    let e = selected()
+    e.add_decl(0)
+    for ch in ["g", "a", "p", ":"] { let c = typed(e.field, ch); e.edit_cell(c) }
+    assert e.cell == .Some(Cell { block: 0, ix: 1, side: .Value }) && e.blocks[0].decls[1].name == "gap"
+    for ch in ["2", "p", "x"] { let c = typed(e.field, ch); e.edit_cell(c) }
+    assert told_page(mut e).ends_with("{\"c\":\"style\",\"id\":9,\"css\":\"top: 1px; gap: 2px;\"}")
+    let semi = typed(e.field, ";")
+    e.edit_cell(semi)
+    assert e.blocks[0].decls[1].value == "2px" && e.cell == .Some(Cell { block: 0, ix: 2, side: .Name })
+    let part = typed(e.field, "disp")
+    e.edit_cell(part)
+    assert e.hints()[0] == "display"
+    e.next_cell()
+    assert e.blocks[0].decls[2].name == "display" && e.cell == .Some(Cell { block: 0, ix: 2, side: .Value })
+    // A whole declaration can be pasted into a name.
+    e.add_decl(20)
+    let paste = ui.FieldChange { operation: .Paste, selection: e.field.selection, text: "color: tomato;" }
+    e.edit_cell(paste)
+    assert e.blocks[1].decls[2] == Decl { name: "color", value: "tomato" }
+}
+
+test "nudging and switching off reach the page, and count only while something is different" {
+    let e = selected()
+    e.open_cell(Cell { block: 20, ix: 1, side: .Value })
+    e.nudge_cell(true, true, false)
+    assert e.field.value == "10px" && e.field.selection.start() == 0 && e.field.selection.end() == 4
+    assert told_page(mut e) == "{\"c\":\"rule\",\"id\":20,\"css\":\"color: red; margin: 10px;\"}"
+    assert e.changes() == 1 && e.node_changed()
+    e.nudge_cell(false, true, false)
+    assert e.changes() == 0
+    e.check(20, 0)
+    assert !e.blocks[1].decls[0].on && e.changes() == 1
+    let _ = told_page(mut e)
+    // The next look at the element finds what was switched off still there.
+    e.hear(json(STATE))
+    assert e.blocks[1].decls.len() == 2 && !e.blocks[1].decls[0].on
+    e.check(20, 0)
+    assert e.changes() == 0
+    let _ = told_page(mut e)
+    // A rule of another site is overridden, not written to.
+    e.open_cell(Cell { block: 21, ix: 0, side: .Value })
+    e.nudge_cell(true, false, false)
+    assert told_page(mut e) == "{\"c\":\"override\",\"css\":\".far { gap: 2px; }\\n\"}"
+}
+
+test "an element's own style keeps what was switched off and follows what the page did" {
+    let e = selected()
+    e.check(0, 0)
+    assert told_page(mut e) == "{\"c\":\"style\",\"id\":9,\"css\":\"\"}"
+    e.hear(json(STATE.replace("\"top: 1px;\"", "\"\"")))
+    assert e.blocks[0].decls == [Decl { name: "top", value: "1px", on: false }]
+    e.hear(json(STATE.replace("\"top: 1px;\"", "\"left: 2px;\"")))
+    assert e.blocks[0].decls == [Decl { name: "left", value: "2px" }, Decl { name: "top", value: "1px", on: false }]
+}
+
+test "a colour from the picker goes back into its place in the value" {
+    let e = selected()
+    e.blocks[1].decls.push(Decl { name: "border", value: "1px solid #ff0000" })
+    e.open_swatch(20, 2)
+    let opened = told_page(mut e)
+    let asked = json(opened)
+    assert text_of(asked, "c") == "picker" && number_of(asked, "h") == 0.0 && number_of(asked, "s") == 1.0 && number_of(asked, "v") == 1.0
+    assert text_of(asked, "fmt") == "hex" && text_of(part_of(asked, "f"), "oklch") == "oklch(62.8% 0.258 29)"
+    assert e.told(json("{\"t\":\"color\",\"h\":240,\"s\":1,\"v\":1,\"a\":0.5}")) == ""
+    assert e.blocks[1].decls[2].value == "1px solid #0000ff80"
+    let out = told_page(mut e)
+    assert out.contains("\"c\":\"rule\"") && out.contains("{\"c\":\"color\",\"fmt\":\"hex\"")
+    // Another format rewrites it, and typing in one keeps the others in step.
+    let _ = e.told(json("{\"t\":\"fmt\",\"fmt\":\"rgb\"}"))
+    assert e.blocks[1].decls[2].value == "1px solid rgba(0, 0, 255, 0.5)"
+    let _ = e.told(json("{\"t\":\"typed\",\"fmt\":\"hsl\",\"text\":\"hsl(120 100% 50%)\"}"))
+    assert e.blocks[1].decls[2].value == "1px solid hsl(120 100% 50%)"
+    assert told_page(mut e).contains("\"hex\":\"#00ff00\"")
+    let _ = e.told(json("{\"t\":\"typed\",\"fmt\":\"hsl\",\"text\":\"hsl(12\"}"))
+    assert e.blocks[1].decls[2].value == "1px solid hsl(120 100% 50%)"
+    assert e.told(json("{\"t\":\"copy\",\"fmt\":\"oklch\"}")).starts_with("oklch(86.6%")
+    let _ = e.told(json("{\"t\":\"closed\"}"))
+    assert e.picker.is_none() && e.told(json("{\"t\":\"copy\",\"fmt\":\"hex\"}")) == ""
+}
+
+test "the colours in the page's own panel are set on the element, and no other property is" {
+    let e = selected()
+    let _ = e.told(json("{\"t\":\"open\",\"id\":33,\"prop\":\"background-color\",\"color\":\"transparent\",\"label\":\"<p>\"}"))
+    // Something that can't be seen starts as white.
+    assert told_page(mut e).contains("\"pin\":true,\"f\":{\"hex\":\"#ffffff\"")
+    let _ = e.told(json("{\"t\":\"color\",\"h\":0,\"s\":1,\"v\":1,\"a\":1}"))
+    assert told_page(mut e).starts_with("{\"c\":\"prop\",\"id\":33,\"prop\":\"background-color\",\"value\":\"#ff0000\"}")
+    e.picker = .None
+    let _ = e.told(json("{\"t\":\"open\",\"id\":33,\"prop\":\"behavior\",\"color\":\"red\"}"))
+    assert e.picker.is_none() && told_page(mut e) == ""
+}
+
+test "lines of markup are edited, split and joined, and the page hears each time" {
+    let e = selected()
+    e.hear(json(STATE.replace("\"missing\"", "\"html\":\"<ul><li>one two</li></ul>\",\"missing\"")))
+    assert e.lines.len() == 3 && e.lines[1].text == "<li>one two</li>"
+    e.open_line(1, 6)
+    let x = typed(e.line, "X")
+    e.edit_line(x)
+    assert told_page(mut e) == "{\"c\":\"html\",\"id\":9,\"html\":\"<ul><li>onXe two</li></ul>\"}"
+    e.line.select(9, 9)
+    e.split_line()
+    assert e.lines.len() == 4 && e.lines[2].text == "two</li>" && e.line_at == .Some(2)
+    // The space that was there still is.
+    assert told_page(mut e).contains("<ul><li>onXe\\ntwo</li></ul>")
+    e.join_line()
+    assert e.lines.len() == 3 && html_source(e.lines) == "<ul><li>onXe two</li></ul>"
+    e.move_line(true)
+    assert e.line_at == .Some(2)
+    e.move_line(true)
+    assert e.line_at == .Some(2)
+}
+
+priv fn open_elements(mut s: Scene) -> str {
+    does(mut s, .DevToolsToggle)
+    let _ = sent(mut s)
+    does(mut s, .DevToolsTab(.Elements))
+    let id = id_of(sent(mut s), "Page.createIsolatedWorld")
+    heard(mut s, "{\"id\":$id,\"result\":{\"executionContextId\":7}}")
+    sent(mut s)
+}
+
+priv fn says(mut s: Scene, world: u64, payload: str) { event(mut s, "Runtime.bindingCalled", "{\"name\":\"$EDIT_BINDING\",\"payload\":${quoted(payload)},\"executionContextId\":$world}") }
+
+test "our half runs in a world of its own, and goes without a trace when DevTools closes" {
+    let s = at("https://a.example/")
+    let out = open_elements(mut s)
+    assert out.contains("\"executionContextName\":\"$EDIT_WORLD\"") && out.contains("\"contextId\":7")
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$STATE}")
+    assert s.browser.devtools.edit.sel == 9
+    // The same words from another world are the page's own.
+    says(mut s, 1, "{\"t\":\"state\",\"s\":{\"sel\":0,\"rows\":[]}}")
+    assert s.browser.devtools.edit.sel == 9 && s.browser.devtools.edit.rows.len() == 4
+    does(mut s, .DevToolsEdit(.Check { block: 21, ix: 0 }))
+    assert sent(mut s).contains("gap: revert;")
+    does(mut s, .DevToolsClose)
+    let bye = sent(mut s)
+    assert bye.contains("__bsEdit.run({\\\"c\\\":\\\"stop\\\"})") && bye.contains("Runtime.removeBinding")
+    assert s.browser.devtools.edit.world == 0 && s.browser.devtools.edit.changes() == 0
+    // Closed, nothing more is asked of the page.
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$STATE}")
+    assert s.browser.devtools.edit.sel == 0 && sent(mut s) == ""
+}
+
+test "another tab of DevTools hides what is drawn and keeps the edits" {
+    let s = at("https://a.example/")
+    let _ = open_elements(mut s)
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$STATE}")
+    does(mut s, .DevToolsEdit(.Check { block: 20, ix: 0 }))
+    let _ = sent(mut s)
+    does(mut s, .DevToolsTab(.Console))
+    assert sent(mut s).contains("\\\"active\\\",\\\"on\\\":false")
+    assert s.browser.devtools.edit.changes() == 1
+    does(mut s, .DevToolsTab(.Elements))
+    let back = sent(mut s)
+    assert back.contains("\\\"active\\\",\\\"on\\\":true") && !back.contains("createIsolatedWorld")
+}
+
+test "a new document and another tab start over, and what the old one still says is ignored" {
+    let s = at("https://a.example/")
+    let _ = open_elements(mut s)
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$STATE}")
+    does(mut s, .DevToolsEdit(.Toggle { id: 9 }))
+    let late = id_of(sent(mut s), "Runtime.evaluate")
+    commit(mut s, "https://a.example/next")
+    let out = sent(mut s)
+    assert out.contains("Page.createIsolatedWorld") && s.browser.devtools.edit.sel == 0
+    heard(mut s, "{\"id\":$late,\"result\":{\"result\":{\"type\":\"string\",\"value\":${quoted(STATE)}}}}")
+    assert s.browser.devtools.edit.sel == 0
+    let id = id_of(out, "Page.createIsolatedWorld")
+    heard(mut s, "{\"id\":$id,\"result\":{\"executionContextId\":8}}")
+    let _ = sent(mut s)
+    does(mut s, .NewTab)
+    let left = sent(mut s)
+    assert left.contains("\\\"stop\\\"") && left.contains("\"contextId\":8")
+    assert s.browser.devtools.edit.world == 0
+}
+
+test "a sheet of another site is fetched by the browser, once" {
+    let s = at("https://a.example/")
+    let _ = open_elements(mut s)
+    let state = STATE.replace("\"missing\":[]", "\"missing\":[\"https://cdn.example/b.css\"]")
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$state}")
+    assert sent(mut s).contains("CSS.enable")
+    event(mut s, "CSS.styleSheetAdded", "{\"header\":{\"styleSheetId\":\"L.1\",\"sourceURL\":\"https://a.example/a.css\"}}")
+    assert !sent(mut s).contains("CSS.getStyleSheetText")
+    event(mut s, "CSS.styleSheetAdded", "{\"header\":{\"styleSheetId\":\"L.2\",\"sourceURL\":\"https://cdn.example/b.css\"}}")
+    let out = sent(mut s)
+    assert out.contains("\"styleSheetId\":\"L.2\"")
+    let id = id_of(out, "CSS.getStyleSheetText")
+    heard(mut s, "{\"id\":$id,\"result\":{\"text\":\".far{gap:1px}\"}}")
+    let given = sent(mut s)
+    assert given.contains("\\\"sheet\\\"") && given.contains("https://cdn.example/b.css") && given.contains(".far{gap:1px}")
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$state}")
+    assert !sent(mut s).contains("CSS.getStyleSheetText")
+}
+
+test "Copy Diff puts markup and rules on the clipboard, and Revert undoes both" {
+    let s = at("https://a.example/")
+    let _ = open_elements(mut s)
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$STATE}")
+    does(mut s, .DevToolsEdit(.Check { block: 20, ix: 0 }))
+    let _ = sent(mut s)
+    does(mut s, .DevToolsEdit(.CopyDiff))
+    let id = id_of(sent(mut s), "Runtime.evaluate")
+    let said = "{\"diff\":[{\"label\":\"<b>\",\"before\":\"<b>1</b>\",\"after\":\"<b>2</b>\"}]}"
+    heard(mut s, "{\"id\":$id,\"result\":{\"result\":{\"type\":\"string\",\"value\":${quoted(said)}}}}")
+    assert s.browser.pending_clipboard_write == .Some("// HTML <b>\n- <b>1</b>\n+ <b>2</b>\n\n// CSS .cta (a.css)\n  .cta {\n-   color: red;\n    margin: 0px;\n  }\n")
+    does(mut s, .DevToolsEdit(.RevertNode))
+    let node = sent(mut s)
+    assert node.contains("\\\"revert\\\",\\\"id\\\":9,\\\"rules\\\":[20]") && s.browser.devtools.edit.rules.is_empty()
+    does(mut s, .DevToolsEdit(.RevertAll))
+    assert sent(mut s).contains("\\\"revertall\\\"")
+}
+
+test "the script for the page draws in a closed root, takes text as text, and loads nothing" {
+    assert EDIT_JS.contains("attachShadow({ mode: 'closed' })")
+    assert EDIT_JS.contains("data-bloodscape-override") && EDIT_JS.contains("isTrusted")
+    assert !EDIT_JS.contains("https:") && !EDIT_JS.contains("eval(") && !EDIT_JS.contains("import(")
+    // Markup is only ever parsed in a template, where it does nothing.
+    assert EDIT_JS.split("innerHTML").len() == 2 && EDIT_JS.contains("t.innerHTML = svg")
+}
+
+test "what is sent to the page is one JSON value inside one string" {
+    let cmd = "{\"c\":\"text\",\"text\":${quoted("\"});alert(1)//\n")}}"
+    let p = json(edit_params(7, cmd))
+    assert text_of(p, "expression") == "__bsEdit.run($cmd)" && number_of(p, "contextId") == 7.0
+}
