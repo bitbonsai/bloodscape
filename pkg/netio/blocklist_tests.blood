@@ -1,0 +1,222 @@
+namespace net
+
+test "reverse_domain_key reverses labels with trailing dot and normalizes case" {
+    assert reverse_domain_key("doubleclick.com") == .Some(std.bytes.of_str("com.doubleclick."))
+    assert reverse_domain_key("STATS.DoubleClick.COM.") == .Some(std.bytes.of_str("com.doubleclick.stats."))
+    assert reverse_domain_key("  a.b.c.example.org  ") == .Some(std.bytes.of_str("org.example.c.b.a."))
+    assert reverse_domain_key("").is_none()
+    assert reverse_domain_key("127.0.0.1").is_none()
+    assert reverse_domain_key("[::1]").is_none()
+    assert reverse_domain_key("bad..example.com").is_none()
+    assert reverse_domain_key("bad/host.com").is_none()
+}
+
+test "blocklist matches exact host, subdomains, and rejects non-matching suffix" {
+    let b = Blocklist.empty()
+    assert b.add_domain("doubleclick.com")
+    assert b.add_domain("google-analytics.com")
+    assert b.len() == 2
+
+    // Exact match (case-insensitive and trailing root dot)
+    assert b.matches_host("doubleclick.com")
+    assert b.matches_host("DOUBLECLICK.COM.")
+    assert b.matches_host("google-analytics.com")
+
+    // Subdomains at any depth
+    assert b.matches_host("stats.doubleclick.com")
+    assert b.matches_host("a.b.c.stats.doubleclick.com")
+    assert b.matches_host("ssl.google-analytics.com")
+
+    // Non-matching suffix (must NOT match partial labels)
+    assert !b.matches_host("notdoubleclick.com")
+    assert !b.matches_host("mydoubleclick.com")
+    assert !b.matches_host("doubleclick.com.evil.org")
+    assert !b.matches_host("example.com")
+    assert !b.matches_host("127.0.0.1")
+    assert !b.matches_host("")
+}
+
+test "per-site allowlist bypass (shields_off) and main document exemption" {
+    let b = Blocklist.builtin()
+
+    // Subresource blocked by default
+    assert b.should_block("stats.doubleclick.net", "news.example.com", .Script)
+    assert b.should_block("www.google-analytics.com", "news.example.com", .Fetch)
+    // Main document navigation never blocked
+    assert !b.should_block("doubleclick.net", "", .Document)
+    assert !b.should_block("doubleclick.net", "news.example.com", .Document)
+
+    // Disable shields for example.com (covers subdomains too)
+    assert b.disable_for_site("example.com")
+    assert b.is_site_allowed("example.com")
+    assert b.is_site_allowed("news.example.com")
+    assert !b.is_site_allowed("notexample.com")
+
+    assert !b.should_block("stats.doubleclick.net", "example.com", .Script)
+    assert !b.should_block("stats.doubleclick.net", "news.example.com", .Script)
+    // Other sites still protected
+    assert b.should_block("stats.doubleclick.net", "other.org", .Script)
+
+    // Re-enable shields
+    assert b.enable_for_site("example.com")
+    assert !b.is_site_allowed("news.example.com")
+    assert b.should_block("stats.doubleclick.net", "news.example.com", .Script)
+
+    // Global toggle
+    b.set_enabled(false)
+    assert !b.should_block("stats.doubleclick.net", "other.org", .Script)
+    b.set_enabled(true)
+    assert b.should_block("stats.doubleclick.net", "other.org", .Script)
+}
+
+test "per-page blocked counter increments and resets cleanly" {
+    let b = Blocklist.builtin()
+    assert b.page_blocked_count() == 0
+    b.record_blocked()
+    b.record_blocked()
+    assert b.page_blocked_count() == 2
+    b.reset_page_count()
+    assert b.page_blocked_count() == 0
+}
+
+test "hosts file and EasyList domain line parsing" {
+    assert parse_filter_domain("0.0.0.0 ads.example.com") == .Some("ads.example.com")
+    assert parse_filter_domain("127.0.0.1\ttracker.example.org # inline comment") == .Some("tracker.example.org")
+    assert parse_filter_domain(":: telemetry.example.net") == .Some("telemetry.example.net")
+    assert parse_filter_domain("||pixel.example.io^") == .Some("pixel.example.io")
+    assert parse_filter_domain("||metrics.example.dev^$$third-party,script") == .Some("metrics.example.dev")
+    assert parse_filter_domain("bare-tracker.example.com") == .Some("bare-tracker.example.com")
+
+    // Ignored lines: comments, metadata, exceptions, cosmetic rules, path/regex rules, localhost, IPs
+    for ignored in [
+        ""
+        "   "
+        "# comment line"
+        "! EasyList comment"
+        "[Adblock Plus 2.0]"
+        "@@||allowed.example.com^"
+        "example.com##.ad-banner"
+        "example.com#@#.ad-banner"
+        "||example.com/ads/banner.js"
+        "||*.example.com^"
+        "/^https?:\\/\\/ads\\./"
+        "0.0.0.0 localhost"
+        "127.0.0.1 localhost.localdomain"
+        "0.0.0.0 192.168.1.1"
+        "notadomain"
+    ] {
+        assert parse_filter_domain(ignored).is_none()
+    }
+
+    let b = Blocklist.empty()
+    let added = b.load_text("! Title: Custom\n0.0.0.0 custom-ad.test\n127.0.0.1 localhost\n||tracker.custom.test^$$third-party\n@@||ignored.test^\ncustom.test##.banner\n0.0.0.0 custom-ad.test\n")
+    assert added == 2
+    assert b.matches_host("custom-ad.test")
+    assert b.matches_host("sub.custom-ad.test")
+    assert b.matches_host("tracker.custom.test")
+    assert !b.matches_host("ignored.test")
+    assert !b.matches_host("localhost")
+}
+
+test "builtin blocklist has zero false positives on core web origins, CDNs, fonts, and auth" {
+    let b = Blocklist.builtin()
+    assert b.len() >= 80
+
+    // Major trackers ARE blocked
+    for blocked in [
+        "doubleclick.net"
+        "pagead2.googlesyndication.com"
+        "www.google-analytics.com"
+        "www.googletagmanager.com"
+        "connect.facebook.net"
+        "static.hotjar.com"
+        "cdn.taboola.com"
+        "widgets.outbrain.com"
+        "sb.scorecardresearch.com"
+        "api.segment.io"
+        "api2.amplitude.com"
+    ] {
+        assert b.matches_host(blocked)
+    }
+
+    // Core web origins, CDNs, fonts, and auth/login flows must NEVER be blocked
+    for safe in [
+        "github.com"
+        "api.github.com"
+        "avatars.githubusercontent.com"
+        "raw.githubusercontent.com"
+        "github.githubassets.com"
+        "google.com"
+        "www.google.com"
+        "accounts.google.com"
+        "oauth2.googleapis.com"
+        "www.googleapis.com"
+        "fonts.googleapis.com"
+        "fonts.gstatic.com"
+        "ssl.gstatic.com"
+        "apple.com"
+        "appleid.apple.com"
+        "idmsa.apple.com"
+        "icloud.com"
+        "cloudflare.com"
+        "cdnjs.cloudflare.com"
+        "challenges.cloudflare.com"
+        "cdn.jsdelivr.net"
+        "unpkg.com"
+        "fastly.net"
+        "akamaihd.net"
+        "cloudfront.net"
+        "d1234.cloudfront.net"
+        "s3.amazonaws.com"
+        "stripe.com"
+        "js.stripe.com"
+        "auth0.com"
+        "login.microsoftonline.com"
+        "facebook.com"
+        "www.facebook.com"
+        "twitter.com"
+        "x.com"
+        "linkedin.com"
+        "reddit.com"
+        "wikipedia.org"
+        "en.wikipedia.org"
+        "mozilla.org"
+        "developer.mozilla.org"
+        "localhost"
+        "127.0.0.1"
+    ] {
+        assert !b.matches_host(safe)
+    }
+}
+
+test "profile blocklist loads optional user blocklist.txt from profile_dir" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("blocklist")?
+        defer dir.close_quiet()
+        let cfg = Config { profile_dir: dir.path().clone() }
+        save_profile(cfg, BLOCKLIST_FILE, std.bytes.of_str("# user list\n||user-custom-tracker.example^\n0.0.0.0 ad-host.example\n"))
+        let b = Blocklist.for_profile(cfg)
+        assert b.matches_host("user-custom-tracker.example")
+        assert b.matches_host("sub.user-custom-tracker.example")
+        assert b.matches_host("ad-host.example")
+        assert b.matches_host("doubleclick.net")
+        assert !b.matches_host("github.com")
+    }
+}
+
+test "network request gate blocks tracker before DNS/TCP/TLS with ErrorKind.Blocked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let blocked = with_io(Config { allow_private: true }, { move h =>
+            let id = h.start(Request {
+                url: "https://stats.doubleclick.net/collect?v=1"
+                dest: .Script
+                referrer: "https://example.com/article"
+                top: "https://example.com/article"
+            })
+            let ev = h.next(2_000_000_000)
+            h.close()
+            ev is .Some(.Failed { id: got, kind, .. }) && got == id && kind == .Blocked
+        })
+        assert blocked
+    }
+}

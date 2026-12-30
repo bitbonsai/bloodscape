@@ -1,0 +1,347 @@
+/// Native ad & tracker blocker backed by Blood's `trie.RadixSet`.
+///
+/// Blocked domains are stored as reversed-label keys with a trailing dot
+/// (`doubleclick.com` -> `com.doubleclick.`). A single `longest_prefix_len`
+/// lookup matches exact hosts and all subdomains while rejecting partial-label
+/// suffixes (`notdoubleclick.com` -> `com.notdoubleclick.` has no prefix match).
+namespace net
+
+pub const BLOCKLIST_FILE: str = "blocklist.txt"
+
+/// Curated built-in ad network and tracker domains.
+/// Never includes core site CDNs, fonts, auth, or GitHub/Google/Apple login flows.
+priv const BUILTIN_BLOCKLIST: [str; 86] = [
+    // Google Ads & Analytics (never accounts.google.com / gstatic.com / googleapis.com / fonts.*)
+    "doubleclick.net"
+    "doubleclick.com"
+    "googlesyndication.com"
+    "googleadservices.com"
+    "google-analytics.com"
+    "googletagmanager.com"
+    "googletagservices.com"
+    "adservice.google.com"
+    "pagead2.googlesyndication.com"
+    "adsense.google.com"
+    "2mdn.net"
+    "ampproject.org.googleadservices.com"
+    "imasdk.googleapis.com"
+    // Meta / Social pixels (never facebook.com / instagram.com / fbcdn.net login/assets)
+    "connect.facebook.net"
+    "pixel.facebook.com"
+    "an.facebook.com"
+    "analytics.tiktok.com"
+    "ads-api.twitter.com"
+    "ads.twitter.com"
+    "analytics.twitter.com"
+    "ads.linkedin.com"
+    "px.ads.linkedin.com"
+    "snap.licdn.com"
+    "tr.snapchat.com"
+    "ct.pinterest.com"
+    "ads.pinterest.com"
+    "events.reddit.com"
+    "alb.reddit.com"
+    // Major Ad Exchanges, DSPs & SSPs
+    "adnxs.com"
+    "adsrvr.org"
+    "amazon-adsystem.com"
+    "aax-us-east.amazon-adsystem.com"
+    "pubmatic.com"
+    "rubiconproject.com"
+    "openx.net"
+    "casalemedia.com"
+    "criteo.com"
+    "criteo.net"
+    "taboola.com"
+    "outbrain.com"
+    "mgid.com"
+    "revcontent.com"
+    "sharethrough.com"
+    "indexww.com"
+    "3lift.com"
+    "triplelift.com"
+    "bidswitch.net"
+    "smartadserver.com"
+    "yieldmo.com"
+    "teads.tv"
+    "mediavine.com"
+    "adthrive.com"
+    "ezoic.net"
+    "propellerads.com"
+    "popads.net"
+    "adroll.com"
+    "advertising.com"
+    "adform.net"
+    "adcolony.com"
+    "applovin.com"
+    "unityads.unity3d.com"
+    "vungle.com"
+    "chartboost.com"
+    "inmobi.com"
+    "mopub.com"
+    "flurry.com"
+    // Analytics, Telemetry & Session Replay
+    "scorecardresearch.com"
+    "quantserve.com"
+    "quantcount.com"
+    "hotjar.com"
+    "hotjar.io"
+    "mixpanel.com"
+    "api.mixpanel.com"
+    "segment.io"
+    "segment.com"
+    "amplitude.com"
+    "fullstory.com"
+    "mouseflow.com"
+    "crazyegg.com"
+    "clarity.ms"
+    "newrelic.com"
+    "bam.nr-data.net"
+    "omtrdc.net"
+    "demdex.net"
+    "bluekai.com"
+    "krxd.net"
+]
+
+/// Privacy-first native ad & tracker blocker.
+/// Stores only reversed domain rules in a radix trie, a per-site shields-off set,
+/// and per-page blocked request counts (no full URLs are ever retained).
+pub struct Blocklist {
+    enabled: bool = true
+    domains: trie.RadixSet
+    /// First-party hosts where blocking is disabled (shields off), stored as reversed-label keys.
+    shields_off: trie.RadixSet
+    /// Total requests blocked for the current page.
+    page_blocked: u64 = 0
+}
+
+pub fn Blocklist.empty() -> Blocklist {
+    Blocklist { enabled: true, domains: trie.RadixSet.new(), shields_off: trie.RadixSet.new(), page_blocked: 0 }
+}
+
+/// Curated built-in ad & tracker list.
+pub fn Blocklist.builtin() -> Blocklist {
+    let b = Blocklist {
+        enabled: true
+        domains: trie.RadixSet.with_capacity(BUILTIN_BLOCKLIST.len())
+        shields_off: trie.RadixSet.new()
+        page_blocked: 0
+    }
+    for host in BUILTIN_BLOCKLIST {
+        let _ = b.add_domain(host)
+    }
+    b
+}
+
+/// Curated built-in list plus optional user `blocklist.txt` from `profile_dir`.
+pub fn Blocklist.for_profile(config: Config) -> Blocklist needs { std.sys.Fs } {
+    let b = Blocklist.builtin()
+    let bytes = load_profile(config, BLOCKLIST_FILE)
+    if !bytes.is_empty() {
+        let text = std.text.from_utf8_lossy(bytes)
+        let _ = b.load_text(text)
+    }
+    b
+}
+
+pub fn Blocklist.len(b: Blocklist) -> u64 { b.domains.len() }
+
+pub fn Blocklist.is_enabled(b: Blocklist) -> bool { b.enabled }
+
+pub fn Blocklist.set_enabled(mut b: Blocklist, enabled: bool) { b.enabled = enabled }
+
+pub fn Blocklist.page_blocked_count(b: Blocklist) -> u64 { b.page_blocked }
+
+pub fn Blocklist.reset_page_count(mut b: Blocklist) { b.page_blocked = 0 }
+
+pub fn Blocklist.record_blocked(mut b: Blocklist) { b.page_blocked += 1 }
+
+/// Insert a single domain (exact host and all subdomains). Returns true if valid and newly added.
+pub fn Blocklist.add_domain(mut b: Blocklist, raw: str) -> bool {
+    let .Some(key) = reverse_domain_key(raw) else { return false }
+    b.domains.insert(key)
+}
+
+/// Remove a single domain from the blocklist.
+pub fn Blocklist.remove_domain(mut b: Blocklist, raw: str) -> bool {
+    let .Some(key) = reverse_domain_key(raw) else { return false }
+    b.domains.remove(key)
+}
+
+/// Disable blocking for requests made from first-party `site_host` (and its subdomains).
+pub fn Blocklist.disable_for_site(mut b: Blocklist, site_host: str) -> bool {
+    let .Some(key) = reverse_domain_key(site_host) else { return false }
+    b.shields_off.insert(key)
+}
+
+/// Re-enable blocking for `site_host`.
+pub fn Blocklist.enable_for_site(mut b: Blocklist, site_host: str) -> bool {
+    let .Some(key) = reverse_domain_key(site_host) else { return false }
+    b.shields_off.remove(key)
+}
+
+/// Whether blocking is disabled for `site_host` (exact or parent domain in `shields_off`).
+pub fn Blocklist.is_site_allowed(b: Blocklist, site_host: str) -> bool {
+    if b.shields_off.is_empty() || site_host.is_empty() { return false }
+    let .Some(key) = reverse_domain_key(site_host) else { return false }
+    b.shields_off.longest_prefix_len(key).is_some()
+}
+
+/// Whether `host` matches a blocked domain or any subdomain of one.
+pub fn Blocklist.matches_host(b: Blocklist, host: str) -> bool {
+    if !b.enabled || b.domains.is_empty() || host.is_empty() { return false }
+    let .Some(key) = reverse_domain_key(host) else { return false }
+    b.domains.longest_prefix_len(key).is_some()
+}
+
+/// Decide whether a request to `target_host` from `site_host` should be blocked.
+/// Main document navigations (`Dest.Document`) are never blocked so a user can always
+/// navigate directly to a URL; subresources on a site with shields off are allowed.
+pub fn Blocklist.should_block(b: Blocklist, target_host: str, site_host: str, dest: Dest) -> bool {
+    if !b.enabled || dest == .Document { return false }
+    if !site_host.is_empty() && b.is_site_allowed(site_host) { return false }
+    b.matches_host(target_host)
+}
+
+/// Parse hosts-file or EasyList/Adblock domain lines (`0.0.0.0 ad.example`, `127.0.0.1 ad.example`,
+/// `||ad.example^`, `||ad.example^$third-party`, or bare `ad.example`) and add them to the trie.
+/// Exception rules (`@@...`), cosmetic filters (`##`, `#@#`), comments (`#`, `!`), and path/regex
+/// rules are ignored safely. Returns the number of newly added domains.
+pub fn Blocklist.load_text(mut b: Blocklist, text: str) -> u64 {
+    let added: u64 = 0
+    for line in text.lines() {
+        if parse_filter_domain(line) is .Some(domain) {
+            if b.add_domain(domain) { added += 1 }
+        }
+    }
+    added
+}
+
+/// Extract a domain from one line of a hosts file or EasyList/Adblock filter list.
+pub fn parse_filter_domain(raw_line: str) -> Option<str> {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() { return .None }
+    // EasyList comments, metadata headers, exceptions, cosmetic rules, regexes.
+    // Check cosmetic markers BEFORE stripping `#` comments so `example.com##.ad` isn't truncated to `example.com`.
+    if trimmed.starts_with("#") || trimmed.starts_with("!") || trimmed.starts_with("[") || trimmed.starts_with("@@") || trimmed.starts_with("/") { return .None }
+    if trimmed.contains("##") || trimmed.contains("#@#") || trimmed.contains("#?#") { return .None }
+    let line = strip_comment(trimmed).trim()
+    if line.is_empty() { return .None }
+
+    // EasyList domain anchor: `||example.com^` or `||example.com^$options`
+    if line.starts_with("||") {
+        let rest: view str = line[2..]
+        // Strip trailing `$options` if present.
+        if (try rest.find("$")).ok() is .Some(dollar) { rest = rest[0..dollar] }
+        // Only accept pure domain rules (optional trailing `^`, no path `/`, wildcard `*`, or query `?`).
+        if rest.ends_with("^") { rest = rest[0..rest.len() - 1] }
+        if rest.contains("/") || rest.contains("*") || rest.contains("?") || rest.contains("^") || rest.contains(":") { return .None }
+        return valid_domain_str(rest)
+    }
+
+    // Hosts file format: `0.0.0.0 host.example` or `127.0.0.1 host.example` or `:: host.example`
+    let first_ws = find_ascii_ws(line)
+    if first_ws is .Some(ws) {
+        let ip = line[0..ws]
+        if ip == "0.0.0.0" || ip == "127.0.0.1" || ip == "::" || ip == "::1" {
+            let after = line[ws..].trim()
+            let host_tok: view str = match find_ascii_ws(after) { .Some(end) => after[0..end], .None => after }
+            return valid_domain_str(host_tok)
+        }
+        return .None
+    }
+
+    // Bare domain line (e.g. `tracker.example.com`).
+    if line.contains("/") || line.contains("*") || line.contains("?") || line.contains("$") || line.contains(":") { return .None }
+    valid_domain_str(line)
+}
+
+priv fn strip_comment(s: str) -> view str {
+    if (try s.find("#")).ok() is .Some(i) { s[0..i] } else { s }
+}
+
+priv fn find_ascii_ws(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' { return .Some(i) }
+    }
+    .None
+}
+
+/// Validate a plain DNS domain (not localhost, not an IP literal, at least one dot).
+priv fn valid_domain_str(raw: str) -> Option<str> {
+    let host = policy_host(bare_host(raw.trim()))
+    if host.is_empty() || host.len() > 253 { return .None }
+    if host == "localhost" || host.ends_with(".localhost") || host == "localhost.localdomain" { return .None }
+    if host_ip(host).is_some() { return .None }
+    if !host.contains(".") { return .None }
+    if !domain_labels_ok(host) { return .None }
+    .Some(host)
+}
+
+priv fn domain_labels_ok(host: str) -> bool {
+    let label_len: u64 = 0
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c == '.' {
+            if label_len == 0 || label_len > 63 { return false }
+            label_len = 0
+            continue
+        }
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+        label_len += 1
+    }
+    label_len > 0 && label_len <= 63
+}
+
+/// Convert `stats.doubleclick.com` -> `com.doubleclick.stats.` (lowercase, trailing dot).
+/// Returns `.None` for empty hosts, IP literals, or malformed labels.
+pub fn reverse_domain_key(raw: str) -> Option<Vec<u8>> {
+    let host = policy_host(bare_host(raw.trim()))
+    if host.is_empty() || host.len() > 253 || host_ip(host).is_some() { return .None }
+    if !domain_labels_ok(host) { return .None }
+    let out: Vec<u8> = Vec.with_capacity(host.len() + 1)
+    let end = host.len()
+    let i = host.len()
+    while i > 0 {
+        i -= 1
+        if host.byte(i) == '.' {
+            for k in (i + 1)..end { out.push(host.byte(k)) }
+            out.push('.')
+            end = i
+        }
+    }
+    for k in 0..end { out.push(host.byte(k)) }
+    out.push('.')
+    .Some(move out)
+}
+
+/// First-party site host for a request: prefers `top` URL, falls back to `referrer`.
+priv fn request_site_host(top: str, referrer: str) -> str {
+    if !top.is_empty() {
+        let h = asking_host(top)
+        if !h.is_empty() { return h }
+    }
+    if !referrer.is_empty() { return asking_host(referrer) }
+    ""
+}
+
+/// Check and record a native ad/tracker block on `Io`.
+pub fn Io.blocks_ad_tracker(mut io: Io, target_host: str, top: str, referrer: str, dest: Dest) -> bool {
+    let site = request_site_host(top, referrer)
+    if io.blocklist.should_block(target_host, site, dest) {
+        io.blocklist.record_blocked()
+        return true
+    }
+    false
+}
+
+/// Number of ad/tracker requests blocked for the current page.
+pub fn Io.blocked_count(io: Io) -> u64 { io.blocklist.page_blocked_count() }
+
+/// Disable ad/tracker blocking on a first-party site host.
+pub fn Io.shields_off(mut io: Io, site_host: str) -> bool { io.blocklist.disable_for_site(site_host) }
+
+/// Re-enable ad/tracker blocking on a first-party site host.
+pub fn Io.shields_on(mut io: Io, site_host: str) -> bool { io.blocklist.enable_for_site(site_host) }
