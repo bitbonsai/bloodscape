@@ -1,0 +1,346 @@
+/// What the pages of a profile share, and what they don't: `pool.blood`.
+namespace net
+
+/// A server that keeps its connections open. It answers which connection a request came over and how
+/// many that one had, as "2.1". After `/bye` it closes without a word in HTTP.
+priv fn serve_counted(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let conns = Vec.new_linear<std.os.Fd>()
+    let ids: Vec<(u64, u64)> = []
+    let count: u64 = 0
+    while !stop.load(.Acquire) {
+        if move (try std.sys.Net.accept(listener)) is .Ok(c) {
+            let _ = try std.sys.Net.set_nonblocking(c, true)
+            count += 1
+            conns.push_linear(move c)
+            ids.push((count, 0))
+        }
+        let i: u64 = 0
+        while i < conns.len_linear() {
+            let rx = std.bytes.Bytes.new()
+            let n = read_test(conns, i, mut rx)
+            let text = std.text.from_utf8_lossy(rx)
+            if n > 0 {
+                ids[i] = (ids[i].0, ids[i].1 + 1)
+                let body = "${ids[i].0}.${ids[i].1}"
+                let _ = try std.sys.Net.send(conns[i], std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
+            }
+            if n == 0 || n == -2 || text.starts_with("GET /bye ") {
+                if move conns.try_remove(i) is .Some(f) { std.sys.Net.close_quiet(move f) }
+                let _ = try ids.remove(i)
+                continue
+            }
+            i += 1
+        }
+        std.sys.Clock.sleep(std.time.nanos(200_000))
+    }
+    Vec.drain_with(move conns, { move f => std.sys.Net.close_quiet(move f) })
+}
+
+priv fn read_test(conns: Vec<std.os.Fd>, i: u64, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net } {
+    match try std.sys.Net.recv_upto(conns[i], mut rx, 65536) { .Ok(n) => n.to_i64(), .Err(e) => if e.kind is .WouldBlock { -1 } else { -2 } }
+}
+
+/// One profile: its network process, and what `run` makes its browser do.
+priv fn with_profile(run: (mut TestBrowser) -> Vec<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    let (ours, theirs_raw) = test_pair() ?? return []
+    let sockets = std.sync.Channel.unbounded<i32>()
+    let browser = TestBrowser { control: std.os.from_raw(ours), rx: std.bytes.Bytes.new(), sockets: sockets.sink(), config: Config {} }
+    let got = scope {
+        let network = fork { serve_network(std.os.from_raw(theirs_raw), sockets) }
+        let got = if browser.hear() is .Some(.Ready) { run(mut browser) } else { [] }
+        browser.close()
+        let _ = std.tasks.Task.join_ok(move network)
+        got
+    }
+    sockets.release()
+    got
+}
+
+/// What `run` gets with a server of that kind on a port.
+priv fn with_counted(run: (u16) -> Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let listener = match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})) { .Ok(l) => move l, .Err(_) => return [] }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let site = fork { serve_counted(listener, stop) }
+        let got = run(port)
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move site)
+        got
+    }
+}
+
+test "a page goes on with the connection that another page of the profile left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_counted({ port => with_profile({ mut b =>
+            let home = "http://127.0.0.1:$port/"
+            let all = opened_page(mut b, 1, 0, [document(home), fetch_from(home, home)])
+            all.append_move(opened_page(mut b, 2, 0, [document(home)]))
+            all.append_move(opened_page(mut b, 3, 0, [document(home)]))
+            all
+        }) })
+        assert got == ["1.1", "1.2", "1.3", "1.4"]
+    }
+}
+
+test "profiles share no connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_counted({ port =>
+            let home = "http://127.0.0.1:$port/"
+            let all = with_profile({ mut a =>
+                let one = opened_page(mut a, 1, 0, [document(home)])
+                // The first profile and what it left are still there.
+                one.append_move(with_profile({ mut b => opened_page(mut b, 1, 0, [document(home)]) }))
+                one.append_move(opened_page(mut a, 2, 0, [document(home)]))
+                one
+            })
+            all
+        })
+        assert got == ["1.1", "2.1", "1.2"]
+    }
+}
+
+test "a connection stays with the site in the address bar" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_counted({ port => with_profile({ mut b =>
+            let home = "http://127.0.0.1:$port/"
+            let other = "http://localhost:$port/"
+            let all = opened_page(mut b, 1, 0, [document(home)])
+            // The same server under another site, and again under that one.
+            all.append_move(opened_page(mut b, 2, 0, [fetch_from(other, home)]))
+            all.append_move(opened_page(mut b, 3, 0, [fetch_from(other, home)]))
+            // One that served two sites is nobody's afterwards.
+            all.append_move(opened_page(mut b, 4, 0, [document(home), fetch_from(other, home)]))
+            all.append_move(opened_page(mut b, 5, 0, [document(home)]))
+            all
+        }) })
+        assert got == ["1.1", "2.1", "2.2", "1.2", "1.3", "3.1"]
+    }
+}
+
+test "clearing what the browser knows closes what the pages left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_counted({ port => with_profile({ mut b =>
+            let home = "http://127.0.0.1:$port/"
+            let all = opened_page(mut b, 1, 0, [document(home)])
+            b.say(.ReplaceCookies([]))
+            all.append_move(opened_page(mut b, 2, 0, [document(home)]))
+            b.say(.ClearHttp(9))
+            all.append_move(opened_page(mut b, 3, 0, [document(home)]))
+            all
+        }) })
+        assert got == ["1.1", "2.1", "3.1"]
+    }
+}
+
+test "jobs of a worker, which can be anybody's, leave each other nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_counted({ port => with_profile({ mut b =>
+            let home = "http://127.0.0.1:$port/"
+            let all = opened_page(mut b, 1, 0, [document(home)], true)
+            all.append_move(opened_page(mut b, 2, 0, [document(home)], true))
+            all
+        }) })
+        assert got == ["1.1", "2.1"]
+    }
+}
+
+test "a connection that its server has closed is not used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_counted({ port => with_profile({ mut b =>
+            let all = opened_page(mut b, 1, 0, [document("http://127.0.0.1:$port/bye")])
+            std.sys.Clock.sleep(std.time.millis(20))
+            // A form isn't sent twice, so this one can't be rescued by trying again.
+            let form = document("http://127.0.0.1:$port/")
+            form.method = "POST"
+            form.body = [1u8]
+            all.append_move(opened_page(mut b, 2, 0, [form]))
+            all
+        }) })
+        assert got == ["1.1", "2.1"]
+    }
+}
+
+test "the machine's certificates are read once for all pages, and again when asked" {
+    provide { std.sys.TlsRoots.Empty, std.tasks.PoolTasks } {
+        let trust: std.sync.Shared<std.sync.Mutex<Trust>> = std.sync.Shared.new_mutex(Trust {})
+        scope {
+            let a = fork { warm_trust(trust.share()) }
+            let b = fork { warm_trust(trust.share()) }
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+        }
+        let once = trust.with_mutex({ mut t => { let _ = t.system(); t.loads } })
+        let again = trust.with_mutex({ mut t => { let _ = t.system(true); t.loads } })
+        trust.release_mutex()
+        assert once == 1 && again == 2
+    }
+}
+
+test "a machine whose certificates can't be read trusts nobody, and is asked again" {
+    provide { std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.TestControl.set_error(.Invalid, "roots")
+        let t = Trust {}
+        let none = t.system().len() == 0
+        std.sys.TlsRoots.TestControl.set_der([])
+        let _ = t.system()
+        let _ = t.system()
+        assert none && t.loads == 2
+    }
+}
+
+test "names are known until their time is over" {
+    let n = Names { list: Map.new() }
+    let e = DnsEntry { addrs: [std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)], until_ns: 100 }
+    n.put("a.test", e)
+    assert n.get("a.test", 99) is .Some(got) && got.addrs == e.addrs
+    assert n.get("a.test", 100) is .None
+    assert n.get("b.test", 1) is .None
+}
+
+test "what may be lent, and to whom" {
+    let w = Wanted { site: "https://a.test", host: "cdn.test", port: 443, secure: true, public: true, h2: true }
+    let conn = Conn.empty(0)
+    conn.host = "cdn.test"
+    conn.port = 443
+    conn.secure = true
+    conn.public = true
+    let s = Spare { site: "https://a.test", until_ns: 1, conn: move conn }
+    let same = w.fits(s)
+    s.conn.public = false
+    // An address at home is no way for a page from the internet, and is one for a page at home.
+    let home = w.fits(s)
+    w.public = false
+    let local = w.fits(s)
+    w.site = "https://b.test"
+    let other = w.fits(s)
+    w.site = "https://a.test"
+    s.conn.secure = false
+    let plain = w.fits(s)
+    provide { std.sys.Host } { s.discard() }
+    assert same && !home && local && !other && !plain
+}
+
+/// A page's loop that isn't running, to look at what it does by itself.
+priv fn with_still_io(run: (mut Io) -> Vec<bool>) -> Vec<bool>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let events = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    let boot = std.sync.Channel.unbounded<Boot>()
+    let got: Vec<bool> = []
+    if move (try io_open(Config {}, to, boot)) is .Ok(opened) {
+        let io = opened
+        got = run(mut io)
+        io.close()
+    }
+    to.release()
+    events.release()
+    std.sync.Channel.close_drain(move boot, { move b => b.release() })
+    got
+}
+
+/// Make `io` a page's of the profile `desk`. Gives the page process's end of its socket.
+priv fn Io.seat(mut io: Io, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> i32 needs { std.sys.Net } {
+    let (page, served) = test_pair() ?? return -1
+    io.desk.push_linear(desk.share())
+    io.link.push_linear(Link.new(std.os.from_raw(served), true))
+    page
+}
+
+priv fn test_desk(mut io: Io) -> Option<std.sync.Shared<std.sync.Mutex<Desk>>> needs { std.sys.Poll } {
+    let .Ok(waker) = move (try io.poller.waker(std.sys.Token { raw: WAKE })) else { return .None }
+    .Some(std.sync.Shared.new_mutex(Desk {
+        control: Vec.new_linear<std.os.Fd>(), rx: std.bytes.Bytes.new(), pages: Vec.new_linear<DeskPage>(), arrivals: Vec.new_linear<Arrival>()
+        waker: move waker, secrets: Secrets.new(), key: [0u8; 32], trust: std.sync.Shared.new_mutex(Trust {}), spare: Vec.new_linear<Spare>(), names: Names { list: Map.new() }
+    }))
+}
+
+test "a public page's request uses the document's connection only if that leads to the internet" {
+    provide { std.sys.Host } {
+        let got = with_still_io({ mut io =>
+            for guarded in [false, true] {
+                let key = if guarded { "guarded https://a.test:443" } else { "https://a.test:443" }
+                io.group_of.insert(base.own(key), io.groups.len().to_u32())
+                io.groups.push(Group { key: base.own(key), host: "a.test", port: 443, secure: true, direct: true, guarded })
+            }
+            let c = Conn.empty(0)
+            c.live = true
+            c.stage = .Ready
+            let ci = io.conn_place(move c, 0)
+            let home = io.conn_cross(1)
+            io.conns[ci.to_u64()].public = true
+            let public = io.conn_cross(1)
+            let moved = io.groups[0].conns.is_empty() && io.groups[1].conns == [ci] && io.conns[ci.to_u64()].group == 1
+            io.conns[ci.to_u64()].job = 0
+            let busy = io.conn_cross(0)
+            io.conns[ci.to_u64()].job = NONE
+            [home, public, moved, busy, io.conn_cross(0)]
+        })
+        assert got == [false, true, true, false, true]
+    }
+}
+
+test "a name that one page looked up is known to the profile's others, and to no other profile" {
+    provide { std.sys.Host } {
+        let got = with_still_io({ mut a => with_still_io({ mut b => with_still_io({ mut stranger =>
+            let mine = test_desk(mut a) ?? return []
+            let other = test_desk(mut stranger) ?? { mine.release_mutex_with({ move d => d.close() }); return [] }
+            let ends = [a.seat(mine), b.seat(mine), stranger.seat(other)]
+            let addrs: Vec<std.sys.IpAddr> = [std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: 0x0808_0808 })]
+            a.share_name("a.test", addrs, 60)
+            // That a name doesn't exist stays with who asked.
+            a.share_name("none.test", [], 60)
+            let shared = b.known_name("a.test") is .Some(x) && x == addrs && b.dns.answer("a.test", b.now) is .Known(_)
+            let absent = b.known_name("none.test") is .None
+            let apart = stranger.known_name("a.test") is .None
+            // A worker's jobs are anybody's.
+            b.link[0].keep = true
+            let worker = b.known_name("a.test") is .None
+            for fd in ends { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
+            mine.release_mutex_with({ move d => d.close() })
+            other.release_mutex_with({ move d => d.close() })
+            [shared, absent, apart, worker]
+        }) }) })
+        assert got == [true, true, true, true]
+    }
+}
+
+test "a page that ends in the middle of an answer cancels it, and leaves the HTTP/2 connection" {
+    provide { std.sys.Host } {
+        let got = with_still_io({ mut io =>
+            let desk = test_desk(mut io) ?? return []
+            let page = io.seat(desk)
+            let (near, far) = test_pair() ?? { desk.release_mutex_with({ move d => d.close() }); return [] }
+            let c = Conn.empty(0)
+            c.live = true
+            c.stage = .Ready
+            c.used = true
+            c.site = "https://a.test"
+            c.fd.push_linear(std.os.from_raw(near))
+            let out = std.bytes.Bytes.new()
+            let h = H2.open(H2_WINDOW, H2_CONN_WINDOW, mut out)
+            let id = h.request([http.H2Field.new(":method", "GET")], true, mut out) ?? 0
+            c.h2.push(move h)
+            c.streams.push((id, 0))
+            let ci = io.conn_place(move c, NONE)
+            let token = conn_token(ci, 0, MAIN_ATTEMPT)
+            let known = (try std.sys.Poll.register_fd(mut io.poller, io.conns[ci.to_u64()].fd[0].borrow(), token, std.sys.Interest.of(.Readable))).is_ok()
+            // An answer is under way, so it isn't one to lend.
+            let busy = io.conn_lend(ci)
+            let left = io.conn_leave(ci)
+            let spare = desk.with_mutex({ mut d => d.spare.len_linear() == 1 && d.spare[0].conn.streams.is_empty() })
+            let said = std.bytes.Bytes.new()
+            let peer = std.os.from_raw(far)
+            let _ = try std.sys.Net.recv_upto(peer, mut said, 100)
+            std.sys.Net.close_quiet(move peer)
+            if page >= 0 { std.sys.Net.close_quiet(std.os.from_raw(page)) }
+            desk.release_mutex_with({ move d => d.close() })
+            // RST_STREAM.
+            [known, !busy, left, spare, said.len() == 13 && said.byte(3) == 3, !io.conns[ci.to_u64()].live]
+        })
+        assert got == [true, true, true, true, true, true]
+    }
+}

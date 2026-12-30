@@ -88,6 +88,20 @@ pub struct Conn {
     ws: u32 = 0xffff_ffff
     /// For a page from the internet: no address of the home network will do.
     guarded: bool = false
+    /// It goes straight to an address on the internet, and none at home was tried.
+    public: bool = false
+    /// The site it has served, and whether there was another (`pool.blood`).
+    site: str = ""
+    mixed: bool = false
+}
+
+/// What is in the table where no connection is.
+pub fn Conn.empty(gen: u32) -> Conn {
+    Conn {
+        live: false, gen, group: NONE, host: "", port: 0, secure: false, via: .Direct, stage: .AskHost, began_ns: 0
+        dials: Vec.new_linear<Vec<std.os.Fd>>(), fd: Vec.new_linear<std.os.Fd>(), outer: [], inner: []
+        mid: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), deadline_ns: 0, h2: []
+    }
 }
 
 pub fn Conn.discard(move c: Conn) needs { std.sys.Net } {
@@ -121,16 +135,8 @@ pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, 
     // Tunnels and SOCKS may resolve both target and proxy, even if the
     // target itself is an address. Initialize before either lookup.
     if !(std.os.target() is .Windows) && (via != .Direct || host_ip(host).is_none()) { io.dns.prepare() }
-    let gen: u32 = 0
-    let slot: u32 = 0
-    let fresh = true
-    if (try io.free_conns.pop()).ok() is .Some(s) {
-        slot = s
-        gen = (io.conns[s.to_u64()].gen + 1) & 0xff_ffff
-        fresh = false
-    } else { slot = io.conns.len_linear().to_u32() }
     let c = Conn {
-        opening_ns: io.now, live: true, began_ns: io.now, gen, group, host: net.own(host), port, secure, via
+        opening_ns: io.now, live: true, began_ns: io.now, gen: 0, group, host: net.own(host), port, secure, via
         stage: if via == .Socks || (via != .Direct && !io.config.allow_private) { .AskTarget } else { .AskHost }
         dials: Vec.new_linear<Vec<std.os.Fd>>(), fd: Vec.new_linear<std.os.Fd>()
         outer: [], inner: []
@@ -138,12 +144,25 @@ pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, 
         deadline_ns: io.now + std.num.min(io.config.connect_timeout_ms, 1u64 << 40) * 1_000_000
         h2: [], ws, guarded
     }
-    if fresh { io.conns.push_linear(move c) } else { std.mem.replace(mut io.conns[slot.to_u64()], move c).discard() }
-    io.open += 1
-    if group != NONE { io.groups[group.to_u64()].conns.push(slot) }
+    let slot = io.conn_place(move c, group)
     io.soon(io.conns[slot.to_u64()].deadline_ns)
     let first = if io.conns[slot.to_u64()].stage == .AskTarget { net.own(host) } else { io.dial_host(slot) }
     io.conn_ask(slot, first)
+    slot
+}
+
+/// Put a connection in the table, for `group`.
+pub fn Io.conn_place(mut io: Io, move c: Conn, group: u32) -> u32 needs { std.sys.Net } {
+    let c = move c
+    c.group = group
+    let slot = io.conns.len_linear().to_u32()
+    if (try io.free_conns.pop()).ok() is .Some(s) {
+        slot = s
+        c.gen = (io.conns[s.to_u64()].gen + 1) & 0xff_ffff
+        std.mem.replace(mut io.conns[s.to_u64()], move c).discard()
+    } else { c.gen = 0; io.conns.push_linear(move c) }
+    io.open += 1
+    if group != NONE { io.groups[group.to_u64()].conns.push(slot) }
     slot
 }
 
@@ -194,6 +213,7 @@ priv fn Io.conn_ask(mut io: Io, ci: u32, host: str) needs { std.sys.Net, std.sys
         .Known(a) => io.conn_resolved(ci, a)
         .Missing => io.conn_resolved(ci, [])
         .Ask => {
+            if io.known_name(host) is .Some(a) { io.conn_resolved(ci, a); return }
             if std.os.target() is .Windows {
                 let addrs = provide { std.sys.Dns.Live } { io.dns.system_lookup(host, io.now) }
                 io.conn_resolved(ci, addrs)
@@ -313,6 +333,8 @@ priv fn Io.conn_connected(mut io: Io, ci: u32, move fd: std.os.Fd, known: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = ci.to_u64()
     io.conns[c].connected_ns = io.now
+    io.conns[c].public = io.conns[c].via == .Direct && !io.conns[c].addrs.is_empty()
+    for i in 0..std.num.min(io.conns[c].next_addr, io.conns[c].addrs.len()) { if !is_public(io.conns[c].addrs[i]) { io.conns[c].public = false } }
     let token = conn_token(ci, io.conns[c].gen, MAIN_ATTEMPT)
     let want = std.sys.Interest.of(.Readable)
     let ok = if known { try std.sys.Poll.modify_fd(mut io.poller, fd.borrow(), token, want) } else { try std.sys.Poll.register_fd(mut io.poller, fd.borrow(), token, want) }
@@ -340,15 +362,31 @@ priv fn Io.conn_drop_dials(mut io: Io, c: u64) needs { std.sys.Net, std.sys.Poll
     }
 }
 
-/// The system's certificates and the caller's, read when the first connection needs them.
-pub fn Io.load_roots(mut io: Io) needs { std.sys.Fs, std.sys.TlsRoots } {
+/// Before the first connection that needs certificates. It trusts nobody until `trust_roots`; in the network
+/// process they are read meanwhile, while the name is looked up and the server answers.
+pub fn Io.load_roots(mut io: Io) {
     if !io.roots.is_empty() { return }
-    let store = io.read_roots()
-    io.roots.push(tls12.Client.new(move store, tls12.Options { insecure: io.config.insecure }))
+    io.trusting = false
+    io.roots.push(tls12.Client.new(tls.TrustStore.new(), tls12.Options { insecure: io.config.insecure }))
+    if !io.desk.is_empty_linear() { io.desk[0].with_mutex({ mut d => d.want_trust() }) }
 }
 
-pub fn Io.read_roots(io: Io) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } {
-    let store = tls.TrustStore.system() ?? tls.TrustStore.new()
+/// Before anything a server says about itself is read: the certificates to check it against.
+priv fn Io.trust_roots(mut io: Io) needs { std.sys.Fs, std.sys.TlsRoots } {
+    if io.trusting || io.roots.is_empty() { return }
+    let store = io.read_roots()
+    io.roots[0].replace_roots(move store)
+    io.trusting = true
+}
+
+/// The system's certificates and the caller's. `fresh`: the system may have more than before.
+pub fn Io.read_roots(io: Io, fresh: bool = false) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } {
+    let store = if io.desk.is_empty_linear() { tls.TrustStore.system() ?? tls.TrustStore.new() } else {
+        let trust = io.desk[0].with_mutex({ mut d => d.trust.share() })
+        let s = trust.with_mutex({ mut t => t.system(fresh) })
+        trust.release_mutex()
+        s
+    }
     for path in io.config.ca_files.clone() {
         for der in pem_certificates(std.sys.Fs.read(path) ?? []) { let _ = try store.insert_der(der) }
     }
@@ -561,6 +599,7 @@ priv fn Io.conn_advance(mut io: Io, ci: u32)
 priv fn Io.conn_open_records(mut io: Io, ci: u32, input: [u8]) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
     let c = ci.to_u64()
     let out = std.bytes.Bytes.new()
+    io.trust_roots()
     let r = try io.conns[c].inner[0].feed(mut io.roots[0], input, mut io.conns[c].rx, mut out)
     if !out.is_empty() { io.conn_put_outer(c, out) }
     if r is .Err(e) {
@@ -633,7 +672,7 @@ pub fn Io.conn_flush(mut io: Io, ci: u32) -> bool needs { std.sys.Net, std.sys.P
     false
 }
 
-priv fn Io.conn_read(mut io: Io, ci: u32)
+pub fn Io.conn_read(mut io: Io, ci: u32)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Process } {
     let c = ci.to_u64()
     let gen = io.conns[c].gen
@@ -650,6 +689,7 @@ priv fn Io.conn_read(mut io: Io, ci: u32)
             let input = std.mem.replace(mut io.net_in, std.bytes.Bytes.new())
             let fine = true
             if !io.conns[c].outer.is_empty() {
+                io.trust_roots()
                 let r = try io.conns[c].outer[0].feed(mut io.roots[0], input, mut io.conns[c].mid, mut io.conns[c].tx)
                 if r is .Err(e) {
                     let _ = io.conn_send(c)
@@ -702,10 +742,14 @@ pub fn Io.conn_shut(mut io: Io, ci: u32, polite: bool) needs { std.sys.Net, std.
     io.conns[c].asking = ""
     io.conns[c].live = false
     io.conns[c].job = NONE
+    io.conn_gone(ci, io.conns[c].group)
+}
+
+/// Slot `ci`, which was group `g`'s, is free again.
+pub fn Io.conn_gone(mut io: Io, ci: u32, g: u32) {
     let full = io.open >= MAX_SOCKETS
     io.open -= 1
     io.free_conns.push(ci)
-    let g = io.conns[c].group
     if g != NONE {
         io.groups[g.to_u64()].conns.retain({ x => x != ci })
         io.touch(g)
@@ -755,7 +799,7 @@ pub fn Io.conn_tick(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.
     if io.now >= io.conns[c].deadline_ns {
         if io.conns[c].stage == .Ready && io.conns[c].ws != NONE { io.conn_fail(ci, .Timeout, "WebSocket timed out"); return }
         if io.conns[c].stage == .Ready {
-            if io.conns[c].job == NONE && io.conns[c].streams.is_empty() && io.conns[c].ws == NONE { io.conn_shut(ci, true); return }
+            if io.conns[c].job == NONE && io.conns[c].streams.is_empty() && io.conns[c].ws == NONE { if !io.conn_lend(ci) { io.conn_shut(ci, true) }; return }
             io.conns[c].deadline_ns = std.u64.MAX
         } else {
             let what = match io.conns[c].stage {
