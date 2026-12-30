@@ -1,0 +1,150 @@
+/// The question for the camera and microphone, and the marks while a page has them. All of it is the window's own: a page
+/// can neither draw it, nor cover it, nor press its buttons.
+namespace shell
+
+/// Clicks that come sooner after the prompt were meant for what was there before.
+pub const PROMPT_GUARD: u64 = 500_000_000
+priv const PROMPT_W: f32 = 340.0
+const DEVICE_RED: u32 = 0xEF4444
+
+@derive(Copy, Eq)
+pub enum DeviceAnswer { Allow, Block, Dismiss }
+
+/// What the prompt asks now.
+@derive(Eq)
+pub struct DevicePrompt {
+    /// The request it is for.
+    pub ask: u64
+    pub origin: str
+    pub mic: bool
+    pub camera: bool
+    /// Since when it can be seen.
+    pub since: u64
+}
+
+/// Shows the prompt that is due for the tab in focus, or takes away one that no longer is. True when that changed.
+pub fn Scene.sync_prompt(mut s: Scene, now: u64) -> bool {
+    if s.call_panel && !s.shows_call_mark() { s.call_panel = false }
+    // While a Space or Profile slides in, the person still looks at the page before.
+    let due: Option<(u64, str, bool, bool)> = if s.transition.active || s.trouble() != "" { .None } else { s.browser.open_ask() }
+    let .Some((ask, origin, mic, camera)) = due else { return std.mem.replace(mut s.prompt, .None).is_some() }
+    if s.prompt is .Some(p) && p.ask == ask && p.origin == origin && p.mic == mic && p.camera == camera { return false }
+    s.prompt = .Some(DevicePrompt { ask, origin, mic, camera, since: now })
+    s.call_panel = false
+    true
+}
+
+/// The person's answer to the prompt for request `ask`. False when that isn't what shows, or came too soon to be meant for it.
+pub fn Scene.answer_prompt(mut s: Scene, ask: u64, answer: DeviceAnswer, now: u64) -> bool {
+    let .Some(p) = s.prompt else { return false }
+    if p.ask != ask { return false }
+    if !(answer is .Dismiss) && now < p.since + PROMPT_GUARD { return false }
+    let mic = p.mic
+    let camera = p.camera
+    s.prompt = .None
+    s.browser.answer_ask(ask, mic, camera, match answer { .Allow => .Some(true), .Block => .Some(false), .Dismiss => .None })
+    true
+}
+
+/// "camera", "microphone" or both.
+pub fn device_words(mic: bool, camera: bool) -> str {
+    if mic && camera { "camera and microphone" } else if camera { "camera" } else { "microphone" }
+}
+
+/// Short, for a row of the sidebar.
+priv fn device_mark(using: (bool, bool)) -> str {
+    match using { (true, true) => "● Cam Mic", (false, true) => "● Cam", (true, false) => "● Mic", _ => "" }
+}
+
+/// Whether the bar has a mark about the devices of the page in focus.
+fn Scene.shows_call_mark(s: Scene) -> bool {
+    let (mic, camera) = s.browser.using_devices(s.browser.tab)
+    mic || camera || s.browser.devices_blocked()
+}
+
+/// The mark at the address. A click tells more and offers to stop.
+fn draw_call_mark(s: Scene, mut v: ui.View<Msg>) {
+    if !s.shows_call_mark() { return }
+    let t = palette_of(s.theme)
+    let (mic, camera) = s.browser.using_devices(s.browser.tab)
+    let on = mic || camera
+    let words = if !on { "Blocked" } else if mic && camera { "● Camera, Mic" } else if camera { "● Camera" } else { "● Mic" }
+    let font = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let red = ui.Color.from_rgb(DEVICE_RED, 1.0)
+    let pill = v.style(ui.Style {
+        font, text_align: .Some(.Center), color: .Some(if on { red } else { t.muted }), bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border)
+        radius: 6.0, border_w: 1.0, border: .Some(if on { red } else { t.border })
+    })
+    v.button_box("call_mark", words, .Fixed(v.measure_text(words, font) + 24.0), .Fixed(26.0), pill, .DevicesPanel)
+    v.describe_label(if on { "This page is using your ${device_words(mic, camera)}" } else { "The camera or microphone is blocked for this page" })
+}
+
+/// The mark in a tab's row.
+fn draw_tab_mark(s: Scene, tab: u64, mut v: ui.View<Msg>) {
+    let words = device_mark(s.browser.using_devices(tab))
+    if words == "" { return }
+    let red = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(DEVICE_RED, 1.0)) })
+    v.text("using", words, red)
+}
+
+/// How much of a tab's row the mark takes.
+fn tab_mark_room(s: Scene, tab: u64, mut v: ui.View<Msg>) -> f32 {
+    let words = device_mark(s.browser.using_devices(tab))
+    if words == "" { 0.0 } else { v.measure_text(words, ui.Font.sized(10.0, ui.FACE_SEMIBOLD)) + 6.0 }
+}
+
+/// In the title row, which is always there: a tab that has a device and may not be in the sidebar now.
+fn draw_unseen_mark(s: Scene, mut v: ui.View<Msg>) {
+    let tab = s.browser.tab_using_unseen()
+    let .Some(item) = s.browser.tab_item(tab) else { return }
+    let (mic, camera) = s.browser.using_devices(tab)
+    let red = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(DEVICE_RED, 1.0)) })
+    let name = one_line(tab_label(item), mut v, 12.0, ui.FACE_SEMIBOLD, 160.0)
+    v.text("unseen", "● ${if mic && camera { "Camera and mic" } else if camera { "Camera" } else { "Mic" }} on in $name", red)
+}
+
+/// The prompt, or what the mark at the address opens. It hangs from the bar, over the page.
+fn draw_device_panels(s: Scene, mut v: ui.View<Msg>) {
+    if s.prompt.is_none() && !s.call_panel { return }
+    let t = palette_of(s.theme)
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 10.0, pad: ui.Insets.all(14.0)
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.3
+    })
+    let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text), clip_children: true })
+    let words = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    let push = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.text), radius: 7.0, border_w: 1.0, border: .Some(t.border)
+        bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border)
+    })
+    let area = s.page_rect()
+    let at = v.style(ui.Style { pad: ui.Insets { left: std.f32.max(6.0, area.x + 12.0), top: TOP - 4.0 } })
+    v.col("devices_at", ui.Box { w: .Fill, h: .Fill, style: at }) { mut v =>
+        v.col("devices", ui.Box { w: .Fixed(PROMPT_W), gap: 10.0, style: panel }) { mut v =>
+            v.describe_dialog()
+            if s.prompt is .Some(p) {
+                let ask = p.ask
+                v.row("top", ui.Box { h: .Fixed(20.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("site", device_site(p.origin), .Fill, .Fixed(18.0), head)
+                    v.button_box("later", "×", .Fixed(22.0), .Fixed(20.0), push, .DevicesAnswer { ask, answer: .Dismiss })
+                }
+                v.text("words", "wants to use your ${device_words(p.mic, p.camera)}.", words)
+                v.row("answers", ui.Box { h: .Fixed(30.0), gap: 8.0, justify: .End }) { mut v =>
+                    v.button_box("block", "Block", .Fixed(90.0), .Fixed(30.0), push, .DevicesAnswer { ask, answer: .Block })
+                    v.button_box("allow", "Allow", .Fixed(90.0), .Fixed(30.0), push, .DevicesAnswer { ask, answer: .Allow })
+                }
+                return
+            }
+            let (mic, camera) = s.browser.using_devices(s.browser.tab)
+            v.text_box("site", device_site(device_origin(s.browser.page.url) ?? ""), .Fill, .Fixed(18.0), head)
+            v.text("words", if mic || camera { "is using your ${device_words(mic, camera)}." } else { "may not use your camera or microphone." }, words)
+            v.row("answers", ui.Box { h: .Fixed(30.0), gap: 8.0, justify: .End }) { mut v =>
+                v.button_box("close", "Close", .Fixed(90.0), .Fixed(30.0), push, .DevicesPanel)
+                v.button_box("forget", if mic || camera { "Stop and Forget" } else { "Ask Again" }, .Fixed(140.0), .Fixed(30.0), push, .DevicesForget)
+            }
+        }
+    }
+}
+
+/// The site of `origin`. A long one keeps its end, which says whose it is.
+priv fn device_site(origin: str) -> str { short_place(place_of(origin)) }

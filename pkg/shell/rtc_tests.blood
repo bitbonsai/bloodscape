@@ -1,0 +1,448 @@
+namespace shell
+
+/// What went to the engines, and what they have to say. `page` is what `poll` gives next.
+priv struct Desk { opened: u64 = 0, closed: Vec<u64> = [], log: str = "", say: Vec<str> = [], mic: bool = false, camera: bool = false, busy: bool = true, views: Vec<(u32, u64)> = [], frames: u64 = 0 }
+
+priv layer FakeCalls(move d: Shared<Mutex<Desk>>): Calls {
+    fn open() -> u64 { d.with_mutex { mut x => x.opened += 1; x.opened } }
+    fn apply(call: u64, op: std.json.Value) { d.with_mutex { mut x => x.log.push("$call:${text_of(op, "op")} ") } }
+    fn media(call: u64, op: std.json.Value, audio: bool, video: bool) {
+        d.with_mutex { mut x =>
+            x.log.push("$call:media${number_of(op, "req").to_u64()}${if audio { "+mic" } else { "" }}${if video { "+cam" } else { "" }} ")
+            x.mic = x.mic || audio
+            x.camera = x.camera || video
+        }
+    }
+    fn refuse(call: u64, op: std.json.Value, error: str, message: str) {
+        d.with_mutex { mut x => x.log.push("$call:no${number_of(op, "req").to_u64()}=$error "); x.say.push("{\"ev\":\"done\",\"message\":${quoted(message)}}") }
+    }
+    fn devices(call: u64, _op: std.json.Value, labels: bool) { d.with_mutex { mut x => x.log.push("$call:devices${if labels { "+names" } else { "" }} ") } }
+    fn poll(_call: u64) -> Vec<str> { d.with_mutex { mut x => std.mem.take(mut x.say) } }
+    fn busy(_call: u64) -> bool { d.with_mutex { x => x.busy } }
+    fn views(_call: u64) -> Vec<(u32, u64)> { d.with_mutex { x => x.views.clone() } }
+    fn frame(_call: u64, _src: u64) -> CallFrame { d.with_mutex { mut x => x.frames += 1; CallFrame {} } }
+    fn using(_call: u64) -> (bool, bool) { d.with_mutex { x => (x.mic, x.camera) } }
+    fn revoke(call: u64) { d.with_mutex { mut x => x.log.push("$call:revoke "); x.mic = false; x.camera = false } }
+    fn close(call: u64) { d.with_mutex { mut x => x.closed.push(call); x.mic = false; x.camera = false; x.busy = false } }
+}
+
+priv const T0: u64 = 10_000_000_000
+
+/// Page `n` of `with_tabs` sends `ops`.
+priv fn calls_out(mut s: Scene, n: u64, page: str, ops: str) { page_event(mut s, n, "Page.bloodscapeRtc", "{\"page\":$page,\"ops\":[$ops]}") }
+
+priv fn wants(req: u64, audio: bool, video: bool) -> str { "{\"op\":\"media\",\"req\":$req,\"audio\":$audio,\"video\":$video}" }
+
+/// A turn of a window that keeps nothing on the disk.
+priv fn turn_at(mut s: Scene, now: u64) needs { Calls, std.sys.Fs } {
+    s.browser.settle_grants("", 1)
+    let _ = s.browser.turn_calls(now)
+    let _ = s.sync_prompt(now)
+}
+
+priv fn called(mut f: Fake, n: u64) -> Scene {
+    let s = with_tabs(mut f, n)
+    s.browser.webrtc = true
+    move s
+}
+
+/// Answers the prompt that shows, long after it came.
+priv fn says_to_prompt(mut s: Scene, answer: DeviceAnswer) -> bool {
+    let .Some(p) = s.prompt else { return false }
+    let ask = p.ask
+    let at = p.since + PROMPT_GUARD
+    s.answer_prompt(ask, answer, at)
+}
+
+priv fn log_of(d: Shared<Mutex<Desk>>) -> str { d.with_mutex { mut x => std.mem.take(mut x.log) } }
+
+test "only https and this Mac may have devices" {
+    assert device_origin("https://meet.test/a?b#c") == .Some("https://meet.test") && device_origin("https://meet.test:8443/") == .Some("https://meet.test:8443")
+    assert device_origin("https://meet.test:443/") == .Some("https://meet.test")
+    assert device_origin("http://localhost:3000/x") == .Some("http://localhost:3000") && device_origin("http://127.0.0.1/") == .Some("http://127.0.0.1")
+    assert device_origin("http://app.localhost/") == .Some("http://app.localhost")
+    // Who is before the @ is not who it is.
+    assert device_origin("https://meet.test@evil.test/") == .Some("https://evil.test")
+    for url in ["", "about:blank", "http://meet.test/", "http://localhost.evil.test/", "http://notlocalhost/", "file:///tmp/a.html", "data:text/html,x", "blob:https://meet.test/1", "nonsense"] {
+        assert device_origin(url).is_none()
+    }
+}
+
+test "a request asks for what it wants, opens nothing before the answer, and is not asked twice" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        calls_out(mut s, 0, "1", wants(1, true, true))
+        turn_at(mut s, T0)
+        assert log_of(d) == ""
+        assert s.prompt == .Some(DevicePrompt { ask: 1, origin: "https://t0.test", mic: true, camera: true, since: T0 })
+        // Nothing starts again while it shows.
+        turn_at(mut s, T0 + 100)
+        assert s.prompt is .Some(p) && p.since == T0
+        assert says_to_prompt(mut s, .Allow) && s.prompt.is_none()
+        turn_at(mut s, T0 + PROMPT_GUARD)
+        assert log_of(d) == "1:media1+mic+cam " && s.browser.using_devices(s.browser.tab) == (true, true)
+        calls_out(mut s, 0, "1", wants(2, false, true))
+        turn_at(mut s, T0 + PROMPT_GUARD * 2)
+        assert log_of(d) == "1:media2+cam " && s.prompt.is_none()
+    }
+}
+
+test "clicks that come too soon, or for another request, are no answer" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        calls_out(mut s, 0, "1", wants(1, true, false))
+        turn_at(mut s, T0)
+        assert !s.answer_prompt(1, .Allow, T0 + PROMPT_GUARD - 1) && !s.answer_prompt(1, .Block, T0 + 1) && s.prompt.is_some()
+        assert !s.answer_prompt(2, .Allow, T0 + PROMPT_GUARD) && s.prompt.is_some()
+        turn_at(mut s, T0 + PROMPT_GUARD)
+        assert log_of(d) == ""
+        // Closing it is always right.
+        assert s.answer_prompt(1, .Dismiss, T0 + 1)
+        turn_at(mut s, T0 + PROMPT_GUARD)
+        assert log_of(d) == "1:no1=NotAllowedError " && s.browser.grants.answer(s.browser.active_profile_id(), "https://t0.test", .Microphone).is_none()
+    }
+}
+
+test "a block counts from then on, a closed prompt only once, and not for ever" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        for i in 1u64..4 {
+            calls_out(mut s, 0, "1", wants(i, true, false))
+            turn_at(mut s, T0)
+            assert says_to_prompt(mut s, .Dismiss)
+            turn_at(mut s, T0)
+            assert log_of(d) == "1:no$i=NotAllowedError "
+        }
+        // By now the page is only bothering.
+        calls_out(mut s, 0, "1", wants(4, true, false))
+        turn_at(mut s, T0)
+        assert s.prompt.is_none() && log_of(d) == "1:no4=NotAllowedError "
+        lands(mut s, 0, "https://t0.test/again", "Again")
+        calls_out(mut s, 0, "2", wants(1, true, false))
+        turn_at(mut s, T0)
+        assert says_to_prompt(mut s, .Block)
+        calls_out(mut s, 0, "2", wants(2, true, false))
+        turn_at(mut s, T0)
+        assert s.prompt.is_none() && log_of(d) == "2:no1=NotAllowedError 2:no2=NotAllowedError " && s.browser.devices_blocked()
+        // The camera is another question, and both together are refused.
+        calls_out(mut s, 0, "2", "${wants(3, false, true)},${wants(4, true, true)}")
+        turn_at(mut s, T0)
+        assert log_of(d) == "2:no4=NotAllowedError " && s.prompt is .Some(p) && p.camera && !p.mic
+        // Asked again after the person forgot it.
+        act_on(mut s, .DevicesForget)
+        calls_out(mut s, 0, "2", wants(5, true, false))
+        turn_at(mut s, T0)
+        assert !s.browser.devices_blocked() && says_to_prompt(mut s, .Dismiss)
+        turn_at(mut s, T0)
+        assert s.prompt is .Some(q) && q.mic
+    }
+}
+
+test "with one device allowed the prompt is about the other" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        calls_out(mut s, 0, "1", "{\"op\":\"devices\",\"req\":9},${wants(1, true, false)}")
+        turn_at(mut s, T0)
+        assert says_to_prompt(mut s, .Allow)
+        calls_out(mut s, 0, "1", "{\"op\":\"devices\",\"req\":9},${wants(2, true, true)}")
+        turn_at(mut s, T0)
+        assert log_of(d) == "1:devices 1:devices+names 1:media1+mic " && s.prompt is .Some(p) && p.camera && !p.mic
+    }
+}
+
+test "a page without a safe address is refused without a prompt" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        for url in ["http://plain.test/", "about:blank", "data:text/html,x"] {
+            let f = Fake {}
+            let s = called(mut f, 1)
+            lands(mut s, 0, url, "")
+            calls_out(mut s, 0, "1", wants(1, true, true))
+            turn_at(mut s, T0)
+            assert s.prompt.is_none() && log_of(d).ends_with(":no1=NotAllowedError ")
+        }
+        let f = Fake {}
+        let s = called(mut f, 1)
+        calls_out(mut s, 0, "1", wants(1, false, false))
+        turn_at(mut s, T0)
+        assert log_of(d).ends_with(":no1=TypeError ")
+    }
+}
+
+test "a tab in the background waits with its question, and its call goes on" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 2)
+        let first = s.browser.nth_tab(1)
+        calls_out(mut s, 0, "1", "{\"op\":\"pc\",\"pc\":1},${wants(1, true, false)}")
+        turn_at(mut s, T0)
+        assert s.prompt.is_none() && log_of(d) == "1:pc "
+        act_on(mut s, .PickNth { n: 1 })
+        turn_at(mut s, T0 + 5)
+        assert s.prompt is .Some(p) && p.origin == "https://t0.test" && p.since == T0 + 5
+        // Back and forth, and the guard begins anew.
+        act_on(mut s, .PickNth { n: 2 })
+        turn_at(mut s, T0 + 6)
+        assert s.prompt.is_none()
+        act_on(mut s, .PickNth { n: 1 })
+        turn_at(mut s, T0 + 7)
+        assert s.prompt is .Some(q) && q.since == T0 + 7 && says_to_prompt(mut s, .Allow)
+        turn_at(mut s, T0 + 8)
+        act_on(mut s, .PickNth { n: 2 })
+        turn_at(mut s, T0 + 9)
+        assert s.browser.using_devices(first) == (true, false) && s.browser.tab_using_unseen() == first
+        // Hours later it is still awake.
+        for _ in 0u64..200 { s.browser.tick(600, workspace.LifecycleConfig { sleep_after_secs: 600, archive_after_secs: 3600 }) }
+        assert tier(s, first) is .Warm && s.browser.calls.len() == 1
+        d.with_mutex { x => assert x.closed.is_empty() }
+        d.with_mutex { mut x => x.busy = false; x.mic = false }
+        turn_at(mut s, T0 + 10)
+        s.browser.tick(600, workspace.LifecycleConfig { sleep_after_secs: 600, archive_after_secs: 0 })
+        turn_at(mut s, T0 + 11)
+        assert tier(s, first) is .Sleeping && s.browser.calls.is_empty()
+        d.with_mutex { x => assert x.closed == [1u64] }
+    }
+}
+
+test "a call ends at once with its document, its page, its tab and the browser" {
+    for how in 0u64..5 {
+        let d = Shared.new_mutex(Desk {})
+        defer d.release_mutex()
+        provide { FakeCalls(d.share()), std.sys.MemFs } {
+            let f = Fake {}
+            let s = called(mut f, 2)
+            calls_out(mut s, 1, "1", wants(1, false, true))
+            turn_at(mut s, T0)
+            assert says_to_prompt(mut s, .Allow)
+            turn_at(mut s, T0)
+            calls_out(mut s, 1, "1", wants(2, true, false))
+            turn_at(mut s, T0)
+            assert s.prompt.is_some()
+            match how {
+                0 => act_on(mut s, .CloseThis)
+                1 => hears(mut s, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T1\"}}")
+                2 => lands(mut s, 1, "https://t1.test/next", "Next")
+                3 => calls_out(mut s, 1, "2", "{\"op\":\"pc\",\"pc\":1}")
+                _ => s.browser.hear(.Gone { why: "it closed its pipe" })
+            }
+            turn_at(mut s, T0)
+            assert s.prompt.is_none() && s.browser.calls.len() == (if how == 3 { 1 } else { 0 })
+            d.with_mutex { x => assert x.closed == [1u64] }
+        }
+    }
+}
+
+test "a step within the document leaves the call, and what an old document sends is dropped" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        calls_out(mut s, 0, "3", "{\"op\":\"pc\",\"pc\":1}")
+        turn_at(mut s, T0)
+        page_event(mut s, 0, "Page.navigatedWithinDocument", "{\"frameId\":\"T0\",\"url\":\"https://t0.test/#a\"}")
+        turn_at(mut s, T0)
+        assert s.browser.calls.len() == 1
+        calls_out(mut s, 0, "2", "{\"op\":\"close\",\"pc\":1}")
+        lands(mut s, 0, "https://t0.test/next", "Next")
+        calls_out(mut s, 0, "3", "{\"op\":\"close\",\"pc\":1}")
+        turn_at(mut s, T0)
+        assert log_of(d) == "1:pc " && s.browser.calls.is_empty()
+        // Nor what isn't a message of a page.
+        for bad in ["{}", "[]", "{\"page\":4}", "{\"page\":0,\"ops\":[{}]}", "{\"page\":-1,\"ops\":[{}]}", "{\"page\":4.5,\"ops\":[{}]}", "{\"page\":4,\"ops\":{}}", "{\"page\":4,\"ops\":[]}"] {
+            page_event(mut s, 0, "Page.bloodscapeRtc", bad)
+        }
+        page_event(mut s, 7, "Page.bloodscapeRtc", "{\"page\":4,\"ops\":[{\"op\":\"pc\"}]}")
+        assert s.browser.calls.is_empty()
+        s.browser.webrtc = false
+        calls_out(mut s, 0, "4", "{\"op\":\"pc\",\"pc\":1}")
+        assert s.browser.calls.is_empty()
+    }
+}
+
+test "requests queue up to a limit, and one answer serves all that want the same" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        for i in 1u64..11 { calls_out(mut s, 0, "1", wants(i, true, false)) }
+        turn_at(mut s, T0)
+        assert log_of(d) == "1:no9=NotAllowedError 1:no10=NotAllowedError " && s.browser.calls[0].asks.len() == MAX_ASKS
+        assert says_to_prompt(mut s, .Allow)
+        turn_at(mut s, T0)
+        assert log_of(d).starts_with("1:media1+mic 1:media2+mic ") && s.browser.calls[0].asks.is_empty() && s.prompt.is_none()
+    }
+}
+
+test "events go to the page they are for, under its number" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 2)
+        calls_out(mut s, 0, "6", "{\"op\":\"pc\",\"pc\":1}")
+        d.with_mutex { mut x => x.say = ["{\"ev\":\"need\",\"pc\":1}", "{\"ev\":\"state\"}"] }
+        s.browser.settle_grants("", 1)
+        let (at, _) = s.browser.turn_calls(T0)
+        assert at == T0 + CALL_POLL
+        let out = sent(mut s)
+        assert out.contains("\"method\":\"Page.bloodscapeRtc\",\"params\":{\"page\":6,\"events\":[{\"ev\":\"need\",\"pc\":1},{\"ev\":\"state\"}]},\"sessionId\":\"S0\"")
+        d.with_mutex { mut x => x.busy = false }
+        let (rest, _) = s.browser.turn_calls(T0)
+        assert rest == 0
+    }
+}
+
+test "answers are kept for the origin and the Profile, and private ones only in memory" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        let pid = s.browser.active_profile_id()
+        s.browser.grants.loaded.push(pid)
+        s.browser.grants.set(pid, "https://t0.test", .Camera, .Some(true))
+        s.browser.grants.set(pid, "https://t0.test", .Microphone, .Some(false))
+        s.browser.settle_grants("/home", 77)
+        let rows = workspace.load_profile_permissions_db("/home", pid)
+        assert rows.len() == 2 && rows[0].permission == "camera" && rows[0].state == "granted" && rows[0].origin == "https://t0.test" && rows[0].updated_at == 77
+        assert rows[1].permission == "microphone" && rows[1].state == "denied"
+        // The next window reads them, for this origin alone.
+        let g = Fake {}
+        let t = called(mut g, 1)
+        calls_out(mut t, 0, "1", "${wants(1, false, true)},${wants(2, true, false)}")
+        t.browser.settle_grants("/home", 78)
+        let _ = t.browser.turn_calls(T0)
+        assert log_of(d) == "1:media1+cam 1:no2=NotAllowedError "
+        assert t.browser.grants.answer(pid, "https://t0.test:444", .Camera).is_none() && t.browser.grants.answer(pid + 1, "https://t0.test", .Camera).is_none()
+        // Forgetting reaches the disk too, and takes the camera away.
+        act_on(mut t, .DevicesForget)
+        t.browser.settle_grants("/home", 79)
+        let _ = t.browser.turn_calls(T0)
+        assert log_of(d) == "1:revoke " && t.browser.using_devices(t.browser.tab) == (false, false)
+        for x in workspace.load_profile_permissions_db("/home", pid) { assert x.state == "prompt" }
+        if t.browser.workspace.profile_idx(pid) is .Some(i) { t.browser.workspace.profiles[i].is_private = true }
+        t.browser.grants.set(pid, "https://t0.test", .Camera, .Some(true))
+        t.browser.settle_grants("/home", 80)
+        for x in workspace.load_profile_permissions_db("/home", pid) { assert x.state == "prompt" }
+        assert t.browser.grants.answer(pid, "https://t0.test", .Camera) == .Some(true)
+    }
+}
+
+test "pictures of a call go to its slots, one for each source" {
+    let d = Shared.new_mutex(Desk { views: [(compositor.MAX_TEXTURES, 5), (compositor.MAX_TEXTURES - 1, 5), (1, 5)] })
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs, compositor.Metal } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        calls_out(mut s, 0, "1", "{\"op\":\"pc\",\"pc\":1}")
+        turn_at(mut s, T0)
+        let screen = compositor.Screen { state: compositor.Compositor.new(), gpu: compositor.Gpu.none() }
+        assert s.browser.draw_calls(mut screen, T0) == T0 + LAYER_FRAME
+        d.with_mutex { mut x => assert x.frames == 1; x.views.clear() }
+        assert s.browser.page.call_slots == [compositor.MAX_TEXTURES, compositor.MAX_TEXTURES - 1]
+        assert s.browser.draw_calls(mut screen, T0) == 0 && s.browser.page.call_slots.is_empty()
+    }
+}
+
+test "pages have calls only where the window can make them" {
+    assert child_args("x", 1, 2, true).contains("--webrtc") && !child_args("x", 1, 2).contains("--webrtc")
+}
+
+test "what a call says alone doesn't make the window draw" {
+    assert !note_needs_redraw(read_note(std.bytes.of_str("{\"method\":\"Page.bloodscapeRtc\",\"sessionId\":\"S\",\"params\":{}}")))
+}
+
+priv fn devices_id() -> ui.Id { ui.key("root").child("devices_at").child("devices") }
+
+priv fn presses(mut w: ui.Scene<Msg>, mut s: Scene, id: ui.Id) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    feed_ui(mut w, mut s, .Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+    feed_ui(mut w, mut s, .Up { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+    true
+}
+
+test "the prompt lies over the page, takes the clicks that hit it, and its buttons answer" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 2)
+        let w = ui.Scene.open<Msg>(NODES, 1200.0, 864.0)
+        draw_ui(mut w, s)
+        assert w.rect_of(devices_id()).is_none()
+        calls_out(mut s, 1, "1", wants(1, true, true))
+        turn_at(mut s, std.perf.now_ns())
+        draw_ui(mut w, s)
+        let .Some(box) = w.rect_of(devices_id()) else { assert false; return }
+        // It begins in the bar, where no page can draw.
+        assert box.y < TOP && box.x >= SIDEBAR && box.y + box.h > TOP + 40.0
+        // The click was on its way before the prompt came. The page doesn't get it either.
+        let _ = sent(mut s)
+        assert presses(mut w, mut s, devices_id().child("answers").child("allow")) && s.prompt.is_some()
+        assert presses(mut w, mut s, devices_id().child("words")) && !sent(mut s).contains("Input.dispatchMouseEvent")
+        if s.prompt is .Some(p) { s.prompt = .Some(DevicePrompt { since: 1, ..p.clone() }) }
+        draw_ui(mut w, s)
+        assert presses(mut w, mut s, devices_id().child("answers").child("allow")) && s.prompt.is_none()
+        turn_at(mut s, 2)
+        assert log_of(d) == "1:media1+mic+cam "
+        draw_ui(mut w, s)
+        let mark = main_id().child("bar").child("call_mark")
+        assert w.rect_of(devices_id()).is_none() && presses(mut w, mut s, mark) && s.call_panel
+        assert w.rect_of(devices_id().child("answers").child("forget")).is_some()
+        // In the background the tab keeps its mark in the sidebar, and the title row names it.
+        act_on(mut s, .PickNth { n: 1 })
+        turn_at(mut s, 3)
+        draw_ui(mut w, s)
+        assert !s.call_panel && w.rect_of(mark).is_none() && w.rect_of(main_id().child("strip").child("unseen")).is_some()
+        act_on(mut s, .PickNth { n: 2 })
+        turn_at(mut s, 4)
+        draw_ui(mut w, s)
+        assert w.rect_of(main_id().child("strip").child("unseen")).is_none() && presses(mut w, mut s, mark)
+        assert presses(mut w, mut s, devices_id().child("answers").child("forget"))
+        turn_at(mut s, 5)
+        draw_ui(mut w, s)
+        assert log_of(d) == "1:revoke " && w.rect_of(mark).is_none()
+    }
+}
+
+test "Escape closes the prompt for this time, also while the page has the keyboard" {
+    let d = Shared.new_mutex(Desk {})
+    defer d.release_mutex()
+    provide { FakeCalls(d.share()), std.sys.MemFs } {
+        let f = Fake {}
+        let s = called(mut f, 1)
+        let w = ui.Scene.open<Msg>(NODES, 1200.0, 864.0)
+        draw_ui(mut w, s)
+        let _ = presses(mut w, mut s, page_id())
+        for _ in 0u64..2 {
+            calls_out(mut s, 0, "1", wants(1, false, true))
+            turn_at(mut s, std.perf.now_ns())
+            draw_ui(mut w, s)
+            assert s.prompt.is_some()
+            let _ = sent(mut s)
+            feed_ui(mut w, mut s, .Key { key: .Escape })
+            assert s.prompt.is_none() && !sent(mut s).contains("Input.dispatchKeyEvent")
+            turn_at(mut s, std.perf.now_ns())
+            assert log_of(d) == "1:no1=NotAllowedError "
+            act_on(mut s, .Locate)
+            act_on(mut s, .PageFocus)
+        }
+    }
+}

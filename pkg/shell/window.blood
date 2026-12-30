@@ -153,6 +153,10 @@ pub enum Msg {
     ExternalUrl { url: str }
     /// Request macOS to register Bloodscape.app as the default `http`/`https` browser.
     SetDefaultBrowser
+    /// The camera and microphone: the prompt for request `ask`, what the mark at the address opens, and its button.
+    DevicesAnswer { ask: u64, answer: DeviceAnswer }
+    DevicesPanel
+    DevicesForget
 }
 
 /// What the window draws and changes by itself. The child process stays outside, so this can be tested.
@@ -200,6 +204,11 @@ pub struct Scene {
     pub pdf_at: u64 = 0
     /// When an output may have gone quiet, 0 for none.
     pub audio_at: u64 = 0
+    /// When a call has to be looked at again, 0 without one.
+    pub call_at: u64 = 0
+    /// What the person is asked about the camera and microphone, and whether the mark at the address is open.
+    pub prompt: Option<DevicePrompt> = .None
+    pub call_panel: bool = false
     /// Whether it is there, or on its way in.
     pub sidebar: bool = true
     pub side: DockSlide = DockSlide { spring: SIDE_SPRING }
@@ -541,7 +550,7 @@ pub fn shortcut_key(key: ui.KeyIn, mods: ui.Mods, editing: bool) -> Option<Msg> 
     .None
 }
 
-priv fn main_id() -> ui.Id { ui.key("root").child("all").child("main") }
+fn main_id() -> ui.Id { ui.key("root").child("all").child("main") }
 fn body_id() -> ui.Id { main_id().child("body") }
 priv fn page_id() -> ui.Id { body_id().child("page") }
 priv fn field_id() -> ui.Id { main_id().child("bar").child("address") }
@@ -609,6 +618,7 @@ priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
         v.on_input { move e =>
             if !s.editing && e.kind is .Down { button: .Left, .. } { .Send(.Locate) } else { .Pass }
         }
+        draw_call_mark(s, mut v)
         let reading = s.browser.reading() != 0
         if reading || s.browser.can_read() {
             let reader_on = v.style(ui.Style {
@@ -686,6 +696,7 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
         v.rect("profile_accent", ui.Box { h: .Fixed(2.0), style: accent_bar })
         v.row("strip", ui.Box { h: .Fixed(STRIP - 2.0), align: .Center, gap: 12.0, style: strip }) { mut v =>
             let message = s.message()
+            draw_unseen_mark(s, mut v)
             if message == "" { v.text("title", s.title(), name) } else { v.text("message", message, quiet) }
         }
         draw_bar(s, mut v)
@@ -855,6 +866,8 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
                     .SelectAll => .Send(.SelectAll)
                 }
             }
+            if key is .Escape && s.prompt is .Some(p) { return .Send(.DevicesAnswer { ask: p.ask, answer: .Dismiss }) }
+            if key is .Escape && s.call_panel { return .Send(.DevicesPanel) }
             if key is .Escape && s.find.open { return .Send(.FindClose) }
             if key is .Escape && s.browser.failure.is_some() { return .Send(.Restore) }
         }
@@ -885,6 +898,7 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             }
             draw_main(s, mut v)
         }
+        draw_device_panels(s, mut v)
         if s.palette.open {
             // The rest of the window waits, its shortcuts too.
             for ch in PALETTE_KEYS { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
@@ -915,6 +929,7 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             v.key(.Left, CMD, .Back)
             v.key(.Right, CMD, .Forward)
         }
+        if s.prompt is .Some(p) { v.key(.Escape, NO_MODS, .DevicesAnswer { ask: p.ask, answer: .Dismiss }) } else if s.call_panel { v.key(.Escape, NO_MODS, .DevicesPanel) }
         if s.menu is .Some(m) { draw_menu(s, m, mut v) }
     }
 }
@@ -935,6 +950,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
     if s.pdf_at != 0 { sh.at("pdf", s.pdf_at, .Frame) }
     if s.audio_at != 0 { sh.at("audio", s.audio_at, .Frame) }
+    if s.call_at != 0 { sh.at("calls", s.call_at, .Frame) }
     if s.browser.toast_at != 0 && s.browser.gone == "" { sh.at("toast", s.browser.toast_at, .Frame) }
     let pre_at = s.browser.preconnect.next_due_ns()
     if pre_at != 0 && s.browser.gone == "" { sh.at("preconnect", pre_at, .Wake) }
@@ -979,6 +995,8 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             let previous = std.mem.replace(mut s.focused, .Some(info.focused))
             if !info.focused { s.cancel_gestures() }
             if previous == .Some(true) && !info.focused { s.browser.act(.Blur) }
+            // The click that brought the window to the front wasn't an answer.
+            if previous == .Some(false) && info.focused && s.prompt is .Some(p) { s.prompt = .Some(DevicePrompt { since: std.perf.now_ns(), ..p.clone() }) }
             if s.follow_system && info.focused && previous != .Some(true) { s.check_theme = true }
             if previous.is_some() { return }
             // Without an address there is nothing to look at yet, so the bar is where to begin.
@@ -989,6 +1007,9 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim | .GestureAnim | .ExternalWake => {}
         .ExternalUrl { url } => { let _ = s.open_external_url(url, mut cmds) }
         .SetDefaultBrowser => { s.pending_default_browser = true }
+        .DevicesAnswer { ask, answer } => if s.answer_prompt(ask, answer, std.perf.now_ns()) { cmds.focus(s.page_id()) }
+        .DevicesPanel => s.call_panel = !s.call_panel && s.shows_call_mark()
+        .DevicesForget => { s.call_panel = false; s.browser.forget_devices(); cmds.focus(s.page_id()) }
         .PageWheel { right, x, y, mods, dx, dy, precise } => s.handle_page_wheel(right, x, y, mods, dx, dy, precise, mut cmds)
         .SidebarSwipe { profile, dx, dy, precise } => s.handle_space_swipe(if profile { .Profile } else { .Space }, dx, dy, precise, mut cmds)
         .NavigatePane { right, forward } => {
@@ -1495,10 +1516,13 @@ priv fn flush_profile_db_saves(mut scene: Scene) needs { std.sys.Fs, std.sys.Ran
 }
 
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
-pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup, handoff_fd: i32 = -1, handoff_path: str = "") -> Shown needs { CoreFoundation, DefaultBrowserHost, compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Threads, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } fails { std.os.Errno } {
+pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup, handoff_fd: i32 = -1, handoff_path: str = "") -> Shown needs { CoreFoundation, DefaultBrowserHost, compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } fails { std.os.Errno } {
     let view = view_of(if setup.bare { START_W } else { START_W - SIDEBAR }, START_H, TOP, 2.0)
-    let child = Child.start(child_args(program, view.w, view.h))?
+    // Pages have the interfaces for calls only where the window can make one.
+    let can_call = webrtc.library() != ""
+    let child = Child.start(child_args(program, view.w, view.h, can_call))?
     let scene = Scene.new(view)
+    scene.browser.webrtc = can_call
     scene.browser.enable_downloads(default_downloads_dir())
     let screen = compositor.Screen.open()
     if screen.gpu.is_open() { scene.browser.screen = .Some(move screen) } else { screen.close() }
@@ -1591,7 +1615,7 @@ priv fn clear_page_slot(mut runner: ui.app.Runner<WindowId, Msg>, at: u32) needs
 /// Whether a `.Note` from the child process requires an immediate window redraw on its own.
 /// `.Reply` carries no pixels; `.Layers` invalidates when a frame is bound. Sound comes 120 times a second and shows nothing.
 pub fn note_needs_redraw(n: Note) -> bool {
-    if n is .Event { method, .. } { return method != "Page.bloodscapeAudio" }
+    if n is .Event { method, .. } { return !(method is "Page.bloodscapeAudio" | "Page.bloodscapeRtc") }
     !(n is .Reply { .. } | .Layers(_) | .Skipped)
 }
 
@@ -1621,7 +1645,7 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
 
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
-pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, NativeContextMenu, DefaultBrowserHost, MacXattr, compositor.Metal, media.AV, Speakers, pdf.Native, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } {
+pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, NativeContextMenu, DefaultBrowserHost, MacXattr, compositor.Metal, media.AV, Speakers, Calls, pdf.Native, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } {
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
     took = .None
     let changed = false
@@ -1802,6 +1826,10 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         w.scene.pdf_at = 0
         w.scene.browser.audio.close()
         w.scene.audio_at = 0
+        w.scene.browser.close_calls()
+        w.scene.call_at = 0
+        w.scene.prompt = .None
+        w.scene.call_panel = false
         let _ = w.turn_layers(mut took)
         w.scene.wake = -1
         w.scene.behind = false
@@ -1820,6 +1848,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         w.scene.browser.can_back() != was_back || w.scene.browser.can_forward() != was_fwd ||
         w.scene.browser.can_reload() != was_reload || w.scene.browser.is_loading() != was_load ||
         w.scene.browser.reading() != was_reading { changed = true }
+    if w.turn_calls() { changed = true }
     if w.turn_page(mut took) { changed = true }
     if w.scene.browser.beside.is_some() {
         let other: Option<f64> = .None
@@ -1840,8 +1869,23 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     open && !w.scene.closing
 }
 
+/// Has the calls of all tabs go on, and asks for the devices of the one in focus. True when the window must redraw.
+priv fn Shown.turn_calls(mut w: Shown) -> bool needs { Calls, std.sys.Fs, std.sys.Clock } {
+    let now = std.perf.now_ns()
+    let changed = false
+    if !w.scene.browser.calls.is_empty() || !w.scene.browser.grants.saves.is_empty() {
+        let root = if w.scene.profile_store is .Some(st) { st.root.clone() } else { "" }
+        w.scene.browser.settle_grants(root, std.sys.Clock.wall().ns / 1_000_000_000)
+        let (at, marks) = w.scene.browser.turn_calls(now)
+        w.scene.call_at = at
+        changed = marks
+    } else { w.scene.call_at = 0 }
+    if w.scene.sync_prompt(now) { changed = true }
+    changed
+}
+
 /// Takes what came for the page on show, in either pane, and puts it on the screen and the speakers. True when the window must redraw.
-priv fn Shown.turn_page(mut w: Shown, mut took: Option<f64>) -> bool needs { MacXattr, compositor.Metal, media.AV, Speakers, pdf.Native, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Clock } {
+priv fn Shown.turn_page(mut w: Shown, mut took: Option<f64>) -> bool needs { MacXattr, compositor.Metal, media.AV, Speakers, Calls, pdf.Native, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Clock } {
     let changed = false
     w.reader_of(w.scene.pane)
     if std.mem.replace(mut w.scene.browser.stale, false) {
@@ -1877,12 +1921,13 @@ priv fn Shown.turn_page(mut w: Shown, mut took: Option<f64>) -> bool needs { Mac
 }
 
 /// The window goes first, so closing feels immediate, then the child and its pages. False if it had to be killed.
-pub fn Shown.close(move w: Shown) -> bool needs { DefaultBrowserHost, compositor.Metal, media.AV, Speakers, pdf.Native, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto, workspace.ProfileKeyHost } {
+pub fn Shown.close(move w: Shown) -> bool needs { DefaultBrowserHost, compositor.Metal, media.AV, Speakers, Calls, pdf.Native, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto, workspace.ProfileKeyHost } {
     if w.scene.handoff_fd >= 0 {
         close_handoff_listener(w.scene.handoff_fd, w.scene.handoff_path)
         w.scene.handoff_fd = -1
     }
     // Before the wait below, or it would go on without a window.
+    w.scene.browser.close_calls()
     w.scene.browser.unsplit()
     w.free_panes()
     w.reader_of(w.scene.pane)
