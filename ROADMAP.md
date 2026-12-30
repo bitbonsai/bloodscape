@@ -1,38 +1,35 @@
 # Roadmap
 
-Blood Browser is pre-alpha. The following focus areas are grounded in the
-repository's existing documentation and test suites; they are not release
-commitments or dates.
+What Bloodscape still needs, roughly in the order it matters. These are goals without dates. [What works and what doesn't](docs/SUPPORT.md) lists what's there today.
 
-## Compatibility and conformance
+## Before you can trust it with real accounts
 
-The project tracks browser behavior through the [conformance guide](docs/CONFORMANCE.md),
-[WebDriver results](tests/webdriver/RESULTS.md), and suites for web-platform
-and JavaScript tests. Useful contributions include reduced public test cases,
-new regression coverage near the affected subsystem, and site compatibility
-reports that compare Blood Browser with Chromium. Use the site-compatibility
-issue form and remove sensitive data.
+- **One site per process.** Pages from different sites can share a process today, including frames. A page that breaks out of the engine could ask for another site's data in the same Profile.
+- **Certificates checked by macOS.** That adds revocation. HSTS belongs here too.
+- **An outside security review.** The engine and its TLS code are new, and only the project has looked at them.
 
-## Automation protocols and clients
+## Before you can download it
 
-Blood Browser documents CDP, WebDriver, BiDi, Playwright, Puppeteer, Selenium,
-and MCP support in [the documentation](docs/CDP.md), [WebDriver guide](docs/WEBDRIVER.md),
-and [MCP guide](docs/MCP.md). Help by testing a small reproduction against the
-relevant client, documenting expected Chromium behavior, and adding a focused
-test where practical.
+- **Notarized builds.** The app can be signed with a Developer ID, but it isn't notarized yet.
+- **Updates.** The app has to update itself from a signed file.
+- **Passkeys on real sites.** The code is in place and has unit tests. Nobody has signed in to a real site with it yet.
 
-## Rendering, performance, and portability
+## Everyday browsing
 
-The repository maintains [benchmarks](docs/BENCHMARKS.md), portability notes in
-[packaging/PORTABILITY.md](packaging/PORTABILITY.md), and native build workflows
-for Linux and Apple silicon. Contributions are most useful when they preserve a
-reproducible measurement or test, identify the compared Chromium version where
-applicable, and avoid committing build output or fetched test suites.
+- **Typing in every language.** Web pages can't show text while it's being composed, which Japanese, Chinese and Korean need.
+- **VoiceOver.** The window has to pass a page's content on to screen readers.
+- **Closer to Chrome.** Many pages still differ in layout or detail. The [conformance results](docs/CONFORMANCE.md) show where.
+- **Heavy web apps.** JavaScript runs in an interpreter, so large apps are slower than in Chrome.
+- **Calls.** WebRTC isn't there.
 
-## Documentation and operability
+## Agents beside you
 
-The [contribution guide](CONTRIBUTING.md) describes building and testing, and
-[docs/SUPPORT.md](docs/SUPPORT.md) documents supported use. Improvements to
-examples, diagnostics, installation instructions, and security guidance are
-welcome when they can be checked against the documented commands. For security
-issues, follow [SECURITY.md](SECURITY.md), not public issues.
+Agents already have a browser of their own, outside the window. The next step is to give an agent a Profile inside the window, where you can watch it, share one tab with it, and stop it.
+
+## Linux
+
+The engine builds and runs on Linux, and the window's code compiles for it. The window itself needs drawing, media and a sandbox there.
+
+## Help out
+
+Reduced test cases and site reports help most. See [CONTRIBUTING.md](CONTRIBUTING.md).

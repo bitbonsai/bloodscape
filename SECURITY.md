@@ -9,9 +9,9 @@ through GitHub's private vulnerability reporting: on the repository page, open
 problem if you have one. We'll answer there and agree on a date before anything
 is made public.
 
-## What to expect from Blood Browser
+## What to expect
 
-Be clear about what this program is and isn't:
+This covers the Bloodscape window and `blood-browser`, the engine it runs:
 
 - **There has been no security audit.** The HTML, CSS, JavaScript, image, font
   and network code is new and hasn't been reviewed by an outside party.
@@ -24,6 +24,12 @@ Be clear about what this program is and isn't:
   page process from the user's files, other programs and the network, which it
   reaches only through a separate network process. On Linux and Windows the page
   process still has its own network connections.
+- **Sites aren't kept apart inside a Profile.** Each Profile has its own network
+  process and cookies. Within one, pages and frames from different sites can
+  share a process, so one that breaks out of the engine could ask for another
+  site's data.
+- **Only cookies are encrypted on disk.** The window encrypts their values with a
+  key from the macOS Keychain. History and `localStorage` are stored as they are.
 - **Pages from the internet can't reach your home network.** Requests from public
   pages to `localhost` and private addresses are blocked, unless you go there
   yourself. A name that only your proxy can look up isn't checked.
