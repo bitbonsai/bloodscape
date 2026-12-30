@@ -51,6 +51,8 @@ pub struct PaletteItem {
     pub detail: str = ""
     /// Other words it is found by.
     pub also: str = ""
+    /// Matched UTF-8 byte offsets within `label` for the current query, sorted and deduplicated.
+    pub highlights: Vec<u64> = []
     pub act: PaletteAct
 }
 
@@ -72,68 +74,160 @@ priv fn is_word_byte(c: u8) -> bool { c >= 128 || (c >= 'a' && c <= 'z') || (c >
 
 priv fn starts_word(text: str, i: u64) -> bool { i == 0 || !is_word_byte(text.byte(i - 1)) }
 
-/// How well `word` fits `text`, 0 for not at all. Both are in small letters. Whole pieces go before letters that are only in order, and
-/// the start of the text and of a word go before the rest.
-priv fn word_score(word: str, text: str) -> u64 {
+/// Best contiguous match tier of `word` in `text` (both lowercased):
+/// 3 = start of text, 2 = start of a word, 1 = inside a word, 0 = absent.
+priv fn exact_band_in(text: str, word: str) -> u64 {
     if word == "" || word.len() > text.len() { return 0 }
-    let inside: u64 = 0
-    for i in 0..text.len() - word.len() + 1 {
-        if text.byte(i) != word.byte(0) || !std.bytes.eq(std.bytes.of_str(text)[i..i + word.len()], std.bytes.of_str(word)) { continue }
-        if i == 0 { return 400 }
-        if starts_word(text, i) { return 300 }
-        inside = 200
-    }
-    if inside != 0 { return inside }
-    // Letters in order, from the start of a word: "ssfp" for "Screenshot Full Page".
+    let tb = std.bytes.of_str(text)
+    let wb = std.bytes.of_str(word)
     let best: u64 = 0
-    for from in 0..text.len() {
-        if text.byte(from) != word.byte(0) || !starts_word(text, from) { continue }
-        let k: u64 = 1
-        let gaps: u64 = 0
-        let i = from + 1
-        while i < text.len() && k < word.len() {
-            if text.byte(i) == word.byte(k) { k += 1 } else if !starts_word(text, i) { gaps += 1 }
-            i += 1
-        }
-        if k == word.len() { best = std.num.max(best, 100 - std.num.min(gaps, 60)) }
+    for i in 0..text.len() - word.len() + 1 {
+        if tb[i] != wb[0] || !std.bytes.eq(tb[i..i + word.len()], wb) { continue }
+        if i == 0 { return 3 }
+        if starts_word(text, i) { return 2 }
+        best = 1
     }
     best
 }
 
+/// True when `word` appears as a full word in `text` (bounded on both sides by non-word bytes).
+priv fn whole_word_in(text: str, word: str) -> bool {
+    if word == "" || word.len() > text.len() { return false }
+    let tb = std.bytes.of_str(text)
+    let wb = std.bytes.of_str(word)
+    for i in 0..text.len() - word.len() + 1 {
+        if tb[i] != wb[0] || !std.bytes.eq(tb[i..i + word.len()], wb) { continue }
+        let left_ok = i == 0 || !is_word_byte(tb[i - 1])
+        let right_ok = i + word.len() == text.len() || !is_word_byte(tb[i + word.len()])
+        if left_ok && right_ok { return true }
+    }
+    false
+}
+
+/// Inserts `pos` into sorted, deduplicated byte offset list `out`.
+priv fn push_unique_pos(mut out: Vec<u64>, pos: u64) {
+    let at = out.len()
+    while at > 0 && out[at - 1] > pos { at -= 1 }
+    if at > 0 && out[at - 1] == pos { return }
+    let _ = try out.insert(at, pos)
+}
+
+/// Scores `item` against `query` with `pkg/fuzzy` (`Matcher` in `.Insensitive` mode) and
+/// writes matched byte positions within `item.label` into `highlights`.
+/// Every whitespace-separated term must match `label`, `detail`, `also`, or `kind`.
+/// Contiguous matches in `label` rank highest, whole-piece matches in `detail`/`also`/`kind`
+/// outrank any scattered fuzzy match, and `pkg/fuzzy` ranks scattered label matches + highlights.
+priv fn palette_eval(mut m: fuzzy.Matcher, query: str, item: PaletteItem, mut highlights: Vec<u64>) -> u64 {
+    highlights.clear()
+    let trimmed = query.trim()
+    if trimmed == "" { return 0 }
+    let q_lower = std.text.lower(trimmed)
+    let label_lower = std.text.lower(item.label)
+    let detail_lower = std.text.lower(item.detail)
+    let also_lower = std.text.lower(item.also)
+    let kind_lower = std.text.lower(item.kind)
+    let label_bytes = std.bytes.of_str(item.label)
+    let sum: u64 = 0
+    let matched_any = false
+    for word in trimmed.split(" ") {
+        if word == "" { continue }
+        matched_any = true
+        let w_lower = std.text.lower(word)
+        let wbytes = std.bytes.of_str(word)
+        let term_score: u64 = 0
+        let lband = exact_band_in(label_lower, w_lower)
+        if lband > 0 {
+            term_score = if lband == 3 { 4000 } else if lband == 2 { 3500 } else { 3000 }
+            if m.match_indices(wbytes, label_bytes) is .Some(hit) {
+                for pos in hit.positions { push_unique_pos(mut highlights, pos) }
+            }
+        } else if detail_lower != "" && detail_lower.contains(w_lower) {
+            term_score = if detail_lower == w_lower { 2600 } else if exact_band_in(detail_lower, w_lower) >= 2 { 2450 } else { 2300 }
+        } else if also_lower != "" && also_lower.contains(w_lower) {
+            term_score = if whole_word_in(also_lower, w_lower) { 2250 } else if exact_band_in(also_lower, w_lower) >= 2 { 2150 } else { 2000 }
+        } else if kind_lower != "" && kind_lower == w_lower {
+            term_score = 1800
+        } else if m.match_indices(wbytes, label_bytes) is .Some(hit) {
+            // Strictly below all exact/whole-piece bands (1800+) so scattered letters never beat an exact word.
+            let clamped = if hit.score < -400 { -400 } else if hit.score > 1000 { 1000 } else { hit.score }
+            term_score = (clamped + 500).to_u64()
+            for pos in hit.positions { push_unique_pos(mut highlights, pos) }
+        }
+        if term_score == 0 {
+            highlights.clear()
+            return 0
+        }
+        sum += term_score
+    }
+    if !matched_any { return 0 }
+    if label_lower == q_lower { sum + 1200 }
+    else if label_lower.starts_with(q_lower) { sum + 700 }
+    else if label_lower.contains(q_lower) { sum + 350 }
+    else { sum }
+}
+
 /// How well `item` fits what was typed, 0 for not at all. Each word has to be somewhere in it.
 pub fn palette_score(query: str, item: PaletteItem) -> u64 {
-    let q = std.text.lower(query.trim())
-    let label = std.text.lower(item.label)
-    let kind = std.text.lower(item.kind)
-    let rest = std.text.lower("${item.detail} ${item.also}")
-    let sum: u64 = 0
-    for word in q.split(" ") {
-        if word == "" { continue }
-        let s = word_score(word, label)
-        // What isn't its name counts less, and only as a whole piece.
-        if s == 0 && (word == kind || rest.contains(word)) { s = 50 }
-        if s == 0 { return 0 }
-        sum += s
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let hl: Vec<u64> = []
+    palette_eval(mut m, query, item, mut hl)
+}
+
+/// Matched UTF-8 byte offsets in `item.label` for `query` (empty when query is blank or unmatched).
+pub fn palette_match_indices(query: str, item: PaletteItem) -> Vec<u64> {
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let hl: Vec<u64> = []
+    let _ = palette_eval(mut m, query, item, mut hl)
+    hl
+}
+
+/// Splits `text` into contiguous `(matched, slice)` spans given sorted byte offsets `positions`.
+pub fn palette_highlight_runs(text: str, positions: [u64]) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    let n = text.len()
+    if n == 0 { return out }
+    if positions.is_empty() {
+        out.push((false, text.clone()))
+        return out
     }
-    // The words as they were typed, one after the other.
-    if label.starts_with(q) { sum + 500 } else if label.contains(q) { sum + 200 } else { sum }
+    let mark: Vec<bool> = Vec.filled<bool>(n, false)
+    for p in positions {
+        if p < n { mark[p] = true }
+    }
+    let i = 0u64
+    while i < n {
+        let on = mark[i]
+        let from = i
+        i += 1
+        while i < n && (mark[i] == on || (text.byte(i) & 0xC0) == 0x80) { i += 1 }
+        out.push((on, text[from..i].clone()))
+    }
+    out
 }
 
 /// The items that fit `query`, the best first and otherwise as they were. All of them for nothing.
 pub fn palette_find(move items: Vec<PaletteItem>, query: str) -> Vec<PaletteItem> {
     if query.trim() == "" { return move items }
+    let m = fuzzy.Matcher.new(.Insensitive)
     let scores: Vec<u64> = []
+    let hls: Vec<Vec<u64>> = []
     let order: Vec<u64> = []
     for i in 0..items.len() {
-        let s = palette_score(query, items[i])
+        let hl: Vec<u64> = []
+        let s = palette_eval(mut m, query, items[i], mut hl)
         scores.push(s)
+        hls.push(move hl)
         if s == 0 { continue }
         let to = order.len()
         while to > 0 && scores[order[to - 1]] < s { to -= 1 }
         let _ = try order.insert(to, i)
     }
     let out: Vec<PaletteItem> = []
-    for i in order { out.push(items[i].clone()) }
+    for i in order {
+        let it = items[i].clone()
+        it.highlights = hls[i].clone()
+        out.push(move it)
+    }
     out
 }
 
@@ -523,6 +617,7 @@ fn draw_palette(s: Scene, mut v: ui.View<Msg>) {
                 v.on_key(.Tab, NO_MODS, .PaletteStep { down: true })
                 v.on_key(.Tab, ui.Mods { shift: true }, .PaletteStep { down: false })
                 let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), clip_children: true })
+                let label_hit = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.accent), clip_children: true })
                 let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted), clip_children: true })
                 let kind = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.subtle), text_align: .Some(.Right) })
                 let side = ui.Insets { left: 10.0, right: 10.0 }
@@ -538,7 +633,16 @@ fn draw_palette(s: Scene, mut v: ui.View<Msg>) {
                         let more = one_line(x.detail, mut v, 12.0, ui.FACE_REGULAR, 150.0)
                         v.row_at("hit", i, ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, gap: 10.0, style: if i == p.at { on } else { off } }) { mut v =>
                             v.on_click(.PalettePick { at: i })
-                            v.text_box("label", name, .Fill, .Fixed(18.0), label)
+                            if x.highlights.is_empty() || name != x.label {
+                                v.text_box("label", name, .Fill, .Fixed(18.0), label)
+                            } else {
+                                let runs = palette_highlight_runs(name, x.highlights)
+                                v.row("label", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center }) { mut v =>
+                                    for r in 0..runs.len() {
+                                        v.text("s$r", runs[r].1, if runs[r].0 { label_hit } else { label })
+                                    }
+                                }
+                            }
                             if more != "" { v.text("detail", more, quiet) }
                             v.text_box("kind", x.kind, .Fixed(48.0), .Fixed(16.0), kind)
                         }
