@@ -48,6 +48,8 @@ pub struct ToolResult {
     pub failed: bool = false
     pub png: str = ""
     pub replay: str = ""
+    /// Written by the server, not read from a page.
+    pub ours: bool = false
 }
 
 priv fn tool_bad(why:str) -> ToolResult { ToolResult { text:base.own(why),failed:true } }
@@ -80,12 +82,15 @@ priv struct ToolBrowser {
 }
 
 priv fn tool_browser(mut f:Front) -> Option<ToolBrowser> needs { std.sys.Random } {
-    let ctx = hex_id()
+    let kept = f.cfg.pipe && f.cfg.tool_policy.profile != "" && !f.contexts.is_empty()
+    // The first context is the one whose cookies and storage go in the profile's file.
+    let ctx = if kept { f.contexts[0].id.clone() } else { hex_id() }
     if ctx.len() != 32 { return .None }
     let dir = f.cfg.tool_policy.downloads.clone()
     if !f.cfg.pipe && dir != "" { dir = std.path.join(dir,ctx) }
     let downloads = if dir == "" { "{}" } else { "{\"behavior\":\"allow\",\"downloadPath\":${q(dir)}}" }
-    f.contexts.push(Context { id:ctx.clone(), storage:Map.new(), names:Map.new(), downloads })
+    if kept { f.contexts[0].downloads = downloads }
+    else { f.contexts.push(Context { id:ctx.clone(), storage:Map.new(), names:Map.new(), downloads }) }
     .Some(ToolBrowser { context:ctx })
 }
 
@@ -106,16 +111,17 @@ priv fn tool_mask(text:str,masks:Vec<str>) -> str {
 
 priv fn tool_output(browser:ToolBrowser,result:ToolResult) -> ToolResult {
     if browser.masks.is_empty() { return result.clone() }
-    ToolResult { text:tool_mask(result.text,browser.masks),failed:result.failed,replay:tool_mask(result.replay,browser.masks) }
+    ToolResult { text:tool_mask(result.text,browser.masks),failed:result.failed,replay:tool_mask(result.replay,browser.masks),ours:result.ours }
 }
 
 /// Some: answer immediately. None: match the "tool" control frame by
 /// browser.active and seq. Call tool_output on either result before use.
-priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:std.json.Value) -> Option<ToolResult> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+/// `cleared`: the caller has checked --tools against the name its client used.
+priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:std.json.Value,cleared:bool = false) -> Option<ToolResult> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     let ctx = browser.context.clone()
     let tab = browser.tab.clone()
-    let tool = tool_named(name) ?? return .Some(tool_bad("Unknown tool. Request the tool list."))
-    if !f.cfg.tool_policy.allow.is_empty() && !f.cfg.tool_policy.allow.contains(name) { return .Some(tool_bad("Tool not exposed.")) }
+    let tool = tool_named(name) ?? page_log_tool(name) ?? return .Some(tool_bad("Unknown tool. Request the tool list."))
+    if !cleared && !f.cfg.tool_policy.allow.is_empty() && !f.cfg.tool_policy.allow.contains(name) { return .Some(tool_bad("Tool not exposed.")) }
     let why = tool_validate(tool,args)
     if why != "" { return .Some(tool_bad(why)) }
     if !tool_admit(mut f.cfg.tool_policy.rate,std.perf.now_ns()) { return .Some(tool_bad("Busy. Retry in one second.")) }
@@ -127,6 +133,7 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
         if action == "clear" {
             f.contexts[c].cookies = "[]"
             share_cookies(mut f,c,.None)
+            if c == 0 { f.unsaved = true }
             return .Some(ToolResult { text:"Cookies cleared." })
         } else {
             let text = ""
