@@ -8,6 +8,13 @@ pub const DEFAULT_BROWSER_NOT_BUNDLED: i32 = 2
 pub const DEFAULT_BROWSER_UNSUPPORTED: i32 = 3
 pub const DEFAULT_BROWSER_FAILED: i32 = 4
 
+/// Handoff wire token used when a second launch has no URL and only wants to focus the primary.
+pub const HANDOFF_ACTIVATE_MSG: str = "ACTIVATE"
+
+pub const HANDOFF_NO_PRIMARY: i32 = 0
+pub const HANDOFF_DELIVERED: i32 = 1
+pub const HANDOFF_BUSY: i32 = 2
+
 /// Max external URLs drained per UI turn to avoid starving rendering.
 pub const MAX_EXTERNAL_URLS_PER_TURN: u64 = 16
 
@@ -18,6 +25,13 @@ pub enum DefaultBrowserResult {
     NotBundled
     Unsupported
     Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum HandoffSendStatus {
+    NoPrimary
+    Delivered
+    Busy
 }
 
 /// Minimal macOS FFI bridge (`default_browser_mac.m`).
@@ -32,13 +46,15 @@ pub shareable extern service DefaultBrowserHost {
     @target(os: "macos")
     fn set_default_browser() -> i32 = "bloodscape_set_default_browser";
     @target(os: "macos")
-    fn handoff_try_send(sock_path: [u8], url: [u8]) -> i32 = "bloodscape_handoff_try_send";
+    fn handoff_try_send(sock_path: [u8], payload: [u8]) -> i32 = "bloodscape_handoff_try_send";
     @target(os: "macos")
     fn handoff_listen(sock_path: [u8]) -> i32 = "bloodscape_handoff_listen";
     @target(os: "macos")
     fn handoff_accept(listen_fd: i32, mut buf: [u8]) -> u64 = "bloodscape_handoff_accept";
     @target(os: "macos")
     fn handoff_close(listen_fd: i32, sock_path: [u8]) = "bloodscape_handoff_close";
+    @target(os: "macos")
+    fn handoff_raw_send(sock_path: [u8], payload: [u8], delay_ms: u32) -> i32 = "bloodscape_handoff_raw_send";
 }
 
 /// Strictly validates an external URL from macOS `kAEGetURL` or single-instance handoff.
@@ -73,6 +89,14 @@ pub fn decode_default_browser_result(code: i32) -> DefaultBrowserResult {
         DEFAULT_BROWSER_NOT_BUNDLED => .NotBundled
         DEFAULT_BROWSER_UNSUPPORTED => .Unsupported
         _ => .Failed
+    }
+}
+
+pub fn decode_handoff_send_status(code: i32) -> HandoffSendStatus {
+    match code {
+        HANDOFF_DELIVERED => .Delivered
+        HANDOFF_BUSY => .Busy
+        _ => .NoPrimary
     }
 }
 
@@ -115,34 +139,47 @@ pub fn request_default_browser() -> DefaultBrowserResult needs { DefaultBrowserH
     decode_default_browser_result(DefaultBrowserHost.set_default_browser())
 }
 
-/// Attempts to hand off a validated external `http(s)` URL to an already-running instance
-/// listening on `<data_dir>/handoff.sock`. Returns true if the running instance accepted it.
-pub fn try_handoff_url(data_dir: str, url: str) -> bool needs { DefaultBrowserHost } {
-    if !(std.os.target() is .MacOs) { return false }
-    let .Some(valid) = validate_external_url(url) else { return false }
+/// Sends a validated `http(s)` URL (or `HANDOFF_ACTIVATE_MSG` when `url == ""`) to a running
+/// primary listening on `<data_dir>/handoff.sock`.
+/// Distinguishes `.NoPrimary` (safe to start a browser) from `.Delivered` and `.Busy` (must NOT
+/// spawn a duplicate browser).
+pub fn try_handoff_launch(data_dir: str, url: str) -> HandoffSendStatus needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) { return .NoPrimary }
     let sock = handoff_socket_path(data_dir)
-    if sock == "" { return false }
-    DefaultBrowserHost.handoff_try_send(std.bytes.of_str(sock), std.bytes.of_str(valid)) == 1
+    if sock == "" { return .NoPrimary }
+    let payload: str = if url == "" {
+        HANDOFF_ACTIVATE_MSG
+    } else {
+        let .Some(valid) = validate_external_url(url) else { return .NoPrimary }
+        valid
+    }
+    decode_handoff_send_status(DefaultBrowserHost.handoff_try_send(std.bytes.of_str(sock), std.bytes.of_str(payload)))
 }
 
-/// Starts listening on `<sock_path>` (`0600` Unix domain socket) for single-instance handoff.
-/// Returns non-blocking listening fd (`>= 0`), or `-1` on non-macOS / error.
+/// Convenience wrapper for sending a validated external `http(s)` URL.
+pub fn try_handoff_url(data_dir: str, url: str) -> bool needs { DefaultBrowserHost } {
+    if url == "" { return false }
+    try_handoff_launch(data_dir, url) is .Delivered
+}
+
+/// Acquires the exclusive profile lock and starts listening on `<sock_path>` (`0600` Unix socket).
+/// Returns non-blocking listening fd (`>= 0`), or `-1` if another primary holds the lock / error.
 pub fn start_handoff_listener(sock_path: str) -> i32 needs { DefaultBrowserHost } {
     if !(std.os.target() is .MacOs) || sock_path == "" { return -1 }
     DefaultBrowserHost.handoff_listen(std.bytes.of_str(sock_path))
 }
 
-/// Accepts one pending URL from the handoff socket (non-blocking), or `.None`.
+/// Accepts one pending payload from the handoff socket (non-blocking), or `.None`.
 pub fn accept_handoff_url(listen_fd: i32) -> Option<str> needs { DefaultBrowserHost } {
     if !(std.os.target() is .MacOs) || listen_fd < 0 { return .None }
-    let buf: Vec<u8> = std.Vec.filled(MAX_ADDRESS + 1, 0u8)
+    let buf: Vec<u8> = std.Vec.filled(MAX_ADDRESS, 0u8)
     let n = DefaultBrowserHost.handoff_accept(listen_fd, mut buf)
     if n == 0 || n > MAX_ADDRESS { return .None }
     let bytes = std.slice.to_vec(buf.view_range(0, n))
     (try std.text.from_utf8(bytes)).ok()
 }
 
-/// Closes and unlinks the handoff socket listener.
+/// Closes and unlinks the handoff socket listener (only if owned by this process).
 pub fn close_handoff_listener(listen_fd: i32, sock_path: str) needs { DefaultBrowserHost } {
     if !(std.os.target() is .MacOs) || listen_fd < 0 { return }
     DefaultBrowserHost.handoff_close(listen_fd, std.bytes.of_str(sock_path))
