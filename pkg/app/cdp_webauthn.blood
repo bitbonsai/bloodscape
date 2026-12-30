@@ -96,20 +96,35 @@ priv fn canonical_profile_dir(path: str) -> str needs { Sys, std.sys.Fs } {
     out
 }
 
+/// Pure scope computation: derives Keychain namespace from `canonical(user_data_dir) + ":" + profile_key`
+/// when the context is persistent (non-private, non-empty user_data_dir, unowned, non-empty profile_key),
+/// or an ephemeral context-scoped namespace otherwise.
+priv fn webauthn_profile_scope_for(
+    user_data_dir: str,
+    private_clients: bool,
+    ctx_id: str,
+    ctx_owner_none: bool,
+    profile_key: str,
+) -> (str, bool) needs { Sys, std.sys.Fs } {
+    let is_persistent = !private_clients
+        && !user_data_dir.is_empty()
+        && ctx_owner_none
+        && !profile_key.is_empty()
+    let raw = if is_persistent { "${canonical_profile_dir(user_data_dir)}:${profile_key}" } else { "ephemeral:${ctx_id}" }
+    let digest = std.crypto.sha256(raw)
+    let prof_id = webauthn.base64url_encode(digest[0..12])
+    (prof_id, !is_persistent)
+}
+
 /// Stable profile/context Keychain namespace + whether this context is private/ephemeral.
-/// Default context (index 0 with non-empty user_data_dir and non-private) uses stable `canonical(user_data_dir) + ":default"`
-/// so passkeys persist across restarts. Every other context (WebDriver/BiDi/private) is ephemeral.
 priv fn webauthn_profile_scope(f: Front, t: u64) -> (str, bool) needs { Sys, std.sys.Fs } {
     let ctx_id = f.targets[t].ctx
     let ctx_ix = find_context(f, ctx_id)
-    let is_default = !f.cfg.private_clients
-        && !f.cfg.user_data_dir.is_empty()
-        && (ctx_ix is .Some(0))
-        && f.contexts[0].owner.is_none()
-    let raw = if is_default { "${canonical_profile_dir(f.cfg.user_data_dir)}:default" } else { "ephemeral:${ctx_id}" }
-    let digest = std.crypto.sha256(raw)
-    let prof_id = webauthn.base64url_encode(digest[0..12])
-    (prof_id, !is_default)
+    let (owner_none, profile_key) = match ctx_ix {
+        .Some(ci) => (f.contexts[ci].owner.is_none(), f.contexts[ci].profile_key.clone())
+        .None => (false, "")
+    }
+    webauthn_profile_scope_for(f.cfg.user_data_dir, f.cfg.private_clients, ctx_id, owner_none, profile_key)
 }
 
 priv fn send_webauthn_error(mut f: Front, target_host: u64, win: u32, req_id: u64, name: str, message: str) needs { std.sys.Poll, Sys } {
@@ -168,8 +183,10 @@ priv fn front_webauthn_start(mut f: Front, t: u64, v: std.json.Value) needs { st
         return
     }
 
-    // B1: When user_data_dir is empty, refuse create() with NotAllowedError so users never lose passkeys on quit.
-    if kind == "create" && f.cfg.user_data_dir.is_empty() {
+    let (profile_id, ephemeral) = webauthn_profile_scope(f, t)
+
+    // B1: Refuse create() in ephemeral/private/unscoped contexts so users never create disappearing passkeys.
+    if kind == "create" && ephemeral {
         send_webauthn_error(mut f, target_host, win, req_id, "NotAllowedError", "Persistent profile directory (--user-data-dir) is required to create passkeys.")
         return
     }
@@ -214,7 +231,6 @@ priv fn front_webauthn_start(mut f: Front, t: u64, v: std.json.Value) needs { st
     // Parent constructs clientDataJSON from its own trusted origin — never trusts page-provided clientDataJSON.
     let client_kind = if kind == "create" { "create" } else { "get" }
     let client_data_json = webauthn.build_client_data_json(client_kind, challenge, trusted_origin, cross_origin)
-    let (profile_id, ephemeral) = webauthn_profile_scope(f, t)
     let deadline_ns = std.perf.now_ns() + timeout_ms.to_u64() * 1_000_000
 
     if kind == "create" {
