@@ -1,0 +1,277 @@
+namespace web
+
+test "WebAuthn PublicKeyCredential surface and JSON option parsers" {
+    let rt = nav_lab()?
+    defer rt.close()
+    rt.host.platform.webauthn_uvpaa = true
+    assert nav_gives(mut rt, """
+        put([
+            typeof PublicKeyCredential,
+            typeof AuthenticatorResponse,
+            typeof AuthenticatorAttestationResponse,
+            typeof AuthenticatorAssertionResponse,
+            typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable,
+            typeof PublicKeyCredential.isConditionalMediationAvailable,
+            typeof PublicKeyCredential.parseCreationOptionsFromJSON,
+            typeof PublicKeyCredential.parseRequestOptionsFromJSON
+        ].join(','));
+        PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().then(v => put('uvpaa:' + v));
+        PublicKeyCredential.isConditionalMediationAvailable().then(v => put('cond:' + v));
+        const createOpts = PublicKeyCredential.parseCreationOptionsFromJSON({
+            rp: { name: 'Example', id: 'a.test' },
+            user: { id: 'AQID', name: 'alice', displayName: 'Alice' },
+            challenge: 'BAUGBw',
+            pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+            excludeCredentials: [{ type: 'public-key', id: 'CAkK', transports: ['internal'] }]
+        });
+        put([
+            createOpts.challenge instanceof ArrayBuffer,
+            createOpts.challenge.byteLength,
+            createOpts.user.id instanceof ArrayBuffer,
+            createOpts.user.id.byteLength,
+            createOpts.excludeCredentials[0].id instanceof ArrayBuffer,
+            createOpts.excludeCredentials[0].id.byteLength
+        ].join(','));
+        const reqOpts = PublicKeyCredential.parseRequestOptionsFromJSON({
+            challenge: 'AQIDBA',
+            rpId: 'a.test',
+            allowCredentials: [{ type: 'public-key', id: 'BQYH' }]
+        });
+        put([
+            reqOpts.challenge instanceof ArrayBuffer,
+            reqOpts.challenge.byteLength,
+            reqOpts.allowCredentials[0].id instanceof ArrayBuffer,
+            reqOpts.allowCredentials[0].id.byteLength
+        ].join(','));
+    """, "function,function,function,function,function,function,function,function|true,4,true,3,true,3|true,4,true,3|uvpaa:true|cond:false")?
+}
+
+test "WebAuthn create and get flow with SoftAuthenticator, response methods, and toJSON" {
+    let rt = nav_lab()?
+    defer rt.close()
+    rt.host.doc.url = "https://login.example.com/"
+    rt.host.platform.webauthn_soft = .Some(webauthn.SoftAuthenticator.new())
+    assert nav_gives(mut rt, """
+        const challenge = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+        const userId = new Uint8Array([42, 43, 44]);
+        navigator.credentials.create({
+            publicKey: {
+                rp: { name: 'Example', id: 'example.com' },
+                user: { id: userId, name: 'alice', displayName: 'Alice' },
+                challenge,
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                authenticatorSelection: { userVerification: 'required' }
+            }
+        }).then(cred => {
+            const j = cred.toJSON();
+            const cd = JSON.parse(new TextDecoder().decode(cred.response.clientDataJSON));
+            put([
+                cred instanceof PublicKeyCredential,
+                cred instanceof Credential,
+                cred.type,
+                cred.rawId instanceof ArrayBuffer,
+                cred.rawId.byteLength,
+                cred.authenticatorAttachment,
+                Object.keys(cred.getClientExtensionResults()).length,
+                cred.response instanceof AuthenticatorAttestationResponse,
+                cred.response instanceof AuthenticatorResponse,
+                cred.response.attestationObject instanceof ArrayBuffer,
+                cred.response.getTransports().join(','),
+                cred.response.getAuthenticatorData() instanceof ArrayBuffer,
+                cred.response.getPublicKey() instanceof ArrayBuffer,
+                cred.response.getPublicKey().byteLength,
+                cred.response.getPublicKeyAlgorithm(),
+                cd.type,
+                cd.origin,
+                cd.crossOrigin,
+                j.id === cred.id,
+                typeof j.response.attestationObject
+            ].join(','));
+            return navigator.credentials.get({
+                publicKey: {
+                    rpId: 'example.com',
+                    challenge,
+                    allowCredentials: [{ type: 'public-key', id: cred.rawId }],
+                    userVerification: 'required'
+                }
+            });
+        }).then(assertion => {
+            const aj = assertion.toJSON();
+            const cd = JSON.parse(new TextDecoder().decode(assertion.response.clientDataJSON));
+            put([
+                assertion instanceof PublicKeyCredential,
+                assertion.response instanceof AuthenticatorAssertionResponse,
+                assertion.response.authenticatorData instanceof ArrayBuffer,
+                assertion.response.signature instanceof ArrayBuffer,
+                assertion.response.signature.byteLength > 0,
+                assertion.response.userHandle instanceof ArrayBuffer,
+                assertion.response.userHandle.byteLength,
+                cd.type,
+                typeof aj.response.signature
+            ].join(','));
+        }).catch(bad);
+    """, "true,true,public-key,true,32,platform,0,true,true,true,internal,true,true,91,-7,webauthn.create,https://login.example.com,false,true,string|true,true,true,true,true,true,3,webauthn.get,string")?
+}
+
+test "WebAuthn AbortSignal pre-aborted and mid-flight abort rejection" {
+    let rt = nav_lab()?
+    defer rt.close()
+    rt.host.platform.webauthn_bridge = true
+    assert nav_gives(mut rt, """
+        const challenge = new Uint8Array([1, 2, 3, 4]);
+        const pre = new AbortController();
+        pre.abort();
+        navigator.credentials.create({
+            publicKey: {
+                rp: { name: 'A', id: 'a.test' },
+                user: { id: new Uint8Array([1]), name: 'u', displayName: 'U' },
+                challenge,
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }]
+            },
+            signal: pre.signal
+        }).catch(e => put('pre:' + e.name));
+
+        const mid = new AbortController();
+        navigator.credentials.get({
+            publicKey: { rpId: 'a.test', challenge },
+            signal: mid.signal
+        }).catch(e => put('mid:' + e.name));
+        mid.abort();
+    """, "pre:AbortError|mid:AbortError")?
+    assert rt.host.platform.realm.webauthn.pending.is_empty()
+}
+
+test "WebAuthn rejects insecure origin and RP-ID mismatch with SecurityError" {
+    let rt = nav_lab()?
+    defer rt.close()
+    // RP-ID mismatch on secure origin
+    rt.host.doc.url = "https://example.com/"
+    assert nav_gives(mut rt, """
+        const ch = new Uint8Array([9, 8, 7, 6]);
+        navigator.credentials.create({
+            publicKey: {
+                rp: { name: 'Evil', id: 'evil.com' },
+                user: { id: new Uint8Array([1]), name: 'u', displayName: 'U' },
+                challenge: ch,
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }]
+            }
+        }).catch(e => put('rp1:' + e.name));
+        navigator.credentials.get({
+            publicKey: { rpId: 'com', challenge: ch }
+        }).catch(e => put('rp2:' + e.name));
+    """, "rp1:SecurityError|rp2:SecurityError")?
+
+    // Insecure origin (plain HTTP non-localhost) must reject with SecurityError
+    rt.host.doc.url = "http://example.com/"
+    assert nav_gives(mut rt, """
+        const ch2 = new Uint8Array([9, 8, 7, 6]);
+        navigator.credentials.get({
+            publicKey: { rpId: 'example.com', challenge: ch2 }
+        }).catch(e => put('http:' + e.name));
+    """, "http:SecurityError")?
+
+    // PSL public suffix RP IDs (co.uk, github.io) must reject with SecurityError
+    rt.host.doc.url = "https://evil.co.uk/"
+    assert nav_gives(mut rt, """
+        const ch3 = new Uint8Array([9, 8, 7, 6]);
+        navigator.credentials.get({
+            publicKey: { rpId: 'co.uk', challenge: ch3 }
+        }).catch(e => put('psl1:' + e.name));
+    """, "psl1:SecurityError")?
+    rt.host.doc.url = "https://alice.github.io/"
+    assert nav_gives(mut rt, """
+        const ch4 = new Uint8Array([9, 8, 7, 6]);
+        navigator.credentials.create({
+            publicKey: {
+                rp: { name: 'GH', id: 'github.io' },
+                user: { id: new Uint8Array([1]), name: 'u', displayName: 'U' },
+                challenge: ch4,
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }]
+            }
+        }).catch(e => put('psl2:' + e.name));
+    """, "psl2:SecurityError")?
+}
+
+test "WebAuthn rejects unsupported residentKey required and cross-platform attachment" {
+    let rt = nav_lab()?
+    defer rt.close()
+    rt.host.platform.webauthn_bridge = true
+    assert nav_gives(mut rt, """
+        const ch = new Uint8Array([1, 2, 3, 4]);
+        navigator.credentials.create({
+            publicKey: {
+                rp: { name: 'A', id: 'a.test' },
+                user: { id: new Uint8Array([1]), name: 'u', displayName: 'U' },
+                challenge: ch,
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                authenticatorSelection: { residentKey: 'required' }
+            }
+        }).catch(e => put('rk:' + e.name));
+        navigator.credentials.create({
+            publicKey: {
+                rp: { name: 'A', id: 'a.test' },
+                user: { id: new Uint8Array([1]), name: 'u', displayName: 'U' },
+                challenge: ch,
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                authenticatorSelection: { authenticatorAttachment: 'cross-platform' }
+            }
+        }).catch(e => put('cp:' + e.name));
+    """, "rk:NotSupportedError|cp:NotSupportedError")?
+}
+
+test "WebAuthn bridge sends raw challenge, emits cancel on abort, and drops stale post-navigation replies" {
+    let rt = nav_lab()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.com/login"
+    rt.host.platform.webauthn_bridge = true
+    assert nav_gives(mut rt, """
+        const ctrl = new AbortController();
+        navigator.credentials.get({
+            publicKey: { rpId: 'example.com', challenge: new Uint8Array([1, 2, 3, 4]), timeout: 5000 },
+            signal: ctrl.signal
+        }).catch(e => put('aborted:' + e.name));
+        ctrl.abort();
+    """, "aborted:AbortError")?
+    let msgs = rt.host.take_webauthn_requests()
+    assert msgs.len() == 2
+    // First message is webauthn_req with raw base64url challenge (NOT clientDataJSON) and clamped timeoutMs
+    assert msgs[0].contains("\"op\":\"webauthn_req\"")
+    assert msgs[0].contains("\"challenge\":\"AQIDBA\"")
+    assert !msgs[0].contains("\"clientDataJSON\"")
+    assert msgs[0].contains("\"timeoutMs\":5000")
+    // Second message is webauthn_cancel for the aborted request
+    assert msgs[1].contains("\"op\":\"webauthn_cancel\"")
+
+    // Start a request, mutate URL via same-document hash/pushState: route stays valid (origin unchanged)
+    assert nav_gives(mut rt, """
+        navigator.credentials.get({
+            publicKey: { rpId: 'example.com', challenge: new Uint8Array([5, 6, 7, 8]) }
+        }).then(() => put('should-not-deliver'));
+    """, "")?
+    let _ = rt.host.take_webauthn_requests()
+    assert rt.host.platform.webauthn_routes.len() == 1
+    assert rt.host.platform.webauthn_routes[0].nav_origin == "https://example.com"
+    rt.host.doc.url = "https://example.com/login#step2"
+    assert frame_origin(rt.host, rt.host.at) == rt.host.platform.webauthn_routes[0].nav_origin
+
+    // Real document navigation (platform_reset): cancel op emitted and routes cleared
+    platform_reset(mut rt.host.platform)
+    assert rt.host.platform.webauthn_routes.is_empty()
+    let cancel_msgs = rt.host.take_webauthn_requests()
+    assert cancel_msgs.len() == 1 && cancel_msgs[0].contains("\"op\":\"webauthn_cancel\"")
+}
+
+test "WebAuthn rejects cross-origin iframes even with allow attribute" {
+    let p = input_page("<iframe id=f allow=\"publickey-credentials-get 'none'\" sandbox='allow-scripts' srcdoc=\"<script>navigator.credentials.get({publicKey:{rpId:'example.com',challenge:new Uint8Array([1,2,3])}}).catch(e=>parent.postMessage('err:'+e.name,'*'))</script>\"></iframe>")?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    // Sandboxed iframe has opaque origin ("null") != parent origin -> rejected with NotAllowedError or SecurityError
+    let r = p.evaluate("""
+        new Promise(resolve => {
+            addEventListener('message', e => resolve(e.data), { once: true });
+            const f = document.getElementById('f');
+            if (!f) resolve('no-frame');
+        })
+    """)?
+    assert r.contains("err:SecurityError") || r.contains("err:NotAllowedError")
+}

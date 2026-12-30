@@ -1,0 +1,232 @@
+/// Pure Blood WebAuthn Level 2/3 protocol validation, clientDataJSON, authenticatorData,
+/// SPKI DER encoding, and IPC message types.
+namespace webauthn
+
+/// COSE algorithm identifiers commonly used in WebAuthn.
+pub const COSE_ALG_ES256: i32 = -7
+pub const COSE_ALG_RS256: i32 = -257
+
+/// AuthenticatorData flag bits (WebAuthn Level 2/3 §6.1).
+pub const FLAG_UP: u8 = 0x01  // User Present
+pub const FLAG_UV: u8 = 0x04  // User Verified
+pub const FLAG_BE: u8 = 0x08  // Backup Eligibility
+pub const FLAG_BS: u8 = 0x10  // Backup State
+pub const FLAG_AT: u8 = 0x40  // Attested Credential Data included
+pub const FLAG_ED: u8 = 0x80  // Extension Data included
+
+/// Fixed ASN.1 DER SubjectPublicKeyInfo prefix for EC P-256 (prime256v1) uncompressed 65-byte point.
+/// SEQUENCE { SEQUENCE { OID 1.2.840.10045.2.1, OID 1.2.840.10045.3.1.7 }, BIT STRING (0 unused, 65 bytes) }
+priv const P256_SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86,
+    0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A,
+    0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03,
+    0x42, 0x00
+]
+
+pub fn base64url_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .UrlNoPad)
+}
+
+pub fn base64url_decode(s: str) -> Option<Vec<u8>> {
+    if s.is_empty() { return .Some([]) }
+    (try std.enc.base64_decode_vec(s, .UrlNoPad)).ok()
+}
+
+/// Check whether a URL is a trustworthy/secure origin for WebAuthn:
+/// https://, or http:// with localhost / *.localhost / 127.0.0.1 / [::1].
+pub fn is_secure_origin(url_str: str) -> bool {
+    let u = std.url.parse(url_str) ?? return false
+    if u.scheme == "https" { return !u.host.is_empty() }
+    if u.scheme == "http" {
+        let host = u.host.ascii_lower_str()
+        return host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host.ends_with(".localhost")
+    }
+    false
+}
+
+/// Check whether `s` is an IPv4 or IPv6 literal host.
+priv fn is_ip_host(s: str) -> bool {
+    if s.starts_with("[") && s.ends_with("]") { return true }
+    let dots: u32 = 0
+    let all_digits_or_dot = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 46 { dots += 1 }
+        else if b < 48 || b > 57 { all_digits_or_dot = false; break }
+    }
+    all_digits_or_dot && dots == 3
+}
+
+/// Check whether `s` is a syntactically valid ASCII DNS domain name (no spaces, empty labels, leading/trailing dot).
+priv fn is_valid_domain_syntax(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 { return false }
+    if s.starts_with(".") || s.ends_with(".") { return false }
+    let label_len: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 46 {
+            if label_len == 0 || label_len > 63 { return false }
+            label_len = 0
+        } else {
+            let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+            if !ok { return false }
+            label_len += 1
+        }
+    }
+    label_len > 0 && label_len <= 63
+}
+
+/// Validate a Relying Party ID against the caller's origin host per WebAuthn §5.4.1.
+/// - `rp_id` must be a valid domain string (case-insensitive ASCII).
+/// - If `origin_host` is an IP literal, only exact match is allowed.
+/// - Otherwise `rp_id` must equal `origin_host`, or be a registrable domain suffix of `origin_host`
+///   checked against the Public Suffix List (`net.site_of`), rejecting public suffixes like `co.uk` or `github.io`.
+pub fn validate_rp_id(origin_host: str, rp_id: str) -> bool {
+    let raw_host = origin_host.ascii_lower_str()
+    let raw_rp = rp_id.ascii_lower_str()
+    if raw_host.is_empty() || raw_rp.is_empty() { return false }
+    if is_ip_host(raw_host) {
+        return raw_rp == raw_host
+    }
+    let host = if raw_host.ends_with(".") { raw_host[..raw_host.len() - 1].clone() } else { raw_host }
+    let rp = if raw_rp.ends_with(".") { raw_rp[..raw_rp.len() - 1].clone() } else { raw_rp }
+    if !is_valid_domain_syntax(host) || !is_valid_domain_syntax(rp) { return false }
+    if rp == host { return true }
+    // Subdomain suffix match: must contain a dot and must not be shorter than the registrable domain (eTLD+1).
+    if !rp.contains(".") { return false }
+    let suffix = ".${rp}"
+    if !host.ends_with(suffix) { return false }
+    let site = net.site_of(host)
+    if site.is_empty() { return false }
+    rp == site || (rp.len() > site.len() && rp.ends_with(".${site}"))
+}
+
+/// Default effective domain RP ID from an origin URL.
+pub fn default_rp_id(url_str: str) -> Option<str> {
+    let u = std.url.parse(url_str) ?? return .None
+    if u.host.is_empty() { return .None }
+    .Some(u.host.ascii_lower_str())
+}
+
+/// Build WebAuthn `clientDataJSON` UTF-8 string.
+/// `kind` must be `"create"` or `"get"`.
+pub fn build_client_data_json(kind: str, challenge: [u8], origin: str, cross_origin: bool) -> str {
+    let ch = base64url_encode(challenge)
+    let co = if cross_origin { "true" } else { "false" }
+    "{\"type\":\"webauthn.${kind}\",\"challenge\":${std.json.encode(ch)},\"origin\":${std.json.encode(origin)},\"crossOrigin\":${co}}"
+}
+
+/// Encode a 65-byte uncompressed P-256 EC point (`04 || X(32) || Y(32)`) as ASN.1 DER SubjectPublicKeyInfo (91 bytes).
+pub fn p256_spki_der(uncompressed_point: [u8]) -> Option<Vec<u8>> {
+    if uncompressed_point.len() != 65 || uncompressed_point[0] != 0x04 { return .None }
+    let out = std.bytes.Bytes.with_capacity(91)
+    out.push_bytes(P256_SPKI_PREFIX)
+    out.push_bytes(uncompressed_point)
+    .Some(out.into_vec())
+}
+
+/// Build WebAuthn `authenticatorData` bytes.
+/// If `uncompressed_point` is 65 bytes (`04 || X || Y`) and `cred_id` is non-empty, sets `AT` flag
+/// and appends attestedCredentialData (16-byte zero AAGUID + 2-byte len + cred_id + COSE_Key P-256).
+pub fn build_auth_data(rp_id: str, up: bool, uv: bool, be: bool, bs: bool, sign_count: u32, cred_id: [u8], uncompressed_point: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(37 + cred_id.len() + 96)
+    let rp_hash = std.crypto.sha256(rp_id)
+    out.push_bytes(rp_hash)
+    let flags: u8 = 0
+    if up { flags |= FLAG_UP }
+    if uv { flags |= FLAG_UV }
+    if be { flags |= FLAG_BE }
+    if bs { flags |= FLAG_BS }
+    let has_at = uncompressed_point.len() == 65 && uncompressed_point[0] == 0x04 && !cred_id.is_empty() && cred_id.len() <= 1023
+    if has_at { flags |= FLAG_AT }
+    out.push_byte(flags)
+    out.push_u32_be(sign_count)
+    if has_at {
+        // 16-byte AAGUID (all zeros for "none" attestation)
+        for _ in 0..16 { out.push_byte(0) }
+        out.push_u16_be(cred_id.len().to_u16())
+        out.push_bytes(cred_id)
+        let cose = cbor_encode_cose_p256(uncompressed_point[1..33], uncompressed_point[33..65])
+        out.push_bytes(cose)
+    }
+    out.into_vec()
+}
+
+/// Parse an attestationObject's authData to extract the 32-byte rpIdHash, flags, and signCount.
+pub struct AuthDataSummary {
+    pub rp_id_hash: Vec<u8>
+    pub flags: u8
+    pub sign_count: u32
+}
+
+pub fn parse_auth_data_header(auth_data: [u8]) -> Option<AuthDataSummary> {
+    if auth_data.len() < 37 { return .None }
+    let rp_id_hash = std.slice.to_vec(auth_data[0..32])
+    let flags = auth_data[32]
+    let sign_count = (auth_data[33].to_u32() << 24)
+        | (auth_data[34].to_u32() << 16)
+        | (auth_data[35].to_u32() << 8)
+        | auth_data[36].to_u32()
+    .Some(AuthDataSummary { rp_id_hash: move rp_id_hash, flags, sign_count })
+}
+
+/// Pack a list of UTF-8 credential ID strings into length-prefixed binary (`u16_be len || bytes`) for FFI.
+pub fn pack_id_list(ids: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        if id.is_empty() || id.len() > 255 { continue }
+        out.push_u16_be(id.len().to_u16())
+        out.push_str(id)
+    }
+    out.into_vec()
+}
+
+/// IPC request/response payloads between sandboxed page process and unsandboxed parent process.
+pub struct CreateRequest {
+    pub id: u64 = 0
+    pub profile_id: str = "default"
+    pub ephemeral: bool = false
+    pub rp_id: str = ""
+    pub user_id_b64: str = ""
+    pub user_name: str = ""
+    pub client_data_json: str = ""
+    pub require_uv: bool = true
+    pub timeout_ms: u32 = 60000
+    pub exclude_ids_b64: Vec<str> = []
+}
+
+pub struct CreateResult {
+    pub cred_id_b64: str = ""
+    pub client_data_json: str = ""
+    pub attestation_object_b64: str = ""
+    pub auth_data_b64: str = ""
+    pub spki_b64: str = ""
+    pub alg: i32 = COSE_ALG_ES256
+    pub transports: Vec<str> = []
+    pub attachment: str = "platform"
+}
+
+pub struct GetRequest {
+    pub id: u64 = 0
+    pub profile_id: str = "default"
+    pub ephemeral: bool = false
+    pub rp_id: str = ""
+    pub client_data_json: str = ""
+    pub require_uv: bool = true
+    pub timeout_ms: u32 = 60000
+    pub allow_ids_b64: Vec<str> = []
+}
+
+pub struct GetResult {
+    pub cred_id_b64: str = ""
+    pub client_data_json: str = ""
+    pub auth_data_b64: str = ""
+    pub signature_b64: str = ""
+    pub user_handle_b64: str = ""
+    pub attachment: str = "platform"
+}
+
+pub struct AuthError {
+    pub name: str = "NotAllowedError"
+    pub message: str = ""
+}

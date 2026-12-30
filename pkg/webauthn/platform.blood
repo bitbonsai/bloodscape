@@ -1,0 +1,265 @@
+/// Sandbox-safe macOS platform authenticator FFI bridge + pure-Blood software authenticator.
+/// Native FFI requires `webauthn.Native` capability (only granted to unsandboxed parent process, never to pkg/engine).
+namespace webauthn
+
+pub shareable extern service Native {
+    @target(os: "macos")
+    fn is_uvpaa() -> u32 = "bloodscape_webauthn_is_uvpaa"
+    @target(os: "macos")
+    fn start_create(req_id: u64, profile_id: [u8], ephemeral: u32, rp_id: [u8], cred_id: [u8], exclude_packed: [u8], timeout_ms: u32) -> i32 = "bloodscape_webauthn_start_create"
+    @target(os: "macos")
+    fn start_get(req_id: u64, profile_id: [u8], ephemeral: u32, rp_id: [u8], allow_packed: [u8], data: [u8], timeout_ms: u32) -> i32 = "bloodscape_webauthn_start_get"
+    @target(os: "macos")
+    fn poll(mut out_req_id: u64, mut out_rc: i32, mut out_uv: u32, mut out_data: [u8], mut out_cred: [u8], mut out_cred_len: u32) -> i32 = "bloodscape_webauthn_poll"
+    @target(os: "macos")
+    fn cancel(req_id: u64) = "bloodscape_webauthn_cancel"
+    @target(os: "macos")
+    fn delete_key(profile_id: [u8], ephemeral: u32, rp_id: [u8], cred_id: [u8]) -> i32 = "bloodscape_webauthn_delete_key"
+}
+
+/// Check if a user-verifying platform authenticator is available on this OS.
+/// Returns `false` cleanly on Linux and non-macOS targets.
+pub fn is_platform_uv_available() -> bool needs { Native } {
+    if std.os.target() is .MacOs {
+        return Native.is_uvpaa() != 0
+    }
+    false
+}
+
+/// Start an async macOS platform create request off the main event loop.
+/// Returns `Ok(())` when launched on background queue, or `Err(AuthError)` immediately if unsupported/busy.
+pub fn platform_start_create(req: CreateRequest, cred_id: [u8]) needs { Native } fails { AuthError } {
+    if !(std.os.target() is .MacOs) {
+        fail AuthError { name: "NotAllowedError", message: "Platform authenticator is not available on this OS." }
+    }
+    let cred_b64 = base64url_encode(cred_id)
+    let prof_bytes = std.bytes.of_str(if req.profile_id.is_empty() { "default" } else { req.profile_id })
+    let rp_bytes = std.bytes.of_str(req.rp_id)
+    let cred_bytes = std.bytes.of_str(cred_b64)
+    let excl = pack_id_list(req.exclude_ids_b64)
+    let eph: u32 = if req.ephemeral { 1 } else { 0 }
+    let rc = Native.start_create(req.id, prof_bytes, eph, rp_bytes, cred_bytes, excl, req.timeout_ms)
+    if rc == -9 {
+        fail AuthError { name: "InvalidStateError", message: "A WebAuthn request is already pending." }
+    }
+    if rc != 0 {
+        fail AuthError { name: "NotAllowedError", message: "Failed to start platform authenticator request." }
+    }
+}
+
+/// Start an async macOS platform get request off the main event loop.
+/// `signed_auth_data` must be `build_auth_data(req.rp_id, true, true, true, false, 0, [], [])`
+/// (signCount = 0 so RPs never treat constant counter as cloned authenticator).
+pub fn platform_start_get(req: GetRequest, auth_data: [u8]) needs { Native } fails { AuthError } {
+    if !(std.os.target() is .MacOs) {
+        fail AuthError { name: "NotAllowedError", message: "Platform authenticator is not available on this OS." }
+    }
+    if req.allow_ids_b64.is_empty() {
+        fail AuthError { name: "NotAllowedError", message: "No matching platform credential." }
+    }
+    let client_hash = std.crypto.sha256(req.client_data_json)
+    let msg = std.bytes.Bytes.with_capacity(auth_data.len() + 32)
+    msg.push_bytes(auth_data)
+    msg.push_bytes(client_hash)
+    let prof_bytes = std.bytes.of_str(if req.profile_id.is_empty() { "default" } else { req.profile_id })
+    let rp_bytes = std.bytes.of_str(req.rp_id)
+    let allow = pack_id_list(req.allow_ids_b64)
+    let eph: u32 = if req.ephemeral { 1 } else { 0 }
+    let rc = Native.start_get(req.id, prof_bytes, eph, rp_bytes, allow, msg.view_of(), req.timeout_ms)
+    if rc == -9 {
+        fail AuthError { name: "InvalidStateError", message: "A WebAuthn request is already pending." }
+    }
+    if rc != 0 {
+        fail AuthError { name: "NotAllowedError", message: "Failed to start platform authenticator request." }
+    }
+}
+
+pub struct PollOutcome {
+    pub req_id: u64 = 0
+    pub rc: i32 = 0
+    pub uv: bool = false
+    pub data: Vec<u8> = []
+    pub matched_cred: str = ""
+}
+
+/// Non-blocking poll for completion of the active async platform request.
+pub fn platform_poll() -> Option<PollOutcome> needs { Native } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let req_id: u64 = 0
+    let rc: i32 = 0
+    let uv: u32 = 0
+    let data: Vec<u8> = []
+    for _ in 0..80 { data.push(0) }
+    let cred: Vec<u8> = []
+    for _ in 0..256 { cred.push(0) }
+    let cred_len: u32 = 0
+    let ready = Native.poll(mut req_id, mut rc, mut uv, mut data, mut cred, mut cred_len)
+    if ready != 1 { return .None }
+    let out_len: u64 = if rc > 0 && rc <= 80 { rc.to_u64() } else { 0 }
+    let sliced = std.slice.to_vec(data[0..out_len])
+    let clen = std.num.min(cred_len.to_u64(), 256)
+    let matched = if clen > 0 { (try std.text.from_utf8_slice(cred[0..clen])).ok() ?? "" } else { "" }
+    .Some(PollOutcome {
+        req_id
+        rc
+        uv: uv != 0
+        data: move sliced
+        matched_cred: move matched
+    })
+}
+
+/// Cancel an active platform request (invalidates LAContext immediately).
+pub fn platform_cancel(req_id: u64) needs { Native } {
+    if std.os.target() is .MacOs {
+        Native.cancel(req_id)
+    }
+}
+
+/// Delete a stored Keychain / ephemeral passkey (used on post-cancel cleanup).
+pub fn platform_delete_key(profile_id: str, ephemeral: bool, rp_id: str, cred_id_b64: str) needs { Native } {
+    if std.os.target() is .MacOs {
+        let prof = std.bytes.of_str(if profile_id.is_empty() { "default" } else { profile_id })
+        let rp = std.bytes.of_str(rp_id)
+        let cid = std.bytes.of_str(cred_id_b64)
+        let _ = Native.delete_key(prof, if ephemeral { 1 } else { 0 }, rp, cid)
+    }
+}
+
+/// Finish building a `CreateResult` from a completed `PollOutcome` (`signCount = 0`).
+pub fn finish_platform_create(rp_id: str, client_data_json: str, cred_id: [u8], outcome: PollOutcome) -> CreateResult fails { AuthError } {
+    if outcome.rc == -8 {
+        fail AuthError { name: "InvalidStateError", message: "An excluded credential already exists on this authenticator." }
+    }
+    if outcome.rc != 65 || outcome.data.len() != 65 {
+        fail AuthError { name: "NotAllowedError", message: "The operation either timed out or was not allowed." }
+    }
+    let spki = p256_spki_der(outcome.data) ?? fail AuthError { name: "OperationError", message: "Invalid P-256 public key." }
+    // signCount = 0 (no persistent monotonic counter; avoids cloned-authenticator false positives).
+    let auth_data = build_auth_data(rp_id, true, outcome.uv, true, false, 0, cred_id, outcome.data)
+    let attestation = cbor_encode_attestation_none(auth_data)
+    CreateResult {
+        cred_id_b64: base64url_encode(cred_id)
+        client_data_json: client_data_json.clone()
+        attestation_object_b64: base64url_encode(attestation)
+        auth_data_b64: base64url_encode(auth_data)
+        spki_b64: base64url_encode(spki)
+        alg: COSE_ALG_ES256
+        transports: ["internal"]
+        attachment: "platform"
+    }
+}
+
+/// Finish building a `GetResult` from a completed `PollOutcome`.
+pub fn finish_platform_get(client_data_json: str, auth_data: [u8], outcome: PollOutcome) -> GetResult fails { AuthError } {
+    if outcome.rc <= 0 || outcome.data.is_empty() || outcome.matched_cred.is_empty() {
+        fail AuthError { name: "NotAllowedError", message: "The operation either timed out or was not allowed." }
+    }
+    GetResult {
+        cred_id_b64: outcome.matched_cred.clone()
+        client_data_json: client_data_json.clone()
+        auth_data_b64: base64url_encode(auth_data)
+        signature_b64: base64url_encode(outcome.data)
+        user_handle_b64: ""
+        attachment: "platform"
+    }
+}
+
+/// Pure-Blood in-memory software authenticator (P-256 via pkg/webcrypto) for deterministic tests
+/// and cross-platform verification without touching OS Keychain.
+pub struct SoftCredential {
+    pub profile_id: str = "default"
+    pub rp_id: str = ""
+    pub cred_id: Vec<u8> = []
+    pub cred_id_b64: str = ""
+    pub user_id: Vec<u8> = []
+    pub secret: [u8; 32] = [0; 32]
+    pub point: Vec<u8> = []
+    pub sign_count: u32 = 0
+}
+
+pub struct SoftAuthenticator {
+    pub creds: Vec<SoftCredential> = []
+    pub next_seed: u64 = 1
+}
+
+pub fn SoftAuthenticator.new() -> SoftAuthenticator {
+    SoftAuthenticator { creds: [], next_seed: 1 }
+}
+
+priv fn soft_bytes(mut a: SoftAuthenticator, tag: str) -> [u8; 32] {
+    let n = a.next_seed
+    a.next_seed += 1
+    std.crypto.sha256("bloodscape-soft-webauthn:${tag}:${n}")
+}
+
+pub fn SoftAuthenticator.create(mut a: SoftAuthenticator, req: CreateRequest) -> CreateResult fails { AuthError } {
+    let prof = if req.profile_id.is_empty() { "default" } else { req.profile_id.clone() }
+    for ex in req.exclude_ids_b64 {
+        for c in a.creds {
+            if c.profile_id == prof && c.rp_id == req.rp_id && c.cred_id_b64 == ex {
+                fail AuthError { name: "InvalidStateError", message: "Excluded credential already registered." }
+            }
+        }
+    }
+    let cred_arr = soft_bytes(mut a, "cred")
+    let cred_id = std.slice.to_vec(cred_arr)
+    let cred_b64 = base64url_encode(cred_id)
+    let secret = soft_bytes(mut a, "key")
+    let key = webcrypto.Key { curve: "P-256", secret: std.slice.to_vec(secret) }
+    if !webcrypto.validate(mut key) || key.point.len() != 65 {
+        fail AuthError { name: "OperationError", message: "Failed to derive P-256 key." }
+    }
+    let spki = p256_spki_der(key.point) ?? fail AuthError { name: "OperationError", message: "Failed to encode SPKI." }
+    // signCount = 0 per WebAuthn spec when authenticator does not maintain a monotonic hardware counter.
+    let auth_data = build_auth_data(req.rp_id, true, req.require_uv, true, false, 0, cred_id, key.point)
+    let attestation = cbor_encode_attestation_none(auth_data)
+    let user_id = base64url_decode(req.user_id_b64) ?? []
+    a.creds.push(SoftCredential {
+        profile_id: prof
+        rp_id: req.rp_id.clone()
+        cred_id: move cred_id
+        cred_id_b64: cred_b64.clone()
+        user_id: move user_id
+        secret
+        point: key.point.clone()
+        sign_count: 0
+    })
+    CreateResult {
+        cred_id_b64: move cred_b64
+        client_data_json: req.client_data_json.clone()
+        attestation_object_b64: base64url_encode(attestation)
+        auth_data_b64: base64url_encode(auth_data)
+        spki_b64: base64url_encode(spki)
+        alg: COSE_ALG_ES256
+        transports: ["internal"]
+        attachment: "platform"
+    }
+}
+
+pub fn SoftAuthenticator.get(mut a: SoftAuthenticator, req: GetRequest) -> GetResult fails { AuthError } {
+    let prof = if req.profile_id.is_empty() { "default" } else { req.profile_id }
+    let idx: Option<u64> = .None
+    for i in 0..a.creds.len() {
+        if a.creds[i].profile_id != prof || a.creds[i].rp_id != req.rp_id { continue }
+        if req.allow_ids_b64.is_empty() || req.allow_ids_b64.contains(a.creds[i].cred_id_b64) {
+            idx = .Some(i)
+            break
+        }
+    }
+    let i = idx ?? fail AuthError { name: "NotAllowedError", message: "No matching credential found." }
+    let auth_data = build_auth_data(req.rp_id, true, req.require_uv, true, false, 0, [], [])
+    let client_hash = std.crypto.sha256(req.client_data_json)
+    let msg = std.bytes.Bytes.with_capacity(auth_data.len() + 32)
+    msg.push_bytes(auth_data)
+    msg.push_bytes(client_hash)
+    let digest = std.crypto.sha256(msg.view_of())
+    let sig = webcrypto.ecdsa_p256_sign(a.creds[i].secret, digest)
+    GetResult {
+        cred_id_b64: a.creds[i].cred_id_b64.clone()
+        client_data_json: req.client_data_json.clone()
+        auth_data_b64: base64url_encode(auth_data)
+        signature_b64: base64url_encode(sig)
+        user_handle_b64: base64url_encode(a.creds[i].user_id)
+        attachment: "platform"
+    }
+}
