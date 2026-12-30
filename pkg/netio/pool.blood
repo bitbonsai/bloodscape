@@ -13,6 +13,8 @@ namespace net
 /// How long a page keeps a connection to itself after its last answer.
 priv const LEND_NS: u64 = 250_000_000
 priv const SPARE_MAX: u64 = 64
+/// Max concurrent in-flight speculative preconnects per page loop.
+priv const PRECONNECT_MAX_INFLIGHT: u64 = 2
 
 /// The machine's trusted certificates. Reading them takes over 100 ms, a copy a few microseconds.
 pub struct Trust { store: Vec<tls.TrustStore> = [], loads: u64 = 0 }
@@ -107,6 +109,14 @@ priv fn Desk.put_spare(mut d: Desk, mut from: Vec<Spare>) needs { std.sys.Net } 
     }
 }
 
+/// Whether a non-expired spare connection matching `w` is already waiting in `d`.
+priv fn Desk.has_spare(d: Desk, w: Wanted, now: u64) -> bool {
+    for i in 0..d.spare.len_linear() {
+        if d.spare[i].until_ns > now && w.fits(d.spare[i]) { return true }
+    }
+    false
+}
+
 /// None or one: the one used last, which its server has most likely not closed.
 priv fn Desk.take_spare(mut d: Desk, w: Wanted, now: u64) -> Vec<Spare> needs { std.sys.Net } {
     let _ = d.sweep(now)
@@ -139,9 +149,10 @@ priv fn Io.top_site(io: Io, j: u32) -> str {
 priv fn Io.conn_spare(io: Io, c: u64) -> bool {
     if !io.shares() { return false }
     let x: view Conn = io.conns[c]
-    x.live && x.stage == .Ready && x.via == .Direct && x.ws == NONE && x.used && !x.mixed && !x.site.is_empty()
+    x.live && x.stage == .Ready && x.via == .Direct && x.ws == NONE && (x.used || x.preconnect) && !x.mixed && !x.site.is_empty()
         && x.job == NONE && x.streams.is_empty() && !x.drain && !x.writing
         && x.rx.is_empty() && x.mid.is_empty() && x.tx.is_empty()
+        && (!x.secure || !x.inner.is_empty())
         && (x.inner.is_empty() || x.inner[0].step == .Open) && (x.h2.is_empty() || !x.h2[0].draining())
 }
 
@@ -194,6 +205,8 @@ pub fn Io.conn_borrow(mut io: Io, g: u32, j: u32) -> bool
         let Spare { conn, .. } = move s
         let ci = io.conn_place(move conn, g)
         let c = ci.to_u64()
+        io.conns[c].preconnect = false
+        io.conns[c].used = true
         io.conns[c].deadline_ns = io.now + IDLE_NS
         // As if this page had looked the name up itself.
         let host = io.conns[c].host.clone()
@@ -257,4 +270,45 @@ pub fn Io.share_name(mut io: Io, host: str, addrs: Vec<std.sys.IpAddr>, ttl_s: u
     if !io.shares() || addrs.is_empty() { return }
     let e = DnsEntry { addrs: addrs.clone(), until_ns: io.now + ttl_s * SEC }
     io.desk[0].with_mutex({ mut d => d.names.put(host, e) })
+}
+
+/// Speculatively resolve DNS and open a TCP + TLS (+ HTTP/2 preface) connection into the active
+/// Profile's `Desk` spare pool. Never sends an HTTP request or cookies.
+/// Respects offline mode, `http(s)`-only filtering, request/origin policy, native ad/tracker
+/// blocklist, `is_public` home-network isolation, deduplication, and in-flight concurrency cap.
+pub fn Io.preconnect(mut io: Io, url: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !io.desk.is_empty_linear() && !io.shares() { return }
+    let .Some(u) = (try std.url.parse(url)).ok() else { return }
+    if !(u.scheme is "http" | "https") || u.host.is_empty() || !u.userinfo.is_empty() { return }
+    if !origin_allowed(io.config, u) || request_blocked(io.config, u.host, "GET", .Document) { return }
+    // Never speculatively connect to a blocked ad or tracker domain.
+    if io.blocklist.matches_host(u.host) { return }
+    let secure = u.scheme == "https"
+    let port = u.port ?? (if secure { 443u16 } else { 80u16 })
+    let site = cookie_site(u.text)
+    if site.is_empty() { return }
+    let guarded = io.config.guard_home && io.exposed
+    let public_only = guarded || !io.config.allow_private
+    if public_only && host_ip(u.host) is .Some(ip) && !is_public(ip) { return }
+    if io.open >= MAX_SOCKETS { return }
+    let inflight: u64 = 0
+    for i in 0..io.conns.len_linear() {
+        if !io.conns[i].live { continue }
+        if io.conns[i].preconnect && io.conns[i].stage != .Ready { inflight += 1 }
+        if io.conns[i].host == u.host && io.conns[i].port == port && io.conns[i].secure == secure {
+            if io.conns[i].preconnect || (io.conns[i].stage == .Ready && (io.conns[i].site == site || io.conns[i].site.is_empty())) {
+                return
+            }
+        }
+    }
+    if inflight >= PRECONNECT_MAX_INFLIGHT { return }
+    if io.shares() {
+        let w = Wanted { site: site.clone(), host: u.host.clone(), port, secure, public: public_only, h2: io.config.http2 }
+        let now = io.now
+        if io.desk[0].with_mutex({ d => d.has_spare(w, now) }) { return }
+    }
+    if secure { io.load_roots() }
+    let ci = io.conn_open(NONE, u.host, port, secure, NONE, guarded)
+    io.conns[ci.to_u64()].preconnect = true
+    io.conns[ci.to_u64()].site = move site
 }
