@@ -332,3 +332,142 @@ test "Cmd+S sidebar resize keeps Device Mode frame_view at emulated device and r
     assert !s.browser.device.active
     assert sent(mut s).contains("\"width\":1200")
 }
+
+test "Split View resize and Cmd+S keep Device Mode scoped to the focused pane" {
+    let s = at("https://example.com/")
+    s.wide = 1200.0
+    s.high = 900.0
+    s.scale = 2.0
+    s.browser.page.session = "S_LEFT"
+    s.browser.page.resizing = false
+    let _ = sent(mut s)
+
+    does(mut s, .SplitToggle)
+    assert s.browser.beside.is_some()
+    s.browser.page.state = .Live
+    s.browser.page.session = "S_RIGHT"
+    s.browser.page.url = "https://right.example/"
+    s.browser.page.landed = true
+    s.browser.page.resizing = false
+    s.browser.at_beside({ mut b => b.page.resizing = false })
+    let _ = sent(mut s)
+
+    // Enable Device Mode on the focused (right) pane.
+    does(mut s, .DeviceToggle)
+    assert s.browser.device_on() && s.browser.device.tab == s.browser.tab
+    let _ = sent(mut s)
+    s.browser.page.resizing = false
+    s.browser.at_beside({ mut b => b.page.resizing = false })
+
+    // Window resize: beside pane (S_LEFT) gets its normal split width with mobile:false; never phone viewport.
+    s.wide = 1400.0
+    s.fit_pages()
+    let resize_out = sent(mut s)
+    assert told(resize_out, "S_LEFT", "\"mobile\":false") == 1
+    assert told(resize_out, "S_LEFT", "\"width\":393") == 0
+    assert told(resize_out, "S_LEFT", "\"mobile\":true") == 0
+    assert told(resize_out, "S_RIGHT", "setDeviceMetricsOverride") == 0
+
+    // Cmd+S sidebar toggle off: beside pane (S_LEFT) widens to half of 1400px with mobile:false; focused stays in Device Mode.
+    s.browser.at_beside({ mut b => b.page.resizing = false })
+    s.sidebar = false
+    s.fit_pages()
+    let side_out = sent(mut s)
+    assert told(side_out, "S_LEFT", "\"width\":699") == 1 && told(side_out, "S_LEFT", "\"mobile\":false") == 1
+    assert told(side_out, "S_LEFT", "\"width\":393") == 0
+    assert told(side_out, "S_RIGHT", "setDeviceMetricsOverride") == 0
+    assert s.browser.device_on()
+}
+
+test "closing Split View with Device Mode on keeps focused pane Device Mode intact and restores cleanly on exit" {
+    let s = at("https://example.com/")
+    s.wide = 1200.0
+    s.high = 900.0
+    s.scale = 2.0
+    s.browser.page.session = "S_LEFT"
+    s.browser.page.resizing = false
+    let _ = sent(mut s)
+
+    does(mut s, .SplitToggle)
+    s.browser.page.state = .Live
+    s.browser.page.session = "S_RIGHT"
+    s.browser.page.url = "https://right.example/"
+    s.browser.page.landed = true
+    s.browser.page.resizing = false
+    s.browser.at_beside({ mut b => b.page.resizing = false })
+    let _ = sent(mut s)
+
+    // Enable Device Mode on focused pane (S_RIGHT).
+    does(mut s, .DeviceToggle)
+    assert s.browser.device_on()
+    let _ = sent(mut s)
+    s.browser.page.resizing = false
+    s.browser.at_beside({ mut b => b.page.resizing = false })
+
+    // Close split: beside pane (S_LEFT) is demoted without clearing S_RIGHT's Device Mode or leaking UA clear to S_LEFT.
+    does(mut s, .SplitToggle)
+    assert s.browser.beside.is_none()
+    assert s.browser.device_on()
+    let close_out = sent(mut s)
+    assert told(close_out, "S_LEFT", "setUserAgentOverride") == 0
+    assert told(close_out, "S_LEFT", "\"mobile\":true") == 0
+
+    // Exiting Device Mode now restores S_RIGHT's full window viewport and desktop UA cleanly.
+    s.browser.page.resizing = false
+    does(mut s, .DeviceToggle)
+    assert !s.browser.device_on() && !s.browser.device.active
+    let exit_out = sent(mut s)
+    assert told(exit_out, "S_RIGHT", "\"mobile\":false") == 1
+    assert told(exit_out, "S_RIGHT", "\"userAgent\":\"\"") == 1
+}
+
+test "late Resized reply for a background tab does not leak Device Mode mobile metrics to it" {
+    let s = at("https://example.com/")
+    s.browser.page.session = "S_BG"
+    s.browser.page.resizing = false
+    let _ = sent(mut s)
+
+    // Trigger an in-flight resize on tab 1 (S_BG) so a .Resized Wait exists for tab 1.
+    s.browser.resize(View { w: 900, h: 700, scale: 2.0 })
+    let bg_out = sent(mut s)
+    let bg_rid = id_of(bg_out, "Emulation.setDeviceMetricsOverride")
+    assert bg_rid != 0 && s.browser.page.resizing
+
+    // Open tab 2 (demotes tab 1 to background held list) and make tab 2 live.
+    does(mut s, .NewTab)
+    s.browser.page.state = .Live
+    s.browser.page.session = "S_FG"
+    s.browser.page.resizing = false
+    let _ = sent(mut s)
+
+    // Enable Device Mode on tab 2 (S_FG).
+    does(mut s, .DeviceToggle)
+    assert s.browser.device_on()
+    let _ = sent(mut s)
+
+    // Late .Resized reply arrives for background tab 1 (S_BG) while tab 2 is in Device Mode.
+    s.browser.hear(.Reply { id: bg_rid, failed: false, body: std.json.Value.Null })
+    let late_out = sent(mut s)
+    assert told(late_out, "S_BG", "\"mobile\":true") == 0
+    assert told(late_out, "S_BG", "\"width\":393") == 0
+    assert s.browser.device_on()
+}
+
+test "custom preset names clip safely at UTF-8 char boundary on save and decode" {
+    // 63 ASCII 'a' + 2-byte 'é' = 65 bytes; byte 64 splits 'é'.
+    let prefix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert prefix.len() == 63
+    let raw = "${prefix}é"
+    assert raw.len() == 65
+
+    let d = DeviceModeState {}
+    let .Some(id) = d.save_custom(raw) else { assert false; return }
+    assert id != "" && d.custom_presets.len() == 1
+    assert d.custom_presets[0].name == prefix
+    assert d.preset_name == prefix
+
+    let json = "{\"version\":1,\"presets\":[{\"id\":\"custom:utf8\",\"name\":${quoted(raw)},\"width\":393,\"height\":852,\"dpr\":3,\"mobile\":true,\"ua\":\"ios\"}]}"
+    let decoded = decode_custom_presets(json)
+    assert decoded.len() == 1
+    assert decoded[0].name == prefix
+}
