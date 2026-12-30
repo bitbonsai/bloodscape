@@ -1,0 +1,182 @@
+/// macOS default browser registration, strict external URL validation, `kAEGetURL` intake,
+/// and single-instance Unix-socket handoff (strictly under the user's profile dir, `0600`).
+namespace shell
+
+pub const DEFAULT_BROWSER_OK: i32 = 0
+pub const DEFAULT_BROWSER_ALREADY: i32 = 1
+pub const DEFAULT_BROWSER_NOT_BUNDLED: i32 = 2
+pub const DEFAULT_BROWSER_UNSUPPORTED: i32 = 3
+pub const DEFAULT_BROWSER_FAILED: i32 = 4
+
+/// Max external URLs drained per UI turn to avoid starving rendering.
+pub const MAX_EXTERNAL_URLS_PER_TURN: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum DefaultBrowserResult {
+    Requested
+    AlreadyDefault
+    NotBundled
+    Unsupported
+    Failed
+}
+
+/// Minimal macOS FFI bridge (`default_browser_mac.m`).
+/// On non-macOS targets every wrapper below returns a clean stub/fallback.
+pub shareable extern service DefaultBrowserHost {
+    @target(os: "macos")
+    fn install_url_handler() -> i32 = "bloodscape_url_handler_install";
+    @target(os: "macos")
+    fn pop_url(mut buf: [u8]) -> u64 = "bloodscape_url_handler_pop";
+    @target(os: "macos")
+    fn activate_window() = "bloodscape_activate_window";
+    @target(os: "macos")
+    fn set_default_browser() -> i32 = "bloodscape_set_default_browser";
+    @target(os: "macos")
+    fn handoff_try_send(sock_path: [u8], url: [u8]) -> i32 = "bloodscape_handoff_try_send";
+    @target(os: "macos")
+    fn handoff_listen(sock_path: [u8]) -> i32 = "bloodscape_handoff_listen";
+    @target(os: "macos")
+    fn handoff_accept(listen_fd: i32, mut buf: [u8]) -> u64 = "bloodscape_handoff_accept";
+    @target(os: "macos")
+    fn handoff_close(listen_fd: i32, sock_path: [u8]) = "bloodscape_handoff_close";
+}
+
+/// Strictly validates an external URL from macOS `kAEGetURL` or single-instance handoff.
+/// Fail-closed allowlist: ONLY `http://` and `https://` with a non-empty host, no userinfo,
+/// no whitespace or control characters, and length <= `MAX_ADDRESS`.
+pub fn validate_external_url(raw: str) -> Option<str> {
+    if raw == "" || raw.len() > MAX_ADDRESS { return .None }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c <= 32 || c == 127 { return .None }
+    }
+    let low = raw.ascii_lower_str()
+    if !(low.starts_with("http://") || low.starts_with("https://")) { return .None }
+    let u = (try std.url.parse(raw)).ok() ?? return .None
+    if !(u.scheme is "http" | "https") || u.host == "" || u.userinfo != "" { return .None }
+    if u.text.len() > MAX_ADDRESS { return .None }
+    .Some(u.text.clone())
+}
+
+/// Local single-instance handoff socket path strictly under the user's profile dir (never `/tmp`).
+pub fn handoff_socket_path(data_dir: str) -> str {
+    if data_dir == "" { return "" }
+    let trimmed: str = if data_dir.ends_with("/") { data_dir[..data_dir.len() - 1].clone() } else { data_dir.clone() }
+    if trimmed == "" { return "" }
+    "$trimmed/handoff.sock"
+}
+
+pub fn decode_default_browser_result(code: i32) -> DefaultBrowserResult {
+    match code {
+        DEFAULT_BROWSER_OK => .Requested
+        DEFAULT_BROWSER_ALREADY => .AlreadyDefault
+        DEFAULT_BROWSER_NOT_BUNDLED => .NotBundled
+        DEFAULT_BROWSER_UNSUPPORTED => .Unsupported
+        _ => .Failed
+    }
+}
+
+/// User-facing toast message for the "Set as Default Browser" palette action.
+pub fn default_browser_toast(res: DefaultBrowserResult) -> str {
+    match res {
+        .Requested => "Confirm Bloodscape as your default browser in the macOS prompt."
+        .AlreadyDefault => "Bloodscape is already your default browser."
+        .NotBundled => "Open Bloodscape.app to set it as your default browser."
+        .Unsupported => "Setting the default browser is only supported on macOS."
+        .Failed => "Couldn't set Bloodscape as the default browser."
+    }
+}
+
+/// Installs the macOS `kAEGetURL` handler and returns its wake pipe fd (`-1` on non-macOS or error).
+pub fn install_url_handler() -> i32 needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) { return -1 }
+    DefaultBrowserHost.install_url_handler()
+}
+
+/// Pops one raw URL received via `kAEGetURL`, or `.None` if empty or on non-macOS.
+pub fn pop_external_url() -> Option<str> needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let buf: Vec<u8> = std.Vec.filled(MAX_ADDRESS + 1, 0u8)
+    let n = DefaultBrowserHost.pop_url(mut buf)
+    if n == 0 || n > MAX_ADDRESS { return .None }
+    let bytes = std.slice.to_vec(buf.view_range(0, n))
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// Brings the Bloodscape window to the front on macOS (no-op on non-macOS).
+pub fn activate_window() needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) { return }
+    DefaultBrowserHost.activate_window()
+}
+
+/// Requests macOS to register `Bloodscape.app` as the default `http`/`https` browser.
+pub fn request_default_browser() -> DefaultBrowserResult needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) { return .Unsupported }
+    decode_default_browser_result(DefaultBrowserHost.set_default_browser())
+}
+
+/// Attempts to hand off a validated external `http(s)` URL to an already-running instance
+/// listening on `<data_dir>/handoff.sock`. Returns true if the running instance accepted it.
+pub fn try_handoff_url(data_dir: str, url: str) -> bool needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) { return false }
+    let .Some(valid) = validate_external_url(url) else { return false }
+    let sock = handoff_socket_path(data_dir)
+    if sock == "" { return false }
+    DefaultBrowserHost.handoff_try_send(std.bytes.of_str(sock), std.bytes.of_str(valid)) == 1
+}
+
+/// Starts listening on `<sock_path>` (`0600` Unix domain socket) for single-instance handoff.
+/// Returns non-blocking listening fd (`>= 0`), or `-1` on non-macOS / error.
+pub fn start_handoff_listener(sock_path: str) -> i32 needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) || sock_path == "" { return -1 }
+    DefaultBrowserHost.handoff_listen(std.bytes.of_str(sock_path))
+}
+
+/// Accepts one pending URL from the handoff socket (non-blocking), or `.None`.
+pub fn accept_handoff_url(listen_fd: i32) -> Option<str> needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) || listen_fd < 0 { return .None }
+    let buf: Vec<u8> = std.Vec.filled(MAX_ADDRESS + 1, 0u8)
+    let n = DefaultBrowserHost.handoff_accept(listen_fd, mut buf)
+    if n == 0 || n > MAX_ADDRESS { return .None }
+    let bytes = std.slice.to_vec(buf.view_range(0, n))
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// Closes and unlinks the handoff socket listener.
+pub fn close_handoff_listener(listen_fd: i32, sock_path: str) needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) || listen_fd < 0 { return }
+    DefaultBrowserHost.handoff_close(listen_fd, std.bytes.of_str(sock_path))
+}
+
+/// Handles an incoming external URL in `Scene`:
+/// - Fails closed on any non-`http(s)` / malformed / oversized URL without disturbing UI state.
+/// - Dismisses open modals (Command Palette, tab menu, Archive drawer, Find bar, Device menus).
+/// - Opens the URL in a new tab in the active Space (cleanly ending Split View and Device Mode),
+///   or navigates the lone blank tab on a fresh empty window, without clobbering any active page.
+pub fn Scene.open_external_url(mut s: Scene, raw_url: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    let .Some(url) = validate_external_url(raw_url) else { return false }
+    if s.browser.gone != "" { return false }
+    s.cancel_gestures()
+    s.palette = PaletteState {}
+    s.menu = .None
+    s.archive_open = false
+    s.browser.device.menu_open = false
+    s.browser.device.saving = false
+    if s.find.open {
+        s.find.close_bar()
+        s.finding = false
+        s.browser.clear_find()
+    }
+    if s.browser.only_blank() {
+        s.browser.go(url)
+        s.leave_bar()
+        s.follow()
+        s.save_due = true
+        cmds.focus(s.page_id())
+        return true
+    }
+    if !s.browser.open_tab(url) { return false }
+    s.settled(mut cmds)
+    s.follow()
+    true
+}
