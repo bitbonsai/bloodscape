@@ -124,7 +124,9 @@ editors and search boxes that find it no longer mark anything themselves.
 WebRTC and `MediaStream` (`tools/idl/webrtc.idl`) are there only for a page whose window makes calls
 (`PageOptions.webrtc`): `install_calls` in `bind.blood` adds them. The page side is `rtc_*.blood` and
 `media_stream.blood`. It holds state and passes numbers; `pkg/webrtc/WIRE.md` has the messages. Tests stand in for
-the window with `FakeWindow` in `rtc_tests.blood`.
+the window with `FakeWindow` in `rtc_tests.blood`. Whatever the window can't do has to fail: a call that resolves
+and does nothing sends a site down the wrong path. So does an op that the outbox drops, which is why everything
+that can be refused goes through `rtc_room` or `rtc_ask`, and everything that only sets a value through `rtc_set`.
 
 ### Comparing with Chrome
 

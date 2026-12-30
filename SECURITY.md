@@ -34,7 +34,9 @@ This covers the Bloodscape window and `blood-browser`, the engine it runs:
   pages to `localhost` and private addresses are blocked, unless you go there
   yourself. A name that only your proxy can look up isn't checked.
 - **Calls leave from the window's process.** WebRTC runs there, outside the sandbox, because page processes have no
-  sockets and no devices. A site gets the camera or microphone only after you allow it. As in other browsers, a page
+  sockets and no devices. A site gets the camera or microphone only after you allow it. Which site it is comes from
+  the network process, not from the page. If the page's process showed another site before, you are asked again, so
+  that a site that breaks out of the engine can't use what you allowed a different one. As in other browsers, a page
   can make a connection to an address on your network without asking.
 - **The control ports are trusted.** Anyone who can reach the CDP, WebDriver,
   HTTP or MCP port can drive the browser, read its pages and cookies, and make
