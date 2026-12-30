@@ -36,6 +36,11 @@ pub linear struct Desk {
     untold: Vec<Secret> = []
     count: u64 = 0
     key: [u8; 32]
+    /// What the pages share: `pool.blood`.
+    trust: std.sync.Shared<std.sync.Mutex<Trust>>
+    trust_asked: bool = false
+    spare: Vec<Spare>
+    names: Names
 }
 
 
@@ -46,7 +51,9 @@ priv fn DeskPage.drop(move p: DeskPage) {
 }
 
 pub fn Desk.close(move d: Desk) needs { std.sys.Net } {
-    let Desk { control, pages, arrivals, waker, .. } = move d
+    let Desk { control, pages, arrivals, waker, trust, spare, .. } = move d
+    trust.release_mutex()
+    Vec.drain_with(move spare, { move s => s.discard() })
     Vec.drain_with(move control, { move f => std.sys.Net.close_quiet(move f) })
     Vec.drain_with(move pages, { move p => p.drop() })
     Vec.drain_with(move arrivals, { move a => { let Arrival { cmds, .. } = move a; cmds.release() } })
@@ -124,9 +131,12 @@ pub fn Desk.act(mut d: Desk, move c: HostCmd, jar: std.sync.Shared<std.sync.Mute
             config.link = -1
             d.pages.push_linear(DeskPage { id: link, say: cmds.sink(), waker: .None, exposed })
             d.arrivals.push_linear(Arrival { id: link, keep, exposed, config: move config, cmds: move cmds })
+            // A browser goes to a secure address sooner or later. A worker may have one job, and it is local.
+            if !keep { d.want_trust() }
             d.waker.wake()
         }
         .Begin { link, previous, config, cookies, lines, http } => {
+            d.forget()
             jar.with_mutex({ mut j => { j.replace(cookies, now); put_lines(mut j, lines, now); let _ = j.news(now) } })
             config.allow_file = false
             config.link = -1
@@ -138,9 +148,9 @@ pub fn Desk.act(mut d: Desk, move c: HostCmd, jar: std.sync.Shared<std.sync.Mute
             if !d.pages.view_linear().any({ p => p.id == link }) { d.say(.Snapshot { link, ok: false, cookies: [], http: "" }) }
             else { d.tell(link, .Finish { ticket, snapshot }) }
         }
-        .ReplaceCookies(list) => { jar.with_mutex({ mut j => j.replace(list, now) }); d.secrets = Secrets.new() }
+        .ReplaceCookies(list) => { d.forget(); jar.with_mutex({ mut j => j.replace(list, now) }); d.secrets = Secrets.new() }
         .PutCookies(lines) => { jar.with_mutex({ mut j => put_lines(mut j, lines, now) }); for p in d.pages.view_linear() { if p.waker is .Some(w) { w.wake() } } }
-        .ClearHttp(link) => d.tell(link, .ClearHttp)
+        .ClearHttp(link) => { d.forget(); d.tell(link, .ClearHttp) }
         .SetHeaders { link, headers } => d.tell(link, .SetHeaders(move headers))
         .ProxyLogin { link, user, password } => d.tell(link, .ProxyLogin { user: move user, password: move password })
         .IgnoreCertificateErrors { link, ignore } => d.tell(link, .IgnoreCertificateErrors(ignore))
@@ -247,8 +257,10 @@ pub fn serve_network(move control: std.os.Fd, sockets: std.sync.Channel<i32>) ->
     let fds = Vec.new_linear<std.os.Fd>()
     fds.push_linear(move control)
     let jar: std.sync.Shared<std.sync.Mutex<Jar>> = std.sync.Shared.new_mutex(Jar.new())
+    let trust: std.sync.Shared<std.sync.Mutex<Trust>> = std.sync.Shared.new_mutex(Trust {})
     let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex(Desk {
         control: move fds, rx: std.bytes.Bytes.new(), pages: Vec.new_linear<DeskPage>(), arrivals: Vec.new_linear<Arrival>(), waker: move waker, gone: !ok, secrets: Secrets.new(), key
+        trust: trust.share(), spare: Vec.new_linear<Spare>(), names: Names { list: Map.new() }
     })
     let boots = std.sync.Channel.unbounded<Boot>()
     let starts = std.sync.Channel.unbounded<Start>()
@@ -256,12 +268,17 @@ pub fn serve_network(move control: std.os.Fd, sockets: std.sync.Channel<i32>) ->
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let evs: Vec<std.sys.PollEvent> = []
+        let warmed = false
         while true {
             let now = std.sys.Clock.wall().ns / 1_000_000_000
-            let (came, gone) = desk.with_mutex({ mut d => {
+            let (came, gone, warm) = desk.with_mutex({ mut d => {
                 d.hear(jar, now)
-                (std.mem.replace(mut d.arrivals, Vec.new_linear<Arrival>()), d.gone)
+                (std.mem.replace(mut d.arrivals, Vec.new_linear<Arrival>()), d.gone, d.trust_asked)
             } })
+            if warm && !warmed && !gone {
+                warmed = true
+                tasks.push_linear(fork { warm_trust(trust.share()) })
+            }
             // A socket that doesn't come leaves its page without a network.
             let list = came
             while move list.try_remove(0) is .Some(a) {
@@ -292,7 +309,9 @@ pub fn serve_network(move control: std.os.Fd, sockets: std.sync.Channel<i32>) ->
                 if move tasks.try_remove(i) is .Some(t) { std.tasks.Task.join_ok(move t) }
             }
             evs.clear()
-            if (try std.sys.Poll.wait(mut poller, mut evs, .None)).is_err() { break }
+            let mono = std.sys.Clock.now()
+            let until = desk.with_mutex({ mut d => d.sweep(mono) })
+            if (try std.sys.Poll.wait(mut poller, mut evs, match until { .Some(t) => .Some(t - mono), .None => .None })).is_err() { break }
         }
         desk.with_mutex({ mut d => for p in d.pages.view_linear() { let _ = p.say.send(.Quit); if p.waker is .Some(w) { w.wake() } } })
         Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
@@ -300,6 +319,7 @@ pub fn serve_network(move control: std.os.Fd, sockets: std.sync.Channel<i32>) ->
     std.sync.Channel.close_drain(move boots, { move b => b.release() })
     std.sync.Channel.close_drain(move starts, { move s => s.drop() })
     jar.release_mutex()
+    trust.release_mutex()
     desk.release_mutex_with({ move d => d.close() })
     let _ = try std.sys.Poll.close(mut poller)
     ok

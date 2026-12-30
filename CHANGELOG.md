@@ -6,6 +6,8 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Changed
 
+- Pages load faster on macOS: certificates are read once and ahead of time, and pages of one profile pass on
+  idle connections and DNS answers. Requests of a public page use the connection its document opened.
 - Reduced script memory use by allocating property-key and top-level name
   caches only when needed. Module key tables remain available during linking.
 - Made reading and iterating `classList` faster by reusing the element's class tokens.

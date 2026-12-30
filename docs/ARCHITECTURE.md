@@ -26,7 +26,7 @@ page process
   I/O thread    files (fonts, `file:` pages), and on macOS the socket to the network process
       │  net.PageCmd ▼  ▲ net.Event                       (pkg/net/page_wire.blood)
 network process, one for each browser context (macOS)
-  a thread per page   sockets, TLS, proxies, cache        cookies are shared by the threads
+  a thread per page   sockets, TLS, proxies, cache        the threads share cookies, idle connections, names, certificates
 ```
 
 Elsewhere than on macOS there is no network process yet: the page's I/O thread has the sockets, cookies and cache itself.
@@ -47,6 +47,9 @@ On macOS a page process can't open a connection: Seatbelt denies it all of them,
 - **Local and public documents in one page process**: with the first public document, in whatever frame or window, the process loses the home network, all of it. That includes the server of a local page beside it, and WebSockets and uploads to it that were already open: a public frame that says it is the page around it looks no different from that page, so `Request.referrer` and `Request.initiator` open nothing any more. Only an address that the browser process names does, and when that is what the only window shows, the process is a local one again. So a local page with a public frame in it can't reach its own server once that frame is there; frames have no process of their own that would keep the two apart. A page process that a page opens starts with what its opener had. Others aren't touched.
 - These rules also hold where there is no network process, but there a page process that has been taken over could ignore them, and it has the cookies.
 - Behind an HTTP proxy, or a SOCKS proxy that looks names up itself, only the address in the URL counts. For a SOCKS proxy that takes addresses (`socks5:` on the command line) we look the name up, and it gets none of a private address for a public page.
+- **What pages share** (`pool.blood`) is in the memory of the context's one network process, so nothing of it reaches another profile. A connection belongs to the page that uses it. When it has been idle for a quarter of a second, or its page ends, it waits up to a minute for another page. It keeps to the site in the address bar it was used under, and one that served two sites, a proxied one, and one made under special certificate or host rules is never passed on. Names are shared for as long as their DNS answer allows. Clearing cookies or the cache drops both. A pool worker's jobs can belong to different sessions, so they share neither.
+- **The system's certificates** are read once, on a thread of their own, as soon as a browser has its first page, because that takes over 100 ms. A worker reads them when a page first needs them. Until they are there a connection can be opened, but nothing a server says is accepted.
+- **Two groups for one server**: requests that must keep out of the home network queue apart from the others. They may use the other group's connection if every address tried for it was on the internet.
 - When a network process ends, the pages of its context end as crashed, and new ones get a new process.
 - The browser process keeps its copy of a passed socket until the network process says it has it (`HostSay.Attached`). macOS can drop a Unix socket that nobody holds while it is on its way.
 

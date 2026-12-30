@@ -1,0 +1,260 @@
+/// What the pages of one profile share in its network process, besides cookies: the machine's trusted
+/// certificates, names that have been looked up, and connections that no page is using.
+///
+/// There is one network process for a profile, and all of this is in its memory only, so nothing goes from
+/// one profile to another. Within a profile a connection stays with the site in the address bar it was
+/// opened under, like an answer in the cache: a server must not see by its connections that the same person
+/// is on two sites, and no site can measure where else somebody has been.
+///
+/// A page's thread owns the connections it uses. One that has been idle for a moment, or is left when the
+/// page ends, waits here for whoever needs it next.
+namespace net
+
+/// How long a page keeps a connection to itself after its last answer.
+priv const LEND_NS: u64 = 250_000_000
+priv const SPARE_MAX: u64 = 64
+
+/// The machine's trusted certificates. Reading them takes over 100 ms, a copy a few microseconds.
+pub struct Trust { store: Vec<tls.TrustStore> = [], loads: u64 = 0 }
+
+/// A copy for one page's thread. Whoever comes first reads them, and the others wait for that.
+/// `fresh`: the machine may have more by now.
+pub fn Trust.system(mut t: Trust, fresh: bool = false) -> tls.TrustStore needs { std.sys.TlsRoots } {
+    if fresh || t.store.is_empty() {
+        t.loads += 1
+        let .Ok(s) = move (try tls.TrustStore.system()) else { return if t.store.is_empty() { tls.TrustStore.new() } else { t.store[0].clone() } }
+        t.store = [move s]
+    }
+    t.store[0].clone()
+}
+
+/// Read them before a page needs them.
+priv fn warm_trust(move trust: std.sync.Shared<std.sync.Mutex<Trust>>) needs { std.sys.TlsRoots } {
+    trust.with_mutex({ mut t => { let _ = t.system() } })
+    trust.release_mutex()
+}
+
+/// Somebody will need them soon. The main thread has them read, so that nobody waits who could do something else.
+pub fn Desk.want_trust(mut d: Desk) {
+    if d.trust_asked { return }
+    d.trust_asked = true
+    d.waker.wake()
+}
+
+/// A connection nobody uses, and until when it is kept.
+pub struct Spare { site: str, until_ns: u64, conn: Conn }
+
+pub fn Spare.discard(move s: Spare) needs { std.sys.Net } {
+    let Spare { conn, .. } = move s
+    conn.discard()
+}
+
+/// The connection that a request needs.
+pub struct Wanted {
+    site: str
+    host: str
+    port: u16
+    secure: bool
+    /// Only one to an address on the internet will do.
+    public: bool
+    /// HTTP/2 will do.
+    h2: bool
+}
+
+pub fn Wanted.fits(w: Wanted, s: Spare) -> bool {
+    s.site == w.site && s.conn.host == w.host && s.conn.port == w.port && s.conn.secure == w.secure
+        && (s.conn.public || !w.public) && (w.h2 || s.conn.h2.is_empty())
+}
+
+/// Close what has waited too long. When to look again, or `None` when nothing is left.
+pub fn Desk.sweep(mut d: Desk, now: u64) -> Option<u64> needs { std.sys.Net } {
+    let i: u64 = 0
+    let next: Option<u64> = .None
+    while i < d.spare.len_linear() {
+        let until = d.spare[i].until_ns
+        if until > now { next = .Some(std.num.min(next ?? until, until)); i += 1; continue }
+        if move d.spare.try_remove(i) is .Some(s) { s.discard() }
+    }
+    next
+}
+
+/// Names and their addresses, until their time is over.
+pub struct Names { list: Map<str, DnsEntry> }
+
+pub fn Names.get(n: Names, host: str, now: u64) -> Option<DnsEntry> {
+    let e = n.list.get_cloned(host) ?? return .None
+    if now < e.until_ns { .Some(e) } else { .None }
+}
+
+pub fn Names.put(mut n: Names, host: str, e: DnsEntry) {
+    if n.list.len() >= DNS_CACHE_MAX { n.list = Map.new() }
+    n.list.insert(net.own(host), e.clone())
+}
+
+/// Forget names and connections, as when somebody clears what the browser knows.
+pub fn Desk.forget(mut d: Desk) needs { std.sys.Net } {
+    d.names = Names { list: Map.new() }
+    Vec.drain_with(std.mem.replace(mut d.spare, Vec.new_linear<Spare>()), { move s => s.discard() })
+}
+
+priv fn Desk.put_spare(mut d: Desk, mut from: Vec<Spare>) needs { std.sys.Net } {
+    while move (try from.pop_linear()) is .Ok(s) {
+        // The oldest goes first.
+        if d.spare.len_linear() >= SPARE_MAX && move d.spare.try_remove(0) is .Some(old) { old.discard() }
+        // The main thread closes it when its time is over.
+        if d.spare.is_empty_linear() { d.waker.wake() }
+        d.spare.push_linear(move s)
+    }
+}
+
+/// None or one: the one used last, which its server has most likely not closed.
+priv fn Desk.take_spare(mut d: Desk, w: Wanted, now: u64) -> Vec<Spare> needs { std.sys.Net } {
+    let _ = d.sweep(now)
+    let out = Vec.new_linear<Spare>()
+    let i = d.spare.len_linear()
+    while i > 0 {
+        i -= 1
+        if !w.fits(d.spare[i]) { continue }
+        if move d.spare.try_remove(i) is .Some(s) { out.push_linear(move s) }
+        break
+    }
+    out
+}
+
+/// Whether this is a page of a browser, with connections like any other page's. A worker (`Link.keep`) gets
+/// jobs of different sessions one after the other, and those share nothing.
+priv fn Io.shares(io: Io) -> bool {
+    if io.desk.is_empty_linear() || io.link.is_empty_linear() || io.link[0].keep { return false }
+    let c: view Config = io.config
+    !c.insecure && c.proxy.is_none() && !c.split_proxy && c.ca_files.is_empty() && c.host_rules == ""
+}
+
+/// The site in the address bar over job `j`.
+priv fn Io.top_site(io: Io, j: u32) -> str {
+    let ji = j.to_u64()
+    cookie_site(cookie_top(io.jobs[ji].req, io.jobs[ji].url))
+}
+
+/// An open connection that carries nothing, and whose history is one site's.
+priv fn Io.conn_spare(io: Io, c: u64) -> bool {
+    if !io.shares() { return false }
+    let x: view Conn = io.conns[c]
+    x.live && x.stage == .Ready && x.via == .Direct && x.ws == NONE && x.used && !x.mixed && !x.site.is_empty()
+        && x.job == NONE && x.streams.is_empty() && !x.drain && !x.writing
+        && x.rx.is_empty() && x.mid.is_empty() && x.tx.is_empty()
+        && (x.inner.is_empty() || x.inner[0].step == .Open) && (x.h2.is_empty() || !x.h2[0].draining())
+}
+
+/// How long an unused connection stays with this page.
+pub fn Io.idle_ns(io: Io, c: u64) -> u64 { if io.conn_spare(c) { LEND_NS } else { IDLE_NS } }
+
+/// Give a connection up for others to use. `false` when it isn't one for that.
+pub fn Io.conn_lend(mut io: Io, ci: u32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let c = ci.to_u64()
+    if !io.conn_spare(c) || io.conns[c].fd.is_empty_linear() { return false }
+    if (try std.sys.Poll.deregister_fd(mut io.poller, io.conns[c].fd[0].borrow())).is_err() { return false }
+    let empty = Conn.empty(io.conns[c].gen)
+    let conn = std.mem.replace(mut io.conns[c], move empty)
+    let g = conn.group
+    let one = Vec.new_linear<Spare>()
+    one.push_linear(Spare { site: conn.site.clone(), until_ns: io.now + IDLE_NS, conn: move conn })
+    io.desk[0].with_mutex({ mut d => d.put_spare(mut one) })
+    Vec.drain_with(move one, { move s => s.discard() })
+    io.conn_gone(ci, g)
+    true
+}
+
+/// The page is gone. What is still under way over HTTP/2 is cancelled, because the connection itself is good.
+/// `false` when it has to be closed.
+pub fn Io.conn_leave(mut io: Io, ci: u32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let c = ci.to_u64()
+    if io.shares() && io.conns[c].live && !io.conns[c].mixed && !io.conns[c].h2.is_empty() && !io.conns[c].streams.is_empty() {
+        let out = std.bytes.Bytes.new()
+        for s in std.mem.take(mut io.conns[c].streams) { io.conns[c].h2[0].cancel(s.0, mut out) }
+        io.conn_put(c, out)
+        let _ = io.conn_send(c)
+    }
+    io.conn_lend(ci)
+}
+
+/// Take over a connection that another page left, for job `j` of group `g`. `true` when something came of
+/// it: the connection may also turn out to be closed.
+pub fn Io.conn_borrow(mut io: Io, g: u32, j: u32) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Process } {
+    if !io.shares() { return false }
+    let gi = g.to_u64()
+    let w = Wanted {
+        site: io.top_site(j), host: io.groups[gi].host.clone(), port: io.groups[gi].port, secure: io.groups[gi].secure
+        public: io.groups[gi].guarded || !io.config.allow_private, h2: io.config.http2 && !io.groups[gi].old_way
+    }
+    let now = io.now
+    let got = io.desk[0].with_mutex({ mut d => d.take_spare(w, now) })
+    let found = false
+    while move (try got.pop_linear()) is .Ok(s) {
+        let Spare { conn, .. } = move s
+        let ci = io.conn_place(move conn, g)
+        let c = ci.to_u64()
+        io.conns[c].deadline_ns = io.now + IDLE_NS
+        // As if this page had looked the name up itself.
+        let host = io.conns[c].host.clone()
+        let addrs = io.conns[c].addrs.clone()
+        io.note_space(host, addrs)
+        io.groups[gi].proto = if io.conns[c].h2.is_empty() { .H1 } else { .H2 }
+        found = true
+        let token = conn_token(ci, io.conns[c].gen, MAIN_ATTEMPT)
+        if (try std.sys.Poll.register_fd(mut io.poller, io.conns[c].fd[0].borrow(), token, std.sys.Interest.of(.Readable))).is_err() { io.conn_shut(ci, false); continue }
+        // Nobody listened to it for a while: if the server has said goodbye, that is known now.
+        io.conn_read(ci)
+    }
+    Vec.drain_with(move got, { move s => s.discard() })
+    found
+}
+
+/// Requests that must keep out of the home network have a group of their own. A connection in the other
+/// group for the same server serves both, if no address at home was even tried for it.
+pub fn Io.conn_cross(mut io: Io, g: u32) -> bool {
+    let gi = g.to_u64()
+    if !io.groups[gi].direct { return false }
+    let key = io.groups[gi].key.clone()
+    let other = if io.groups[gi].guarded { net.own(key["guarded ".len()..]) } else { "guarded $key" }
+    let .Some(t) = io.group_of.get_cloned(other) else { return false }
+    let ti = t.to_u64()
+    if !io.groups[ti].waiting.is_empty() { return false }
+    for ci in io.groups[ti].conns.clone() {
+        let c = ci.to_u64()
+        if io.conns[c].stage != .Ready || io.conns[c].via != .Direct || !io.conns[c].public { continue }
+        let h2 = !io.conns[c].h2.is_empty()
+        let free = if h2 { !io.groups[gi].old_way && !io.conns[c].h2[0].draining() && io.conns[c].streams.len() < H2_STREAMS } else { io.conns[c].job == NONE && !io.conns[c].drain }
+        if !free { continue }
+        io.groups[ti].conns.retain({ x => x != ci })
+        io.groups[gi].conns.push(ci)
+        io.groups[gi].proto = if h2 { .H2 } else { .H1 }
+        io.conns[c].group = g
+        return true
+    }
+    false
+}
+
+/// Which site's page a connection has served. One that served two stays with its page.
+pub fn Io.note_site(mut io: Io, c: u64, j: u32) {
+    if !io.shares() { return }
+    let site = io.top_site(j)
+    if site.is_empty() { io.conns[c].mixed = true; return }
+    if io.conns[c].site.is_empty() { io.conns[c].site = move site } else if io.conns[c].site != site { io.conns[c].mixed = true }
+}
+
+/// A name that another page of the profile has looked up.
+pub fn Io.known_name(mut io: Io, host: str) -> Option<Vec<std.sys.IpAddr>> {
+    if !io.shares() { return .None }
+    let now = io.now
+    let e = io.desk[0].with_mutex({ mut d => d.names.get(host, now) }) ?? return .None
+    io.dns.keep(host, e.clone())
+    .Some(e.addrs.clone())
+}
+
+/// Tell the others. Only of names that exist: that one doesn't may be over in a moment.
+pub fn Io.share_name(mut io: Io, host: str, addrs: Vec<std.sys.IpAddr>, ttl_s: u64) {
+    if !io.shares() || addrs.is_empty() { return }
+    let e = DnsEntry { addrs: addrs.clone(), until_ns: io.now + ttl_s * SEC }
+    io.desk[0].with_mutex({ mut d => d.names.put(host, e) })
+}
