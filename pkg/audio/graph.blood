@@ -244,6 +244,32 @@ pub fn Graph.disconnect_node(mut g: Graph, src: u32, dst: u32) {
     g.nodes[dst.to_u64()].inputs = move kept
 }
 
+pub fn Graph.disconnect_param(mut g: Graph, src: u32, dst: u32, slot: ParamSlot) {
+    if dst.to_u64() >= g.nodes.len() { return }
+    let kept: Vec<ParamLink> = []
+    for lk in g.nodes[dst.to_u64()].param_inputs {
+        if !(lk.source == src && slot_eq(lk.slot, slot)) { kept.push(lk.clone()) }
+    }
+    g.nodes[dst.to_u64()].param_inputs = move kept
+}
+
+/// Release memory and graph connections of newly ended sources, returning their node IDs
+/// so the web layer can dispatch `ended` and drop JS wrapper roots.
+pub fn Graph.release_ended_sources(mut g: Graph) -> Vec<u32> {
+    let ended_ids: Vec<u32> = []
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].ended && !g.nodes[i].ended_notified {
+            g.nodes[i].ended_notified = true
+            g.nodes[i].active = false
+            g.nodes[i].buffer = .None
+            g.nodes[i].out_buf.clear()
+            ended_ids.push(i.to_u32())
+        }
+    }
+    for id in ended_ids { g.disconnect_all(id) }
+    move ended_ids
+}
+
 priv fn zero_block(channels: u32, frames: u32) -> Vec<Vec<f32>> {
     let out: Vec<Vec<f32>> = []
     for _ in 0u32..channels {
@@ -301,7 +327,15 @@ priv fn slot_eq(a: ParamSlot, b: ParamSlot) -> bool {
     }
 }
 
-priv fn eval_param_mod(mut g: Graph, node_id: u32, slot: ParamSlot, frames: u32) -> Vec<f32> {
+priv fn read_rendered(g: Graph, src: u32, frames: u32) -> Vec<Vec<f32>> {
+    let idx = src.to_u64()
+    if idx < g.nodes.len() && g.nodes[idx].rendered_epoch == g.render_epoch {
+        return g.nodes[idx].out_buf.clone()
+    }
+    zero_block(g.channels, frames)
+}
+
+priv fn eval_param_mod(g: Graph, node_id: u32, slot: ParamSlot, frames: u32) -> Vec<f32> {
     let links = g.nodes[node_id.to_u64()].param_inputs.clone()
     let mod_buf: Vec<f32> = []
     let has_any = false
@@ -311,7 +345,7 @@ priv fn eval_param_mod(mut g: Graph, node_id: u32, slot: ParamSlot, frames: u32)
                 for _ in 0u32..frames { mod_buf.push(0.0) }
                 has_any = true
             }
-            let src_out = eval_node(mut g, lk.source, frames)
+            let src_out = read_rendered(g, lk.source, frames)
             if !src_out.is_empty() {
                 let n = std.num.min(frames.to_u64(), src_out[0].len())
                 for i in 0u64..n {
@@ -324,26 +358,23 @@ priv fn eval_param_mod(mut g: Graph, node_id: u32, slot: ParamSlot, frames: u32)
     move mod_buf
 }
 
-priv fn eval_inputs(mut g: Graph, node_id: u32, target_channels: u32, frames: u32) -> Vec<Vec<f32>> {
+priv fn eval_inputs(g: Graph, node_id: u32, target_channels: u32, frames: u32) -> Vec<Vec<f32>> {
     let inputs = g.nodes[node_id.to_u64()].inputs.clone()
     let sum = zero_block(target_channels, frames)
     for src in inputs {
-        let src_out = eval_node(mut g, src, frames)
+        let src_out = read_rendered(g, src, frames)
         mix_into(mut sum, src_out, frames)
     }
     move sum
 }
 
-priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
+/// Evaluate a single node whose dependencies have already been rendered for `g.render_epoch`.
+priv fn eval_node_flat(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
     let idx = node_id.to_u64()
     if idx >= g.nodes.len() { return zero_block(g.channels, frames) }
     if g.nodes[idx].rendered_epoch == g.render_epoch {
         return g.nodes[idx].out_buf.clone()
     }
-    if g.nodes[idx].visiting {
-        return zero_block(g.channels, frames)
-    }
-    g.nodes[idx].visiting = true
 
     let sr = g.sample_rate
     let t0 = g.current_frame.to_f64() / sr
@@ -352,11 +383,11 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
 
     let out: Vec<Vec<f32>> = match kind {
         .Destination => {
-            eval_inputs(mut g, node_id, g.channels, frames)
+            eval_inputs(g, node_id, g.channels, frames)
         }
         .Gain => {
-            let buf = eval_inputs(mut g, node_id, g.channels, frames)
-            let mod_g = eval_param_mod(mut g, node_id, .Gain, frames)
+            let buf = eval_inputs(g, node_id, g.channels, frames)
+            let mod_g = eval_param_mod(g, node_id, .Gain, frames)
             let has_mod = !mod_g.is_empty()
             let p = g.nodes[idx].gain.clone()
             for f in 0u32..frames {
@@ -371,8 +402,8 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
         }
         .Oscillator => {
             let buf = zero_block(1, frames)
-            let mod_f = eval_param_mod(mut g, node_id, .Frequency, frames)
-            let mod_d = eval_param_mod(mut g, node_id, .Detune, frames)
+            let mod_f = eval_param_mod(g, node_id, .Frequency, frames)
+            let mod_d = eval_param_mod(g, node_id, .Detune, frames)
             let has_mf = !mod_f.is_empty()
             let has_md = !mod_d.is_empty()
             let n: view Node = g.nodes[idx]
@@ -414,8 +445,8 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
             move buf
         }
         .BufferSource => {
-            let mod_r = eval_param_mod(mut g, node_id, .PlaybackRate, frames)
-            let mod_d = eval_param_mod(mut g, node_id, .Detune, frames)
+            let mod_r = eval_param_mod(g, node_id, .PlaybackRate, frames)
+            let mod_d = eval_param_mod(g, node_id, .Detune, frames)
             let has_mr = !mod_r.is_empty()
             let has_md = !mod_d.is_empty()
             let out_ch = match g.nodes[idx].buffer {
@@ -430,12 +461,24 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
                 let p_rate = g.nodes[idx].playback_rate.clone()
                 let p_det = g.nodes[idx].detune.clone()
                 let buf_sr = b.sample_rate
+                let len_u = b.length.to_u64()
                 let buf_len = b.length.to_f64()
-                let loop_s = if looping { clamp_f64(g.nodes[idx].loop_start * buf_sr, 0.0, buf_len) } else { 0.0 }
-                let loop_e = if looping {
-                    let le = g.nodes[idx].loop_end * buf_sr
-                    if le > loop_s && le <= buf_len { le } else { buf_len }
-                } else { buf_len }
+                // Per W3C Web Audio spec: invalid loopStart/loopEnd fall back to the whole buffer [0, buf_len].
+                let loop_s = 0.0
+                let loop_e = buf_len
+                if looping {
+                    let raw_s = g.nodes[idx].loop_start * buf_sr
+                    let raw_e = g.nodes[idx].loop_end * buf_sr
+                    if raw_s >= 0.0 && raw_s < buf_len {
+                        if raw_e > raw_s && raw_e <= buf_len {
+                            loop_s = raw_s
+                            loop_e = raw_e
+                        } else if raw_e <= 0.0 {
+                            loop_s = raw_s
+                            loop_e = buf_len
+                        }
+                    }
+                }
                 if !g.nodes[idx].pos_init {
                     g.nodes[idx].read_pos = clamp_f64(g.nodes[idx].offset * buf_sr, 0.0, buf_len)
                     g.nodes[idx].pos_init = true
@@ -466,9 +509,11 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
                             break
                         }
                     }
-                    let i0 = std.f64.floor(rpos).to_u64()
-                    let frac = (rpos - i0.to_f64()).to_f32()
-                    let i1 = if i0 + 1 < b.length.to_u64() { i0 + 1 } else if looping { std.f64.floor(loop_s).to_u64() } else { i0 }
+                    let safe_pos = clamp_f64(rpos, 0.0, buf_len - 1.0)
+                    let i0 = std.num.min(std.f64.floor(safe_pos).to_u64(), len_u - 1)
+                    let frac = (safe_pos - i0.to_f64()).to_f32()
+                    let loop_s_u = std.num.min(std.f64.floor(clamp_f64(loop_s, 0.0, buf_len - 1.0)).to_u64(), len_u - 1)
+                    let i1 = if i0 + 1 < len_u { i0 + 1 } else if looping { loop_s_u } else { i0 }
                     for ch in 0u64..b.channels.to_u64() {
                         let s0 = b.data[ch][i0]
                         let s1 = b.data[ch][i1]
@@ -491,11 +536,11 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
             move buf
         }
         .BiquadFilter => {
-            let buf = eval_inputs(mut g, node_id, g.channels, frames)
-            let mod_f = eval_param_mod(mut g, node_id, .Frequency, frames)
-            let mod_d = eval_param_mod(mut g, node_id, .Detune, frames)
-            let mod_q = eval_param_mod(mut g, node_id, .Q, frames)
-            let mod_g = eval_param_mod(mut g, node_id, .Gain, frames)
+            let buf = eval_inputs(g, node_id, g.channels, frames)
+            let mod_f = eval_param_mod(g, node_id, .Frequency, frames)
+            let mod_d = eval_param_mod(g, node_id, .Detune, frames)
+            let mod_q = eval_param_mod(g, node_id, .Q, frames)
+            let mod_g = eval_param_mod(g, node_id, .Gain, frames)
             let has_mf = !mod_f.is_empty()
             let has_md = !mod_d.is_empty()
             let has_mq = !mod_q.is_empty()
@@ -534,7 +579,7 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
             move buf
         }
         .Analyser => {
-            let buf = eval_inputs(mut g, node_id, g.channels, frames)
+            let buf = eval_inputs(g, node_id, g.channels, frames)
             let ch_count = buf.len()
             let inv_ch = if ch_count > 0 { 1.0 / ch_count.to_f32() } else { 1.0 }
             for f in 0u32..frames {
@@ -547,14 +592,14 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
         .StereoPanner => {
             // StereoPanner always outputs 2 channels (stereo).
             let inputs = g.nodes[idx].inputs.clone()
-            let mod_p = eval_param_mod(mut g, node_id, .Pan, frames)
+            let mod_p = eval_param_mod(g, node_id, .Pan, frames)
             let has_mp = !mod_p.is_empty()
             let p_pan = g.nodes[idx].pan.clone()
             let mono_in = zero_block(1, frames)
             let stereo_in = zero_block(2, frames)
             let any_stereo = false
             for src in inputs {
-                let s = eval_node(mut g, src, frames)
+                let s = read_rendered(g, src, frames)
                 if s.len() >= 2 {
                     any_stereo = true
                     mix_into(mut stereo_in, s, frames)
@@ -593,7 +638,7 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
             move out_s
         }
         .DynamicsCompressor => {
-            let buf = eval_inputs(mut g, node_id, g.channels, frames)
+            let buf = eval_inputs(g, node_id, g.channels, frames)
             let p_th = g.nodes[idx].threshold.clone()
             let p_kn = g.nodes[idx].knee.clone()
             let p_ra = g.nodes[idx].ratio.clone()
@@ -617,8 +662,8 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
             move buf
         }
         .Delay => {
-            let buf = eval_inputs(mut g, node_id, g.channels, frames)
-            let mod_dt = eval_param_mod(mut g, node_id, .DelayTime, frames)
+            let buf = eval_inputs(g, node_id, g.channels, frames)
+            let mod_dt = eval_param_mod(g, node_id, .DelayTime, frames)
             let has_md = !mod_dt.is_empty()
             let p_dt = g.nodes[idx].delay_time.clone()
             let max_samples = std.num.max(1u64, std.f64.ceil(g.nodes[idx].max_delay * sr).to_u64() + 1)
@@ -651,10 +696,43 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
         }
     }
 
-    g.nodes[idx].visiting = false
     g.nodes[idx].rendered_epoch = g.render_epoch
     g.nodes[idx].out_buf = out.clone()
     move out
+}
+
+/// Iteratively evaluate `root` and all its transitive inputs in post-order (zero recursion),
+/// avoiding stack overflow on arbitrarily deep audio graphs.
+priv fn eval_root_iter(mut g: Graph, root: u32, frames: u32) -> Vec<Vec<f32>> {
+    let stack: Vec<(u32, bool)> = []
+    stack.push((root, false))
+    while !stack.is_empty() {
+        let .Ok((nid, expanded)) = try stack.pop() else { break }
+        let idx = nid.to_u64()
+        if idx >= g.nodes.len() { continue }
+        if g.nodes[idx].rendered_epoch == g.render_epoch { continue }
+        if expanded {
+            g.nodes[idx].visiting = false
+            let _ = eval_node_flat(mut g, nid, frames)
+        } else {
+            if g.nodes[idx].visiting { continue }
+            g.nodes[idx].visiting = true
+            stack.push((nid, true))
+            for src in g.nodes[idx].inputs {
+                let si = src.to_u64()
+                if si < g.nodes.len() && g.nodes[si].rendered_epoch != g.render_epoch && !g.nodes[si].visiting {
+                    stack.push((src, false))
+                }
+            }
+            for lk in g.nodes[idx].param_inputs {
+                let si = lk.source.to_u64()
+                if si < g.nodes.len() && g.nodes[si].rendered_epoch != g.render_epoch && !g.nodes[si].visiting {
+                    stack.push((lk.source, false))
+                }
+            }
+        }
+    }
+    read_rendered(g, root, frames)
 }
 
 /// Render one block of `frames` samples (typically 128), advancing `current_frame`.
@@ -662,11 +740,11 @@ priv fn eval_node(mut g: Graph, node_id: u32, frames: u32) -> Vec<Vec<f32>> {
 pub fn Graph.render_block(mut g: Graph, frames: u32) -> Vec<Vec<f32>> {
     if frames == 0 { return zero_block(g.channels, 0) }
     g.render_epoch += 1
-    let out = eval_node(mut g, g.destination, frames)
+    let out = eval_root_iter(mut g, g.destination, frames)
     // Also evaluate any AnalyserNode that isn't connected to destination so get*Data still works.
     for i in 0u64..g.nodes.len() {
         if g.nodes[i].kind is .Analyser && g.nodes[i].rendered_epoch != g.render_epoch {
-            let _ = eval_node(mut g, i.to_u32(), frames)
+            let _ = eval_root_iter(mut g, i.to_u32(), frames)
         }
     }
     g.current_frame += frames.to_u64()

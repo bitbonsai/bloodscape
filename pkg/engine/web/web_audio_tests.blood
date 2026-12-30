@@ -168,3 +168,109 @@ test "Web Audio: decodeAudioData decodes PCM WAV and detaches input ArrayBuffer"
         ch[0] === 0 && Math.abs(ch[1] - 0.5) < 0.001 && Math.abs(ch[2] + 0.5) < 0.001 && ch[3] > 0.999;
     """)? == js.TRUE
 }
+
+test "Web Audio: live pump_audio_dt is sample-rate-aware, releases finished sources, and dispatches ended" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        var ctx = new AudioContext({ sampleRate: 8000 });
+        var buf = ctx.createBuffer(1, 400, 8000); // 0.05s
+        buf.getChannelData(0).fill(0.5);
+        var src = ctx.createBufferSource();
+        var endedCount = 0;
+        src.addEventListener('ended', () => { endedCount++; });
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.start(0);
+        var osc = ctx.createOscillator();
+        var oscEnded = 0;
+        osc.onended = () => { oscEnded++; };
+        osc.connect(ctx.destination);
+        osc.start(0);
+        osc.stop(0.05);
+    """)?
+    // Live load must have already dropped acquired JS clones.
+    for node in rt.host.slots.audio_node.at { assert node.acquired.is_empty() }
+    assert rt.host.has_running_audio()
+    // Pump 0.025s => 200 frames at 8000 Hz => 400 interleaved stereo samples; not ended yet.
+    let c1 = rt.host.pump_audio_dt(0.025)
+    assert c1.len() == 1 && c1[0].samples.len() == 400
+    flush_audio_ended(mut rt)
+    assert win_eval(mut rt, "endedCount === 0 && oscEnded === 0")? == js.TRUE
+
+    // Pump with a huge stall (2.0s) => capped at 0.1s = 800 frames => both sources finish!
+    let c2 = rt.host.pump_audio_dt(2.0)
+    assert c2.len() == 1 && c2[0].samples.len() == 1600
+    flush_audio_ended(mut rt)
+    assert win_eval(mut rt, "endedCount === 1 && oscEnded === 1")? == js.TRUE
+    // Finished sources were released from context.nodes, ended_queue, and graph buffer/inputs.
+    assert rt.host.slots.base_audio_context.at[0].nodes.is_empty()
+    assert rt.host.slots.base_audio_context.at[0].ended_queue.is_empty()
+    assert rt.host.slots.base_audio_context.at[0].graph.nodes[0].inputs.is_empty()
+    for gn in rt.host.slots.base_audio_context.at[0].graph.nodes { assert gn.buffer is .None }
+}
+
+test "Web Audio: AudioParam value setter overrides past automation and ramp starts at currentTime" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        var ctx = new AudioContext({ sampleRate: 4000 });
+        var g = ctx.createGain();
+        g.gain.setValueAtTime(0.2, 0.0);
+        g.connect(ctx.destination);
+    """)?
+    // Advance live context to t = 0.5s (2000 frames at 4000 Hz).
+    let _ = rt.host.pump_audio(2000)
+    let _ = win_eval(mut rt, """
+        var beforeSet = g.gain.value;
+        g.gain.value = 0.8;
+        var afterSet = g.gain.value;
+
+        var g2 = ctx.createGain();
+        g2.gain.value = 1.0;
+        // No prior event before 1.0: ramp must start at currentTime (0.5), not t=0.
+        g2.gain.linearRampToValueAtTime(0.0, 1.0);
+        g2.connect(ctx.destination);
+    """)?
+    // Advance 0.25s to t = 0.75s (halfway between 0.5 and 1.0 => g2.gain should be 0.5).
+    let _ = rt.host.pump_audio(1000)
+    assert win_eval(mut rt, """
+        Math.abs(beforeSet - 0.2) < 0.01 &&
+        Math.abs(afterSet - 0.8) < 0.01 &&
+        Math.abs(g.gain.value - 0.8) < 0.01 &&
+        Math.abs(g2.gain.value - 0.5) < 0.02;
+    """)? == js.TRUE
+}
+
+test "Web Audio: disconnect(AudioParam) removes only the targeted AudioParam link" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        var ctx = new OfflineAudioContext(1, 64, 8000);
+        // Constant +1.0 modulator via low-frequency square wave.
+        var mod = ctx.createOscillator();
+        mod.type = 'square';
+        mod.frequency.value = 1;
+        // Signal +1.0 through two gain nodes (initial gain 0.0).
+        var sig = ctx.createOscillator();
+        sig.type = 'square';
+        sig.frequency.value = 1;
+        var g1 = ctx.createGain(); g1.gain.value = 0.0;
+        var g2 = ctx.createGain(); g2.gain.value = 0.0;
+        sig.connect(g1).connect(ctx.destination);
+        sig.connect(g2).connect(ctx.destination);
+        // Connect mod to BOTH g1.gain and g2.gain, then disconnect ONLY g1.gain.
+        mod.connect(g1.gain);
+        mod.connect(g2.gain);
+        mod.disconnect(g1.gain);
+        sig.start(0); mod.start(0);
+        var rendered;
+        ctx.startRendering().then(b => { rendered = b; });
+    """)?
+    rt.run_jobs()?
+    // If disconnect(g1.gain) removed only g1.gain, g2.gain still receives +1.0 so output is ~1.0 (not 0.0 and not 2.0).
+    assert win_eval(mut rt, "Math.abs(rendered.getChannelData(0)[10] - 1.0) < 0.01")? == js.TRUE
+}

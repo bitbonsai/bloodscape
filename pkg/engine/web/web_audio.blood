@@ -18,6 +18,8 @@ pub struct BaseAudioContext {
     pub destination: Handle = NO_HANDLE
     pub dest_js: js.Value = js.UNDEFINED
     pub nodes: Vec<(Handle, js.Value)> = []
+    pub ended_queue: Vec<(Handle, js.Value)> = []
+    pub frame_accum: f64 = 0.0
 }
 
 pub struct AudioBuffer {
@@ -59,6 +61,7 @@ pub struct AudioParam {
 pub fn BaseAudioContext.trace(c: BaseAudioContext, mut m: Trace) {
     m.value(c.dest_js)
     for pair in c.nodes { m.value(pair.1) }
+    for pair in c.ended_queue { m.value(pair.1) }
 }
 
 pub fn AudioBuffer.trace(b: AudioBuffer, mut m: Trace) {
@@ -564,8 +567,10 @@ pub fn AudioParam_value(rt: js.Runtime, this: Handle) -> f64 {
 }
 
 pub fn AudioParam_set_value(mut rt: js.Runtime, this: Handle, v: f32) {
+    let ap = rt.host.slots.audio_param.at[this.ix]
+    let t = rt.host.slots.base_audio_context.at[ap.context.ix].graph.current_time()
     let p = with_param_read(rt, this)
-    p.set_value(v.to_f64())
+    p.set_value_at(v.to_f64(), t)
     write_param(mut rt, this, move p)
 }
 
@@ -593,8 +598,10 @@ pub fn AudioParam_set_value_at_time(mut rt: js.Runtime, this: Handle, value: f32
 
 pub fn AudioParam_linear_ramp_to_value_at_time(mut rt: js.Runtime, this: Handle, value: f32, end_time: f64) -> Handle fails { js.Throw } {
     if !end_time.is_finite() || end_time < 0.0 { fail rt.range_error("Invalid endTime") }
+    let ap = rt.host.slots.audio_param.at[this.ix]
+    let t = rt.host.slots.base_audio_context.at[ap.context.ix].graph.current_time()
     let p = with_param_read(rt, this)
-    p.linear_ramp_to_value_at_time(value.to_f64(), end_time)
+    p.linear_ramp_from(value.to_f64(), end_time, t)
     write_param(mut rt, this, move p)
     this
 }
@@ -602,8 +609,10 @@ pub fn AudioParam_linear_ramp_to_value_at_time(mut rt: js.Runtime, this: Handle,
 pub fn AudioParam_exponential_ramp_to_value_at_time(mut rt: js.Runtime, this: Handle, value: f32, end_time: f64) -> Handle fails { js.Throw } {
     if !end_time.is_finite() || end_time < 0.0 { fail rt.range_error("Invalid endTime") }
     if value == 0.0 || !value.is_finite() { fail rt.range_error("Exponential ramp target must be non-zero") }
+    let ap = rt.host.slots.audio_param.at[this.ix]
+    let t = rt.host.slots.base_audio_context.at[ap.context.ix].graph.current_time()
     let p = with_param_read(rt, this)
-    p.exponential_ramp_to_value_at_time(value.to_f64(), end_time)
+    p.exponential_ramp_from(value.to_f64(), end_time, t)
     write_param(mut rt, this, move p)
     this
 }
@@ -718,8 +727,17 @@ pub fn AudioNode_disconnect_3(mut rt: js.Runtime, this: Handle, dst: Handle) {
 }
 pub fn AudioNode_disconnect_4(mut rt: js.Runtime, this: Handle, dst: Handle, _output: u32) { AudioNode_disconnect_3(mut rt, this, dst) }
 pub fn AudioNode_disconnect_5(mut rt: js.Runtime, this: Handle, dst: Handle, _output: u32, _input: u32) { AudioNode_disconnect_3(mut rt, this, dst) }
-pub fn AudioNode_disconnect_6(mut rt: js.Runtime, this: Handle, _param: Handle) { AudioNode_disconnect(mut rt, this) }
-pub fn AudioNode_disconnect_7(mut rt: js.Runtime, this: Handle, _param: Handle, _output: u32) { AudioNode_disconnect(mut rt, this) }
+pub fn AudioNode_disconnect_6(mut rt: js.Runtime, this: Handle, param: Handle) {
+    let ctx = rt.host.slots.audio_node.at[this.ix].context
+    if ctx != rt.host.slots.audio_param.at[param.ix].context { return }
+    let src_id = rt.host.slots.audio_node.at[this.ix].node_id
+    let dst_id = rt.host.slots.audio_param.at[param.ix].node_id
+    let slot = rt.host.slots.audio_param.at[param.ix].slot
+    rt.host.slots.base_audio_context.at[ctx.ix].graph.disconnect_param(src_id, dst_id, slot)
+}
+pub fn AudioNode_disconnect_7(mut rt: js.Runtime, this: Handle, param: Handle, _output: u32) {
+    AudioNode_disconnect_6(mut rt, this, param)
+}
 
 // -- AudioDestinationNode ------------------------------------------------------------------------
 
@@ -831,6 +849,8 @@ priv fn load_acquired_live(mut rt: js.Runtime, this: Handle, buffer: Handle) {
     rt.host.slots.base_audio_context.at[ctx.ix].graph.nodes[nid.to_u64()].buffer = .Some(audio.BufferData {
         sample_rate: b_sr, channels: acquired.len().to_u32(), length: b_len, data: move planar
     })
+    // Samples are now owned by the graph; release JS Float32Array clones immediately so live games don't leak RAM.
+    rt.host.slots.audio_node.at[this.ix].acquired.clear()
 }
 
 pub fn AudioBufferSourceNode_new(mut rt: js.Runtime, ctx: Handle, options: AudioBufferSourceOptions) -> Handle fails { js.Throw } {
@@ -1173,22 +1193,104 @@ pub struct AudioChunk {
     pub samples: Vec<f32> = []
 }
 
+/// True when any live AudioContext is currently running and has active graph nodes.
+pub fn Host.has_running_audio(h: Host) -> bool {
+    for i in 0u64..h.slots.base_audio_context.at.len() {
+        if h.slots.base_audio_context.cls[i] != CLS_AUDIO_CONTEXT { continue }
+        if h.slots.base_audio_context.at[i].is_offline { continue }
+        if !(h.slots.base_audio_context.at[i].state is .Running) { continue }
+        if h.slots.base_audio_context.at[i].graph.nodes.len() > 1 { return true }
+    }
+    false
+}
+
+priv fn pump_ctx_frames(mut h: Host, i: u64, frames: u32) -> AudioChunk {
+    let sr = h.slots.base_audio_context.at[i].graph.sample_rate
+    let ch = h.slots.base_audio_context.at[i].graph.channels
+    let samples = h.slots.base_audio_context.at[i].graph.render_interleaved(frames)
+    let ended_ids = h.slots.base_audio_context.at[i].graph.release_ended_sources()
+    if !ended_ids.is_empty() {
+        let kept: Vec<(Handle, js.Value)> = []
+        let prev = std.mem.take(mut h.slots.base_audio_context.at[i].nodes)
+        for pair in prev {
+            let nid = h.slots.audio_node.at[pair.0.ix].node_id
+            if ended_ids.contains(nid) {
+                h.slots.audio_node.at[pair.0.ix].acquired.clear()
+                h.slots.base_audio_context.at[i].ended_queue.push(pair)
+            } else {
+                kept.push(pair)
+            }
+        }
+        h.slots.base_audio_context.at[i].nodes = move kept
+    }
+    AudioChunk { ctx_ix: i.to_u32(), sample_rate: sr, channels: ch, samples: move samples }
+}
+
 /// Render `frames` interleaved float32 PCM samples for every running live AudioContext.
-/// Called by the host/app bridge to stream PCM out of the sandboxed page process.
+/// Called by tests and the host/app bridge to stream PCM out of the sandboxed page process.
 pub fn Host.pump_audio(mut h: Host, frames: u32) -> Vec<AudioChunk> {
     let chunks: Vec<AudioChunk> = []
     if frames == 0 { return move chunks }
     for i in 0u64..h.slots.base_audio_context.at.len() {
-        let alive = h.slots.base_audio_context.cls[i] == CLS_AUDIO_CONTEXT
-        if !alive { continue }
+        if h.slots.base_audio_context.cls[i] != CLS_AUDIO_CONTEXT { continue }
         if h.slots.base_audio_context.at[i].is_offline { continue }
         if !(h.slots.base_audio_context.at[i].state is .Running) { continue }
-        // Only pump contexts that have at least one connected node or active source.
+        if h.slots.base_audio_context.at[i].graph.nodes.len() <= 1 { continue }
+        chunks.push(pump_ctx_frames(mut h, i, frames))
+    }
+    move chunks
+}
+
+/// Time-paced live PCM pump: converts elapsed wall time `dt_sec` (capped at 100ms) into exact
+/// sample-rate-aware frame counts per context, carrying fractional frames to prevent drift.
+pub fn Host.pump_audio_dt(mut h: Host, dt_sec: f64) -> Vec<AudioChunk> {
+    let chunks: Vec<AudioChunk> = []
+    if !dt_sec.is_finite() || dt_sec <= 0.0 { return move chunks }
+    let capped_dt = if dt_sec > 0.1 { 0.1 } else { dt_sec }
+    for i in 0u64..h.slots.base_audio_context.at.len() {
+        if h.slots.base_audio_context.cls[i] != CLS_AUDIO_CONTEXT { continue }
+        if h.slots.base_audio_context.at[i].is_offline { continue }
+        if !(h.slots.base_audio_context.at[i].state is .Running) { continue }
         if h.slots.base_audio_context.at[i].graph.nodes.len() <= 1 { continue }
         let sr = h.slots.base_audio_context.at[i].graph.sample_rate
-        let ch = h.slots.base_audio_context.at[i].graph.channels
-        let samples = h.slots.base_audio_context.at[i].graph.render_interleaved(frames)
-        chunks.push(AudioChunk { ctx_ix: i.to_u32(), sample_rate: sr, channels: ch, samples: move samples })
+        let exact = capped_dt * sr + h.slots.base_audio_context.at[i].frame_accum
+        let frames = std.f64.floor(exact).to_u32()
+        h.slots.base_audio_context.at[i].frame_accum = exact - frames.to_f64()
+        if frames == 0 { continue }
+        chunks.push(pump_ctx_frames(mut h, i, frames))
+    }
+    move chunks
+}
+
+/// Dispatch `ended` events for all live scheduled sources that finished during pumping,
+/// then drop their temporary wrapper roots so finished sources can be garbage collected.
+pub fn flush_audio_ended(mut rt: js.Runtime) {
+    let n = rt.host.slots.base_audio_context.at.len()
+    for i in 0u64..n {
+        if rt.host.slots.base_audio_context.at[i].ended_queue.is_empty() { continue }
+        let ended = std.mem.take(mut rt.host.slots.base_audio_context.at[i].ended_queue)
+        for pair in ended {
+            let ncls = rt.host.slots.audio_node.cls[pair.0.ix]
+            fire_simple_event(mut rt, Ref { cls: ncls, ix: pair.0.ix }, "ended")
+        }
+    }
+}
+
+priv fn Host.has_pending_audio_ended(h: Host) -> bool {
+    for c in h.slots.base_audio_context.at {
+        if !c.ended_queue.is_empty() { return true }
+    }
+    false
+}
+
+/// Pump all running live AudioContexts for elapsed `dt_sec` and dispatch any `ended` events.
+pub fn Page.pump_audio(mut p: Page, dt_sec: f64) -> Vec<AudioChunk> {
+    let chunks = p.host.pump_audio_dt(dt_sec)
+    if p.host.has_pending_audio_ended() {
+        if p.open_heap(p.top) is .Some(heap) {
+            flush_audio_ended(mut p.runtimes[heap.ix])
+            p.close_heap(heap)
+        }
     }
     move chunks
 }
