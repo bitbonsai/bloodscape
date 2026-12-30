@@ -396,30 +396,31 @@ test "a page beside that crashes or closes itself does so alone" {
     assert !t.at_split && alone(t, 0) && t.browser.held.is_empty() && serve_panes(mut t) == 1
 }
 
-test "a new size is for both pages: the sidebar, DevTools and the window itself" {
+test "both pages follow the sidebar, each at its own pace, and DevTools changes neither" {
     let f = Fake {}
     let s = two_panes(mut f)
+    s.each_pane({ mut s => s.browser.screen = no_gpu(); s.browser.layer_cast = true; lay_out(mut s) })
     act_on(mut s, .Sidebar)
-    let bare = f.serve(mut s)
-    assert told(bare, "S0", "\"width\":599,\"height\":800") == 1 && told(bare, "S1", "\"width\":600,\"height\":800") == 1
-    // Both keep their pictures until they are laid out anew, and then both fade.
-    assert s.reflow.was.is_some() && show_beside(s).reflow.was.is_some() && s.reflow_waits()
-    s.each_pane({ mut s =>
-        assert s.frame_view(s.browser.view.w.to_f32(), 800.0) == .Some(s.browser.view)
-        s.layers_live = true
-        s.shown = .Some((s.browser.view.w.to_f32(), 800.0))
-        s.fade_in()
-    })
-    if show_beside(s).picture() is .Some(p) { assert p.slot == LAYER_SLOTS[1] } else { assert false }
-    if s.picture() is .Some(p) { assert p.slot == LAYER_SLOTS[3] } else { assert false }
     let t: u64 = 1_000_000_000
-    for _ in 0u64..120 { t += LAYER_FRAME; s.step_sidebar(t) }
-    assert !s.sidebar_moves() && !s.reflow_waits() && s.reflow.held.is_none() && show_beside(s).reflow.held.is_none() && s.spare_slot && show_beside(s).spare_slot
-    act_on(mut s, .DevToolsDock(.Right))
-    act_on(mut s, .DevToolsToggle)
-    let drawer = f.serve(mut s)
-    assert told(drawer, "S0", "setDeviceMetricsOverride") == 1 && told(drawer, "S1", "setDeviceMetricsOverride") == 1
-    assert s.browser.view.h == view_beside(s).h && s.browser.view.h < 800
+    let (left, right): (u64, u64) = (0, 0)
+    while s.side.active {
+        t += LAYER_FRAME
+        s.step_sidebar(t)
+        let out = f.serve(mut s)
+        left += told(out, "S0", "setDeviceMetricsOverride")
+        right += told(out, "S1", "setDeviceMetricsOverride")
+        // Only the right one keeps up. The left one never shows its new layout.
+        assert s.browser.on_right
+        lay_out(mut s)
+    }
+    // The left one is told the first width and the last.
+    assert left == 2 && right > 10
+    assert s.browser.view.w == 600 && s.browser.view.h == 800 && view_beside(s).w == 599 && view_beside(s).h == 800
+    for side in [DockSide.Right, DockSide.Bottom] {
+        s.browser.devtools.dock = side
+        for _ in 0u64..2 { act_on(mut s, .DevToolsToggle); let _ = settle_drawer(mut s) }
+    }
+    assert !f.serve(mut s).contains("setDeviceMetricsOverride")
     act_on(mut s, .Changed(ui.WindowInfo { w: 1000.0, h: 700.0, scale: 2.0, focused: true }))
     let small = f.serve(mut s)
     assert told(small, "S0", "\"width\":499") == 1 && told(small, "S1", "\"width\":500") == 1 && told(small, "S1", "\"deviceScaleFactor\":2.0") == 1
@@ -441,15 +442,16 @@ test "in the window: each pane is where it should be, and has the pointer and th
         let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
         defer w.close()
         step(mut w, s)
-        let (left, right) = pane_split(s.page_area())
+        let (left, right) = pane_split(s.body())
         let .Some(l) = w.rect_of(s.pane_id(false)) else { assert false; return }
         let .Some(r) = w.rect_of(s.pane_id(true)) else { assert false; return }
         let .Some(line) = w.rect_of(body_id().child("panes").child("split_line")) else { assert false; return }
         assert same_rect(l, left) && same_rect(r, right) && line.w == SPLIT_LINE && line.x == l.x + l.w && line.h == l.h
-        assert l.x == (if sidebar { SIDEBAR } else { 0.0 }) + (if way == 3 { DEVTOOLS_WIDTH } else { 0.0 })
+        // DevTools takes nothing from them.
+        assert l.x == (if sidebar { SIDEBAR } else { 0.0 }) && l.h == 800.0
         assert view_beside(s) == View { w: l.w.to_u32(), h: l.h.to_u32(), scale: 1.0 } && s.browser.view == View { w: r.w.to_u32(), h: r.h.to_u32(), scale: 1.0 }
         // The pictures are in their panes, and the mark over the one in focus.
-        let inside = ["in_clip", "page_anim", "layers", "pixels"]
+        let inside = ["in_clip", "page_anim", "layers"]
         for (id, at) in [(s.pane_id(false), l), (s.pane_id(true), r)] {
             let pic = id
             for name in inside { pic = pic.child(name) }
@@ -458,19 +460,31 @@ test "in the window: each pane is where it should be, and has the pointer and th
         assert w.rect_of(s.pane_id(true).child("pane_mark")) is .Some(m) && m.w == r.w && m.y == r.y && m.h == 2.0
         assert w.rect_of(s.pane_id(false).child("pane_mark")).is_none()
 
+        // The first and the last point of each that the drawer leaves free.
+        let (from_x, from_y): (f32, f32) = (if way == 3 { DEVTOOLS_WIDTH } else { 0.0 }, if way == 4 { DEVTOOLS_HEIGHT } else { 0.0 })
+        let (to_x, to_y): (f32, f32) = (if way == 2 { DEVTOOLS_WIDTH } else { 0.0 }, if way == 1 { DEVTOOLS_HEIGHT } else { 0.0 })
         // A move and the wheel are for the page beneath, and turn to nobody.
-        for (at, mine, other) in [(l, "S0", "S1"), (r, "S1", "S0")] {
-            put_in(mut w, mut s, .Move { x: at.x + 31.0, y: at.y + 17.0 })
+        for (at, left, mine, other) in [(l, true, "S0", "S1"), (r, false, "S1", "S0")] {
+            let (x, y) = ((if left { from_x } else { 0.0 }) + 31.0, from_y + 17.0)
+            put_in(mut w, mut s, .Move { x: at.x + x, y: at.y + y })
             let moved = f.serve(mut s)
-            assert told(moved, mine, "\"mouseMoved\",\"x\":31.0,\"y\":17.0") == 1 && told(moved, other, "\"x\":31.0") == 0
-            put_in(mut w, mut s, .Wheel { x: at.x + at.w - 1.0, y: at.y + at.h - 2.0, dy: 30.0 })
+            assert told(moved, mine, "\"mouseMoved\",\"x\":${number(x.to_f64())},\"y\":${number(y.to_f64())}") == 1 && told(moved, other, "\"x\":${number(x.to_f64())}") == 0
+            let (u, v) = (at.w - (if left { 0.0 } else { to_x }) - 1.0, at.h - to_y - 2.0)
+            put_in(mut w, mut s, .Wheel { x: at.x + u, y: at.y + v, dy: 30.0 })
             let rolled = f.serve(mut s)
-            assert told(rolled, mine, "\"mouseWheel\",\"x\":${number((at.w - 1.0).to_f64())},\"y\":${number((at.h - 2.0).to_f64())}") == 1 && told(rolled, other, "mouseWheel") == 0
+            assert told(rolled, mine, "\"mouseWheel\",\"x\":${number(u.to_f64())},\"y\":${number(v.to_f64())}") == 1 && told(rolled, other, "mouseWheel") == 0
+            // A point further is DevTools', whichever pane it lies over.
+            if way == 1 || (way == 2 && !left) {
+                put_in(mut w, mut s, .Wheel { x: at.x + u + (if way == 2 { 2.0 } else { 0.0 }), y: at.y + v + (if way == 1 { 3.0 } else { 0.0 }), dy: 30.0 })
+                let own = f.serve(mut s)
+                assert told(own, "S0", "mouseWheel") == 0 && told(own, "S1", "mouseWheel") == 0
+            }
             assert s.browser.on_right
         }
         // A press turns to the pane and is for its page too, and so is the rest of the drag, wherever it goes.
         for (right, at, mine, other) in [(false, l, "S0", "S1"), (true, r, "S1", "S0")] {
-            put_in(mut w, mut s, .Down { x: at.x + 40.0, y: at.y + 50.0 })
+            let (x, y) = ((if right { 0.0 } else { from_x }) + 40.0, from_y + 50.0)
+            put_in(mut w, mut s, .Down { x: at.x + x, y: at.y + y })
             assert s.browser.on_right == right
             step(mut w, s)
             put_in(mut w, mut s, .Move { x: at.x - 5.0, y: at.y + 60.0 })
@@ -479,7 +493,7 @@ test "in the window: each pane is where it should be, and has the pointer and th
             assert w.focused() == s.pane_id(right)
             put_in(mut w, mut s, .Key { key: .Char { ch: 'x' } })
             let out = f.serve(mut s)
-            assert told(out, mine, "\"mousePressed\",\"x\":40.0,\"y\":50.0") == 1 && told(out, mine, "\"mouseReleased\",\"x\":${number(-5.0)},\"y\":60.0") == 1
+            assert told(out, mine, "\"mousePressed\",\"x\":${number(x.to_f64())},\"y\":${number(y.to_f64())}") == 1 && told(out, mine, "\"mouseReleased\",\"x\":${number(-5.0)},\"y\":60.0") == 1
             assert told(out, mine, "rawKeyDown") == 1 && told(out, other, "rawKeyDown") == 0 && told(out, other, "mousePressed") == 0
         }
         // The menu is about the page under the pointer.
