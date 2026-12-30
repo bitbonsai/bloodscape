@@ -39,6 +39,87 @@ pub struct BrowserProcess {
 /// How long a child may take to end its pages after its pipe closes.
 const GRACE_NS: u64 = 1_500_000_000
 
+/// Normalizes a profile directory path against `cwd`: resolves relative paths, collapses `.` and `..`,
+/// and strips trailing slashes so equivalent spellings map to the same canonical `--user-data-dir`.
+pub fn normalize_dir(path: str, cwd: str) -> str {
+    if path == "" || path.contains("\0") { return "" }
+    let full = if path.starts_with("/") {
+        path.clone()
+    } else if cwd != "" {
+        "$cwd/$path"
+    } else {
+        path.clone()
+    }
+    let abs = full.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in full.split("/") {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let _ = try parts.pop()
+            } else if !abs {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() { return if abs { "/" } else { "." } }
+    let out = if abs { "/" } else { "" }
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Inserts `--user-data-dir=<dir>` into `argv` before a trailing `about:blank` when `data_dir` is non-empty
+/// and `--user-data-dir` is not already present.
+pub fn with_user_data_dir(argv: Vec<str>, data_dir: str) -> Vec<str> {
+    if data_dir == "" || data_dir.contains("\0") { return argv.clone() }
+    if argv.any({ a => a == "--user-data-dir" || a.starts_with("--user-data-dir=") }) { return argv.clone() }
+    let out: Vec<str> = []
+    let inserted = false
+    for i in 0..argv.len() {
+        if !inserted && i + 1 == argv.len() && argv[i] == "about:blank" {
+            out.push("--user-data-dir=$data_dir")
+            inserted = true
+        }
+        out.push(argv[i].clone())
+    }
+    if !inserted { out.push("--user-data-dir=$data_dir") }
+    out
+}
+
+/// Resolves the canonical profile directory for the child `blood-browser` process.
+/// - `bloodscape` (`read_args` succeeds): honors `--data-dir`, else `Setup.read(own_file()).data_dir`.
+/// - `probe` / other callers (`read_args` fails): honors `Setup.read("").data_dir` only, so probes stay isolated
+///   unless `NAVITA_DATA_DIR` (or `NAVITA_TABS`) is explicitly set.
+pub fn resolve_child_data_dir(args: [str], cwd: str) -> str needs { std.sys.Env } {
+    let raw = match read_args(args) {
+        .Some(w) => if w.data_dir != "" { w.data_dir } else { Setup.read(own_file()).data_dir }
+        .None => Setup.read("").data_dir
+    }
+    normalize_dir(raw, cwd)
+}
+
+/// Resolves the startup active Profile ID for `data_dir` from `profiles.json`.
+/// - `.Opened(store)`: `active_profile_id` (falling back to the first profile in the index, else 1).
+/// - `.Missing`: 1 (genuine first run; fresh `Workspace` assigns ID 1 to the default Profile).
+/// - `.Corrupt` or empty `data_dir`: 0 (do not bind persistent passkeys).
+pub fn resolve_home_profile_id(data_dir: str) -> u64 needs { std.sys.Fs } {
+    if data_dir == "" { return 0 }
+    match workspace.ProfileDiskStore.open(data_dir) {
+        .Opened(store) => {
+            if store.registry.active_profile_id is .Some(pid) && pid != 0 { return pid }
+            if !store.registry.index.profiles.is_empty() { return store.registry.index.profiles[0].profile_id }
+            1
+        }
+        .Missing => 1
+        .Corrupt => 0
+    }
+}
+
 /// It begins with an empty page, and the window sends it on from there. That way the first address
 /// fails, redirects and shows like every later one.
 /// Downloads are off in the browser until a client asks for them, and nothing here does.
@@ -49,7 +130,15 @@ pub fn child_args(program: str, w: u32, h: u32) -> Vec<str> {
     args
 }
 
-pub fn Child.start(argv: Vec<str>) -> Child needs { std.os.Libc, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
+/// Same as `child_args`, plus `--user-data-dir=<canonical>` when `data_dir` is non-empty.
+pub fn child_args_with_data_dir(program: str, w: u32, h: u32, data_dir: str, cwd: str) -> Vec<str> {
+    with_user_data_dir(child_args(program, w, h), normalize_dir(data_dir, cwd))
+}
+
+pub fn Child.start(argv: Vec<str>) -> Child needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Threads } fails { std.os.Errno } {
+    let data_dir = resolve_child_data_dir(std.os.args(), std.sys.Env.var("PWD") ?? "")
+    let home_profile_id = resolve_home_profile_id(data_dir)
+    let launch_argv = with_user_data_dir(argv, data_dir)
     let fds: Vec<i32> = []
     for _ in 0..3 {
         let (a, b) = std.os.unix_pair() catch { std.os.Errno { code } => {
@@ -61,7 +150,7 @@ pub fn Child.start(argv: Vec<str>) -> Child needs { std.os.Libc, std.sys.ProcSys
     }
     // The first pair carries commands, the second answers, the third only wakes the window.
     let (to, their_in, from, their_out, wake, bell) = (fds[0], fds[1], fds[2], fds[3], fds[4], fds[5])
-    let pid = spawn_on(argv, their_in, their_out) catch { std.os.Errno { code } => {
+    let pid = spawn_on(launch_argv, their_in, their_out, home_profile_id) catch { std.os.Errno { code } => {
         for fd in fds { shut(fd) }
         fail std.os.Errno { code }
     } }
@@ -94,8 +183,13 @@ priv fn shut(fd: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw
 
 /// Our own environment, but on macOS without malloc's cache of large freed blocks. The browser process hands pictures
 /// and pixels through and would keep about 10 MB of them for nothing. Page processes run the same way.
-fn child_env() -> Vec<str> needs { std.sys.ProcSys } {
+fn child_env(home_profile_id: u64 = 0) -> Vec<str> needs { std.sys.ProcSys } {
     let env = std.sys.inherited_env()
+    // Bloodscape persists per-profile cookies/storage encrypted in SQLite; prevent blood-browser from
+    // writing plaintext blood-storage.json or leaking default-context cookies across Profiles.
+    env.retain { x => !x.starts_with("BLOODSCAPE_MANAGED_PROFILES=") && !x.starts_with("BLOODSCAPE_HOME_PROFILE_ID=") }
+    env.push("BLOODSCAPE_MANAGED_PROFILES=1")
+    if home_profile_id != 0 { env.push("BLOODSCAPE_HOME_PROFILE_ID=$home_profile_id") }
     if std.os.target() is .MacOs {
         env.retain { x => !x.starts_with("MallocLargeCache=") }
         env.push("MallocLargeCache=0")
@@ -104,7 +198,7 @@ fn child_env() -> Vec<str> needs { std.sys.ProcSys } {
 }
 
 /// The child reads commands on 3 and writes on 4, as Chrome does.
-priv fn spawn_on(argv: Vec<str>, input: i32, output: i32) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+priv fn spawn_on(argv: Vec<str>, input: i32, output: i32, home_profile_id: u64) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
     // Both are the second end of a pair. With 0, 1 and 2 taken, as in any normal start, that puts
     // them above 3 and 4, so neither step below overwrites the other's source.
     if input == 3 || output <= 4 { fail std.os.Errno { code: 9 } }
@@ -116,7 +210,7 @@ priv fn spawn_on(argv: Vec<str>, input: i32, output: i32) -> i32 needs { std.sys
     rc = std.sys.ProcSys.actions_dup(mut actions, input, 3)
     if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, output, 4) }
     if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0) }
-    if rc == 0 { rc = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .None, argv, child_env())? }
+    if rc == 0 { rc = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .None, argv, child_env(home_profile_id))? }
     if rc != 0 { fail std.os.Errno { code: rc } }
     pid.value
 }

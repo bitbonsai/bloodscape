@@ -1,0 +1,83 @@
+namespace shell
+
+test "normalize_dir resolves relative paths, collapses dot segments, and strips trailing slashes" {
+    assert normalize_dir("", "/work") == ""
+    assert normalize_dir("/abs/p/", "/work") == "/abs/p"
+    assert normalize_dir("/abs//a/./b/../p/", "/work") == "/abs/a/p"
+    assert normalize_dir("./p", "/abs") == "/abs/p"
+    assert normalize_dir("../p/", "/abs/sub") == "/abs/p"
+    assert normalize_dir("/", "/work") == "/"
+    assert normalize_dir("/bad\0dir", "/work") == ""
+}
+
+test "child_args_with_data_dir passes canonical --user-data-dir before about:blank" {
+    let args = child_args_with_data_dir("/bin/bb", 1200, 800, "./profile/", "/tmp/app")
+    assert args.contains("--user-data-dir=/tmp/app/profile")
+    assert !args.contains("--user-data-dir")
+    // Must not duplicate if already present.
+    let again = with_user_data_dir(args.clone(), "/other")
+    assert again == args
+    // Empty data_dir omits --user-data-dir completely.
+    let bare = child_args_with_data_dir("/bin/bb", 1200, 800, "", "/tmp/app")
+    assert !bare.any({ a => a.starts_with("--user-data-dir") })
+}
+
+test "resolve_child_data_dir honors --data-dir and keeps probe isolated from real profile dir" {
+    provide { std.sys.Host } {
+        // Explicit --data-dir overrides default profile dir and normalizes relative paths.
+        let custom = resolve_child_data_dir(["--data-dir", "./tmp-prof/"], "/var/tmp")
+        assert custom == "/var/tmp/tmp-prof"
+
+        // Probe invocation (--browser PATH URL PNG) stays isolated unless NAVITA_DATA_DIR/NAVITA_TABS is set.
+        let probe_dir = resolve_child_data_dir(["--browser", "/bin/bb", "https://example.com", "/tmp/out.png"], "/var/tmp")
+        let expected_probe = normalize_dir(Setup.read("").data_dir, "/var/tmp")
+        assert probe_dir == expected_probe
+        if (std.sys.Env.var("NAVITA_DATA_DIR") ?? "") == "" && (std.sys.Env.var("NAVITA_TABS") ?? "") == "" {
+            assert probe_dir == ""
+        }
+
+        // Normal Bloodscape launch uses Setup.read(own_file()).data_dir (canonicalized).
+        let normal_dir = resolve_child_data_dir([], "/var/tmp")
+        let expected_normal = normalize_dir(Setup.read(own_file()).data_dir, "/var/tmp")
+        assert normal_dir == expected_normal
+    }
+}
+
+test "resolve_home_profile_id tracks active profile across restart and rejects corrupt store" {
+    provide { std.sys.Host } {
+        assert resolve_home_profile_id("") == 0
+        let dir = std.r#test.TempDir.with_prefix("bloodscape-home-pid")?
+        defer { let _ = try dir.close() }
+
+        // Genuine first run (no profiles.json yet): default profile ID is 1.
+        assert resolve_home_profile_id(dir.path()) == 1
+
+        // Create two profiles, save with Profile 1 active, then switch to Profile 2 and save.
+        let b = Browser.new(View { w: 980, h: 800, scale: 2.0 })
+        let p1 = b.active_profile_id()
+        let store = workspace.ProfileDiskStore.new(dir.path())
+        assert store.save_all_loaded(b.workspace)
+        assert resolve_home_profile_id(dir.path()) == p1
+
+        // Add and switch to Profile 2 and persist: next launch must bind home context to p2.
+        let _ = b.new_profile()
+        let p2 = b.active_profile_id()
+        assert p2 != p1 && p2 != 0
+        assert store.save_all_loaded(b.workspace)
+        assert resolve_home_profile_id(dir.path()) == p2
+
+        // Corrupt profiles.json returns 0 so passkeys are never bound to a broken store.
+        std.sys.Fs.write(workspace.profiles_json_path(dir.path()), b"{not-json")?
+        assert resolve_home_profile_id(dir.path()) == 0
+    }
+}
+
+test "non-home persistent profile passes bloodscapeProfileId on Target.createBrowserContext" {
+    let b = Browser.new(View { w: 980, h: 800, scale: 2.0 })
+    b.out = ""
+    let _ = b.new_profile()
+    let p2 = b.active_profile_id()
+    b.go("https://example.com/")
+    assert b.out.contains("\"method\":\"Target.createBrowserContext\"")
+    assert b.out.contains("\"bloodscapeProfileId\":\"$p2\"")
+}

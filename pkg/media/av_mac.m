@@ -1,14 +1,21 @@
-// Blood calls C. AVPlayer, its asynchronous resource delegate and the VideoToolbox-backed
-// video output require Objective-C messages and ARC lifetimes. No URL comes from the page.
+// Blood calls C. AVPlayer and the VideoToolbox-backed video output require Objective-C messages
+// and ARC lifetimes. Media bytes are staged in a private 0600 temp file so neither Foundation
+// nor CoreMedia's HTTP cache keeps duplicate multi-megabyte copies resident in RAM.
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <Metal/Metal.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <malloc/malloc.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-@interface NavitaMedia : NSObject <AVAssetResourceLoaderDelegate> {
+@interface NavitaMedia : NSObject {
 @public
-    NSData *body;
-    NSString *type;
+    NSString *tempPath;
     AVPlayer *player;
     AVPlayerItemVideoOutput *output;
     CVPixelBufferRef frame;
@@ -18,33 +25,57 @@
 }
 @end
 @implementation NavitaMedia
-- (BOOL)resourceLoader:(AVAssetResourceLoader *)loader shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)r {
-    if (![r.request.URL.scheme isEqualToString:@"navita-media"]) return NO;
-    r.contentInformationRequest.contentType = type;
-    r.contentInformationRequest.contentLength = body.length;
-    r.contentInformationRequest.byteRangeAccessSupported = YES;
-    AVAssetResourceLoadingDataRequest *d = r.dataRequest;
-    if (d) {
-        NSUInteger start = d.currentOffset;
-        if (start > body.length) return NO;
-        NSUInteger size = body.length - start;
-        if (!d.requestsAllDataToEndOfResource) size = MIN(size, (NSUInteger)d.requestedLength);
-        [d respondWithData:[body subdataWithRange:NSMakeRange(start, size)]];
+- (void)dealloc {
+    if (frame) CVPixelBufferRelease(frame);
+    if (tempPath) {
+        unlink(tempPath.fileSystemRepresentation);
+        tempPath = nil;
     }
-    [r finishLoading];
-    return YES;
 }
-- (void)dealloc { if (frame) CVPixelBufferRelease(frame); }
 @end
+
+static NSString *stage_media_file(const uint8_t *bytes, size_t len, uint32_t kind) {
+    const char *ext = kind == 1 ? ".mp4" : kind == 2 ? ".wav" : ".mp3";
+    NSString *dir = NSTemporaryDirectory();
+    if (!dir || dir.length == 0) dir = @"/tmp/";
+    NSString *tmpl = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"bloodscape-media-XXXXXX%s", ext]];
+    const char *cpath = tmpl.fileSystemRepresentation;
+    size_t n = strlen(cpath);
+    char *buf = malloc(n + 1);
+    if (!buf) return nil;
+    memcpy(buf, cpath, n + 1);
+    int fd = mkstemps(buf, (int)strlen(ext));
+    if (fd < 0) {
+        free(buf);
+        return nil;
+    }
+    fchmod(fd, 0600);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, bytes + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(buf);
+            free(buf);
+            return nil;
+        }
+        off += (size_t)w;
+    }
+    close(fd);
+    NSString *result = [NSString stringWithUTF8String:buf];
+    free(buf);
+    return result;
+}
 
 uint64_t navita_media_open(const uint8_t *bytes, size_t len, uint32_t kind) {
     @autoreleasepool {
+        NSString *path = stage_media_file(bytes, len, kind);
+        if (!path) return 0;
         NavitaMedia *m = [NavitaMedia new];
-        m->body = [NSData dataWithBytes:bytes length:len];
-        m->type = kind == 1 ? @"public.mpeg-4" : kind == 2 ? @"com.microsoft.waveform-audio" : @"public.mp3";
-        NSURL *url = [NSURL URLWithString:kind == 1 ? @"navita-media://local/item.mp4" : kind == 2 ? @"navita-media://local/item.wav" : @"navita-media://local/item.mp3"];
+        m->tempPath = path;
+        NSURL *url = [NSURL fileURLWithPath:path];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetReferenceRestrictionsKey:@(AVAssetReferenceRestrictionForbidAll)}];
-        [asset.resourceLoader setDelegate:m queue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
         AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
         m->output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
             (id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),
@@ -55,6 +86,7 @@ uint64_t navita_media_open(const uint8_t *bytes, size_t len, uint32_t kind) {
         if (kind == 1 && (VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) || VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)))
             m->player.preferredVideoDecoderGPURegistryID = MTLCreateSystemDefaultDevice().registryID;
         [m->player replaceCurrentItemWithPlayerItem:item];
+        malloc_zone_pressure_relief(NULL, 0);
         return (uint64_t)(__bridge_retained void *)m;
     }
 }
@@ -64,6 +96,10 @@ void navita_media_close(uint64_t handle) {
         NavitaMedia *m = (__bridge_transfer NavitaMedia *)(void *)handle;
         [m->player pause];
         [m->player replaceCurrentItemWithPlayerItem:nil];
+        if (m->tempPath) {
+            unlink(m->tempPath.fileSystemRepresentation);
+            m->tempPath = nil;
+        }
     }
 }
 

@@ -33,3 +33,60 @@ test "debugger fulfillment retains only exposed script headers" {
     assert inspector_filter(r, mut h)
     assert h.headers.len() == 1 && h.headers[0].name == "content-type"
 }
+
+test "in-memory HTTP cache skips oversized single entries above 4 MiB" {
+    provide { std.sys.Host } {
+        let c = Cache.new(67_108_864, "")
+        let small = Metadata { url: "https://example.test/small.js", reason: "OK", headers: [], vary: [], until: 99999, disk: false }
+        let huge = Metadata { url: "https://example.test/movie.mp4", reason: "OK", headers: [], vary: [], until: 99999, disk: false }
+        restore_entry(mut c, CacheKeep { meta: move small, bytes: Vec.filled(1024, 7) })
+        restore_entry(mut c, CacheKeep { meta: move huge, bytes: Vec.filled(MAX_CACHE_ENTRY_BYTES + 1, 9) })
+        assert c.entries.len() == 1
+        assert c.entries[0].meta.url == "https://example.test/small.js"
+    }
+}
+
+test "POST response with Content-Length > 4 MiB still invalidates cached GET" {
+    provide { std.sys.Host } {
+        let ev_ch = std.sync.Channel.new<net.Event>(4)
+        let boot_ch = std.sync.Channel.new<net.Boot>(1)
+        let ev_sink = ev_ch.sink()
+        defer {
+            std.sync.Channel.close_drain(move boot_ch, { move b => b.release() })
+            std.sync.Sink.release(move ev_sink)
+            std.sync.Channel.release(move ev_ch)
+        }
+        let io = io_open(net.Config { cache_bytes: 67_108_864 }, ev_sink, boot_ch)?
+        defer { io.close() }
+        let target = "https://example.test/item"
+        let cached = Metadata { url: target.clone(), reason: "OK", headers: [], vary: [], until: io.unix + 3600, disk: false }
+        restore_entry(mut io.cache, CacheKeep { meta: move cached, bytes: [1, 2, 3] })
+        assert io.cache.entries.len() == 1
+
+        let u = std.url.parse(target)?
+        io.jobs.push(Job {
+            req: net.Request { url: target.clone(), method: "POST" }
+            url: move u
+            method: "POST"
+        })
+        let big_len = "${MAX_CACHE_ENTRY_BYTES + 1024}"
+        io.cache_begin(0, 200, "OK", [
+            Header { name: "content-length", value: big_len.clone() }
+            Header { name: "content-location", value: target.clone() }
+        ])
+        assert io.cache.entries.is_empty()
+        assert io.jobs[0].keep.is_empty()
+
+        // Also verify a GET with Cache-Control: no-store and Content-Length > 4 MiB invalidates.
+        let cached2 = Metadata { url: target.clone(), reason: "OK", headers: [], vary: [], until: io.unix + 3600, disk: false }
+        restore_entry(mut io.cache, CacheKeep { meta: move cached2, bytes: [4, 5, 6] })
+        assert io.cache.entries.len() == 1
+        io.jobs[0].method = "GET"
+        io.cache_begin(0, 200, "OK", [
+            Header { name: "content-length", value: big_len }
+            Header { name: "cache-control", value: "no-store" }
+        ])
+        assert io.cache.entries.is_empty()
+        assert io.jobs[0].keep.is_empty()
+    }
+}
