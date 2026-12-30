@@ -1,0 +1,272 @@
+namespace shell
+
+const STORY: str = "{\"ok\":true,\"title\":\"A Story\",\"by\":\"Ann Author\",\"more\":false,\"blocks\":[{\"k\":\"h\",\"n\":1,\"m\":\"\",\"t\":\"A Story\"},{\"k\":\"p\",\"n\":0,\"m\":\"\",\"t\":\"By Ann Author\"},{\"k\":\"p\",\"n\":0,\"m\":\"\",\"t\":\"It began.\"},{\"k\":\"h\",\"n\":2,\"m\":\"\",\"t\":\"Part\"},{\"k\":\"l\",\"n\":1,\"m\":\"2.\",\"t\":\"item\"},{\"k\":\"q\",\"n\":0,\"m\":\"\",\"t\":\"said\"},{\"k\":\"c\",\"n\":0,\"m\":\"\",\"t\":\"if x {\\n\\ty\\n\\n}\"},{\"k\":\"n\",\"n\":0,\"m\":\"\",\"t\":\"A picture\"}]}"
+
+/// The result of `Runtime.evaluate` with the string `value`.
+priv fn result_of(value: str) -> str { "{\"result\":{\"type\":\"string\",\"value\":${quoted(value)}}}" }
+
+priv fn article_of(value: str) -> Option<Article> { read_article(std.json.Value.parse(result_of(value)) ?? .Null, 1) }
+
+priv fn one_block(kind: str, text: str) -> str { "{\"ok\":true,\"title\":\"T\",\"by\":\"\",\"blocks\":[{\"k\":\"$kind\",\"n\":0,\"m\":\"\",\"t\":${quoted(text)}}]}" }
+
+/// Answers the last request for an article with `value`.
+priv fn tells(mut s: Scene, out: str, value: str) {
+    let id = id_of(out, "Runtime.evaluate")
+    assert id != 0
+    heard(mut s, "{\"id\":$id,\"sessionId\":\"S\",\"result\":${result_of(value)}}")
+}
+
+/// A window that shows the article of https://a.example/story.
+priv fn reads() -> Scene {
+    let s = at("https://a.example/story")
+    does(mut s, .ReaderToggle)
+    tells(mut s, sent(mut s), STORY)
+    assert s.browser.reading() != 0
+    let _ = sent(mut s)
+    move s
+}
+
+test "Cmd+Shift+R asks the page for its article once, and shows it when it comes" {
+    let s = at("https://a.example/story")
+    does(mut s, .ReaderToggle)
+    let out = sent(mut s)
+    assert out.contains("Runtime.evaluate") && out.contains("closest('article')") && s.browser.reading() == 0
+    tells(mut s, out, STORY)
+    assert s.browser.reading() != 0 && s.message() == ""
+    let _ = sent(mut s)
+    // The way back needs nothing from the page: it is as it was.
+    does(mut s, .ReaderToggle)
+    assert s.browser.reading() == 0 && sent(mut s) == ""
+}
+
+test "an article is read into its parts" {
+    let .Some(a) = article_of(STORY) else { assert false; return }
+    assert a.title == "A Story" && a.byline == "Ann Author" && a.minutes == 1
+    assert a.about("a.example") == "Ann Author · a.example · 1 min read"
+    // The lines that say the title and the author again are gone.
+    assert a.blocks == [
+        ReaderBlock { kind: .Text, text: "It began." }
+        ReaderBlock { kind: .Heading, level: 2, text: "Part" }
+        ReaderBlock { kind: .Item, level: 1, mark: "2.", text: "item" }
+        ReaderBlock { kind: .Quote, text: "said" }
+        ReaderBlock { kind: .Code, text: "if x {\n    y\n\n}" }
+        ReaderBlock { kind: .Note, text: "A picture" }
+    ]
+}
+
+test "what isn't an article is refused" {
+    for bad in ["", "nonsense", "[]", "{}", "{\"ok\":false}", "{\"ok\":1,\"blocks\":[]}", "{\"ok\":true}", "{\"ok\":true,\"blocks\":{}}", "{\"ok\":true,\"blocks\":[]}", "{\"ok\":true,\"blocks\":[1,null,\"x\",{\"k\":\"script\",\"t\":\"x\"},{\"k\":\"p\"}]}"] {
+        assert article_of(bad).is_none()
+    }
+    assert read_article(std.json.Value.parse("{\"result\":{\"type\":\"undefined\"}}") ?? .Null, 1).is_none()
+    let s = at("https://a.example/")
+    does(mut s, .ReaderToggle)
+    tells(mut s, sent(mut s), "{\"ok\":false}")
+    assert s.browser.reading() == 0 && s.message() == "There is no article to read on this page."
+}
+
+test "markup in an article stays text, and marks that hide or turn text are taken out" {
+    let .Some(a) = article_of(one_block("p", "<script>alert(1)</script> <b>x</b>")) else { assert false; return }
+    assert a.blocks[0].text == "<script>alert(1)</script> <b>x</b>"
+    let odd = "a"
+    for c in [0u32, 7, 27, 0x7F, 0x9B, 0x200F, 0x202E, 0x2066] { odd.push_scalar(c) }
+    odd.push("b")
+    let .Some(b) = article_of(one_block("p", odd)) else { assert false; return }
+    assert b.blocks[0].text == "ab"
+    let .Some(t) = article_of("{\"ok\":true,\"title\":${quoted("one\ntwo")},\"by\":${quoted("x\ty")},\"blocks\":[{\"k\":\"p\",\"t\":\"z\"}]}") else { assert false; return }
+    assert t.title == "one two" && t.byline == "x y"
+}
+
+test "long texts are cut at a space and nothing is lost, and too many end with a note" {
+    let long = ""
+    for _ in 0u64..3_000 { long.push("word ") }
+    let parts = reader_pieces(long, false)
+    let letters: u64 = 0
+    for p in parts { assert p.len() <= 4_000 && p.starts_with("word") && p.ends_with("word"); letters += p.replace(" ", "").len() }
+    assert parts.len() == 4 && letters == 12_000
+    // Without a space it is cut all the same.
+    assert reader_pieces(long.replace(" ", ""), false).len() == 2
+    let many = "{\"ok\":true,\"title\":\"T\",\"blocks\":["
+    for i in 0u64..1_600 { many.push(if i == 0 { "" } else { "," }); many.push("{\"k\":\"p\",\"t\":\"x\"}") }
+    many.push("]}")
+    let .Some(a) = article_of(many) else { assert false; return }
+    assert a.blocks.len() == 1_501 && a.blocks[1_500].kind is .Note && a.blocks[1_500].text.contains("goes on")
+}
+
+test "reading time goes by words, also where nothing stands between them" {
+    assert count_words("one two\nthree") == 3 && count_words("  ") == 0
+    assert count_words("日本語の") == 2
+    let text = ""
+    for _ in 0u64..690 { text.push("word ") }
+    let .Some(a) = article_of(one_block("p", text)) else { assert false; return }
+    assert a.minutes == 3
+}
+
+test "the next document, a reload and a crash take the article along, a step within the page doesn't" {
+    let s = reads()
+    event(mut s, "Page.navigatedWithinDocument", "{\"frameId\":\"T\",\"url\":\"https://a.example/story#two\"}")
+    assert s.browser.reading() != 0
+    event(mut s, "Page.navigatedWithinDocument", "{\"frameId\":\"T\",\"url\":\"https://a.example/other\"}")
+    assert s.browser.reading() == 0
+    let t = reads()
+    commit(mut t, "https://a.example/story")
+    assert t.browser.reading() == 0
+    let u = reads()
+    heard(mut u, "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T\"}}")
+    assert u.browser.reading() == 0
+}
+
+test "an answer that comes after the page has gone, or after a change of mind, shows nothing" {
+    let s = at("https://a.example/story")
+    does(mut s, .ReaderToggle)
+    let out = sent(mut s)
+    commit(mut s, "https://a.example/next")
+    tells(mut s, out, STORY)
+    assert s.browser.reading() == 0 && s.message() == ""
+    does(mut s, .ReaderToggle)
+    let again = sent(mut s)
+    does(mut s, .ReaderToggle)
+    tells(mut s, again, STORY)
+    assert s.browser.reading() == 0
+}
+
+test "another tab leaves Reader Mode, and its answer can't open there" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    act_on(mut s, .ReaderToggle)
+    let ask = id_of(s.browser.out.replace("\0", "\n"), "Runtime.evaluate")
+    s.browser.out = ""
+    act_on(mut s, .PickNth { n: 1 })
+    hears(mut s, "{\"id\":$ask,\"sessionId\":\"S1\",\"result\":${result_of(STORY)}}")
+    assert s.browser.reading() == 0 && s.browser.held[0].page.reader.is_none()
+    act_on(mut s, .PickNth { n: 2 })
+    act_on(mut s, .ReaderToggle)
+    let next = id_of(s.browser.out.replace("\0", "\n"), "Runtime.evaluate")
+    hears(mut s, "{\"id\":$next,\"sessionId\":\"S1\",\"result\":${result_of(STORY)}}")
+    assert s.browser.reading() != 0
+    act_on(mut s, .PickNth { n: 1 })
+    act_on(mut s, .PickNth { n: 2 })
+    assert s.browser.reading() == 0
+}
+
+test "there is nothing to read in an empty tab, a PDF or on a page that didn't open" {
+    let s = ready()
+    let _ = sent(mut s)
+    assert !s.browser.can_read()
+    does(mut s, .ReaderToggle)
+    assert !sent(mut s).contains("Runtime.evaluate") && s.message() == "There is no article to read here."
+    let t = at("https://a.example/a.pdf")
+    assert t.browser.can_read()
+    event(mut t, "Page.navitaPdf", "{\"state\":\"loading\",\"name\":\"a.pdf\",\"received\":0,\"total\":9}")
+    assert !t.browser.can_read()
+}
+
+test "fonts, sizes and papers change within their limits and stay for the next article" {
+    let s = reads()
+    assert s.browser.reader_look == ReaderLook {} && s.browser.reader_look.paper_on(.Light) is .Light && s.browser.reader_look.paper_on(.Dark) is .Dark
+    does(mut s, .ReaderSetFont(.Mono))
+    does(mut s, .ReaderSetPaper(.Sepia))
+    for _ in 0u64..20 { does(mut s, .ReaderSize { larger: true }) }
+    assert s.browser.reader_look == ReaderLook { font: .Mono, size: 38, paper: .Some(.Sepia) } && s.browser.reader_look.paper_on(.Dark) is .Sepia
+    for _ in 0u64..20 { does(mut s, .ReaderSize { larger: false }) }
+    assert s.browser.reader_look.size == 13
+    does(mut s, .ReaderClose)
+    does(mut s, .ReaderToggle)
+    tells(mut s, sent(mut s), STORY)
+    assert s.browser.reader_look == ReaderLook { font: .Mono, size: 13, paper: .Some(.Sepia) }
+    // Each of them draws the article anew.
+    let looks = [ReaderLook {}, ReaderLook { font: .Sans }, ReaderLook { font: .Mono }, ReaderLook { size: 21 }]
+    let revs: Vec<u64> = []
+    for l in looks { for p in [ReaderPaper.Light, ReaderPaper.Sepia, ReaderPaper.Dark] { revs.push(reader_rev(1, l, p)); revs.push(reader_rev(2, l, p)) } }
+    for i in 0..revs.len() { for j in 0..i { assert revs[i] != revs[j] } }
+}
+
+test "zoom changes the article's text and not the page beneath" {
+    let s = reads()
+    does(mut s, .ZoomIn)
+    assert s.browser.reader_look.size == 21 && s.browser.zoom_pct() == 100
+    does(mut s, .ZoomOut)
+    assert s.browser.reader_look.size == 19
+    does(mut s, .ReaderClose)
+    does(mut s, .ZoomIn)
+    assert s.browser.zoom_pct() == 110 && s.browser.reader_look.size == 19
+}
+
+test "the page beneath an article hears no clicks or keys" {
+    let s = reads()
+    does(mut s, .Did(.Press { x: 5.0, y: 5.0, mods: 0, button: .Left, clicks: 1 }))
+    does(mut s, .Did(.Text { text: "x", mods: 0 }))
+    assert sent(mut s) == ""
+    does(mut s, .ReaderClose)
+    does(mut s, .Did(.Press { x: 5.0, y: 5.0, mods: 0, button: .Left, clicks: 1 }))
+    assert sent(mut s).contains("Input.dispatchMouseEvent")
+}
+
+test "Find searches the page, so it and Reader Mode take turns" {
+    let s = reads()
+    does(mut s, .FindOpen)
+    assert s.find.open && s.browser.reading() == 0
+    s.find.field.set("began")
+    does(mut s, .FindStep { forward: true })
+    let _ = sent(mut s)
+    does(mut s, .ReaderToggle)
+    let out = sent(mut s)
+    // The marks go before the text is read.
+    assert !s.find.open && place_in(out, "__bloodscapeFind=null") < place_in(out, "closest('article')")
+}
+
+test "keys scroll by lines, screens and to the ends" {
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    assert reader_scroll(.Down, none, 878.0) == .Some(40.0) && reader_scroll(.Up, none, 878.0) == .Some(-40.0)
+    assert reader_scroll(.PageDown, none, 878.0) == .Some(800.0) && reader_scroll(.Space, none, 878.0) == .Some(800.0)
+    assert reader_scroll(.Space, shift, 878.0) == .Some(-800.0) && reader_scroll(.PageDown, none, 10.0) == .Some(40.0)
+    assert reader_scroll(.Char { ch: 'x' }, none, 878.0).is_none() && reader_scroll(.Down, shift, 878.0).is_none() && reader_scroll(.Down, ui.Mods { cmd: true }, 878.0).is_none()
+}
+
+/// What Reader Mode adds to a drawn window.
+priv fn step(mut w: ui.Scene<Msg>, s: Scene) {
+    let sh = ui.FakeShell {}
+    for _ in 0u64..3 { w.invalidate(); let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scene) }
+}
+
+priv fn put_in(mut w: ui.Scene<Msg>, mut s: Scene, e: ui.Input) {
+    w.input_with(mut s, e, draw_scene, { mut s, move m, move c => update_scene(mut s, move m, mut c); move c })
+}
+
+test "the article is drawn over the page, a wheel scrolls it and Escape brings the page back" {
+    let s = reads()
+    s.wide = 1200.0
+    s.high = 864.0
+    if std.mem.replace(mut s.browser.page.reader, .None) is .Some(a) {
+        for i in 0u64..200 { a.blocks.push(ReaderBlock { kind: .Text, text: "Paragraph $i" }) }
+        s.browser.page.reader = .Some(move a)
+    }
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    step(mut w, s)
+    let text = reader_scroll_id(s.browser.reading())
+    let .Some(r) = w.rect_of(text) else { assert false; return }
+    assert r.w == 1200.0 - SIDEBAR && r.h == 864.0 - TOP - READER_BAR
+    put_in(mut w, mut s, .Wheel { x: 700.0, y: 500.0, dy: 120.0 })
+    assert w.scroll_of(text) == 120.0 && sent(mut s) == ""
+    put_in(mut w, mut s, .Wheel { x: 700.0, y: 500.0, dy: 1.0e7 })
+    step(mut w, s)
+    let end = w.scroll_of(text)
+    assert end > 1_000.0 && end < 100_000.0
+    put_in(mut w, mut s, .Wheel { x: 700.0, y: 500.0, dy: -1.0e7 })
+    assert w.scroll_of(text) == 0.0
+    put_in(mut w, mut s, .Focus { id: page_id() })
+    put_in(mut w, mut s, .Key { key: .PageDown })
+    assert s.reader_scroll > 0.0
+    put_in(mut w, mut s, .Key { key: .Escape })
+    assert s.browser.reading() == 0
+    step(mut w, s)
+    assert w.rect_of(text).is_none()
+}
+
+test "the script only reads the page" {
+    for word in ["innerHTML", "outerHTML", "setAttribute", "removeAttribute", "appendChild", "insertBefore", "removeChild", "replaceChild", ".remove(", "createElement", "textContent=", "nodeValue=", ".style.", "document.write", "fetch(", "localStorage", "eval("] {
+        assert !READER_JS.contains(word)
+    }
+}

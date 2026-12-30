@@ -1,0 +1,211 @@
+/// Live Web Audio in the window. The page process is sandboxed and can't reach the speakers, so it mixes its running
+/// `AudioContext`s and sends the samples as `Page.bloodscapeAudio`; here they are checked and go to `pkg/audio`.
+///
+/// Only the tab on show is heard. Everything closes when it goes to the background, goes elsewhere, crashes or closes.
+/// A context that stops sends nothing to say so: its output closes once it has been quiet for `AUDIO_IDLE`.
+namespace shell
+
+/// Contexts of one page that can sound at the same time.
+pub const MAX_AUDIO_OUTPUTS: u64 = 8
+/// Pieces that wait for the window's next turn. At 120 a second for each context this is over a quarter of a second.
+const MAX_AUDIO_NOTES: u64 = 256
+/// The page sends at most a tenth of a second at a time. Twice that is taken.
+priv const MAX_AUDIO_SECS: f64 = 0.2
+const AUDIO_IDLE: u64 = 1_000_000_000
+/// Frames that AudioQueue takes at a time, as in `audio_mac.m`.
+priv const AUDIO_TAKE: f64 = 1024.0
+
+/// A piece of what one context plays, checked.
+pub struct AudioNote {
+    /// The document it is from. A later one has a higher number.
+    pub page: u64
+    pub context: u32
+    pub rate: f64
+    pub channels: u32
+    /// Interleaved, each within -1 and 1.
+    pub samples: Vec<f32>
+}
+
+/// The outputs of `pkg/audio` by number, so that tests can count them instead of making a noise.
+pub service Speakers {
+    /// 0 when there is no device, or no macOS.
+    fn open(rate: f64, channels: u32) -> u64
+    /// How many of `samples` it had room for.
+    fn write(output: u64, samples: [f32]) -> u64
+    fn start(output: u64)
+    fn close(output: u64)
+}
+
+priv struct OpenOutputs { last: u64 = 0, all: Vec<(u64, audio.AudioOutput)> = [] }
+
+pub layer LiveSpeakers: Speakers needs { audio.Native } {
+    let outputs: Shared<Mutex<OpenOutputs>> = Shared.new_mutex(OpenOutputs {})
+
+    fn open(rate: f64, channels: u32) -> u64 {
+        let o = audio.AudioOutput.open(rate, channels)
+        if !o.is_open() { return 0 }
+        outputs.with_mutex { mut x => x.last += 1; x.all.push((x.last, o)); x.last }
+    }
+
+    fn write(output: u64, samples: [f32]) -> u64 {
+        outputs.with_mutex { x => if x.all.find_index({ o => o.0 == output }) is .Some(i) { x.all[i].1.write(samples).to_u64() } else { 0 } }
+    }
+
+    fn start(output: u64) {
+        outputs.with_mutex { x => if x.all.find_index({ o => o.0 == output }) is .Some(i) { x.all[i].1.set_running(true) } }
+    }
+
+    fn close(output: u64) {
+        outputs.with_mutex { mut x =>
+            if x.all.find_index({ o => o.0 == output }) is .Some(i) {
+                x.all[i].1.close()
+                let _ = try x.all.swap_remove(i)
+            }
+        }
+    }
+}
+
+/// One context's way to the speakers.
+pub struct AudioOut {
+    pub page: u64
+    pub context: u32
+    rate: f64
+    channels: u32
+    /// Its number in `Speakers`. With 0 it is kept all the same, so that not every piece asks again.
+    pub output: u64
+    /// It plays. Before that it collects a little, or each delay of the page would be a gap.
+    pub running: bool = false
+    /// Frames it is ahead of the speakers, reckoned at `at`.
+    pub ahead: f64 = 0.0
+    /// Frames that came and were not played, for the probe.
+    pub skipped: u64 = 0
+    at: u64
+}
+
+pub struct AudioDeck {
+    pub notes: Vec<AudioNote> = []
+    pub outs: Vec<AudioOut> = []
+    /// All that is open has to close before the next note counts.
+    pub reset: bool = false
+    /// The newest document heard, and the newest that has gone.
+    newest: u64 = 0
+    gone: u64 = 0
+}
+
+priv fn whole(v: std.json.Value, key: str, most: f64) -> Option<u64> {
+    let x = v.get_view(key)?.as_f64()?
+    if !(x >= 0.0 && x <= most) || x.round() != x { return .None }
+    .Some(x.to_u64())
+}
+
+/// `Page.bloodscapeAudio` as the page process sent it, none when anything about it is off.
+pub fn read_audio(v: std.json.Value) -> Option<AudioNote> {
+    let page = std.num.parse_u64(text_of(v, "page")) ?? return .None
+    let context = whole(v, "ctx", 4294967295.0)?.to_u32()
+    let channels = whole(v, "channels", 8.0)?
+    let rate = number_of(v, "rate")
+    if channels == 0 || !(rate >= 8_000.0 && rate <= 192_000.0) { return .None }
+    let text = v.get_view("pcm")?.as_str_view()?
+    let frame = channels * 4
+    // Before it is decoded, so a long one costs nothing.
+    if text.len() > ((rate * MAX_AUDIO_SECS).to_u64() * frame + 2) / 3 * 4 { return .None }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? return .None
+    if bytes.is_empty() || bytes.len() % frame != 0 { return .None }
+    let samples: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))
+        samples.push(if x.is_finite() { std.num.clamp(x, -1.0, 1.0) } else { 0.0 })
+    }
+    .Some(AudioNote { page, context, rate, channels: channels.to_u32(), samples: move samples })
+}
+
+/// Only what the page on show sends under the number it was given last is heard.
+fn Browser.hear_audio(mut b: Browser, params: std.json.Value) {
+    if b.aside || !b.layer_cast || !(b.page.state is .Live) || number_of(params, "epoch") != b.epoch.to_f64() { return }
+    if b.audio.notes.len() >= MAX_AUDIO_NOTES { return }
+    let .Some(n) = read_audio(params) else { return }
+    if n.page <= b.audio.gone { return }
+    b.audio.newest = std.num.max(b.audio.newest, n.page)
+    b.audio.notes.push(move n)
+}
+
+/// Nothing that plays now, or was sent so far, sounds from here on.
+fn AudioDeck.silence(mut d: AudioDeck) {
+    d.notes.clear()
+    d.reset = true
+}
+
+/// Another document of the same site took over. The epoch stays, so its number has to keep the old one out.
+fn AudioDeck.next_page(mut d: AudioDeck) {
+    d.silence()
+    d.gone = d.newest
+}
+
+/// Another epoch: it keeps everything old out by itself.
+fn AudioDeck.next_epoch(mut d: AudioDeck) {
+    d.silence()
+    d.newest = 0
+    d.gone = 0
+}
+
+pub fn AudioDeck.close(mut d: AudioDeck) needs { Speakers } {
+    d.notes.clear()
+    d.reset = false
+    for o in d.outs { if o.output != 0 { Speakers.close(o.output) } }
+    d.outs.clear()
+}
+
+/// Plays what has come and closes what is over. Gives when to look again, 0 for when something comes.
+fn AudioDeck.turn(mut d: AudioDeck, now: u64) -> u64 needs { Speakers } {
+    let notes = std.mem.take(mut d.notes)
+    if d.reset { d.close() }
+    for n in notes { d.play(n, now) }
+    let i: u64 = 0
+    let next: u64 = 0
+    while i < d.outs.len() {
+        let due = d.outs[i].at + AUDIO_IDLE
+        if now >= due { d.drop_out(i); continue }
+        next = if next == 0 { due } else { std.num.min(next, due) }
+        i += 1
+    }
+    next
+}
+
+priv fn AudioDeck.drop_out(mut d: AudioDeck, i: u64) needs { Speakers } {
+    if d.outs[i].output != 0 { Speakers.close(d.outs[i].output) }
+    let _ = try d.outs.swap_remove(i)
+}
+
+priv fn AudioDeck.play(mut d: AudioDeck, n: AudioNote, now: u64) needs { Speakers } {
+    let at = d.outs.find_index({ o => o.page == n.page && o.context == n.context })
+    // The page has made another context in the same place.
+    if at is .Some(i) && (d.outs[i].rate != n.rate || d.outs[i].channels != n.channels) {
+        d.drop_out(i)
+        at = .None
+    }
+    if at.is_none() {
+        if d.outs.len() >= MAX_AUDIO_OUTPUTS { return }
+        d.outs.push(AudioOut { page: n.page, context: n.context, rate: n.rate, channels: n.channels, output: Speakers.open(n.rate, n.channels), at: now })
+        at = .Some(d.outs.len() - 1)
+    }
+    let .Some(i) = at else { return }
+    if d.outs[i].running {
+        d.outs[i].ahead = std.f64.max(0.0, d.outs[i].ahead - (now - d.outs[i].at).to_f64() * n.rate / 1.0e9)
+    }
+    d.outs[i].at = now
+    if d.outs[i].output == 0 { return }
+    let start = AUDIO_TAKE + n.rate * 0.02
+    // After the window was held up everything comes at once. Played in full, it would stay late for good.
+    let frames = n.samples.len() / n.channels.to_u64()
+    if d.outs[i].ahead > start + n.rate * 0.15 { d.outs[i].skipped += frames; return }
+    if Speakers.write(d.outs[i].output, n.samples) < n.samples.len() {
+        // Full, maybe in the middle of a frame, which would mix up the channels. The next piece begins anew.
+        d.drop_out(i)
+        return
+    }
+    d.outs[i].ahead += frames.to_f64()
+    if !d.outs[i].running && d.outs[i].ahead >= start {
+        Speakers.start(d.outs[i].output)
+        d.outs[i].running = true
+    }
+}
