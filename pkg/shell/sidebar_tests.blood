@@ -1,0 +1,294 @@
+namespace shell
+
+const TICK: u64 = 8_333_333
+
+priv fn view(w: u32) -> View { View { w, h: 800, scale: 2.0 } }
+
+/// A window of 1200 by 864 with the sidebar, whose page is there with a picture from the compositor.
+priv fn shown_window() -> Scene {
+    let s = windowed()
+    paint(mut s)
+    move s
+}
+
+/// The page has answered everything so far, and has a picture for the width beside the sidebar.
+priv fn paint(mut s: Scene) {
+    s.browser.page.resizing = false
+    s.browser.settle_view()
+    let _ = resized(mut s)
+    s.layers_live = true
+    s.shown = .Some((980.0, 800.0))
+}
+
+priv fn layer(face: u64, w: f32) -> Option<HeldPage> { .Some(HeldPage { slot: LAYER_SLOTS[face], w, h: 800.0 }) }
+
+/// The first frame of the slot on show, as `Shown.turn_layers` binds it.
+priv fn bind(mut s: Scene) {
+    s.layers_live = true
+    s.shown = .Some((s.browser.view.w.to_f32(), 800.0))
+    s.fade_in()
+}
+
+/// The page answers, and its layout for the size it was told last is there. Gives the size of the next frame.
+priv fn lay_out(mut s: Scene) -> Option<View> {
+    let _ = resized(mut s)
+    let v = s.browser.view
+    s.frame_view(v.w.to_f32(), v.h.to_f32())
+}
+
+/// Steps from `t` on until nothing moves. Gives the number of frames.
+priv fn come_to_rest(mut s: Scene, mut t: u64) -> u64 {
+    let n: u64 = 0
+    while s.sidebar_moves() && n < 1_000 { t += TICK; n += 1; s.step_sidebar(t) }
+    n
+}
+
+test "the sidebar slides out and in by a spring, the title goes along, and nothing ticks at rest" {
+    let s = windowed()
+    let still = timers(s)
+    let t: u64 = 1_000_000_000
+    assert s.sidebar_shown() == SIDEBAR && s.title_pad() == 12.0
+    for open in [false, true] {
+        does(mut s, .Sidebar)
+        assert s.sidebar == open && s.side.active && timers(s) == still + 1
+        // It begins where it was.
+        assert s.sidebar_shown() == (if open { 0.0 } else { SIDEBAR }) && s.title_pad() == (if open { 84.0 } else { 12.0 })
+        let frames: u64 = 0
+        let last = s.sidebar_shown()
+        while s.side.active && frames < 1_000 {
+            t += TICK
+            frames += 1
+            s.step_sidebar(t)
+            let now = s.sidebar_shown()
+            // On whole pixels, never back, never past the end.
+            assert (if open { now >= last } else { now <= last }) && now >= 0.0 && now <= SIDEBAR && now * 2.0 == (now * 2.0).round()
+            // The title is on the same way, and never under the window's own buttons.
+            assert (s.title_pad() - (84.0 - 72.0 * s.sidebar_part())).abs() <= 0.25 && now + s.title_pad() >= 84.0
+            assert s.page_rect().x == now && s.page_rect().w == 1200.0 - now
+            if frames == 12 { assert now > 20.0 && now < 200.0 }
+            last = now
+        }
+        assert frames > 20 && frames < 70 && last == (if open { SIDEBAR } else { 0.0 })
+        assert s.title_pad() == (if open { 12.0 } else { 84.0 }) && timers(s) == still && !s.sidebar_moves()
+        // A late step changes nothing.
+        s.step_sidebar(t + 9_000_000_000)
+        assert s.sidebar_shown() == last && timers(s) == still
+    }
+}
+
+test "pressed again on its way, the sidebar turns around where it is, at the speed it has" {
+    let s = windowed()
+    does(mut s, .Sidebar)
+    let t: u64 = 1_000_000_000
+    for _ in 0u64..9 { t += TICK; s.step_sidebar(t) }
+    let (part, speed) = (s.side.part, s.side.speed)
+    assert part > 0.2 && part < 0.9 && speed < -1.0
+    does(mut s, .Sidebar)
+    assert s.sidebar && s.side.part == part && s.side.speed == speed && s.sidebar_part() == part
+    // The very next frame moves, and still outward: it has to slow down first.
+    t += TICK
+    s.step_sidebar(t)
+    assert s.side.part < part && s.side.speed > speed && part - s.side.part < 0.1
+    let _ = come_to_rest(mut s, mut t)
+    assert !s.side.active && s.sidebar_shown() == SIDEBAR && s.browser.view == view(980)
+}
+
+test "the page hears of its new width at once, and once" {
+    let s = shown_window()
+    does(mut s, .Sidebar)
+    let out = resized(mut s)
+    assert out.contains("{\"width\":1200,\"height\":800,") && s.browser.view == view(1200)
+    let t: u64 = 1_000_000_000
+    let _ = lay_out(mut s)
+    bind(mut s)
+    let _ = come_to_rest(mut s, mut t)
+    assert s.browser.out == "" && s.browser.view == s.page_view() && s.page_rect() == ui.Rect { x: 0.0, y: TOP, w: 1200.0, h: 800.0 }
+}
+
+test "the picture of the old width stays live until the new layout, then one fades into the other" {
+    let s = shown_window()
+    let still = timers(s)
+    does(mut s, .Sidebar)
+    let t: u64 = 1_000_000_000
+    s.step_sidebar(t)
+    // Frames go on at the old size for the old layout.
+    assert s.frame_view(980.0, 800.0) == .Some(view(980)) && s.face == 0 && s.layers_live
+    // The new one, but the page hasn't answered yet.
+    assert s.frame_view(1200.0, 800.0).is_none() && s.reflow.held.is_none()
+    assert lay_out(mut s) == .Some(view(1200))
+    assert s.face == 1 && !s.layers_live && s.shown.is_none() && s.reflow.held == layer(0, 980.0) && s.reflow.fence
+    // Nothing fades before there is something to fade to.
+    s.fade_in()
+    t += TICK
+    s.step_sidebar(t)
+    assert !s.reflow.fade.active && s.reflow.fade.part == 0.0 && s.reflow.held.is_some()
+
+    bind(mut s)
+    // The wider one is beneath, so that it fills the page area beside the other at once.
+    assert s.reflow.fade.active && s.reflow.on_top && s.reflow.fills
+    let last = 0.0f32
+    let frames: u64 = 0
+    while s.reflow.held.is_some() && frames < 1_000 {
+        t += TICK
+        frames += 1
+        s.step_sidebar(t)
+        assert s.reflow.fade.part >= last
+        last = s.reflow.fade.part
+        // Both keep to the middle, so what a page has there is at one place in both.
+        assert (s.picture_x(1200.0) + 600.0 - (s.picture_x(980.0) + 490.0)).abs() <= 0.5
+    }
+    assert frames > 20 && frames < 70 && s.spare_slot && s.layers_live && s.face == 1
+    let _ = come_to_rest(mut s, mut t)
+    assert timers(s) == still && s.picture_x(1200.0) == 0.0 && s.reflow.was.is_none()
+}
+
+test "a slow page keeps its picture past the slide without a tick, but not for ever" {
+    let s = shown_window()
+    let still = timers(s)
+    does(mut s, .Sidebar)
+    let t: u64 = 1_000_000_000
+    let _ = come_to_rest(mut s, mut t)
+    assert !s.side.active && timers(s) == still && s.layers_live && s.face == 0
+    // In the middle of the page area, not back at its left edge.
+    assert s.picture_x(980.0) == 110.0 && s.reflow.due == 1_000_000_000 + TICK + REFLOW_WAIT
+    s.step_sidebar(s.reflow.due)
+    assert s.reflow.was.is_none() && s.reflow.due == 0 && s.reflow.held == layer(0, 980.0)
+    assert s.frame_view(980.0, 800.0) == .Some(view(1200))
+}
+
+test "turned around in the fade, the first picture comes back and no other width shows" {
+    let s = shown_window()
+    let t: u64 = 1_000_000_000
+    does(mut s, .Sidebar)
+    let _ = lay_out(mut s)
+    bind(mut s)
+    for _ in 0u64..10 { t += TICK; s.step_sidebar(t) }
+    let part = s.reflow.fade.part
+    assert part > 0.2 && part < 0.99
+    does(mut s, .Sidebar)
+    // The old picture is still there, so it comes back at once.
+    assert s.reflow.fade.goal is .Closed && s.reflow.held == layer(0, 980.0) && s.reflow.was == .Some(view(1200))
+    for _ in 0u64..4 { t += TICK; s.step_sidebar(t) }
+    let share = s.reflow.fade.part
+    // The page is there: the two change places, and on the screen nothing does.
+    assert lay_out(mut s) == .Some(view(980))
+    assert s.face == 0 && s.layers_live && s.shown == .Some((980.0, 800.0)) && s.reflow.held == layer(1, 1200.0) && !s.reflow.on_top && !s.reflow.fills
+    assert (s.reflow.fade.part - (1.0 - share)).abs() < 0.001 && s.reflow.fade.goal is .Open
+    let _ = come_to_rest(mut s, mut t)
+    assert s.reflow.held.is_none() && !s.reflow.on_top && s.sidebar_shown() == SIDEBAR && s.face == 0
+}
+
+test "turned around before the page answered, its picture never leaves" {
+    let s = shown_window()
+    let t: u64 = 1_000_000_000
+    does(mut s, .Sidebar)
+    does(mut s, .Sidebar)
+    // A layout for the width in between is on its way through, and isn't drawn into a picture of another size.
+    assert s.frame_view(1200.0, 800.0).is_none()
+    let _ = resized(mut s)
+    assert lay_out(mut s) == .Some(view(980))
+    assert s.face == 0 && s.layers_live && s.reflow.held.is_none() && s.reflow.was.is_none()
+    let _ = come_to_rest(mut s, mut t)
+}
+
+test "another tab, another Space, another site or another window size ends the fade" {
+    for way in 0u64..4 {
+        let s = shown_window()
+        does(mut s, .Sidebar)
+        let _ = lay_out(mut s)
+        bind(mut s)
+        assert s.reflow.held.is_some()
+        s.spare_slot = false
+        match way {
+            0 => does(mut s, .NewTab)
+            1 => does(mut s, .NewSpace)
+            // What `Shown.turn` does for a page that is gone from the screen.
+            2 => { event(mut s, "Page.frameNavigated", "{\"frame\":{\"id\":\"T\",\"url\":\"https://b.example/\"}}"); assert s.browser.stale; s.end_reflow() }
+            _ => does(mut s, .Changed(ui.WindowInfo { w: 1000.0, h: 864.0, scale: 2.0, focused: true }))
+        }
+        assert s.reflow.held.is_none() && s.reflow.was.is_none() && !s.reflow.fade.active && s.spare_slot
+        // A Space slides away with the picture that was coming.
+        if way == 1 { assert s.held == layer(1, 1200.0) && s.face == 0 }
+    }
+    // The window only lost the keyboard.
+    let s = shown_window()
+    does(mut s, .Sidebar)
+    let _ = lay_out(mut s)
+    does(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 2.0, focused: false }))
+    assert s.reflow.held.is_some()
+}
+
+test "on its way the window has page, drawer and sidebar where page_rect says, and a click lands on its point of the picture" {
+    let s = shown_window()
+    does(mut s, .DevToolsToggle)
+    let _ = settle_drawer(mut s)
+    let _ = resized(mut s)
+    s.shown = .Some((980.0, 470.0))
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    let t: u64 = 1_000_000_000
+    does(mut s, .Sidebar)
+    for _ in 0u64..10 { t += TICK; s.step_sidebar(t) }
+    step(mut w, s)
+    let shown = s.sidebar_shown()
+    assert shown > 20.0 && shown < 200.0
+    let side = ui.key("root").child("all").child("side")
+    let .Some(cut) = w.rect_of(side) else { assert false; return }
+    let .Some(all) = w.rect_of(side.child("sidebar")) else { assert false; return }
+    let .Some(page) = w.rect_of(page_id()) else { assert false; return }
+    let .Some(drawer) = w.rect_of(drawer_id()) else { assert false; return }
+    // The sidebar keeps its width and is cut off, not squeezed.
+    assert cut.w == shown && all.w == SIDEBAR && (all.x - (shown - SIDEBAR)).abs() < 0.51
+    assert same_rect(page, s.page_rect()) && drawer.x == shown && drawer.w == 1200.0 - shown
+    let pixels = page_id().child("in_clip").child("page_anim").child("layers").child("pixels")
+    let .Some(pic) = w.rect_of(pixels) else { assert false; return }
+    assert (pic.x - (shown + s.picture_x(980.0))).abs() < 0.51 && pic.w == 980.0
+
+    let _ = resized(mut s)
+    put_in(mut w, mut s, .Down { x: pic.x + 31.0, y: page.y + 17.0 })
+    let out = sent(mut s)
+    assert out.contains("\"mousePressed\"") && out.contains("\"x\":31.0,\"y\":17.0")
+    put_in(mut w, mut s, .Up { x: pic.x + 31.0, y: page.y + 17.0 })
+    let _ = sent(mut s)
+
+    // The new width, wider than the page area for now: it loses the same on both sides.
+    let _ = lay_out(mut s)
+    s.layers_live = true
+    s.shown = .Some((1200.0, 470.0))
+    s.fade_in()
+    t += TICK
+    s.step_sidebar(t)
+    step(mut w, s)
+    let .Some(new) = w.rect_of(pixels) else { assert false; return }
+    let .Some(old) = w.rect_of(page_id().child("over").child("pixels")) else { assert false; return }
+    let .Some(now) = w.rect_of(page_id()) else { assert false; return }
+    assert new.w == 1200.0 && old.w == 980.0 && new.x < now.x && old.x > now.x
+    // The old one's edges go on to both sides until the new one is solid.
+    let under = page_id().child("under")
+    let .Some(left) = w.rect_of(under.child("left")) else { assert false; return }
+    let .Some(right) = w.rect_of(under.child("right")) else { assert false; return }
+    assert (left.x - now.x).abs() < 0.51 && (left.x + left.w - old.x).abs() < 0.76 && (right.x - (old.x + 980.0)).abs() < 0.76 && (right.x + right.w - (now.x + now.w)).abs() < 0.76
+    assert (new.x + 600.0 - (old.x + 490.0)).abs() < 0.76 && (new.x + 600.0 - (now.x + now.w / 2.0)).abs() < 0.76
+    put_in(mut w, mut s, .Down { x: new.x + 300.0, y: now.y + 17.0 })
+    assert sent(mut s).contains("\"x\":300.0,\"y\":17.0")
+}
+
+test "an article fills the page area on the way, with no picture over it" {
+    let s = reads()
+    s.wide = 1200.0
+    s.high = 864.0
+    s.browser.view = s.page_view()
+    paint(mut s)
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    does(mut s, .Sidebar)
+    let _ = lay_out(mut s)
+    bind(mut s)
+    let t: u64 = 1_000_000_000
+    for _ in 0u64..10 { t += TICK; s.step_sidebar(t) }
+    step(mut w, s)
+    let .Some(text) = w.rect_of(reader_scroll_id(s.browser.reading())) else { assert false; return }
+    let page = s.page_rect()
+    assert (text.x - page.x).abs() < 0.51 && (text.w - page.w).abs() < 0.51 && page.w > 1000.0 && page.w < 1200.0
+    assert s.reflow.held.is_some() && w.rect_of(page_id().child("under")).is_none() && w.rect_of(page_id().child("over")).is_none()
+}

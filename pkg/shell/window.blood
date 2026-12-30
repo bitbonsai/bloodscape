@@ -119,6 +119,8 @@ pub enum Msg {
     DevToolsDock(DockSide)
     /// The drawer is on its way.
     DevToolsAnim
+    /// The sidebar is on its way, or the page's pictures fade.
+    SidebarAnim
     /// Time to look which tabs may sleep.
     Tick
 }
@@ -163,7 +165,12 @@ pub struct Scene {
     pub pdf_at: u64 = 0
     /// When an output may have gone quiet, 0 for none.
     pub audio_at: u64 = 0
+    /// Whether it is there, or on its way in.
     pub sidebar: bool = true
+    pub side: DockSlide = DockSlide {}
+    pub reflow: Reflow = Reflow {}
+    /// A picture's slot is free again, and `Shown.turn` has to clear it.
+    spare_slot: bool = false
     pub menu: Option<TabMenu> = .None
     pub archive_open: bool = false
     pub setup: Setup = Setup {}
@@ -200,9 +207,10 @@ priv fn Scene.top(s: Scene) -> f32 {
     TOP + (if s.find.open { FIND_BAR } else { 0.0 }) + (if s.browser.page.pdf.is_some() { PDF_BAR } else { 0.0 })
 }
 
-/// What the sidebar and the bars leave of the window, for the page and DevTools.
-fn Scene.body(s: Scene) -> ui.Rect {
-    let x = if s.sidebar { SIDEBAR } else { 0.0 }
+/// What the sidebar and the bars leave of the window now, for the page and DevTools.
+fn Scene.body(s: Scene) -> ui.Rect { s.body_beside(s.sidebar_shown()) }
+
+priv fn Scene.body_beside(s: Scene, x: f32) -> ui.Rect {
     let y = s.top()
     let w = if s.wide > 0.0 { s.wide } else { START_W }
     let h = if s.high > 0.0 { s.high } else { START_H }
@@ -211,16 +219,18 @@ fn Scene.body(s: Scene) -> ui.Rect {
 
 /// Where the page is in the window. While the drawer slides, the page has the room of a closed one, and the drawer goes over
 /// it: the page is laid out once for a slide, not for each of its frames, and no gap opens between the two.
-fn Scene.page_rect(s: Scene) -> ui.Rect {
+fn Scene.page_rect(s: Scene) -> ui.Rect { s.page_in(s.body()) }
+
+priv fn Scene.page_in(s: Scene, body: ui.Rect) -> ui.Rect {
     let d = s.browser.devtools
-    let body = s.body()
     if !d.open || d.slide.active { return body }
     dock_split(body, d.dock, devtools_drawer_size(d.dock, body.w, body.h)).0
 }
 
-/// What the page is told of `page_rect`. Where that begins is the layout's business, which gives the page its events from there.
+/// What the page is told of `page_rect`: its size once the sidebar stands still, so that it is laid out once for a slide. Where
+/// it begins is the layout's business, which gives the page its events from there.
 fn Scene.page_view(s: Scene) -> View {
-    let r = s.page_rect()
+    let r = s.page_in(s.body_beside(if s.sidebar { SIDEBAR } else { 0.0 }))
     view_of(r.w, r.h, 0.0, s.scale)
 }
 
@@ -342,10 +352,10 @@ pub fn Scene.title(s: Scene) -> str {
     if s.trouble() == "" && p.title != "" { p.title.clone() } else { "Bloodscape" }
 }
 
-/// The event as something done to the page, none for what isn't the page's business.
-pub fn act_of(e: ui.InputEvent) -> Option<Act> {
+/// The event as something done to the page, none for what isn't the page's business. `left` is where its picture begins.
+pub fn act_of(e: ui.InputEvent, left: f32 = 0.0) -> Option<Act> {
     let mods = mod_bits(e.mods)
-    let x = e.x
+    let x = e.x - left
     let y = e.y
     match e.kind {
         .Down { button, clicks } => .Some(.Press { x, y, mods, button, clicks })
@@ -585,7 +595,7 @@ priv fn draw_find_bar(s: Scene, mut v: ui.View<Msg>) {
 priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
     let t = palette_of(s.theme)
     // The window's own buttons are over the sidebar, or here without one.
-    let strip = v.style(ui.Style { clip_children: true, bg: .Some(t.bg), pad: ui.Insets { left: if s.sidebar { 12.0 } else { 84.0 }, right: 12.0 } })
+    let strip = v.style(ui.Style { clip_children: true, bg: .Some(t.bg), pad: ui.Insets { left: s.title_pad(), right: 12.0 } })
     let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     let p_color = if s.browser.active_profile() is .Some(p) { p.color } else { workspace.DEFAULT_PROFILE_COLOR }
@@ -620,7 +630,9 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
     })
     // While the drawer slides beside the page it covers some of this, and an article isn't wrapped anew for each frame.
     let page_w = std.f32.max(1.0, s.page_rect().w)
-    let page_opacity = if s.transition.active { s.transition.opacity } else { 1.0 }
+    // While the page changes its width there are two pictures.
+    let fading = if s.transition.active || s.trouble() != "" || s.browser.reading() != 0 { Option<HeldPage>.None } else { s.reflow.held }
+    let page_opacity = if s.transition.active { s.transition.opacity } else if fading.is_some() { s.reflow.opacity() } else { 1.0 }
     let in_ox = if s.transition.active { s.transition.offset_x } else { 0.0 }
     let out_ox = if s.transition.active { s.transition.outgoing_offset_x() } else { 0.0 }
     let out_opacity = if s.transition.active { s.transition.outgoing_opacity() } else { 0.0 }
@@ -643,6 +655,7 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
                 }
             }
         }
+        if fading is .Some(old) && (!s.reflow.on_top || s.reflow.fills) { draw_picture(s, mut v, "under", old, 1.0, true) }
         // Incoming page sliding in (both directions genuinely translated) + fading in.
         v.row("in_clip", ui.Box { w: .Fill, h: .Fill, justify: if in_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
             if in_ox > 0.5 { v.spacer("in_l", .Fixed(in_ox), .Fixed(1.0)) }
@@ -658,16 +671,15 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
                     draw_reader(s, a, mut v)
                 } else if pdf_words != "" {
                     v.col("pdf_wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("pdf_words", pdf_words, quiet) }
-                } else if s.layers_live && s.shown is .Some(size) {
-                    if ui.ExternalSlot.new(LAYER_SLOTS[s.face]) is .Some(slot) { v.image_styled("layers", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
-                } else if s.page_slot_live && s.shown is .Some(size) {
-                    if ui.ExternalSlot.new(PAGE_SLOTS[s.face]) is .Some(slot) { v.image_styled("picture", ui.Size { w: size.0, h: size.1 }, ui.ImageId.external(slot), ui.StyleId.none()) }
-                } else if s.waits_for_page() && !(s.transition.active && s.held.is_some()) {
+                } else if s.picture() is .Some(p) {
+                    draw_picture(s, mut v, if s.layers_live { "layers" } else { "picture" }, p, 1.0, true)
+                } else if s.waits_for_page() && fading.is_none() && !(s.transition.active && s.held.is_some()) {
                     v.text("wait", "Loading…", quiet)
                 }
             }
             if in_ox < -0.5 { v.spacer("in_r", .Fixed(0.0 - in_ox), .Fixed(1.0)) }
         }
+        if fading is .Some(old) && s.reflow.on_top { draw_picture(s, mut v, "over", old, 1.0 - s.reflow.fade.part, !s.reflow.fills) }
         if s.browser.active_download is .Some(dl) {
             let toast_bg = v.style(ui.Style {
                 bg: .Some(t.surface)
@@ -691,6 +703,7 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
             }
         }
     }
+    let left = s.pointer_x()
     v.on_input { move e =>
         if e.kind is .Key { key, .. } {
             if shortcut_key(key, e.mods, false) is .Some(m) { return .Send(move m) }
@@ -718,10 +731,34 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
             if key is .Escape && s.browser.failure.is_some() { return .Send(.Restore) }
         }
         if e.kind is .Down { button: .Right, .. } {
-            return .Send(.PageContext { x: e.x, y: e.y })
+            return .Send(.PageContext { x: e.x - left, y: e.y })
         }
         if e.kind is .Focus { return .Send(.PageFocus) }
-        if act_of(e) is .Some(a) { .Send(.Did(a)) } else { .Pass }
+        if act_of(e, left) is .Some(a) { .Send(.Did(a)) } else { .Pass }
+    }
+}
+
+/// The outermost pixels of a picture are drawn this many times as wide beside it, where the page area is wider than it is.
+priv const EDGE: f32 = 256.0
+
+/// A picture of the page at its own size, in the middle of a page area of another width. A wider one loses the same on both sides.
+/// Beside a narrower one its edges go on (`edges`), as the page's background would, unless they would cover a newer picture.
+priv fn draw_picture(s: Scene, mut v: ui.View<Msg>, key: str, p: HeldPage, opacity: f32, edges: bool) {
+    let .Some(slot) = ui.ExternalSlot.new(p.slot) else { return }
+    let x = s.picture_x(p.w)
+    let pixels = ui.ImageId.external(slot)
+    let style = v.style(ui.Style { opacity, clip_children: true })
+    let cut = v.style(ui.Style { clip_children: true })
+    let wide = ui.Size { w: p.w * EDGE, h: p.h }
+    let right = if x > 0.0 && edges { std.f32.max(0.0, s.page_rect().w - p.w - x) } else { 0.0 }
+    v.row(key, ui.Box { w: .Fixed(p.w + x + right), h: .Fill, justify: if x < 0.0 { .End } else { .Start }, style }) { mut v =>
+        if x > 0.0 {
+            v.row("left", ui.Box { w: .Fixed(x), h: .Fill, style: cut }) { mut v => if edges { v.image_styled("edge", wide, pixels, ui.StyleId.none()) } }
+        }
+        v.image_styled("pixels", ui.Size { w: p.w, h: p.h }, pixels, ui.StyleId.none())
+        if right > 0.0 {
+            v.row("right", ui.Box { w: .Fixed(right), h: .Fill, justify: .End, style: cut }) { mut v => v.image_styled("edge", wide, pixels, ui.StyleId.none()) }
+        }
     }
 }
 
@@ -734,7 +771,12 @@ priv const CMD_SHIFT_KEYS: [u32; 12] = ['r', 'R', 'w', 'W', 'g', 'G', '=', '+', 
 pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if s.sidebar { draw_sidebar(s, mut v) }
+            // At its full width all the way, and cut off by the window's edge.
+            let shown = s.sidebar_shown()
+            if shown > 0.0 {
+                let cut = v.style(ui.Style { clip_children: true })
+                v.row("side", ui.Box { w: .Fixed(shown), h: .Fill, justify: .End, style: cut }) { mut v => draw_sidebar(s, mut v) }
+            }
             draw_main(s, mut v)
         }
         // Window shortcuts when the keyboard isn't with the page.
@@ -779,6 +821,8 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.audio_at != 0 { sh.at("audio", s.audio_at, .Frame) }
     if s.transition.active { sh.every("profile_anim", std.time.millis(8), .ProfileAnim) }
     if s.browser.devtools.slide.active { sh.every("devtools_anim", std.time.millis(8), .DevToolsAnim) }
+    if s.sidebar_moves() { sh.every("sidebar_anim", std.time.millis(8), .SidebarAnim) }
+    if s.reflow.due != 0 { sh.at("reflow", s.reflow.due, .Frame) }
     if !s.closing && s.browser.gone == "" { sh.every("tick", std.time.seconds(s.setup.tick_secs.to_i64()), .Tick) }
     if s.follow_system && !s.closing { sh.every("theme", std.time.millis(1000), .CheckTheme) }
 }
@@ -789,6 +833,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         // is meant for neither, and a click must not land on something they didn't see there.
         .Did(a) => if (!s.transition.active && s.browser.reading() == 0) || a is .Blur { s.browser.act(a) }
         .Changed(info) => {
+            if info.w != s.wide || info.h != s.high || info.scale != s.scale { s.end_reflow() }
             s.wide = info.w
             s.high = info.h
             s.scale = info.scale
@@ -803,7 +848,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Close => { s.closing = true; cmds.quit() }
         // `Shown.turn` does what is due.
-        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim => {}
+        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim => {}
         .CheckTheme => if s.follow_system { s.check_theme = true }
         .Locate => locate(mut s, mut cmds)
         .Edit(change) => {
@@ -917,9 +962,8 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Menu(m) => s.menu = .Some(m)
         .MenuGone => s.menu = .None
         .Sidebar => {
-            s.sidebar = !s.sidebar
             s.menu = .None
-            if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+            s.slide_sidebar()
         }
         .FindOpen => {
             // It searches the page, so the page has to show.
@@ -1075,10 +1119,8 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
 priv fn Scene.page_on_show(s: Scene) -> Option<HeldPage> {
     // The page before still stands there.
     if s.transition.waiting { return s.held }
-    let (w, h) = s.shown?
     if s.trouble() != "" { return .None }
-    if s.layers_live { return .Some(HeldPage { slot: LAYER_SLOTS[s.face], w, h }) }
-    if s.page_slot_live { .Some(HeldPage { slot: PAGE_SLOTS[s.face], w, h }) } else { .None }
+    if s.picture() is .Some(p) { .Some(p) } else { s.reflow.held }
 }
 
 /// Whether the incoming Profile or Space has something for the slide to bring in.
@@ -1090,6 +1132,7 @@ fn Scene.has_arrived(s: Scene) -> bool {
 priv fn Scene.begin_slide(mut s: Scene, out: Option<HeldPage>, from_ix: u64, to_ix: u64, from_c: u32, to_c: u32) {
     if out is .Some(o) && (o.slot == LAYER_SLOTS[s.face] || o.slot == PAGE_SLOTS[s.face]) { s.face = 1 - s.face }
     s.held = out
+    s.end_reflow()
     s.layers_live = false
     s.page_slot_live = false
     s.shown = .None
@@ -1167,6 +1210,7 @@ priv fn Scene.settled(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     let tab = std.mem.replace(mut s.at_tab, s.browser.tab)
     // Nothing else shows: what is typed in the bar stays.
     if tab == s.browser.tab { return }
+    s.end_reflow()
     s.leave_bar()
     if s.browser.is_empty() { locate(mut s, mut cmds) } else { cmds.focus(page_id()) }
 }
@@ -1200,6 +1244,7 @@ pub linear struct Shown {
 /// The outgoing page is out of sight. Its slots are free again, and the compositor has its surface back.
 priv fn Shown.let_go(mut w: Shown) needs { ui.WindowHost } {
     w.scene.held = .None
+    w.scene.spare_slot = false
     let s: view Scene = w.scene
     let _ = w.runner.with_window(.Main, { mut sh =>
         for i in 0u64..2u64 {
@@ -1411,6 +1456,10 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         w.scene.step_drawer(std.perf.now_ns())
         w.runner.invalidate(.Main)
     }
+    if w.scene.sidebar_moves() || w.scene.reflow.was.is_some() {
+        if w.scene.sidebar_moves() { w.runner.invalidate(.Main) }
+        w.scene.step_sidebar(std.perf.now_ns())
+    }
     if std.mem.replace(mut w.scene.check_theme, false) && w.scene.follow_system {
         if w.scene.set_theme(system_appearance()) { w.runner.invalidate(.Main) }
     }
@@ -1509,6 +1558,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if w.scene.browser.gone != "" {
         w.scene.shown = .None
         w.scene.page_slot_live = false
+        w.scene.end_reflow()
         clear_page_slot(mut w.runner, w.scene.face)
         if w.child.process.status() is .Some(status) { w.scene.browser.gone = ending(status) }
         w.child.disconnect()
@@ -1531,6 +1581,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if std.mem.replace(mut w.scene.browser.stale, false) {
         w.scene.shown = .None
         w.scene.page_slot_live = false
+        w.scene.end_reflow()
         clear_page_slot(mut w.runner, w.scene.face)
         if w.reader is .Some(_) && std.mem.replace(mut w.reader, .None) is .Some(r) { r.viewer.repaint(); w.reader = .Some(move r) }
         changed = true
@@ -1539,6 +1590,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if w.scene.wide > 0.0 && w.scene.browser.view != w.scene.page_view() { w.scene.browser.resize(w.scene.page_view()) }
     if std.mem.replace(mut w.scene.browser.picture, .None) is .Some(p) {
         let ok = false
+        if w.scene.reflow.was.is_some() && w.scene.laid_out_for(p.wide, p.high, w.scene.browser.view) { w.scene.turn_over() }
         let _ = w.runner.with_window(.Main, { mut sh =>
             if ui.ExternalSlot.new(PAGE_SLOTS[w.scene.face]) is .Some(slot) { ok = sh.upload_external(slot, p.rgba, p.w, p.h, .Rgba8) }
         })
@@ -1554,6 +1606,9 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     }
     if w.turn_layers(mut took) { changed = true }
     if w.turn_pdf(mut took) { changed = true }
+    w.scene.fade_in()
+    // A Profile or Space switch frees the slots at its own end.
+    if w.scene.spare_slot && !w.scene.transition.active { w.let_go() }
     if w.turn_reader() { changed = true }
     if w.turn_edit() { changed = true }
     w.scene.audio_at = w.scene.browser.audio.turn(std.perf.now_ns())
