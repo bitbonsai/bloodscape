@@ -1,0 +1,449 @@
+namespace shell
+
+priv fn item(label: str, detail: str = "", also: str = "") -> PaletteItem { PaletteItem { kind: "Action", label: label.clone(), detail: detail.clone(), also: also.clone(), act: .NewTab } }
+
+priv fn labels(hits: [PaletteItem]) -> str {
+    let out = ""
+    for h in hits { if out != "" { out.push("|") }; out.push(h.label) }
+    out
+}
+
+/// Opens the palette and types `text`.
+priv fn looks_for(mut s: Scene, text: str) {
+    does(mut s, .PaletteToggle)
+    does(mut s, .PaletteEdit(typed(s.palette.field, text)))
+}
+
+/// Finds `text`, and does the first thing that comes up.
+priv fn picks(mut s: Scene, text: str) {
+    looks_for(mut s, text)
+    does(mut s, .PaletteRun)
+    assert !s.palette.open
+}
+
+/// Where the keyboard goes after `m`, none for nowhere.
+priv fn focus_after(mut s: Scene, move m: Msg) -> Option<ui.Id> {
+    let cmds = ui.Cmds.new<Msg>()
+    update_scene(mut s, move m, mut cmds)
+    let to: Option<ui.Id> = .None
+    cmds.drain({ move e => if e is .Focus { key } { to = .Some(key) } })
+    to
+}
+
+priv fn answers(mut s: Scene, out: str, method: str, result: str) {
+    let id = id_of(out, method)
+    assert id != 0
+    heard(mut s, "{\"id\":$id,\"sessionId\":\"S\",\"result\":$result}")
+}
+
+priv fn refuses(mut s: Scene, out: str, method: str) {
+    let id = id_of(out, method)
+    assert id != 0
+    heard(mut s, "{\"id\":$id,\"sessionId\":\"S\",\"error\":{\"message\":\"no\"}}")
+}
+
+test "whole pieces at the start go before those at a word, inside a word, and letters in order" {
+    let all: Vec<PaletteItem> = [item("Unread news"), item("Mark as read"), item("Reader"), item("Run every active dream"), item("Nothing here")]
+    assert labels(palette_find(all.clone(), "read")) == "Reader|Mark as read|Unread news|Run every active dream"
+    assert labels(palette_find(all.clone(), "READ")) == "Reader|Mark as read|Unread news|Run every active dream"
+    assert palette_find(all.clone(), "xyz").is_empty()
+    assert palette_find(all.clone(), "  ").len() == 5
+}
+
+test "every word has to be somewhere, in any order, and other words count less than the name" {
+    let all: Vec<PaletteItem> = [item("Copy URL", "", "link"), item("Markdown Link"), item("Copy Markdown Link")]
+    assert labels(palette_find(all.clone(), "link copy")) == "Copy Markdown Link|Copy URL"
+    assert labels(palette_find(all.clone(), "link")) == "Markdown Link|Copy Markdown Link|Copy URL"
+    assert palette_find(all.clone(), "copy nowhere").is_empty()
+    // Equals stay as they were.
+    assert labels(palette_find([item("Tab b"), item("Tab a")], "tab")) == "Tab b|Tab a"
+}
+
+test "initials find an action, and odd text does no harm" {
+    let s = at("https://a.example/")
+    assert labels(palette_find(s.palette_items(), "ssfp")).starts_with("Screenshot Full Page")
+    assert labels(palette_find([item("Übersicht 日本"), item("b")], "日本")) == "Übersicht 日本"
+    assert palette_find([item("")], "a").is_empty()
+}
+
+test "each action is there and found by what it is called" {
+    let s = at("https://a.example/")
+    for (text, act) in [
+        ("screenshot viewport", PaletteAct.ShootView), ("full page", PaletteAct.ShootPage), ("copy page url", PaletteAct.CopyUrl), ("markdown link", PaletteAct.CopyLink)
+        ("page as markdown", PaletteAct.CopyPage), ("clean text", PaletteAct.CopyPage), ("bypass cache", PaletteAct.HardReload), ("clear cookies", PaletteAct.ClearSite)
+        ("dark", PaletteAct.Scheme), ("light emulation", PaletteAct.Scheme), ("toggle devtools", PaletteAct.DevTools), ("dock bottom", PaletteAct.Dock(.Bottom))
+        ("dock right", PaletteAct.Dock(.Right)), ("dock left", PaletteAct.Dock(.Left)), ("dock top", PaletteAct.Dock(.Top)), ("reader", PaletteAct.Reader)
+        ("sidebar", PaletteAct.Sidebar), ("reset zoom", PaletteAct.ZoomReset), ("new tab", PaletteAct.NewTab), ("new profile", PaletteAct.NewProfile), ("new space", PaletteAct.NewSpace)
+    ] {
+        let hits = palette_find(s.palette_items(), text)
+        assert !hits.is_empty() && hits[0].act == act
+    }
+}
+
+test "Cmd+K opens it empty with the keyboard in it, and closes it again" {
+    assert window_key(.Char { ch: 'k' }, CMD) is .Some(.PaletteToggle)
+    // On a Mac Ctrl+K is an editing key.
+    assert window_key(.Char { ch: 'k' }, TAB_ON).is_some() == !(std.os.target() is .MacOs)
+    let s = at("https://a.example/")
+    assert s.palette.hits.is_empty()
+    assert focus_after(mut s, .PaletteToggle) == .Some(palette_field_id())
+    assert s.palette.open && s.palette.hits.len() > 19
+    does(mut s, .PaletteEdit(typed(s.palette.field, "zoom")))
+    assert s.palette.hits[0].act == .ZoomReset
+    assert focus_after(mut s, .PaletteToggle) == .Some(page_id())
+    assert !s.palette.open && s.palette.hits.is_empty() && s.palette.field.value == ""
+    does(mut s, .PaletteToggle)
+    assert s.palette.field.value == "" && s.palette.at == 0
+    // Nothing of this is the page's business.
+    assert sent(mut s) == ""
+}
+
+test "the selection goes round the ends and stays in sight, and typing brings it back to the top" {
+    let s = at("https://a.example/")
+    does(mut s, .PaletteToggle)
+    let n = s.palette.hits.len()
+    does(mut s, .PaletteStep { down: false })
+    assert s.palette.at == n - 1 && s.palette.first == n - PALETTE_ROWS
+    does(mut s, .PaletteStep { down: true })
+    assert s.palette.at == 0 && s.palette.first == 0
+    for _ in 0..PALETTE_ROWS { does(mut s, .PaletteStep { down: true }) }
+    assert s.palette.at == PALETTE_ROWS && s.palette.first == 1
+    does(mut s, .PaletteEdit(typed(s.palette.field, "dock")))
+    assert s.palette.at == 0 && s.palette.first == 0
+    // Without anything to select, nothing is done.
+    does(mut s, .PaletteEdit(typed(s.palette.field, "qqqq")))
+    assert s.palette.hits.is_empty()
+    does(mut s, .PaletteStep { down: true })
+    does(mut s, .PaletteRun)
+    assert s.palette.open && sent(mut s) == ""
+}
+
+test "the wheel moves the lines and stops at both ends" {
+    let s = at("https://a.example/")
+    does(mut s, .PaletteToggle)
+    let last = s.palette.hits.len() - PALETTE_ROWS
+    does(mut s, .PaletteWheel { dy: 20.0 })
+    assert s.palette.first == 0
+    does(mut s, .PaletteWheel { dy: 20.0 })
+    assert s.palette.first == 1 && s.palette.at == 0
+    does(mut s, .PaletteWheel { dy: 9_000.0 })
+    assert s.palette.first == last
+    does(mut s, .PaletteWheel { dy: -9_000.0 })
+    assert s.palette.first == 0
+}
+
+test "in the window: arrows select, Enter runs, Escape and a click beside it close, and the page hears nothing" {
+    let s = windowed()
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    step(mut w, s)
+    assert w.rect_of(palette_id()).is_none()
+    put_in(mut w, mut s, .Key { key: .Char { ch: 'k' }, mods: CMD })
+    step(mut w, s)
+    assert s.palette.open && w.focused() == palette_field_id()
+    let .Some(panel) = w.rect_of(palette_panel_id()) else { assert false; return }
+    // In the middle, near the top.
+    assert (panel.x + panel.w / 2.0 - 600.0).abs() < 1.0 && panel.y == 72.0
+    put_in(mut w, mut s, .Key { key: .Down })
+    put_in(mut w, mut s, .Key { key: .Down })
+    put_in(mut w, mut s, .Key { key: .Up })
+    assert s.palette.at == 1
+    // The other shortcuts wait.
+    let tabs = s.browser.order().len()
+    put_in(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: CMD })
+    assert s.browser.order().len() == tabs && s.palette.open
+    put_in(mut w, mut s, .Key { key: .Escape })
+    assert !s.palette.open
+    step(mut w, s)
+    assert w.rect_of(palette_id()).is_none()
+
+    put_in(mut w, mut s, .Key { key: .Char { ch: 'k' }, mods: CMD })
+    step(mut w, s)
+    put_in(mut w, mut s, .Down { x: 1000.0, y: 700.0 })
+    put_in(mut w, mut s, .Up { x: 1000.0, y: 700.0 })
+    assert !s.palette.open && !sent(mut s).contains("Input.")
+
+    // A click in it, but on no line, leaves it.
+    does(mut s, .PaletteToggle)
+    step(mut w, s)
+    put_in(mut w, mut s, .Down { x: panel.x + 3.0, y: panel.y + 3.0 })
+    put_in(mut w, mut s, .Up { x: panel.x + 3.0, y: panel.y + 3.0 })
+    assert s.palette.open
+    does(mut s, .PaletteEdit(typed(s.palette.field, "copy page url")))
+    step(mut w, s)
+    put_in(mut w, mut s, .Key { key: .Enter })
+    assert !s.palette.open && s.browser.pending_clipboard_write == .Some("https://a.example/")
+    s.browser.pending_clipboard_write = .None
+
+    // A click on a line does what it says.
+    looks_for(mut s, "copy page url")
+    step(mut w, s)
+    let .Some(line) = w.rect_of(palette_panel_id().child("list").child("hit").index(0)) else { assert false; return }
+    put_in(mut w, mut s, .Down { x: line.x + 40.0, y: line.y + 10.0 })
+    put_in(mut w, mut s, .Up { x: line.x + 40.0, y: line.y + 10.0 })
+    assert !s.palette.open && s.browser.pending_clipboard_write == .Some("https://a.example/")
+}
+
+test "screenshots ask for a PNG of the viewport or of the whole page, and wait to be saved" {
+    let s = at("https://a.example/")
+    picks(mut s, "screenshot viewport")
+    let out = sent(mut s)
+    assert out.contains("\"method\":\"Page.captureScreenshot\",\"params\":{\"format\":\"png\"}")
+    answers(mut s, out, "Page.captureScreenshot", "{\"data\":\"${std.enc.base64_str(b"\x89PNG123", .Standard)}\"}")
+    assert s.browser.shots.len() == 1 && s.browser.shots[0].len() == 7
+    picks(mut s, "screenshot full")
+    let whole = sent(mut s)
+    assert whole.contains("\"params\":{\"format\":\"png\",\"captureBeyondViewport\":true}")
+    // One that failed or isn't a picture says so.
+    refuses(mut s, whole, "Page.captureScreenshot")
+    assert s.browser.shots.len() == 1 && s.browser.toast.contains("didn't work")
+    picks(mut s, "screenshot full")
+    answers(mut s, sent(mut s), "Page.captureScreenshot", "{\"data\":\"aGVsbG8=\"}")
+    assert s.browser.shots.len() == 1 && s.browser.toast.contains("didn't work")
+}
+
+test "a screenshot's name is safe, sorts by time, and never takes the place of another file" {
+    let when = std.time.utc(std.time.parse_rfc3339("2026-12-30T09:05:07Z")?)
+    let name = shot_name(when)
+    assert name == "bloodscape-shot-20261230-090507.png" && sanitize_download_name(name) == name
+    provide { std.sys.MemFs, MacXattr } {
+        assert save_new("/d", name, b"one", 1).0 == "/d/$name"
+        assert save_new("/d", name, b"two", 1).0 == "/d/bloodscape-shot-20261230-090507 (1).png"
+        assert std.sys.Fs.read("/d/$name")? == b"one"
+    }
+}
+
+test "the URL and a Markdown link of the page go to the clipboard" {
+    let s = at("https://a.example/x_(y)?q=1")
+    s.browser.page.title = "Notes [draft] \\ 2"
+    picks(mut s, "copy page url")
+    assert s.browser.pending_clipboard_write == .Some("https://a.example/x_(y)?q=1") && s.browser.copied == "Copied the page's URL"
+    picks(mut s, "copy markdown link")
+    assert s.browser.pending_clipboard_write == .Some("[Notes \\[draft\\] \\\\ 2](https://a.example/x_%28y%29?q=1)")
+    s.browser.page.title = ""
+    picks(mut s, "copy markdown link")
+    assert s.browser.pending_clipboard_write == .Some("[a.example](https://a.example/x_%28y%29?q=1)")
+}
+
+test "a page is copied as its article, without opening Reader Mode" {
+    let s = at("https://a.example/story")
+    picks(mut s, "copy page as markdown")
+    let out = sent(mut s)
+    assert out.contains("Runtime.evaluate")
+    let story = "{\"ok\":true,\"title\":\"Story\",\"by\":\"Ann\",\"blocks\":[{\"k\":\"p\",\"t\":\"One.\"},{\"k\":\"h\",\"n\":2,\"t\":\"Part\"},{\"k\":\"l\",\"n\":0,\"m\":\"•\",\"t\":\"a\"},{\"k\":\"l\",\"n\":1,\"m\":\"1.\",\"t\":\"b\"},{\"k\":\"q\",\"t\":\"x\\ny\"},{\"k\":\"c\",\"t\":\"let a = 1\"}]}"
+    answers(mut s, out, "Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":${quoted(story)}}}")
+    assert s.browser.pending_clipboard_write == .Some("# Story\n\nAnn\n\nSource: https://a.example/story\n\nOne.\n\n## Part\n\n- a\n    1. b\n\n> x\n> y\n\n```\nlet a = 1\n```\n")
+    assert s.browser.reading() == 0 && s.browser.copied != ""
+}
+
+test "a page without an article gives its text, and one without text says so" {
+    let s = at("https://a.example/app")
+    s.browser.page.title = "App"
+    let none = "{\"result\":{\"type\":\"string\",\"value\":\"{\\\"ok\\\":false}\"}}"
+    picks(mut s, "clean text")
+    answers(mut s, sent(mut s), "Runtime.evaluate", none)
+    let second = sent(mut s)
+    assert second.contains("innerText")
+    let odd = "Total\n7"
+    odd.push_scalar(0x202E)
+    answers(mut s, second, "Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":${quoted(odd)}}}")
+    assert s.browser.pending_clipboard_write == .Some("# App\n\nSource: https://a.example/app\n\nTotal\n7\n")
+    s.browser.pending_clipboard_write = .None
+    picks(mut s, "clean text")
+    answers(mut s, sent(mut s), "Runtime.evaluate", none)
+    answers(mut s, sent(mut s), "Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\" \"}}")
+    assert s.browser.pending_clipboard_write.is_none() && s.browser.toast.contains("no text")
+}
+
+test "a long code block and a cut article stay whole Markdown" {
+    let a = Article { id: 0, title: "T", blocks: [ReaderBlock { kind: .Code, text: "a ``` b" }, ReaderBlock { kind: .Note, text: READER_CUT.clone() }] }
+    let out = article_markdown(a, "https://a.example/")
+    assert out.contains("````\na ``` b\n````\n") && !out.contains("Reader Mode") && out.contains("goes on at its source")
+}
+
+test "Hard Reload leaves the cache out" {
+    let s = at("https://a.example/")
+    picks(mut s, "hard reload")
+    assert sent(mut s).contains("\"method\":\"Page.reload\",\"params\":{\"ignoreCache\":true}")
+}
+
+test "clearing a site takes its storage and each of its cookies, and no other site's" {
+    let s = at("https://shop.example:8443/cart/1")
+    picks(mut s, "clear site")
+    let first = sent(mut s)
+    assert first.contains("\"method\":\"Storage.clearDataForOrigin\",\"params\":{\"origin\":\"https://shop.example:8443\",\"storageTypes\":\"all\"}")
+    // Again before it is done: once is enough.
+    picks(mut s, "clear site")
+    assert sent(mut s) == ""
+    answers(mut s, first, "Storage.clearDataForOrigin", "{}")
+    let second = sent(mut s)
+    assert second.contains("\"method\":\"Network.getCookies\",\"params\":{\"urls\":[\"https://shop.example:8443/\",\"https://shop.example:8443/cart/1\"]}")
+    answers(mut s, second, "Network.getCookies", "{\"cookies\":[{\"name\":\"a\",\"value\":\"1\",\"domain\":\".shop.example\",\"path\":\"/\"},{\"name\":\"b\",\"value\":\"2\",\"domain\":\"shop.example\",\"path\":\"/cart\",\"partitionKey\":{\"topLevelSite\":\"https://shop.example\",\"hasCrossSiteAncestor\":false}}]}")
+    let third = sent(mut s)
+    assert third.contains("\"params\":{\"name\":\"a\",\"domain\":\".shop.example\",\"path\":\"/\"}") && third.contains("\"name\":\"b\",\"domain\":\"shop.example\",\"path\":\"/cart\",\"partitionKey\":{\"topLevelSite\":\"https://shop.example\"")
+    assert !third.contains("clearBrowserCookies") && s.browser.toast == ""
+    answers(mut s, third, "Network.deleteCookies", "{}")
+    assert s.browser.toast == "Cleared the cookies and storage of shop.example:8443" && s.browser.page.clearing == ""
+}
+
+test "a page that moves on while its site is cleared doesn't lose the next site's cookies" {
+    let s = at("https://a.example/")
+    picks(mut s, "clear site")
+    let out = sent(mut s)
+    commit(mut s, "https://b.example/")
+    let _ = sent(mut s)
+    answers(mut s, out, "Storage.clearDataForOrigin", "{}")
+    let next = sent(mut s)
+    assert next.contains("\"urls\":[\"https://a.example/\"]") && !next.contains("b.example")
+    answers(mut s, next, "Network.getCookies", "{\"cookies\":[]}")
+    assert s.browser.toast == "Cleared the cookies and storage of a.example"
+}
+
+test "what couldn't be cleared is said, and only pages of the web have such data" {
+    let s = at("https://a.example/")
+    picks(mut s, "clear site")
+    refuses(mut s, sent(mut s), "Storage.clearDataForOrigin")
+    assert s.browser.toast == "The data of a.example couldn't be cleared." && s.browser.page.clearing == ""
+    picks(mut s, "clear site")
+    answers(mut s, sent(mut s), "Storage.clearDataForOrigin", "{}")
+    refuses(mut s, sent(mut s), "Network.getCookies")
+    assert s.browser.toast.contains("not all of its cookies")
+    assert site_origin("file:///x").is_none() && site_origin("about:blank").is_none() && site_origin("").is_none()
+    assert site_origin("https://u:p@a.example/x?y#z") == .Some("https://a.example")
+}
+
+test "the page sees a dark system, a light one, and this one again, and the window keeps its own theme" {
+    let s = at("https://a.example/")
+    let _ = s.set_theme(.Light)
+    let _ = sent(mut s)
+    picks(mut s, "toggle dark")
+    assert sent(mut s).contains(emulated_media_params(.Dark)) && s.theme == .Light
+    // A change of the system's is not for this page now.
+    let _ = s.set_theme(.Dark)
+    let _ = s.set_theme(.Light)
+    assert sent(mut s) == ""
+    let hits = palette_find(s.palette_items(), "emulation")
+    assert hits[0].detail == "Now: Dark"
+    picks(mut s, "toggle dark")
+    assert sent(mut s).contains(emulated_media_params(.Light))
+    let _ = s.set_theme(.Dark)
+    assert sent(mut s) == ""
+    picks(mut s, "toggle dark")
+    assert s.browser.page.scheme.is_none() && sent(mut s).contains(emulated_media_params(.Dark))
+}
+
+test "DevTools open and close, and dock at each edge, also from closed" {
+    let s = at("https://a.example/")
+    picks(mut s, "toggle devtools")
+    assert s.browser.devtools.open
+    picks(mut s, "toggle devtools")
+    assert !s.browser.devtools.open
+    for (text, side) in [("dock right", DockSide.Right), ("dock left", DockSide.Left), ("dock top", DockSide.Top), ("dock bottom", DockSide.Bottom)] {
+        picks(mut s, text)
+        assert s.browser.devtools.open && s.browser.devtools.dock == side
+    }
+    picks(mut s, "toggle devtools")
+    picks(mut s, "dock left")
+    assert s.browser.devtools.open && s.browser.devtools.dock == .Left
+}
+
+test "docking turns a drawer around that is on its way out" {
+    let s = windowed()
+    does(mut s, .DevToolsToggle)
+    let _ = settle_drawer(mut s)
+    does(mut s, .DevToolsToggle)
+    assert s.browser.devtools.leaving()
+    picks(mut s, "dock right")
+    let _ = settle_drawer(mut s)
+    assert s.browser.devtools.open && s.browser.devtools.dock == .Right
+}
+
+test "the browser's own actions are the ones its shortcuts do" {
+    let s = at("https://a.example/")
+    s.browser.set_zoom(150)
+    picks(mut s, "reset zoom")
+    assert s.browser.zoom_pct() == 100
+    picks(mut s, "toggle sidebar")
+    assert !s.sidebar
+    let _ = sent(mut s)
+    picks(mut s, "toggle reader")
+    assert s.browser.page.reader_ask != 0
+    let tabs = s.browser.order().len()
+    looks_for(mut s, "new tab")
+    // The bar of an empty tab has the keyboard, not the page.
+    assert focus_after(mut s, .PaletteRun) == .Some(field_id()) && s.editing
+    assert s.browser.order().len() == tabs + 1
+    let spaces = s.browser.workspace.spaces.len()
+    picks(mut s, "new space")
+    assert s.browser.workspace.spaces.len() == spaces + 1
+    picks(mut s, "new profile")
+    assert s.browser.workspace.profiles.len() == 2
+}
+
+test "tabs, Spaces and Profiles are found by name and place, and come to the front" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 3)
+    let ids = s.browser.order()
+    looks_for(mut s, "tab 0")
+    assert s.palette.hits[0].act == .Tab { id: ids[0] } && s.palette.hits[0].detail == "t0.test"
+    assert focus_after(mut s, .PaletteRun) == .Some(page_id())
+    assert s.browser.tab == ids[0]
+    picks(mut s, "t1.test")
+    assert s.browser.tab == ids[1]
+
+    let home = s.browser.workspace.active_space_id ?? 0
+    let me = s.browser.active_profile_id()
+    act_on(mut s, .NewSpace)
+    let second = s.browser.workspace.active_space_id ?? 0
+    assert second != home
+    // Only the tabs of the Space on show.
+    does(mut s, .PaletteToggle)
+    assert !s.palette.hits.any({ h => h.act == .Tab { id: ids[0] } })
+    let .Some(to) = s.palette.hits.find_index({ h => h.act == .Space { id: home } }) else { assert false; return }
+    does(mut s, .PalettePick { at: to })
+    assert s.browser.workspace.active_space_id == .Some(home)
+
+    act_on(mut s, .NewProfile)
+    let other = s.browser.active_profile_id()
+    assert other != me
+    does(mut s, .PaletteToggle)
+    assert !s.palette.hits.any({ h => h.act == .Space { id: home } })
+    does(mut s, .PaletteEdit(typed(s.palette.field, "profile personal")))
+    assert s.palette.hits[0].act == .Profile { id: me }
+    does(mut s, .PaletteRun)
+    assert s.browser.active_profile_id() == me
+}
+
+test "without a page its actions say so and ask nothing" {
+    let s = ready()
+    let _ = sent(mut s)
+    for text in ["screenshot viewport", "screenshot full", "copy page url", "copy markdown link", "copy page as", "clear site", "toggle dark"] {
+        s.browser.toast = ""
+        picks(mut s, text)
+        assert s.browser.toast != "" && sent(mut s) == "" && s.browser.pending_clipboard_write.is_none()
+    }
+    // Back in the bar, where an empty tab begins.
+    does(mut s, .PaletteToggle)
+    assert focus_after(mut s, .PaletteClose) == .Some(field_id())
+}
+
+test "a toast stays three seconds from when it shows, and a new one gets its own" {
+    let s = at("https://a.example/")
+    assert !s.browser.step_toast(1)
+    s.browser.say("One")
+    assert s.browser.step_toast(1_000) && s.browser.toast_at == 1_000 + TOAST_NS
+    assert !s.browser.step_toast(TOAST_NS)
+    s.browser.say("Two")
+    assert s.browser.step_toast(TOAST_NS) && s.browser.toast == "Two"
+    assert !s.browser.step_toast(TOAST_NS + 5_000)
+    assert s.browser.step_toast(TOAST_NS * 2) && s.browser.toast == "" && s.browser.toast_at == 0
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    s.wide = 1200.0
+    s.high = 864.0
+    step(mut w, s)
+    assert w.rect_of(page_id().child("toast_overlay").child("toast")).is_none()
+    s.browser.say("Three")
+    step(mut w, s)
+    assert w.rect_of(page_id().child("toast_overlay").child("toast")).is_some()
+}
