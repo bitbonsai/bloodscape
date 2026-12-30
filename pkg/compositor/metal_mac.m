@@ -7,11 +7,13 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
+#include <malloc/malloc.h>
 #include <stdatomic.h>
+#include <time.h>
 #import <objc/runtime.h>
 
 // As in plan.blood.
-enum { FIRST_TARGET = 1025, SLOTS = FIRST_TARGET + 32, RING = 4, PIPES = 3, QUAD_BYTES = 224, CLIP_BYTES = 80, VAL_BYTES = 16 };
+enum { FIRST_TARGET = 1025, SLOTS = FIRST_TARGET + 32, RING = 3, PIPES = 3, QUAD_BYTES = 224, CLIP_BYTES = 80, VAL_BYTES = 16 };
 typedef struct { uint32_t pipe, source, quad, pad, cut[4]; } Cmd;
 typedef struct { uint32_t slot, clear, first, count; float ink[4]; } Pass;
 _Static_assert(sizeof(Cmd) == 32 && sizeof(Pass) == 32, "plan.blood");
@@ -90,6 +92,7 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
     // By shape, then by what a texel is: a float, an integer, one without sign, a depth.
     id<MTLTexture> black[SHAPES * KINDS];
     id<MTLCommandBuffer> gl_last;
+    uint64_t last_purge_ns;
 }
 @end
 @implementation NavitaGpu
@@ -99,6 +102,15 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
 @end
 
 static NavitaGpu *gpu_of(uint64_t g) { return (__bridge NavitaGpu *)(void *)(uintptr_t)g; }
+
+// Returns freed large/small empty malloc magazines to macOS at most once every 2s so
+// one-shot page-load bursts (images, layer uploads, media decode) don't stay resident.
+static void maybe_purge_malloc(NavitaGpu *g, bool force) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!force && g->last_purge_ns != 0 && now - g->last_purge_ns < 2000000000ULL) return;
+    g->last_purge_ns = now;
+    malloc_zone_pressure_relief(NULL, 0);
+}
 
 static void raise_to(_Atomic uint64_t *at, uint64_t turn) {
     uint64_t was = atomic_load(at);
@@ -202,6 +214,7 @@ uint64_t navita_gpu_video(uint64_t handle, uint32_t slot, uint64_t pixel) {
         static char key;
         objc_setAssociatedObject(t, &key, (__bridge id)p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         g->slots[slot] = t;
+        maybe_purge_malloc(g, false);
         return 1;
     }
 }
@@ -221,6 +234,7 @@ uint64_t navita_gpu_upload(uint64_t handle, uint32_t slot, uint32_t x, uint32_t 
                 toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x, y, 0)];
         [e endEncoding];
         [cb commit];
+        if (len >= 1048576) maybe_purge_malloc(g, false);
         return 1;
     }
 }
@@ -323,6 +337,7 @@ uint64_t navita_gpu_render(uint64_t handle, uint32_t w, uint32_t h, const Pass *
         NavitaTurns *turns = g->turns;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { settle(turns, b, turn); }];
         [cb commit];
+        maybe_purge_malloc(g, false);
         return turn;
     }
 }

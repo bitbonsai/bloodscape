@@ -55,17 +55,58 @@ priv fn webauthn_uvpaa_available() -> bool needs { webauthn.Native } {
     webauthn.is_platform_uv_available()
 }
 
+/// Canonicalizes `--user-data-dir` so relative (`./p`), symlinked (`/var/...`), and absolute
+/// (`/private/var/...`) spellings derive the same Keychain scope. Uses `realpath` on macOS and
+/// pure path normalization on other targets.
+priv fn canonical_profile_dir(path: str) -> str needs { Sys, std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return "" }
+    if std.os.target() is .MacOs {
+        let room = std.bytes.Bytes.zeroed(1024)
+        if Sys.realpath(sandbox.c_text(path), mut room.slice_mut(0, 1024)) == 0 {
+            let _ = try std.sys.Fs.make_dir_all(path)
+            if Sys.realpath(sandbox.c_text(path), mut room.slice_mut(0, 1024)) != 0 {
+                let end = std.bytes.find_byte(room.view_range(0, 1024), 0, 1024, 0)
+                return std.text.from_utf8(std.slice.to_vec(room.view_range(0, end))) ?? path.clone()
+            }
+        } else {
+            let end = std.bytes.find_byte(room.view_range(0, 1024), 0, 1024, 0)
+            return std.text.from_utf8(std.slice.to_vec(room.view_range(0, end))) ?? path.clone()
+        }
+    }
+    let abs = path.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let _ = try parts.pop()
+            } else if !abs {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() { return if abs { "/" } else { "." } }
+    let out = if abs { "/" } else { "" }
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+    }
+    out
+}
+
 /// Stable profile/context Keychain namespace + whether this context is private/ephemeral.
-/// Default context (index 0 with non-empty user_data_dir and non-private) uses stable `user_data_dir + ":default"`
+/// Default context (index 0 with non-empty user_data_dir and non-private) uses stable `canonical(user_data_dir) + ":default"`
 /// so passkeys persist across restarts. Every other context (WebDriver/BiDi/private) is ephemeral.
-priv fn webauthn_profile_scope(f: Front, t: u64) -> (str, bool) {
+priv fn webauthn_profile_scope(f: Front, t: u64) -> (str, bool) needs { Sys, std.sys.Fs } {
     let ctx_id = f.targets[t].ctx
     let ctx_ix = find_context(f, ctx_id)
     let is_default = !f.cfg.private_clients
         && !f.cfg.user_data_dir.is_empty()
         && (ctx_ix is .Some(0))
         && f.contexts[0].owner.is_none()
-    let raw = if is_default { "${f.cfg.user_data_dir}:default" } else { "ephemeral:${ctx_id}" }
+    let raw = if is_default { "${canonical_profile_dir(f.cfg.user_data_dir)}:default" } else { "ephemeral:${ctx_id}" }
     let digest = std.crypto.sha256(raw)
     let prof_id = webauthn.base64url_encode(digest[0..12])
     (prof_id, !is_default)
