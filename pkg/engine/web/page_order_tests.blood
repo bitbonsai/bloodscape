@@ -16,3 +16,105 @@ test "a ready cohort keeps the ordering of each response stream" {
     assert std.slice.eq(ids, [1u64,1,2,3,5,5])
     assert std.slice.eq(order, [1u8,4,3,5,0,2])
 }
+
+priv fn buffered_io(cap: u64) -> (net.Handle, std.sync.Sink<net.Event>) {
+    let cmds = std.sync.Channel.new<net.Cmd>(1)
+    let tx = cmds.sink()
+    cmds.release()
+    let rx = std.sync.Channel.new<net.Event>(cap)
+    let answer = rx.sink()
+    (net.Handle.make(move tx, move rx, net.Boot.disabled(0.0, [0u8; 32])), move answer)
+}
+
+test "tools.on drains bounded ready subresource replies after a slow platform task" {
+    let (io, answer) = buffered_io(16)
+    defer answer.release()
+    let p = Page.open(move io, PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("""
+        <!doctype html><body>
+        <img src="/a.png"><img src="/b.png"><img src="/c.png"><img src="/d.png">
+        <script>
+        const ch = new MessageChannel();
+        var turns = 0;
+        ch.port1.onmessage = () => {
+            turns++;
+            if (turns === 1) {
+                const end = performance.now() + 25;
+                while (performance.now() < end) {}
+                ch.port2.postMessage(2);
+            }
+        };
+        ch.port2.postMessage(1);
+        </script></body>
+        """, "https://example.test/")
+    assert p.host.active == 4
+    for id in [1u64, 2, 3, 4] {
+        let _ = answer.send(.Done { id: net.ReqId { raw: id }, bytes: [1u8] })
+    }
+    // First pump runs the slow MessageChannel task (> FRAME_NS) and drains
+    // all four queued ordinary subresource replies into backlog.
+    assert p.pump(deadline_in(1000))
+    assert p.evaluate("turns")? == "1"
+    assert p.host.backlog.len() == 4
+    // Subsequent pumps consume all four buffered replies before the second
+    // MessageChannel task runs.
+    for _ in 0..4 { assert p.pump(deadline_in(1000)) }
+    assert p.host.active == 0 && p.host.backlog.is_empty()
+    assert p.evaluate("turns")? == "1"
+    // Next pump runs the second MessageChannel task.
+    assert p.pump(deadline_in(1000))
+    assert p.evaluate("turns")? == "2"
+}
+
+test "tools.on stops ready drain on CDP wire control events" {
+    let (io, answer) = buffered_io(16)
+    defer answer.release()
+    let h = Host.new(move io, PageOptions { scripts: true, visuals: false })
+    defer h.close()
+    h.tools.on = true
+    for id in [601u64, 602] {
+        h.loads.insert(id, Pending { doc: 0, what: .Image(0) })
+        h.active += 1
+    }
+    let _ = answer.send(.Done { id: net.ReqId { raw: 601 }, bytes: [1u8] })
+    let _ = answer.send(.WsMessage { id: net.WIRE, text: false, bytes: [7u8] })
+    let _ = answer.send(.Done { id: net.ReqId { raw: 602 }, bytes: [2u8] })
+    collect_ready(mut h)
+    // Ordinary reply before the wire event is collected, wire event acts as a
+    // barrier, and the reply after it stays in the channel for the next turn.
+    assert h.backlog.len() == 2
+    assert event_id(h.backlog[0]) == 601
+    assert event_id(h.backlog[1]) == net.WIRE.raw
+    let rest = move h.io.next(0)
+    assert rest is .Some(e) && event_id(e) == 602
+}
+
+test "collect_ready preserves replay_io ordering and disables it when tools.on" {
+    let (io, answer) = buffered_io(16)
+    defer answer.release()
+    let h = Host.new(move io, PageOptions { scripts: true, visuals: false, replay_io: true })
+    defer h.close()
+    for id in [703u64, 701, 702] {
+        h.loads.insert(id, Pending { doc: 0, what: .Image(0) })
+        h.active += 1
+        let _ = answer.send(.Done { id: net.ReqId { raw: id }, bytes: [1u8] })
+    }
+    collect_ready(mut h)
+    assert h.backlog.len() == 3
+    assert event_id(h.backlog[0]) == 701
+    assert event_id(h.backlog[1]) == 702
+    assert event_id(h.backlog[2]) == 703
+
+    h.backlog.clear()
+    h.tools.on = true
+    for id in [703u64, 701, 702] {
+        let _ = answer.send(.Done { id: net.ReqId { raw: id }, bytes: [1u8] })
+    }
+    collect_ready(mut h)
+    assert h.backlog.len() == 3
+    assert event_id(h.backlog[0]) == 703
+    assert event_id(h.backlog[1]) == 701
+    assert event_id(h.backlog[2]) == 702
+}
