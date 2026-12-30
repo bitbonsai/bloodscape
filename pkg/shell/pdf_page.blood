@@ -1,0 +1,290 @@
+/// A PDF in the page area. The page process has an empty document for it and the file; the window fetches the file for
+/// the tab on show only, and `pkg/pdf` draws it into the slot of the page's picture. A tab in the background keeps just
+/// its place, and fetches the file again when it comes back.
+namespace shell
+
+/// Height of the bar with the page counter, in points.
+pub const PDF_BAR: f32 = 32.0
+/// Bytes of the file to ask for at a time. In base64 that stays far below `MAX_MESSAGE`.
+const PDF_PART: u64 = 2_097_152
+/// The page process doesn't offer a larger one.
+const MAX_PDF: u64 = 268_435_456
+/// How soon to look again while pages are drawn.
+priv const PDF_SOON: u64 = 3_000_000
+
+@derive(Copy, Eq, Show)
+pub enum PdfStep {
+    /// On its way to the page process, or from there to the window.
+    Loading
+    /// All here, but nobody has opened it yet.
+    Here
+    Open
+    /// It broke off.
+    Lost
+}
+
+pub struct PdfPage {
+    pub name: str = ""
+    pub step: PdfStep = .Loading
+    received: u64 = 0
+    total: u64 = 0
+    /// Where the page process keeps the file, "" until it is all there, and its size.
+    stream: str = ""
+    size: u64 = 0
+    /// The number of this fetch, 0 for none. Whatever answers an earlier one is dropped.
+    pub fetch: u64 = 0
+    body: Vec<u8> = []
+    /// What came of opening it.
+    pub phase: pdf.Phase = .Opening
+    /// How far it is scrolled, in points.
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub page: u64 = 0
+    pub pages: u64 = 0
+    /// A page to go to, from 1, and a wish to save the file. `Shown.turn_pdf` does both.
+    go: u64 = 0
+    save: bool = false
+}
+
+/// What to say in the place of the pages, "" when they show.
+pub fn PdfPage.words(p: PdfPage) -> str {
+    if p.step is .Lost { return "The PDF didn't arrive completely. Press Cmd+R to try again." }
+    if p.step is .Open {
+        return match p.phase {
+            .Locked => "This PDF needs a password. Save it to open it in another app."
+            .Broken => "This PDF is damaged and can't be shown."
+            _ => ""
+        }
+    }
+    let all = if p.total > 0 { p.total } else { p.size }
+    if all > 0 && p.received > 0 { "Loading PDF… ${std.num.min(100u64, p.received * 100 / all)}%" } else { "Loading PDF…" }
+}
+
+/// "Page 3 / 12", "" before the pages are known.
+pub fn PdfPage.counter(p: PdfPage) -> str { if p.pages == 0 { "" } else { "Page ${p.page} / ${p.pages}" } }
+
+/// `Page.navitaPdf`: what the page process says about the file.
+fn Browser.hear_pdf(mut b: Browser, params: std.json.Value) {
+    let state = text_of(params, "state")
+    if b.page.pdf.is_none() {
+        if !(state is "loading" | "ready" | "failed") { return }
+        // The tab slept or crashed here.
+        let y = std.mem.replace(mut b.page.back_to, .None) ?? 0.0
+        b.page.pdf = .Some(PdfPage { name: text_of(params, "name"), y })
+        if !b.aside {
+            // The empty document has nothing to show.
+            b.tell("Page.stopScreencast", "{}", .Nothing)
+            if std.mem.replace(mut b.picture, .None) is .Some(old) { b.shown(old.ack) }
+            b.stale = true
+            b.drop_layers()
+        }
+    }
+    let .Some(p) = std.mem.replace(mut b.page.pdf, .None) else { return }
+    match state {
+        "loading" => {
+            p.received = number_of(params, "received").to_u64()
+            p.total = number_of(params, "total").to_u64()
+        }
+        "ready" => if p.stream == "" {
+            p.stream = text_of(params, "stream")
+            p.size = number_of(params, "size").to_u64()
+            if p.stream == "" || p.size > MAX_PDF { p.step = .Lost }
+        }
+        "failed" => p.step = .Lost
+        _ => {}
+    }
+    b.page.pdf = .Some(move p)
+    if state == "ready" { b.fetch_pdf() }
+}
+
+/// Begins to fetch the file for the tab on show.
+fn Browser.fetch_pdf(mut b: Browser) {
+    if b.aside { return }
+    let .Some(p) = std.mem.replace(mut b.page.pdf, .None) else { return }
+    let ask = p.stream != "" && !(p.step is .Lost) && p.fetch == 0
+    if ask {
+        b.pdf_fetches += 1
+        p.fetch = b.pdf_fetches
+        p.step = .Loading
+        p.received = 0
+        p.total = p.size
+        p.body = []
+    }
+    let (fetch, stream) = (p.fetch, p.stream.clone())
+    b.page.pdf = .Some(move p)
+    if ask { b.ask_pdf_part(stream, fetch, 0) }
+}
+
+priv fn Browser.ask_pdf_part(mut b: Browser, stream: str, fetch: u64, from: u64) {
+    b.tell("IO.read", "{\"handle\":${quoted(stream)},\"offset\":$from,\"size\":$PDF_PART}", .PdfPart { fetch })
+}
+
+fn Browser.pdf_part_came(mut b: Browser, fetch: u64, failed: bool, body: std.json.Value) {
+    let .Some(p) = std.mem.replace(mut b.page.pdf, .None) else { return }
+    if p.fetch != fetch || !(p.step is .Loading) { b.page.pdf = .Some(move p); return }
+    let part: Vec<u8> = if failed { [] } else { std.enc.base64_decode_vec(std.bytes.of_str(text_of(body, "data")), .Standard) ?? [] }
+    p.body.append_copy(part)
+    p.received = p.body.len()
+    let more = p.body.len() < p.size
+    if part.is_empty() || p.body.len() > p.size {
+        p.step = .Lost
+        p.body = []
+    } else if !more { p.step = .Here }
+    let next = more && p.step is .Loading
+    let stream = p.stream.clone()
+    let from = p.body.len()
+    b.page.pdf = .Some(move p)
+    if next { b.ask_pdf_part(stream, fetch, from) }
+}
+
+/// The tab goes to the background: only its place in the file stays.
+fn Browser.rest_pdf(mut b: Browser) {
+    let .Some(p) = std.mem.replace(mut b.page.pdf, .None) else { return }
+    p.fetch = 0
+    p.body = []
+    p.save = false
+    if !(p.step is .Lost) { p.step = .Loading; p.phase = .Opening }
+    b.page.scroll_y = p.y
+    b.page.pdf = .Some(move p)
+}
+
+/// The person did something over the pages. `high` is the page area's height in points; limits are for `Viewer.turn`.
+fn PdfPage.act(mut p: PdfPage, a: Act, high: f64) {
+    match a {
+        .Wheel { dx, dy, .. } => { p.x += dx.to_f64(); p.y += dy.to_f64() }
+        .Key { key, mods, .. } => {
+            if mods & (CTRL | ALT | META) != 0 { return }
+            let back = mods & SHIFT != 0
+            let screen = std.f64.max(high - 40.0, 40.0)
+            match key {
+                .Down => p.y += 40.0
+                .Up => p.y -= 40.0
+                .Right => p.x += 40.0
+                .Left => p.x -= 40.0
+                .PageDown => p.y += screen
+                .PageUp => p.y -= screen
+                .Space | .Char { ch: ' ' } => p.y += if back { 0.0 - screen } else { screen }
+                .Home => p.y = 0.0
+                .End => p.y = 1.0e12
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Goes a page back or on.
+fn PdfPage.step_page(mut p: PdfPage, forward: bool) {
+    if p.pages == 0 { return }
+    p.go = std.num.clamp(if forward { p.page + 1 } else { std.num.max(p.page, 1) - 1 }, 1, p.pages)
+}
+
+/// The bar above the pages.
+fn draw_pdf_bar(s: Scene, p: PdfPage, mut v: ui.View<Msg>) {
+    let t = palette_of(s.theme)
+    let row = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets { left: 12.0, right: 12.0 } })
+    let words = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text), text_align: .Some(.Center) })
+    let push = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center)
+        color: .Some(t.text), bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border), radius: 5.0
+    })
+    v.row("pdf_bar", ui.Box { h: .Fixed(PDF_BAR), align: .Center, gap: 6.0, style: row }) { mut v =>
+        v.button_box("pdf_prev", "↑", .Fixed(24.0), .Fixed(24.0), push, .PdfPage { forward: false })
+        v.button_box("pdf_next", "↓", .Fixed(24.0), .Fixed(24.0), push, .PdfPage { forward: true })
+        v.text_box("pdf_count", p.counter(), .Fixed(120.0), .Fixed(20.0), words)
+        v.spacer("pdf_gap", .Fill, .Fixed(1.0))
+        v.button_box("pdf_out", "−", .Fixed(24.0), .Fixed(24.0), push, .ZoomOut)
+        v.button_box("pdf_zoom", "${s.browser.zoom_pct()}%", .Fixed(56.0), .Fixed(24.0), push, .ZoomReset)
+        v.button_box("pdf_in", "+", .Fixed(24.0), .Fixed(24.0), push, .ZoomIn)
+        v.button_box("pdf_save", "Save", .Fixed(56.0), .Fixed(24.0), push, .PdfSave)
+    }
+}
+
+/// Puts `bytes` in `dir` under `name`, or the next free name like it. Never over another file, nor through a link.
+/// The file has its quarantine mark before its first byte, so not even a crash leaves one without. Gives its path,
+/// "" when it couldn't be written, and whether macOS took the mark.
+fn save_pdf(dir: str, name: str, bytes: [u8], now_secs: u64) -> (str, bool) needs { std.sys.Fs, MacXattr } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return ("", false) }
+    let clean = sanitize_download_name(name)
+    if !clean.ascii_lower_str().ends_with(".pdf") { clean.push(".pdf") }
+    let taken: Vec<str> = []
+    for _ in 0..1_000 {
+        let leaf = unique_download_name(clean, taken)
+        let path = std.path.join(dir, leaf)
+        let fd = std.sys.Fs.open(path, .CreateNew) catch {
+            std.sys.IoError { kind, .. } => if kind is .Exists { taken.push(leaf); continue } else { return ("", false) }
+        }
+        let marked = apply_quarantine_mark(path, now_secs)
+        let wrote = (try std.sys.Fs.write_all(fd, bytes)).is_ok()
+        let closed = (try std.sys.Fs.close(move fd)).is_ok()
+        if wrote && closed { return (path, marked) }
+        let _ = try std.sys.Fs.remove(path)
+        return ("", false)
+    }
+    ("", false)
+}
+
+/// The open PDF, and which fetch it came from.
+pub struct PdfReader { fetch: u64, pub viewer: pdf.Viewer }
+
+/// Opens, draws, saves and closes the PDF of the tab on show. True when the window must redraw.
+fn Shown.turn_pdf(mut w: Shown, mut took: Option<f64>) -> bool needs { pdf.Native, MacXattr, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let now = std.perf.now_ns()
+    w.scene.pdf_at = 0
+    let wanted = if w.scene.browser.gone == "" && w.scene.browser.page.pdf is .Some(p) && p.step is .Here | .Open { p.fetch } else { 0 }
+    if w.reader is .Some(r) && r.fetch != wanted { w.close_pdf() }
+    if wanted == 0 { return false }
+    let .Some(p) = std.mem.replace(mut w.scene.browser.page.pdf, .None) else { return false }
+    if p.step is .Here {
+        w.reader = .Some(PdfReader { fetch: p.fetch, viewer: pdf.Viewer.open(p.body) })
+        p.body = []
+        p.step = .Open
+        p.phase = .Opening
+    }
+    let changed = false
+    if std.mem.replace(mut w.reader, .None) is .Some(r) {
+        let view = w.scene.browser.view
+        let (pw, ph) = view_dims(view)
+        let frame = pdf.Frame { w: pw.to_i64(), h: ph.to_i64(), scale: view.scale.to_f64(), zoom: w.scene.browser.zoom_pct(), dark: w.scene.theme is .Dark }
+        if p.go != 0 { p.y = r.viewer.top_of(p.go); p.go = 0 }
+        if r.viewer.turn(mut p.x, mut p.y, frame, now) {
+            let ok = false
+            let slot = PAGE_SLOTS[w.scene.face]
+            let _ = w.runner.with_window(.Main, { mut sh =>
+                if ui.ExternalSlot.new(slot) is .Some(at) { ok = sh.upload_external(at, r.viewer.pixels, r.viewer.w, r.viewer.h, .Bgra8) }
+            })
+            if ok {
+                w.scene.shown = .Some((view.w.to_f32(), view.h.to_f32()))
+                w.scene.page_slot_live = true
+                w.scene.scroll_y = p.y
+                took = .Some(p.y)
+                changed = true
+            }
+        }
+        let (page, pages, phase) = (r.viewer.page(), r.viewer.pages(), r.viewer.phase)
+        if page != p.page || pages != p.pages || phase != p.phase { p.page = page; p.pages = pages; p.phase = phase; changed = true }
+        if std.mem.replace(mut p.save, false) {
+            let dir = if w.scene.browser.downloads_dir == "" { default_downloads_dir() } else { w.scene.browser.downloads_dir.clone() }
+            let bytes = r.viewer.file()
+            let wall = std.sys.Clock.wall().ns
+            let (path, quarantined) = save_pdf(dir, p.name, bytes, if wall > 0 { (wall / 1_000_000_000).to_u64() } else { 0 })
+            let name = if path == "" { sanitize_download_name(p.name) } else { path[(path.rfind("/") ?? 0) + 1..].clone() }
+            let item = DownloadItem {
+                guid: "pdf-${p.fetch}-$now", filename: name, file_path: path.clone(), received: bytes.len(), total: bytes.len()
+                state: if path == "" { .Canceled } else { .Completed }, quarantined
+            }
+            w.scene.browser.downloads.push(item.clone())
+            w.scene.browser.active_download = .Some(item)
+            changed = true
+        }
+        if r.viewer.busy() { w.scene.pdf_at = now + PDF_SOON }
+        w.reader = .Some(move r)
+    }
+    w.scene.browser.page.scroll_y = p.y
+    w.scene.browser.page.pdf = .Some(move p)
+    changed
+}
+
+fn Shown.close_pdf(mut w: Shown) needs { pdf.Native } {
+    if std.mem.replace(mut w.reader, .None) is .Some(r) { r.viewer.close() }
+}

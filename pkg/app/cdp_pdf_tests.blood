@@ -1,0 +1,60 @@
+namespace app
+
+test "only a local client that says so gets PDFs to show, and only on macOS" {
+    let mac = std.os.target() is .MacOs
+    assert cdp_config(["--remote-debugging-pipe", "--pdf-viewer"], "")?.page.pdf_viewer == mac
+    assert !cdp_config(["--remote-debugging-pipe"], "")?.page.pdf_viewer
+    assert (try cdp_config(["serve", "--cdp", "--pdf-viewer"], "")).is_err()
+    assert page_options_of(CdpPageConfig { pdf_viewer: true }).pdf_viewer && !page_options_of(CdpPageConfig {}).pdf_viewer
+}
+
+test "what is said of a PDF names its stream only once all of it is there" {
+    let f = PdfFile { req: 1, name: "a \"b\".pdf", stream: "pdf-1", received: 5, total: 10 }
+    let loading = std.json.Value.parse(pdf_said(f)) ?? .Null
+    assert j_str(loading, "state") == "loading" && j_str(loading, "name") == "a \"b\".pdf" && j_str(loading, "stream") == ""
+    assert j_num(loading, "received", 0.0) == 5.0 && j_num(loading, "total", 0.0) == 10.0
+    f.done = true
+    f.received = 10
+    let ready = std.json.Value.parse(pdf_said(f)) ?? .Null
+    assert j_str(ready, "state") == "ready" && j_str(ready, "stream") == "pdf-1" && j_num(ready, "size", 0.0) == 10.0
+    f.failed = true
+    let failed = std.json.Value.parse(pdf_said(f)) ?? .Null
+    assert j_str(failed, "state") == "failed" && j_str(failed, "stream") == ""
+}
+
+test "a PDF without end is cut off at the limit, and what came of it is let go" {
+    let cmds = std.sync.Channel.new<net.Cmd>(8)
+    let io = net.Handle.make(cmds.sink(), std.sync.Channel.new<net.Event>(1), net.Boot.disabled(0.0, [0u8; 32]))
+    let p = web.Page.open(move io, web.PageOptions { scripts: false, visuals: false, pdf_viewer: true })
+    let c = Cdp {
+        id: "target", config: CdpPageConfig { pdf_viewer: true }, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://a.example/endless.pdf" })
+    c.sess.push(PageSess { ix: 1, sid: "", page: true })
+    c.pdf = .Some(PdfFile { req: 7, name: "endless.pdf", stream: "pdf-1" })
+    // One byte short of the limit, from a server that said it would be ten.
+    let body = std.bytes.Bytes.new()
+    body.resize(MAX_PDF - 1, 0)
+    c.downloads.push(Download { req: 7, guid: "g", view: true, announced: true, total: 10, body: move body })
+    assert download_data(mut c, mut p, 7, [1], false, false)
+    assert c.downloads.len() == 1 && c.pdf is .Some(f) && !f.done
+    let early = false
+    while move cmds.try_recv() is .Ok(cmd) { if cmd is .Cancel(_) { early = true } }
+    assert !early
+    c.tx.clear()
+
+    assert download_data(mut c, mut p, 7, [1], false, false)
+    assert c.downloads.is_empty() && c.streams.is_empty()
+    assert c.pdf is .Some(g) && g.done && g.failed && g.received == 0
+    assert std.text.from_utf8_lossy(c.tx).contains("\"state\":\"failed\"")
+    let cancels: u64 = 0
+    while move cmds.try_recv() is .Ok(cmd) { if cmd is .Cancel(id) && id.raw == 7 { cancels += 1 } }
+    assert cancels == 1
+    // What was already on its way is nobody's.
+    assert !download_data(mut c, mut p, 7, [1], true, false)
+    assert c.streams.is_empty()
+    p.close()
+    cmds.release()
+}

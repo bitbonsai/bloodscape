@@ -1,0 +1,272 @@
+namespace pdf
+
+const F: Frame = Frame { w: 1_600, h: 1_200, scale: 2.0 }
+
+/// A PDF with one page per entry of `pages`: its box, its rotation and what is drawn on it. `more` goes into each page.
+priv fn made(pages: [(str, str, str)]) -> Vec<u8> {
+    let kids: Vec<str> = []
+    for i in 0..pages.len() { kids.push("${3 + i * 2} 0 R") }
+    let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [${std.text.join(kids, " ")}] /Count ${pages.len()} >>"]
+    for i in 0..pages.len() {
+        let (page, _, body) = pages[i]
+        objects.push("<< /Type /Page /Parent 2 0 R $page /Contents ${4 + i * 2} 0 R ${pages[i].1} >>")
+        objects.push("<< /Length ${body.len()} >>\nstream\n$body\nendstream")
+    }
+    let out = "%PDF-1.4\n"
+    let at: Vec<u64> = []
+    for i in 0..objects.len() { at.push(out.len()); out.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n") }
+    let table = out.len()
+    out.push("xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for a in at {
+        let n = "$a"
+        while n.len() < 10 { n = "0$n" }
+        out.push("$n 00000 n \n")
+    }
+    out.push("trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R >>\nstartxref\n$table\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+priv const LETTER: str = "/MediaBox [0 0 612 792]"
+/// The top left quarter of a Letter page, red.
+priv const RED: str = "1 0 0 rg 0 396 306 396 re f"
+priv const BLUE: str = "0 0 1 rg 0 0 612 792 re f"
+
+/// Turns until nothing is under way, as the window does.
+priv fn settle(mut v: Viewer, mut x: f64, mut y: f64, f: Frame) -> u64 needs { Native, std.sys.Clock } {
+    let painted: u64 = 0
+    for _ in 0..2_000 {
+        if v.turn(mut x, mut y, f, std.perf.now_ns()) { painted += 1 }
+        if !v.busy() { return painted }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    assert false
+    0
+}
+
+/// Red, green and blue at a pixel of the picture.
+priv fn at(v: Viewer, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * v.w + x) * 4
+    assert v.pixels[i + 3] == 255
+    (v.pixels[i + 2], v.pixels[i + 1], v.pixels[i])
+}
+
+test "pages lie below each other at their size on paper, and the widest fits" {
+    let l = arrange([Size { w: 300.0, h: 400.0 }, Size { w: 150.0, h: 200.0 }], F)
+    assert (l.k * 3.0 - 8.0).abs() < 0.0001
+    assert l.sheets[0] == Sheet { x: 400, y: 24, w: 800, h: 1_067 }
+    assert l.sheets[1] == Sheet { x: 600, y: 1_115, w: 400, h: 533 }
+    assert l.w == 1_600 && l.h == 1_672
+    let wide = arrange([Size { w: 6_000.0, h: 100.0 }], F)
+    assert wide.sheets[0].w == 1_552 && wide.w == 1_600
+    let zoomed = arrange([Size { w: 6_000.0, h: 100.0 }], Frame { w: 1_600, h: 1_200, scale: 2.0, zoom: 200 })
+    assert zoomed.sheets[0].w == 3_104 && zoomed.w == 3_152 && zoomed.sheets[0].x == 24
+}
+
+test "the page counter goes from the first to the last" {
+    let sizes: Vec<Size> = []
+    for _ in 0..10 { sizes.push(Size { w: 300.0, h: 400.0 }) }
+    sizes.push(Size { w: 300.0, h: 20.0 })
+    let l = arrange(sizes, F)
+    assert l.page_at(0, F.h) == 1
+    assert l.page_at(l.sheets[4].y, F.h) == 5
+    // The last page is too short to ever reach the middle.
+    assert l.page_at(l.h - F.h, F.h) == 11
+    assert Layout {}.page_at(0, 100) == 0
+}
+
+test "tiles cover what is in sight and no more" {
+    let l = arrange([Size { w: 300.0, h: 400.0 }, Size { w: 300.0, h: 400.0 }], F)
+    let top = l.cells(0, 0, 1_600, 1_200)
+    // Three rows of the first page and the first of the second.
+    assert top.len() == 4 && top[0].y == 24 && top[2].h == 1_067 - 1_024 && top[3].page == 1
+    let one = l.cells(0, 600, 1_600, 10)
+    assert one.len() == 1 && one[0].y == 24 + 512
+    assert l.cells(0, l.h, 1_600, 500).is_empty()
+    let big = arrange([Size { w: 600.0, h: 400.0 }], Frame { w: 1_600, h: 1_200, scale: 2.0, zoom: 300 })
+    assert big.sheets[0].w > 2 * TILE_W
+    let right = big.cells(TILE_W + 100, 24, 100, 10)
+    assert right.len() == 1 && right[0].x == 24 + TILE_W
+}
+
+test "sizes that no PDF may have are replaced" {
+    assert sane(612.0, 792.0) == Size { w: 612.0, h: 792.0 }
+    for bad in [0.0f64, -5.0, 1.0e9, std.f64.NAN, std.f64.INFINITY] {
+        assert sane(bad, 100.0).w == 612.0 && sane(100.0, bad).h == 792.0
+    }
+}
+
+test "a page is drawn, the right way up" {
+    if !supported() { return }
+    provide { Native, std.sys.Clock.Live } {
+        let v = Viewer.open(made([(LETTER, "", RED), (LETTER, "", BLUE)]))
+        defer v.close()
+        let (x, y) = (0.0f64, 0.0f64)
+        assert settle(mut v, mut x, mut y, F) > 0
+        assert v.phase is .Ready && v.pages() == 2 && v.page() == 1
+        assert v.w == 1_600 && v.h == 1_200 && v.pixels.len() == 1_600 * 1_200 * 4
+        let s = v.layout.sheets[0]
+        let (left, top) = (s.x.to_u64(), s.y.to_u64())
+        assert at(v, left + 20, top + 20) == (255, 0, 0)
+        assert at(v, left + s.w.to_u64() - 20, top + 20) == (255, 255, 255)
+        assert at(v, left + 20, top + s.h.to_u64() / 2 + 20) == (255, 255, 255)
+        // Around the page.
+        assert at(v, 2, 2) == (0xE3, 0xE5, 0xE8)
+        // The tiles meet without a seam: every line of the red quarter is red.
+        for i in 0..s.h.to_u64() / 2 - 4 { if top + 2 + i < 1_200 { assert at(v, left + 40, top + 2 + i) == (255, 0, 0) } }
+    }
+}
+
+test "scrolling to the end shows the last page, and stays in range" {
+    if !supported() { return }
+    provide { Native, std.sys.Clock.Live } {
+        let v = Viewer.open(made([(LETTER, "", RED), (LETTER, "", BLUE)]))
+        defer v.close()
+        let (x, y) = (-50.0f64, 1.0e9f64)
+        let _ = settle(mut v, mut x, mut y, F)
+        assert x == 0.0 && (y * 2.0).to_i64() == v.layout.h - F.h
+        assert v.page() == 2
+        assert at(v, 800, 1_000) == (0, 0, 255)
+        // A turn of less than a pixel isn't lost.
+        y = 100.2
+        let _ = v.turn(mut x, mut y, F, 1)
+        assert y == 100.2
+        y = v.top_of(2)
+        let _ = settle(mut v, mut x, mut y, F)
+        assert v.y == v.layout.sheets[1].y - 24
+    }
+}
+
+test "zoom keeps the middle, and only what is near stays in memory" {
+    if !supported() { return }
+    provide { Native, std.sys.Clock.Live } {
+        let pages: Vec<(str, str, str)> = []
+        for _ in 0..60 { pages.push((LETTER, "", BLUE)) }
+        let v = Viewer.open(made(pages))
+        defer v.close()
+        let (x, y) = (0.0f64, 0.0f64)
+        let _ = settle(mut v, mut x, mut y, F)
+        y = v.top_of(30) + 300.0
+        let _ = settle(mut v, mut x, mut y, F)
+        let page = v.page()
+        // Two viewports of tiles and one of picture, with a row to spare on both sides.
+        let most: u64 = 4 * 1_600 * (1_200 * 3 + 2 * 512)
+        assert v.memory() <= most
+        let big = Frame { w: 1_600, h: 1_200, scale: 2.0, zoom: 300 }
+        let _ = settle(mut v, mut x, mut y, big)
+        assert v.page() == page && x > 0.0
+        assert v.memory() <= 4 * (1_600 * 1_200 + 2 * TILE_W.to_u64() * (1_200 * 2 + 2 * 512))
+        v.close()
+        assert v.memory() == 0
+    }
+}
+
+test "a turned page with an offset box is drawn as it is meant to be read" {
+    if !supported() { return }
+    provide { Native, std.sys.Clock.Live } {
+        // 200 by 100 points from (50, 50), turned a quarter to the right: its left end becomes the top.
+        let v = Viewer.open(made([("/MediaBox [0 0 400 400] /CropBox [50 50 250 150] /Rotate 90", "", "1 0 0 rg 50 50 100 100 re f 0 1 0 rg 0 0 40 400 re f")]))
+        defer v.close()
+        let (x, y) = (0.0f64, 0.0f64)
+        let _ = settle(mut v, mut x, mut y, F)
+        assert v.sizes[0] == Size { w: 100.0, h: 200.0 }
+        let s = v.layout.sheets[0]
+        let middle = (s.x + s.w / 2).to_u64()
+        assert at(v, middle, (s.y + 10).to_u64()) == (255, 0, 0)
+        assert at(v, middle, (s.y + s.h - 10).to_u64()) == (255, 255, 255)
+    }
+}
+
+test "annotations are drawn too" {
+    if !supported() { return }
+    provide { Native, std.sys.Clock.Live } {
+        let mark = "/Annots [<< /Type /Annot /Subtype /Square /Rect [100 100 500 700] /C [0 0 1] /IC [0 1 0] /F 4 >>]"
+        let v = Viewer.open(made([(LETTER, mark, "")]))
+        defer v.close()
+        let (x, y) = (0.0f64, 0.0f64)
+        let _ = settle(mut v, mut x, mut y, F)
+        let (r, g, b) = at(v, 800, 900)
+        assert g > 200 && r < 100 && b < 100
+    }
+}
+
+test "what isn't a PDF is refused, and saving gives the file as it came" {
+    if !supported() { return }
+    provide { Native, std.sys.Clock.Live } {
+        for bad in [std.bytes.of_str(""), std.bytes.of_str("<html>no"), std.bytes.of_str("%PDF-1.4\ntrailer <<")] {
+            let v = Viewer.open(bad)
+            let (x, y) = (0.0f64, 0.0f64)
+            let _ = settle(mut v, mut x, mut y, F)
+            assert v.phase is .Broken && v.pixels.is_empty()
+            assert v.file() == bad
+            v.close()
+        }
+        // One that is closed at once, with pages still to draw.
+        let file = made([(LETTER, "", RED)])
+        let v = Viewer.open(file)
+        assert v.file() == file
+        v.close()
+        v.close()
+        assert v.doc.phase() is .Broken
+    }
+}
+
+test "the native side takes no handle, no pages and no tile that isn't there" {
+    if !supported() { return }
+    provide { Native, std.sys.Clock.Live } {
+        let ask = Ask { key: 1, kx: 1.0, ky: 1.0, high: 792, x: 0, y: 0, page: 0, w: 16, h: 16 }
+        let few: Vec<f64> = [7.0, 7.0]
+        let some: Vec<u8> = [7, 7]
+        assert Native.state(0) == 3 && Native.pages(0) == 0 && Native.length(0) == 0 && Native.ready(0) == 0
+        assert !Native.draw(0, ask) && !Native.take(0, mut some)
+        Native.sizes(0, mut few)
+        Native.bytes(0, mut some)
+        Native.forget(0)
+        Native.close(0)
+        assert few[0] == 7.0 && some[0] == 7
+
+        // A file that never gets any pages.
+        let bad = Document.open([])
+        for _ in 0..2_000 { if bad.phase() is .Opening { std.sys.Clock.sleep(std.time.millis(1)) } }
+        assert bad.phase() is .Broken && Native.pages(bad.handle) == 0 && !Native.draw(bad.handle, ask)
+        Native.sizes(bad.handle, mut few)
+        assert few[0] == 7.0
+        bad.close()
+
+        let d = Document.open(made([(LETTER, "", RED)]))
+        for _ in 0..2_000 { if d.phase() is .Opening { std.sys.Clock.sleep(std.time.millis(1)) } }
+        assert d.phase() is .Ready
+        for t in [(1u32, 16u32, 16u32), (std.u32.MAX, 16, 16), (0, 0, 16), (0, 16, 0), (0, 4_097, 16), (0, 16, 4_097), (0, std.u32.MAX, std.u32.MAX)] {
+            let wrong = ask
+            wrong.page = t.0
+            wrong.w = t.1
+            wrong.h = t.2
+            assert !d.draw(wrong)
+        }
+        assert d.finished() == 0 && d.draw(ask)
+        for _ in 0..2_000 { if d.finished() == 0 { std.sys.Clock.sleep(std.time.millis(1)) } }
+        assert d.finished() == 1 && d.take(16 * 16 * 4).is_some() && d.finished() == 0
+        d.close()
+    }
+}
+
+test "a tile that can't be drawn stays white, and the window doesn't keep asking" {
+    if !supported() { return }
+    provide { Native, std.sys.Clock.Live } {
+        let v = Viewer.open(made([(LETTER, "", RED)]))
+        defer v.close()
+        let (x, y) = (0.0f64, 0.0f64)
+        let _ = settle(mut v, mut x, mut y, F)
+        // As if the file had lost its second page.
+        v.sizes.push(Size { w: 612.0, h: 792.0 })
+        v.frame.w = 0
+        y = 1.0e9
+        let _ = settle(mut v, mut x, mut y, F)
+        assert v.page() == 2 && !v.failed.is_empty() && !v.busy()
+        assert at(v, 800, 1_000) == (255, 255, 255)
+        let was = v.failed.len()
+        assert !v.turn(mut x, mut y, F, std.perf.now_ns()) && v.failed.len() == was && !v.busy()
+        y = 0.0
+        let _ = settle(mut v, mut x, mut y, F)
+        assert at(v, 400, 100) == (255, 0, 0)
+    }
+}
