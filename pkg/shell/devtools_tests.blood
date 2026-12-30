@@ -158,14 +158,11 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"ignored\"}]}")
     assert s.browser.devtools.console.is_empty()
 
-    // Toggle open: enables Runtime/Network at once, and shrinks the page viewport when the drawer is in place
+    // Toggle open: enables Runtime/Network and shrinks the page viewport at once, before the drawer is in place
     does(mut s, .DevToolsToggle)
     assert s.browser.devtools.open
-    assert s.page_view().h == full_h
+    assert s.page_view().h < full_h
     let open_out = sent(mut s)
-    assert !open_out.contains("Emulation.setDeviceMetricsOverride")
-    let _ = settle_drawer(mut s)
-    open_out = "$open_out\n${sent(mut s)}"
     assert open_out.contains("Runtime.enable")
     assert open_out.contains("Network.enable")
     // The Console shows, so nothing is drawn over the page.
@@ -173,7 +170,8 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     assert open_out.contains("Emulation.setDeviceMetricsOverride")
     let open_rid = id_of(open_out, "Emulation.setDeviceMetricsOverride")
     heard(mut s, "{\"id\":$open_rid,\"result\":{}}")
-    assert s.page_view().h < full_h
+    let _ = settle_drawer(mut s)
+    assert !sent(mut s).contains("Emulation.setDeviceMetricsOverride")
 
     // Submit REPL expression and receive Runtime.evaluate reply
     s.devtools_repl.set("2 + 2")
@@ -198,12 +196,12 @@ test "DevTools shortcuts, lazy CDP lifecycle, viewport resize, REPL, and Inspect
     assert s.browser.devtools.open && s.browser.devtools.leaving()
     let close_out = sent(mut s)
     assert !close_out.contains("Runtime.disable")
+    assert close_out.contains("Emulation.setDeviceMetricsOverride")
     let _ = settle_drawer(mut s)
     assert !s.browser.devtools.open
-    close_out = "$close_out\n${sent(mut s)}"
+    close_out = sent(mut s)
     assert close_out.contains("Runtime.disable")
     assert close_out.contains("Network.disable")
-    assert close_out.contains("Emulation.setDeviceMetricsOverride")
     assert s.page_view().h == full_h
 }
 
@@ -570,9 +568,9 @@ test "the drawer slides in and out by a spring, and nothing ticks once it stands
         frames += 1
         s.step_drawer(t)
         let now = s.drawer_shown()
-        // On whole pixels, always further, never past the end, and the page isn't laid out on the way.
+        // On whole pixels, always further, never past the end. The page has what is left, and isn't laid out on the way.
         assert now >= last && now <= 330.0 && now * 2.0 == (now * 2.0).round()
-        if s.browser.devtools.slide.active { assert s.page_rect() == s.body() && s.browser.out == "" }
+        assert s.page_rect().h == 800.0 - now && s.page_view().h == 470 && s.browser.out == ""
         last = now
         if frames == 12 { assert now > 100.0 && now < 330.0 }
     }
@@ -586,7 +584,7 @@ test "the drawer slides in and out by a spring, and nothing ticks once it stands
 
     // Out: open until it is out of sight.
     does(mut s, .DevToolsClose)
-    assert s.browser.devtools.open && s.page_rect() == s.body()
+    assert s.browser.devtools.open && s.page_rect().h == 470.0 && s.page_view().h == 800
     s.step_drawer(t)
     s.step_drawer(t + 80_000_000)
     let half = s.drawer_shown()
@@ -641,7 +639,7 @@ test "going to another edge keeps the console, the network, the selected element
         let was = s.browser.devtools.dock
         does(mut s, .DevToolsDock(side))
         // It leaves the old edge first, with the new one already lit.
-        assert s.browser.devtools.dock == was && s.browser.devtools.docked() == side && s.page_rect() == s.body()
+        assert s.browser.devtools.dock == was && s.browser.devtools.docked() == side && s.page_rect() == at_rest(s, was) && s.page_view() == view_at(s, side)
         // While it is on its way, the page goes on talking.
         event(mut s, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"more\"}]}")
         let frames = settle_drawer(mut s)
@@ -726,4 +724,322 @@ test "in a small window too, the drawer's buttons stay in reach" {
         assert first.x >= drawer.x && shut.x + shut.w <= drawer.x + drawer.w && shut.y + shut.h <= 280.0
         assert s.page_rect().w >= 130.0 && s.page_rect().h >= 100.0
     }
+}
+
+// ---------------------------------------------------------------------------
+// The page's pictures while the drawer slides
+// ---------------------------------------------------------------------------
+
+/// The page's part of the page area with the drawer at rest at `side`.
+priv fn at_rest(s: Scene, side: DockSide) -> ui.Rect { dock_split(s.body(), side, devtools_drawer_size(side, s.body().w, s.body().h)).0 }
+
+priv fn view_at(s: Scene, side: DockSide) -> View {
+    let r = at_rest(s, side)
+    View { w: r.w.to_u32(), h: r.h.to_u32(), scale: 2.0 }
+}
+
+/// Binds a frame of the compositor for the page's size, as `Shown.turn_layers` does.
+priv fn frame_comes(mut s: Scene) {
+    let v = s.browser.view
+    s.layers_live = true
+    s.shown = .Some((v.w.to_f32(), v.h.to_f32()))
+    s.below = s.below_view(v)
+    s.fade_in()
+}
+
+/// One frame of everything that slides or fades, as `Shown.turn` steps it.
+priv fn frame(mut s: Scene, mut t: u64) {
+    t += TICK
+    s.step_drawer(t)
+    s.step_sidebar(t)
+}
+
+/// Runs to rest and gives the number of frames.
+priv fn frames_to_rest(mut s: Scene, mut t: u64) -> u64 {
+    let n: u64 = 0
+    while (s.browser.devtools.slide.active || s.sidebar_moves()) && n < 1_000 { n += 1; frame(mut s, mut t) }
+    n
+}
+
+/// A window whose page is there with a picture, and DevTools at `side`, none for closed.
+priv fn docked_window(side: Option<DockSide>) -> Scene {
+    let s = shown_window()
+    let t: u64 = 1_000_000_000
+    if side is .Some(at) {
+        s.browser.devtools.dock = at
+        does(mut s, .DevToolsToggle)
+        let _ = frames_to_rest(mut s, mut t)
+        let _ = lay_out(mut s)
+        s.end_reflow()
+        s.face = 0
+        frame_comes(mut s)
+        s.spare_slot = false
+        let _ = resized(mut s)
+    }
+    move s
+}
+
+priv fn held_at(face: u64, v: View, below: f32) -> Option<HeldPage> { .Some(HeldPage { slot: LAYER_SLOTS[face], w: v.w.to_f32(), h: v.h.to_f32(), below }) }
+
+test "the page hears of the size it will have the moment DevTools opens, closes or goes to another edge, and only then" {
+    let full = View { w: 980, h: 800, scale: 2.0 }
+    for side in [DockSide.Bottom, DockSide.Right, DockSide.Left, DockSide.Top] {
+        let s = docked_window(.None)
+        s.browser.devtools.dock = side
+        let t: u64 = 1_000_000_000
+        let small = if side.beside() { View { w: 560, h: 800, scale: 2.0 } } else { View { w: 980, h: 470, scale: 2.0 } }
+        for open in [true, false] {
+            does(mut s, .DevToolsToggle)
+            let want = if open { small } else { full }
+            assert s.page_view() == want && s.browser.view == want && s.reflow.was == .Some(if open { full } else { small })
+            assert resized(mut s).contains("{\"width\":${want.w},\"height\":${want.h},")
+            let _ = lay_out(mut s)
+            frame_comes(mut s)
+            let _ = frames_to_rest(mut s, mut t)
+            assert !sent(mut s).contains("setDeviceMetricsOverride") && s.browser.view == want && s.page_view() == want
+        }
+        assert s.page_rect() == s.body()
+    }
+
+    let s = docked_window(.Some(.Bottom))
+    let t: u64 = 5_000_000_000
+    for side in [DockSide.Left, DockSide.Top, DockSide.Right, DockSide.Bottom] {
+        let before = s.page_rect()
+        does(mut s, .DevToolsDock(side))
+        // The drawer has yet to leave the old edge.
+        assert s.page_rect() == before && s.browser.view == view_at(s, side)
+        assert resized(mut s).contains("setDeviceMetricsOverride")
+        let _ = lay_out(mut s)
+        frame_comes(mut s)
+        let _ = frames_to_rest(mut s, mut t)
+        assert !sent(mut s).contains("setDeviceMetricsOverride") && s.page_rect() == at_rest(s, side)
+    }
+}
+
+test "every way DevTools opens, closes or moves fades from one size to the other, and leaves nothing behind" {
+    let edges: [Option<DockSide>; 5] = [.None, .Some(.Bottom), .Some(.Right), .Some(.Left), .Some(.Top)]
+    for from in edges {
+        for to in edges {
+            if from == to { continue }
+            let s = docked_window(from)
+            let still = timers(s)
+            let was = s.browser.view
+            match to {
+                .Some(side) => if from.is_some() { does(mut s, .DevToolsDock(side)) } else { s.browser.devtools.dock = side; does(mut s, .DevToolsToggle) }
+                .None => does(mut s, .DevToolsClose)
+            }
+            let now = s.browser.view
+            let t: u64 = 1_000_000_000
+            frame(mut s, mut t)
+            if was == now {
+                // To the edge across the page keeps its size, so there is nothing to fade.
+                assert s.reflow.was.is_none() && s.frame_view(now.w.to_f32(), now.h.to_f32()) == .Some(now) && s.face == 0
+                frame_comes(mut s)
+            } else {
+                // The old picture stays live until the page is there.
+                assert s.reflow.was == .Some(was) && s.frame_view(was.w.to_f32(), was.h.to_f32()) == .Some(was) && s.layers_live && s.face == 0
+                s.below = s.below_view(was)
+                assert lay_out(mut s) == .Some(now)
+                assert s.face == 1 && !s.layers_live && s.reflow.fence && s.reflow.held == held_at(0, was, 800.0 - was.h.to_f32())
+                frame_comes(mut s)
+                assert s.reflow.fade.active && s.reflow.on_top == (was.w < now.w)
+            }
+            let last = 0.0f32
+            let n: u64 = 0
+            while (s.browser.devtools.slide.active || s.sidebar_moves()) && n < 1_000 {
+                n += 1
+                frame(mut s, mut t)
+                let page = s.page_rect()
+                if s.browser.devtools.slide.active {
+                    // No picture ends above the page area's lower edge, and all have the same middle.
+                    for p in [s.picture(), s.reflow.held] {
+                        let .Some(x) = p else { continue }
+                        assert x.tall() >= page.h && (s.picture_x(x.w) + x.w / 2.0 - page.w / 2.0).abs() <= 0.5
+                    }
+                    frame_comes(mut s)
+                }
+                if s.reflow.held.is_some() { assert s.reflow.fade.part >= last; last = s.reflow.fade.part }
+            }
+            assert n > 20 && n < 120 && s.reflow.held.is_none() && s.reflow.was.is_none() && s.reflow.due == 0 && s.spare_slot == (was != now)
+            // At rest the frames have the page's own size again, at its place, and no timer runs.
+            assert s.below_view(now) == 0.0 && s.picture_x(now.w.to_f32()) == 0.0 && timers(s) == still && s.layers_live
+        }
+    }
+}
+
+test "reopened on its way out, DevTools brings the first picture back" {
+    for side in [DockSide.Bottom, DockSide.Left] {
+        let s = docked_window(.Some(side))
+        let small = s.browser.view
+        let full = View { w: 980, h: 800, scale: 2.0 }
+        let t: u64 = 1_000_000_000
+        does(mut s, .DevToolsClose)
+        let _ = lay_out(mut s)
+        frame_comes(mut s)
+        for _ in 0u64..10 { frame(mut s, mut t) }
+        let (shown, part) = (s.drawer_shown(), s.reflow.fade.part)
+        assert shown > 0.0 && part > 0.2 && part < 0.99
+        does(mut s, .DevToolsToggle)
+        assert !s.browser.devtools.leaving() && s.drawer_shown() == shown && s.page_view() == small && s.browser.view == small
+        assert s.reflow.fade.goal is .Closed && s.reflow.was == .Some(full)
+        for _ in 0u64..3 { frame(mut s, mut t) }
+        assert lay_out(mut s) == .Some(small)
+        assert s.face == 0 && s.layers_live && s.picture() is .Some(p) && p.fits(small) && s.reflow.held is .Some(h) && h.fits(full)
+        let _ = frames_to_rest(mut s, mut t)
+        assert s.browser.devtools.open && s.reflow.held.is_none() && s.reflow.was.is_none() && s.page_rect() == at_rest(s, side)
+
+        // Before the page has answered, its picture never leaves.
+        does(mut s, .DevToolsClose)
+        frame(mut s, mut t)
+        does(mut s, .DevToolsToggle)
+        let _ = resized(mut s)
+        assert lay_out(mut s) == .Some(small) && s.face == 0 && s.reflow.held.is_none() && s.reflow.was.is_none()
+    }
+}
+
+test "on to a third size, the fade ends first, and the next one keeps its picture" {
+    let s = docked_window(.None)
+    let t: u64 = 1_000_000_000
+    does(mut s, .DevToolsToggle)
+    let _ = lay_out(mut s)
+    frame_comes(mut s)
+    for _ in 0u64..6 { frame(mut s, mut t) }
+    does(mut s, .DevToolsDock(.Left))
+    let next = View { w: 560, h: 800, scale: 2.0 }
+    assert s.browser.view == next && s.reflow.fade.goal is .Open && s.fade_first()
+    assert lay_out(mut s).is_none() && s.face == 1 && s.reflow.held == held_at(0, View { w: 980, h: 800, scale: 2.0 }, 0.0)
+    let n: u64 = 0
+    while s.fade_first() && n < 1_000 { n += 1; frame(mut s, mut t) }
+    // The slot that is free is taken at once, so nobody may clear it now.
+    assert n > 5 && s.reflow.held.is_none() && s.spare_slot
+    assert s.frame_view(560.0, 800.0) == .Some(next)
+    assert s.face == 0 && !s.spare_slot && s.reflow.held is .Some(h) && h.slot == LAYER_SLOTS[1] && h.w == 980.0 && h.h == 470.0
+    frame_comes(mut s)
+    let _ = frames_to_rest(mut s, mut t)
+    assert s.reflow.held.is_none() && s.page_rect() == at_rest(s, .Left)
+
+    // A size in between that had no picture yet leaves none, and its late frames are fenced off.
+    let u = docked_window(.None)
+    does(mut u, .DevToolsToggle)
+    let _ = lay_out(mut u)
+    u.reflow.fence = false
+    does(mut u, .DevToolsDock(.Left))
+    assert !u.fade_first() && lay_out(mut u) == .Some(next)
+    assert u.face == 1 && u.reflow.fence && !u.reflow.on_top && u.reflow.held is .Some(h) && h.h == 800.0
+}
+
+test "another tab, another Space, another site or another window size ends the fade that DevTools began" {
+    for way in 0u64..4 {
+        for side in [DockSide.Bottom, DockSide.Right] {
+            let s = docked_window(.None)
+            s.browser.devtools.dock = side
+            does(mut s, .DevToolsToggle)
+            let _ = lay_out(mut s)
+            frame_comes(mut s)
+            assert s.reflow.held.is_some()
+            match way {
+                0 => does(mut s, .NewTab)
+                1 => does(mut s, .NewSpace)
+                // What `Shown.turn` does for a page that is gone from the screen.
+                2 => { event(mut s, "Page.frameNavigated", "{\"frame\":{\"id\":\"T\",\"url\":\"https://b.example/\"}}"); assert s.browser.stale; s.end_reflow() }
+                _ => does(mut s, .Changed(ui.WindowInfo { w: 1000.0, h: 864.0, scale: 2.0, focused: true }))
+            }
+            assert s.reflow.held.is_none() && s.reflow.was.is_none() && s.reflow.due == 0 && !s.reflow.fade.active && s.spare_slot
+        }
+    }
+}
+
+test "the sidebar and the drawer slide together, and the page is told of both" {
+    let s = docked_window(.None)
+    let still = timers(s)
+    let t: u64 = 1_000_000_000
+    does(mut s, .Sidebar)
+    does(mut s, .DevToolsToggle)
+    assert s.browser.view == View { w: 1200, h: 470, scale: 2.0 } && s.reflow.was == .Some(View { w: 980, h: 800, scale: 2.0 })
+    // The page answers for the size in between, and is told the last one.
+    assert resized(mut s).contains("\"width\":1200,\"height\":800,")
+    assert lay_out(mut s) == .Some(View { w: 1200, h: 470, scale: 2.0 })
+    frame_comes(mut s)
+    for _ in 0u64..8 { frame(mut s, mut t) }
+    let page = s.page_rect()
+    assert page.x > 0.0 && page.x < SIDEBAR && page.h > 470.0 && page.h < 800.0
+    let _ = frames_to_rest(mut s, mut t)
+    assert s.page_rect() == ui.Rect { x: 0.0, y: TOP, w: 1200.0, h: 470.0 } && s.reflow.held.is_none() && timers(s) == still
+}
+
+test "a picture that is too short has its last row go on below it, but not over a longer one" {
+    let s = docked_window(.Some(.Bottom))
+    // As a PDF's, which has nothing below.
+    s.layers_live = false
+    s.page_slot_live = true
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    let t: u64 = 1_000_000_000
+    let area = page_id().child("in_clip").child("page_anim")
+    step(mut w, s)
+    assert w.rect_of(area.child("picture_foot")).is_none()
+    does(mut s, .DevToolsClose)
+    for _ in 0u64..10 { frame(mut s, mut t) }
+    step(mut w, s)
+    let page = s.page_rect()
+    let .Some(pic) = w.rect_of(area.child("picture").child("pixels")) else { assert false; return }
+    let .Some(foot) = w.rect_of(area.child("picture_foot").child("row")) else { assert false; return }
+    // At its own size and at the top, with no gap to the drawer.
+    assert page.h > 480.0 && pic.h == 470.0 && pic.w == 980.0 && (pic.y - page.y).abs() < 0.51
+    assert (foot.y - (page.y + 470.0)).abs() < 0.51 && (foot.y + foot.h - (page.y + page.h)).abs() < 0.76 && foot.w == 980.0
+
+    // The longer one that comes is over it and needs none. The one beneath still does.
+    s.turn_over()
+    s.shown = .Some((980.0, 800.0))
+    s.page_slot_live = true
+    s.fade_in()
+    frame(mut s, mut t)
+    step(mut w, s)
+    assert w.rect_of(area.child("picture_foot")).is_none() && w.rect_of(page_id().child("under_foot")).is_some()
+
+    // The other way the longer one is beneath, and shows below the shorter one.
+    let u = docked_window(.None)
+    u.layers_live = false
+    u.page_slot_live = true
+    does(mut u, .DevToolsToggle)
+    u.turn_over()
+    u.shown = .Some((980.0, 470.0))
+    u.page_slot_live = true
+    u.fade_in()
+    let from: u64 = 1_000_000_000
+    for _ in 0u64..5 { frame(mut u, mut from) }
+    let v = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer v.close()
+    step(mut v, u)
+    assert u.page_rect().h > 480.0 && v.rect_of(area.child("picture_foot")).is_none() && v.rect_of(page_id().child("under_foot")).is_none()
+    let .Some(old) = v.rect_of(page_id().child("under").child("pixels")) else { assert false; return }
+    assert old.h == 800.0
+}
+
+/// Tiles of the page, 500 high each, from its top down.
+priv fn tiles(n: u32) -> Vec<compositor.Layer> {
+    let out: Vec<compositor.Layer> = []
+    for i in 0u32..n {
+        out.push(compositor.Layer {
+            id: 2 + i, scroll: 1, bounds: compositor.Box4 { x: 0.0, y: i.to_f32() * 500.0, w: 980.0, h: 500.0 }
+            content: .Texture { id: 1, part: compositor.Box4 { w: 1.0, h: 1.0 } }
+        })
+    }
+    out
+}
+
+test "a frame waits for the tiles below the viewport, but not for ever, nor for more than the page has" {
+    let c = compositor.Compositor.new()
+    assert reaches(c, 800.0)
+    c.commit(compositor.Tree { layers: tiles(1), scrolls: [compositor.Scroll { id: 1, view_w: 980.0, view_h: 470.0, max_y: 2000.0 }] })
+    assert reaches(c, 470.0) && !reaches(c, 800.0)
+    c.commit(compositor.Tree { layers: tiles(2), scrolls: [compositor.Scroll { id: 1, view_w: 980.0, view_h: 470.0, max_y: 2000.0 }] })
+    assert reaches(c, 800.0)
+    // A page that ends with its viewport.
+    c.commit(compositor.Tree { layers: tiles(1), scrolls: [compositor.Scroll { id: 1, view_w: 980.0, view_h: 470.0 }] })
+    assert reaches(c, 800.0)
+
+    let k = LayerClock {}
+    assert !k.waits_below(true, 5) && k.waits_below(false, 1_000) && k.waits_below(false, 1_000 + LAYER_BATCH - 1) && !k.waits_below(false, 1_000 + LAYER_BATCH)
+    assert !k.waits_below(true, 1_000 + LAYER_BATCH) && k.waits_below(false, 2_000 + LAYER_BATCH)
 }
