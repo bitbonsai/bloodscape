@@ -50,23 +50,26 @@ pub fn main() -> u8 {
             setup.file = ""
             setup.use_keychain = false
         }
-        // Single-instance handoff: if another instance already owns this profile dir, deliver the
-        // validated http(s) URL (or an activate signal when launched without a URL) and exit cleanly
-        // without spawning a duplicate browser. Only launch a new browser when nobody is listening.
-        if setup.data_dir != "" && (wanted.url == "" || validate_external_url(wanted.url).is_some()) {
-            match try_handoff_launch(setup.data_dir, wanted.url) {
-                .Delivered => return 0
-                .Busy => {
-                    std.sys.Stdio.eprintln("bloodscape: another instance is already running for this profile")
-                    return 0
-                }
-                .NoPrimary => {}
+        // Single-instance handoff + early lock acquisition: hand off to an existing primary or
+        // acquire the exclusive profile flock and start listening BEFORE opening Runner/Shown.
+        let handoff_fd: i32 = -1
+        let handoff_path = ""
+        match acquire_single_instance(setup.data_dir, wanted.url) {
+            .HandedOff => return 0
+            .LockHeld => {
+                std.sys.Stdio.eprintln("bloodscape: another instance is already running for this profile")
+                return 0
+            }
+            .Proceed { listen_fd, sock_path } => {
+                handoff_fd = listen_fd
+                handoff_path = sock_path
             }
         }
         // Install macOS kAEGetURL handler before Runner.open so cold-launch URL events are captured.
         let _ = install_url_handler()
         let runner = ui.app.Runner.open<WindowId, Msg>()
-        let w = Shown.open(move runner, program, wanted.url, move setup) catch { std.os.Errno { code } => {
+        let w = Shown.open(move runner, program, wanted.url, move setup, handoff_fd, handoff_path.clone()) catch { std.os.Errno { code } => {
+            close_handoff_listener(handoff_fd, handoff_path)
             std.sys.Stdio.eprintln("bloodscape: can't start $program (error $code)")
             return 1
         } }

@@ -15,6 +15,9 @@ pub const HANDOFF_NO_PRIMARY: i32 = 0
 pub const HANDOFF_DELIVERED: i32 = 1
 pub const HANDOFF_BUSY: i32 = 2
 
+pub const HANDOFF_LISTEN_ERROR: i32 = -1
+pub const HANDOFF_LISTEN_LOCK_HELD: i32 = -2
+
 /// Max external URLs drained per UI turn to avoid starving rendering.
 pub const MAX_EXTERNAL_URLS_PER_TURN: u64 = 16
 
@@ -32,6 +35,20 @@ pub enum HandoffSendStatus {
     NoPrimary
     Delivered
     Busy
+}
+
+@derive(Copy, Eq, Show)
+pub enum HandoffListenResult {
+    Listening { fd: i32 }
+    LockHeld
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum StartupHandoff {
+    Proceed { listen_fd: i32, sock_path: str }
+    HandedOff
+    LockHeld
 }
 
 /// Minimal macOS FFI bridge (`default_browser_mac.m`).
@@ -163,10 +180,43 @@ pub fn try_handoff_url(data_dir: str, url: str) -> bool needs { DefaultBrowserHo
 }
 
 /// Acquires the exclusive profile lock and starts listening on `<sock_path>` (`0600` Unix socket).
-/// Returns non-blocking listening fd (`>= 0`), or `-1` if another primary holds the lock / error.
-pub fn start_handoff_listener(sock_path: str) -> i32 needs { DefaultBrowserHost } {
-    if !(std.os.target() is .MacOs) || sock_path == "" { return -1 }
-    DefaultBrowserHost.handoff_listen(std.bytes.of_str(sock_path))
+/// Distinguishes `.LockHeld` (another primary holds the flock) from `.Unavailable` (non-lock error
+/// such as path too long for `sun_path` or non-macOS).
+pub fn start_handoff_listener(sock_path: str) -> HandoffListenResult needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) || sock_path == "" { return .Unavailable }
+    let rc = DefaultBrowserHost.handoff_listen(std.bytes.of_str(sock_path))
+    if rc >= 0 { return .Listening { fd: rc } }
+    if rc == HANDOFF_LISTEN_LOCK_HELD { .LockHeld } else { .Unavailable }
+}
+
+/// Runs the full single-instance startup protocol before opening any window or profile store:
+/// 1. If a primary is already listening, hands off `url` (or `ACTIVATE` if empty) and returns `.HandedOff` / `.LockHeld`.
+/// 2. Otherwise immediately acquires the exclusive profile flock and starts listening.
+///    - On `.LockHeld` (raced with another launch), retries the handoff and returns `.HandedOff` or `.LockHeld`.
+///    - On `.Unavailable` (non-lock error, e.g. long `sun_path`), returns `.Proceed { listen_fd: -1, sock_path: "" }`.
+pub fn acquire_single_instance(data_dir: str, url: str) -> StartupHandoff needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) || data_dir == "" {
+        return .Proceed { listen_fd: -1, sock_path: "" }
+    }
+    let can_handoff = url == "" || validate_external_url(url).is_some()
+    if can_handoff {
+        match try_handoff_launch(data_dir, url) {
+            .Delivered => return .HandedOff
+            .Busy => return .LockHeld
+            .NoPrimary => {}
+        }
+    }
+    let sock = handoff_socket_path(data_dir)
+    match start_handoff_listener(sock) {
+        .Listening { fd } => .Proceed { listen_fd: fd, sock_path: sock }
+        .LockHeld => {
+            if can_handoff && try_handoff_launch(data_dir, url) is .Delivered {
+                return .HandedOff
+            }
+            .LockHeld
+        }
+        .Unavailable => .Proceed { listen_fd: -1, sock_path: "" }
+    }
 }
 
 /// Accepts one pending payload from the handoff socket (non-blocking), or `.None`.

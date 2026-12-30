@@ -32,6 +32,11 @@ enum {
     BLOODSCAPE_HANDOFF_BUSY = 2,
 };
 
+enum {
+    BLOODSCAPE_HANDOFF_LISTEN_ERROR = -1,
+    BLOODSCAPE_HANDOFF_LISTEN_LOCK_HELD = -2,
+};
+
 // Hard C-side bounds (Blood enforces MAX_ADDRESS = 8192 and strict http/https allowlist).
 static const NSUInteger kMaxQueuedUrls = 64;
 static const NSUInteger kMaxRawUrlBytes = 16384;
@@ -420,22 +425,30 @@ int32_t bloodscape_handoff_try_send(const uint8_t *sock_path, uint64_t path_len,
 // Acquires an exclusive non-blocking flock on `<sock_path>.lock`, then binds and listens on a
 // 0600 Unix-domain socket at `sock_path` (inside user's profile dir).
 // Never unlinks an existing socket without holding the exclusive lock.
-// Returns non-blocking listening fd (>= 0), or -1 if another primary holds the lock or on error.
+// Returns:
+//   >= 0: non-blocking listening fd
+//   BLOODSCAPE_HANDOFF_LISTEN_LOCK_HELD (-2): another primary already holds the exclusive lock
+//   BLOODSCAPE_HANDOFF_LISTEN_ERROR     (-1): non-lock error (e.g. path too long for sun_path)
 int32_t bloodscape_handoff_listen(const uint8_t *sock_path, uint64_t path_len) {
     struct sockaddr_un addr;
-    if (fill_sockaddr_un(&addr, sock_path, path_len) != 0) return -1;
+    if (fill_sockaddr_un(&addr, sock_path, path_len) != 0) return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
 
     char lock_path[256];
-    if (build_lock_path(lock_path, sizeof(lock_path), addr.sun_path) != 0) return -1;
+    if (build_lock_path(lock_path, sizeof(lock_path), addr.sun_path) != 0) {
+        return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
+    }
 
     ensure_parent_dir_0700(addr.sun_path);
 
     int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (lock_fd < 0) return -1;
+    if (lock_fd < 0) return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
     (void)fchmod(lock_fd, 0600);
     if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
         close(lock_fd);
-        return -1;
+        return (err == EWOULDBLOCK || err == EAGAIN)
+            ? BLOODSCAPE_HANDOFF_LISTEN_LOCK_HELD
+            : BLOODSCAPE_HANDOFF_LISTEN_ERROR;
     }
 
     // Holding exclusive flock: safe to remove a stale socket from a crashed prior instance.
@@ -443,44 +456,44 @@ int32_t bloodscape_handoff_listen(const uint8_t *sock_path, uint64_t path_len) {
     if (lstat(addr.sun_path, &st) == 0) {
         if (!S_ISSOCK(st.st_mode)) {
             close(lock_fd);
-            return -1;
+            return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
         }
         if (unlink(addr.sun_path) != 0) {
             close(lock_fd);
-            return -1;
+            return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
         }
     }
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         close(lock_fd);
-        return -1;
+        return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
     }
     set_cloexec_nonblock(fd);
 
     if (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
         close(fd);
         close(lock_fd);
-        return -1;
+        return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
     }
     // Enforce owner-only 0600 permissions before accepting any connections.
     if (chmod(addr.sun_path, 0600) != 0) {
         close(fd);
         unlink(addr.sun_path);
         close(lock_fd);
-        return -1;
+        return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
     }
     if (listen(fd, 16) != 0) {
         close(fd);
         unlink(addr.sun_path);
         close(lock_fd);
-        return -1;
+        return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
     }
     if (!handoff_slot_register(fd, lock_fd)) {
         close(fd);
         unlink(addr.sun_path);
         close(lock_fd);
-        return -1;
+        return BLOODSCAPE_HANDOFF_LISTEN_ERROR;
     }
     return (int32_t)fd;
 }

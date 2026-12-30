@@ -183,7 +183,7 @@ test "macos handoff socket delivers valid http(s) URLs and blocks invalid scheme
         let dir = "/tmp/bs-ho-${std.perf.now_ns()}"
         let _ = try std.sys.Fs.create_dir_mode(dir, 448)
         let sock = handoff_socket_path(dir)
-        let fd = start_handoff_listener(sock)
+        let .Listening { fd } = start_handoff_listener(sock) else { assert false; return }
         assert fd >= 0
         // Disallowed scheme is rejected client-side before sending.
         assert !try_handoff_url(dir, "file:///etc/passwd")
@@ -217,14 +217,13 @@ test "macos handoff blocks second listener on live socket and supports empty-URL
         let dir = "/tmp/bs-b1-${std.perf.now_ns()}"
         let _ = try std.sys.Fs.create_dir_mode(dir, 448)
         let sock = handoff_socket_path(dir)
-        let fd1 = start_handoff_listener(sock)
+        let .Listening { fd: fd1 } = start_handoff_listener(sock) else { assert false; return }
         assert fd1 >= 0
 
-        // Second listener on the same live profile dir must fail without stealing or unlinking the socket.
-        let fd2 = start_handoff_listener(sock)
-        assert fd2 == -1
+        // Second listener on the same live profile dir must report LockHeld without stealing or unlinking the socket.
+        assert start_handoff_listener(sock) == .LockHeld
         // Calling close on a non-owning fd must not unlink the primary's socket.
-        close_handoff_listener(fd2, sock)
+        close_handoff_listener(-1, sock)
 
         // Launch with no URL sends HANDOFF_ACTIVATE_MSG to the live primary.
         let send_dir = dir.clone()
@@ -259,7 +258,7 @@ test "macos handoff reports Busy instead of NoPrimary when primary is slow to ac
         // Before any listener exists, handoff reports NoPrimary.
         assert try_handoff_launch(dir, "https://bloodscape.org/cold") == .NoPrimary
 
-        let fd = start_handoff_listener(sock)
+        let .Listening { fd } = start_handoff_listener(sock) else { assert false; return }
         assert fd >= 0
         // Do not call accept while the sender waits out its 500ms deadline: must report Busy, never NoPrimary.
         let status = try_handoff_launch(dir, "https://bloodscape.org/slow")
@@ -280,7 +279,7 @@ test "macos handoff waits for connect-then-late-write and rejects missing newlin
         let dir = "/tmp/bs-b3-${std.perf.now_ns()}"
         let _ = try std.sys.Fs.create_dir_mode(dir, 448)
         let sock = handoff_socket_path(dir)
-        let fd = start_handoff_listener(sock)
+        let .Listening { fd } = start_handoff_listener(sock) else { assert false; return }
         assert fd >= 0
 
         // 1) Connect-then-late-write (60ms after connect): receiver clears O_NONBLOCK and waits for payload + newline.
@@ -325,6 +324,41 @@ test "macos handoff waits for connect-then-late-write and rejects missing newlin
 
         close_handoff_listener(fd, sock)
         let _ = try std.sys.Fs.remove("$sock.lock")
+        let _ = try std.sys.Fs.remove(dir)
+    }
+}
+
+test "macos startup reports LockHeld and does not continue when lock is already held" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, DefaultBrowserHost } {
+        let dir = "/tmp/bs-lock-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.create_dir_mode(dir, 448)
+
+        // First launch acquires the exclusive lock and starts listening immediately.
+        let .Proceed { listen_fd, sock_path } = acquire_single_instance(dir, "") else {
+            assert false
+            return
+        }
+        assert listen_fd >= 0 && sock_path == handoff_socket_path(dir)
+
+        // Second launch while primary is not yet accepting (e.g. still starting up) must report LockHeld
+        // and MUST NOT return Proceed.
+        assert start_handoff_listener(sock_path) == .LockHeld
+        let second = acquire_single_instance(dir, "https://bloodscape.org/race")
+        assert second == .LockHeld
+
+        // Even a non-handoff URL (file://) must report LockHeld rather than opening a duplicate browser.
+        let third = acquire_single_instance(dir, "file:///tmp/local.html")
+        assert third == .LockHeld
+
+        // Non-lock error (path too long for sun_path) returns Unavailable and still lets startup Proceed.
+        let long_dir = "/tmp/"
+        for _ in 0..120 { long_dir.push("a") }
+        assert start_handoff_listener(handoff_socket_path(long_dir)) == .Unavailable
+        assert acquire_single_instance(long_dir, "") == .Proceed { listen_fd: -1, sock_path: "" }
+
+        close_handoff_listener(listen_fd, sock_path)
+        let _ = try std.sys.Fs.remove("$sock_path.lock")
         let _ = try std.sys.Fs.remove(dir)
     }
 }
