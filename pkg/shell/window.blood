@@ -124,6 +124,15 @@ pub enum Msg {
     DevToolsAnim
     /// The sidebar is on its way, or the page's pictures fade.
     SidebarAnim
+    /// The Command Palette (`Cmd+K`).
+    PaletteToggle
+    PaletteClose
+    PaletteEdit(ui.FieldChange)
+    PaletteStep { down: bool }
+    PaletteWheel { dy: f32 }
+    /// Enter, and a click on a line.
+    PaletteRun
+    PalettePick { at: u64 }
     /// Time to look which tabs may sleep.
     Tick
 }
@@ -143,6 +152,7 @@ pub struct Scene {
     /// Find-in-page bar state and focus tracking.
     pub find: FindState = FindState {}
     pub finding: bool = false
+    pub palette: PaletteState = PaletteState {}
     /// Console REPL text input field for the DevTools drawer.
     pub devtools_repl: ui.TextField = ui.TextField {}
     /// Set when `Cmd+V` or context-menu Paste targets the page; fulfilled in `Shown.turn`.
@@ -284,6 +294,18 @@ priv fn Scene.open_drawer(mut s: Scene, tab: Option<DevToolsTab>) {
     if !was_open || leaving { s.slide_drawer(.Open) }
 }
 
+/// Has the drawer at `side`, also when it wasn't open or is on its way out.
+fn Scene.dock_drawer(mut s: Scene, side: DockSide) {
+    let d = s.browser.devtools
+    if !d.open {
+        s.browser.devtools.dock = side
+        s.open_drawer(.None)
+    } else if d.leaving() || side != d.docked() {
+        // Back to the edge it is just leaving: it turns around.
+        s.slide_drawer(if side == d.dock { .Open } else { .Side(side) })
+    }
+}
+
 /// What DevTools knows of the page goes once the drawer is out of sight.
 priv fn Scene.close_drawer(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     if !s.browser.devtools.open || s.browser.devtools.leaving() { return }
@@ -345,7 +367,7 @@ pub fn Scene.follow(mut s: Scene) {
 }
 
 /// The person is done with the bar: it shows the page's address again.
-priv fn Scene.leave_bar(mut s: Scene) {
+fn Scene.leave_bar(mut s: Scene) {
     s.editing = false
     s.note = ""
     s.follow()
@@ -397,6 +419,7 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
             .Char { ch: 'd' } => .Some(.PinThis)
             .Char { ch: 's' } | .Char { ch: '\\' } => .Some(.Sidebar)
             .Char { ch: 'l' } => .Some(.Locate)
+            .Char { ch: 'k' } => .Some(.PaletteToggle)
             .Char { ch: 'f' } => .Some(.FindOpen)
             .Char { ch: 'g' } => .Some(.FindStep { forward: true })
             .Char { ch: '=' } | .Char { ch: '+' } => .Some(.ZoomIn)
@@ -440,6 +463,8 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
     if mods == TAB_BACK {
         if key is .Char { ch: 'i' } | .Char { ch: 'I' } { return .Some(.DevToolsToggle) }
     }
+    // On a Mac it deletes to the end of the line, in the page's fields too.
+    if mods == TAB_ON && key is .Char { ch: 'k' } && !(std.os.target() is .MacOs) { return .Some(.PaletteToggle) }
     if mods == NO_MODS && key is .F { n: 12 } {
         return .Some(.DevToolsToggle)
     }
@@ -686,6 +711,7 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
             if in_ox < -0.5 { v.spacer("in_r", .Fixed(0.0 - in_ox), .Fixed(1.0)) }
         }
         if fading is .Some(old) && s.reflow.on_top { draw_picture(s, mut v, "over", old, 1.0 - s.reflow.fade.part, !s.reflow.fills, false) }
+        draw_toast(s, mut v)
         if s.browser.active_download is .Some(dl) {
             let toast_bg = v.style(ui.Style {
                 bg: .Some(t.surface)
@@ -782,7 +808,9 @@ priv fn draw_picture(s: Scene, mut v: ui.View<Msg>, key: str, p: HeldPage, opaci
 }
 
 /// Letters that mean something to the window with Cmd, and with Cmd and Shift.
-priv const CMD_KEYS: [u32; 26] = ['l', 'f', 'g', '=', '+', '-', '0', 'w', 'q', '[', ']', 'r', 't', 'd', 's', '\\', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' ']
+priv const CMD_KEYS: [u32; 27] = ['l', 'k', 'f', 'g', '=', '+', '-', '0', 'w', 'q', '[', ']', 'r', 't', 'd', 's', '\\', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' ']
+/// Those that go on while the palette is open: it closes, and the window does.
+priv const PALETTE_KEYS: [u32; 2] = ['k', 'q']
 /// And R with Cmd and Option, which types ®.
 const RELOAD_KEYS: [u32; 3] = ['r', 'R', 0x00AE]
 priv const CMD_SHIFT_KEYS: [u32; 12] = ['r', 'R', 'w', 'W', 'g', 'G', '=', '+', '[', ']', '{', '}']
@@ -798,6 +826,13 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             }
             draw_main(s, mut v)
         }
+        if s.palette.open {
+            // The rest of the window waits, its shortcuts too.
+            for ch in PALETTE_KEYS { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
+            if window_key(.Char { ch: 'k' }, TAB_ON) is .Some(m) { v.key(.Char { ch: 'k' }, TAB_ON, move m) }
+            draw_palette(s, mut v)
+            return
+        }
         // Window shortcuts when the keyboard isn't with the page.
         for ch in CMD_KEYS { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
         for ch in CMD_SHIFT_KEYS { if window_key(.Char { ch }, CMD_SHIFT) is .Some(m) { v.key(.Char { ch }, CMD_SHIFT, move m) } }
@@ -809,6 +844,7 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'i' }, TAB_BACK, .DevToolsToggle)
         v.key(.Char { ch: 'I' }, TAB_BACK, .DevToolsToggle)
         v.key(.F { n: 12 }, ui.Mods {}, .DevToolsToggle)
+        if window_key(.Char { ch: 'k' }, TAB_ON) is .Some(m) { v.key(.Char { ch: 'k' }, TAB_ON, move m) }
         for ch in RELOAD_KEYS { v.key(.Char { ch }, CMD_ALT, .Reload { hard: true }) }
         v.key(.Left, CMD_ALT, .StepProfile { forward: false })
         v.key(.Right, CMD_ALT, .StepProfile { forward: true })
@@ -838,6 +874,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
     if s.pdf_at != 0 { sh.at("pdf", s.pdf_at, .Frame) }
     if s.audio_at != 0 { sh.at("audio", s.audio_at, .Frame) }
+    if s.browser.toast_at != 0 && s.browser.gone == "" { sh.at("toast", s.browser.toast_at, .Frame) }
     if s.transition.active { sh.every("profile_anim", std.time.millis(8), .ProfileAnim) }
     if s.browser.devtools.slide.active { sh.every("devtools_anim", std.time.millis(8), .DevToolsAnim) }
     if s.sidebar_moves() { sh.every("sidebar_anim", std.time.millis(8), .SidebarAnim) }
@@ -1083,10 +1120,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .DevToolsDock(side) => {
             let d = s.browser.devtools
-            if d.open && !d.leaving() && side != d.docked() {
-                // Back to the edge it is just leaving: it turns around.
-                s.slide_drawer(if side == d.dock { .Open } else { .Side(side) })
-            }
+            if d.open && !d.leaving() { s.dock_drawer(side) }
         }
         .DevToolsTab(tab) => {
             s.browser.devtools.tab = tab
@@ -1126,6 +1160,13 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             s.browser.devtools.dirty = true
         }
+        .PaletteToggle => if s.palette.open { s.close_palette(mut cmds) } else { s.open_palette(mut cmds) }
+        .PaletteClose => s.close_palette(mut cmds)
+        .PaletteEdit(change) => s.edit_palette(change)
+        .PaletteStep { down } => s.palette.step(down)
+        .PaletteWheel { dy } => s.palette.roll(dy)
+        .PaletteRun => s.run_palette(s.palette.at, mut cmds)
+        .PalettePick { at } => s.run_palette(at, mut cmds)
         .DevToolsEdit(m) => if s.browser.edit(move m) is .Some(f) { cmds.focus(edit_focus_id(f)) }
         .Tick => {
             s.browser.tick(s.setup.tick_secs, s.setup.life)
@@ -1510,7 +1551,10 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     }
     if std.mem.replace(mut w.scene.browser.devtools.dirty, false) { changed = true }
     if std.mem.replace(mut w.scene.browser.pending_clipboard_write, .None) is .Some(text) {
-        let _ = w.runner.with_window(.Main, { mut sh => let _ = sh.clipboard_write(text) })
+        let ok = false
+        let _ = w.runner.with_window(.Main, { mut sh => ok = sh.clipboard_write(text) })
+        let done = std.mem.take(mut w.scene.browser.copied)
+        if done != "" { w.scene.browser.say(if ok { done } else { "The clipboard couldn't be reached." }) }
     }
     if std.mem.replace(mut w.scene.pending_paste, false) {
         let clip: Option<str> = .None
@@ -1630,6 +1674,8 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if w.scene.spare_slot && !w.scene.transition.active { w.let_go() }
     if w.turn_reader() { changed = true }
     if w.turn_edit() { changed = true }
+    if w.save_shots() { changed = true }
+    if w.scene.browser.step_toast(std.perf.now_ns()) { changed = true }
     w.scene.audio_at = w.scene.browser.audio.turn(std.perf.now_ns())
     if changed { w.runner.invalidate(.Main) }
     if w.scene.browser.out != "" || w.child.behind() {

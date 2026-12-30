@@ -1,0 +1,551 @@
+/// The Command Palette (`Cmd+K`): one field over the window that finds things to do with the page and the browser, and the open
+/// tabs, Spaces and Profiles to go to. Also what only it can do: screenshots, copies of the page, and clearing a site's data.
+///
+/// The list is made when it opens and when the person types. Closed, it holds nothing and draws nothing.
+namespace shell
+
+/// Lines in sight at once.
+pub const PALETTE_ROWS: u64 = 10
+priv const PALETTE_ROW: f32 = 32.0
+priv const PALETTE_W: f32 = 620.0
+priv const PALETTE_TOP: f32 = 72.0
+/// How long a toast stays.
+pub const TOAST_NS: u64 = 3_000_000_000
+/// What is taken of a page without an article, in characters.
+priv const MAX_PAGE_TEXT: u64 = 2_000_000
+
+@derive(Copy, Eq)
+pub enum PaletteAct {
+    ShootView
+    ShootPage
+    CopyUrl
+    CopyLink
+    CopyPage
+    HardReload
+    ClearSite
+    /// The page's `prefers-color-scheme`: the system's, dark, light, and round again.
+    Scheme
+    DevTools
+    Dock(DockSide)
+    Reader
+    Sidebar
+    ZoomReset
+    NewTab
+    NewProfile
+    NewSpace
+    Tab { id: u64 }
+    Space { id: u64 }
+    Profile { id: u64 }
+}
+
+pub struct PaletteItem {
+    /// What it is, in one word at the end of its line.
+    pub kind: str
+    pub label: str
+    /// Its shortcut, or where a tab is.
+    pub detail: str = ""
+    /// Other words it is found by.
+    pub also: str = ""
+    pub act: PaletteAct
+}
+
+pub struct PaletteState {
+    pub open: bool = false
+    pub field: ui.TextField = ui.TextField {}
+    /// What matches, the best first.
+    pub hits: Vec<PaletteItem> = []
+    /// The selected one, and the first in sight.
+    pub at: u64 = 0
+    pub first: u64 = 0
+    /// Turns of the wheel that don't make a line yet, in points.
+    wheel: f32 = 0.0
+}
+
+// ---- Finding
+
+priv fn is_word_byte(c: u8) -> bool { c >= 128 || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }
+
+priv fn starts_word(text: str, i: u64) -> bool { i == 0 || !is_word_byte(text.byte(i - 1)) }
+
+/// How well `word` fits `text`, 0 for not at all. Both are in small letters. Whole pieces go before letters that are only in order, and
+/// the start of the text and of a word go before the rest.
+priv fn word_score(word: str, text: str) -> u64 {
+    if word == "" || word.len() > text.len() { return 0 }
+    let inside: u64 = 0
+    for i in 0..text.len() - word.len() + 1 {
+        if text.byte(i) != word.byte(0) || !std.bytes.eq(std.bytes.of_str(text)[i..i + word.len()], std.bytes.of_str(word)) { continue }
+        if i == 0 { return 400 }
+        if starts_word(text, i) { return 300 }
+        inside = 200
+    }
+    if inside != 0 { return inside }
+    // Letters in order, from the start of a word: "ssfp" for "Screenshot Full Page".
+    let best: u64 = 0
+    for from in 0..text.len() {
+        if text.byte(from) != word.byte(0) || !starts_word(text, from) { continue }
+        let k: u64 = 1
+        let gaps: u64 = 0
+        let i = from + 1
+        while i < text.len() && k < word.len() {
+            if text.byte(i) == word.byte(k) { k += 1 } else if !starts_word(text, i) { gaps += 1 }
+            i += 1
+        }
+        if k == word.len() { best = std.num.max(best, 100 - std.num.min(gaps, 60)) }
+    }
+    best
+}
+
+/// How well `item` fits what was typed, 0 for not at all. Each word has to be somewhere in it.
+pub fn palette_score(query: str, item: PaletteItem) -> u64 {
+    let q = std.text.lower(query.trim())
+    let label = std.text.lower(item.label)
+    let kind = std.text.lower(item.kind)
+    let rest = std.text.lower("${item.detail} ${item.also}")
+    let sum: u64 = 0
+    for word in q.split(" ") {
+        if word == "" { continue }
+        let s = word_score(word, label)
+        // What isn't its name counts less, and only as a whole piece.
+        if s == 0 && (word == kind || rest.contains(word)) { s = 50 }
+        if s == 0 { return 0 }
+        sum += s
+    }
+    // The words as they were typed, one after the other.
+    if label.starts_with(q) { sum + 500 } else if label.contains(q) { sum + 200 } else { sum }
+}
+
+/// The items that fit `query`, the best first and otherwise as they were. All of them for nothing.
+pub fn palette_find(move items: Vec<PaletteItem>, query: str) -> Vec<PaletteItem> {
+    if query.trim() == "" { return move items }
+    let scores: Vec<u64> = []
+    let order: Vec<u64> = []
+    for i in 0..items.len() {
+        let s = palette_score(query, items[i])
+        scores.push(s)
+        if s == 0 { continue }
+        let to = order.len()
+        while to > 0 && scores[order[to - 1]] < s { to -= 1 }
+        let _ = try order.insert(to, i)
+    }
+    let out: Vec<PaletteItem> = []
+    for i in order { out.push(items[i].clone()) }
+    out
+}
+
+priv fn action(label: str, detail: str, also: str, act: PaletteAct) -> PaletteItem {
+    PaletteItem { kind: "Action", label: label.clone(), detail: detail.clone(), also: also.clone(), act }
+}
+
+/// Everything there is to find now.
+pub fn Scene.palette_items(s: Scene) -> Vec<PaletteItem> {
+    let scheme = match s.browser.page.scheme { .None => "System", .Some(.Dark) => "Dark", .Some(.Light) => "Light" }
+    let out: Vec<PaletteItem> = [
+        action("Screenshot Viewport", "PNG", "capture picture image save", .ShootView)
+        action("Screenshot Full Page", "PNG", "capture picture image save whole", .ShootPage)
+        action("Copy Page URL", "", "address link clipboard", .CopyUrl)
+        action("Copy Markdown Link", "[Title](URL)", "address clipboard", .CopyLink)
+        action("Copy Page as Markdown", "", "clean text article clipboard ai agent", .CopyPage)
+        action("Hard Reload", "Cmd+Opt+R", "bypass cache refresh", .HardReload)
+        action("Clear Site Cookies & Storage", "", "delete localstorage data logout", .ClearSite)
+        action("Toggle Dark / Light Emulation", "Now: $scheme", "color scheme theme prefers", .Scheme)
+        action("Toggle DevTools", "Cmd+Opt+I", "inspect console network elements", .DevTools)
+        action("Dock DevTools Bottom", "", "move drawer", .Dock(.Bottom))
+        action("Dock DevTools Right", "", "move drawer", .Dock(.Right))
+        action("Dock DevTools Left", "", "move drawer", .Dock(.Left))
+        action("Dock DevTools Top", "", "move drawer", .Dock(.Top))
+        action("Toggle Reader Mode", "Cmd+Shift+R", "article read", .Reader)
+        action("Toggle Sidebar", "Cmd+S", "tabs hide show", .Sidebar)
+        action("Reset Zoom", "Cmd+0", "100% actual size", .ZoomReset)
+        action("New Tab", "Cmd+T", "open", .NewTab)
+        action("New Profile", "", "create add", .NewProfile)
+        action("New Space", "", "create add", .NewSpace)
+    ]
+    for id in s.browser.order() {
+        if s.browser.tab_item(id) is .Some(t) {
+            let place = if t.url == BLANK || t.url == "" { "" } else { short_place(place_of(t.url)) }
+            out.push(PaletteItem { kind: "Tab", label: tab_label(t), detail: place, act: .Tab { id } })
+        }
+    }
+    let pid = s.browser.active_profile_id()
+    let here = s.browser.workspace.active_space_id ?? 0
+    for x in s.browser.workspace.spaces {
+        if x.profile_id == pid { out.push(PaletteItem { kind: "Space", label: x.name.clone(), detail: if x.id == here { "Current" } else { "" }, act: .Space { id: x.id } }) }
+    }
+    for p in s.profile_chips() {
+        out.push(PaletteItem { kind: "Profile", label: p.name.clone(), detail: if p.id == pid { "Current" } else { "" }, act: .Profile { id: p.id } })
+    }
+    out
+}
+
+// ---- What the person does with it
+
+priv fn palette_id() -> ui.Id { ui.key("root").child("palette") }
+priv fn palette_panel_id() -> ui.Id { palette_id().child("at").child("panel") }
+priv fn palette_field_id() -> ui.Id { palette_panel_id().child("query") }
+
+fn Scene.open_palette(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    s.menu = .None
+    s.leave_bar()
+    s.finding = false
+    s.palette = PaletteState { open: true, hits: s.palette_items() }
+    cmds.focus(palette_field_id())
+}
+
+/// The keyboard goes back to where the person goes on.
+priv fn Scene.focus_page(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if s.browser.is_empty() { locate(mut s, mut cmds) } else { cmds.focus(page_id()) }
+}
+
+fn Scene.close_palette(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if !s.palette.open { return }
+    s.palette = PaletteState {}
+    s.focus_page(mut cmds)
+}
+
+fn Scene.edit_palette(mut s: Scene, move change: ui.FieldChange) {
+    if !s.palette.open { return }
+    let was = s.palette.field.value.clone()
+    let _ = s.palette.field.apply_change(change)
+    if s.palette.field.value == was { return }
+    s.palette.hits = palette_find(s.palette_items(), s.palette.field.value)
+    s.palette.at = 0
+    s.palette.first = 0
+    s.palette.wheel = 0.0
+}
+
+/// One line on or back, round the ends. The selected one stays in sight.
+pub fn PaletteState.step(mut p: PaletteState, down: bool) {
+    let n = p.hits.len()
+    if n == 0 { return }
+    p.at = (p.at + if down { 1 } else { n - 1 }) % n
+    if p.at < p.first { p.first = p.at }
+    if p.at >= p.first + PALETTE_ROWS { p.first = p.at + 1 - PALETTE_ROWS }
+}
+
+/// Moves the lines in sight, not the selection.
+pub fn PaletteState.roll(mut p: PaletteState, dy: f32) {
+    p.wheel += dy
+    let last = p.hits.len().saturating_sub(PALETTE_ROWS)
+    while p.wheel >= PALETTE_ROW { p.wheel -= PALETTE_ROW; p.first = std.num.min(p.first + 1, last) }
+    while p.wheel <= 0.0 - PALETTE_ROW { p.wheel += PALETTE_ROW; p.first = p.first.saturating_sub(1) }
+}
+
+/// Closes the palette and does what line `at` says.
+fn Scene.run_palette(mut s: Scene, at: u64, mut cmds: ui.Cmds<Msg>) {
+    if !s.palette.open || at >= s.palette.hits.len() { return }
+    let act = s.palette.hits[at].act
+    s.palette = PaletteState {}
+    let asked = cmds.len()
+    s.perform(act, mut cmds)
+    // Most of them send the keyboard somewhere themselves.
+    if cmds.len() == asked { s.focus_page(mut cmds) }
+}
+
+priv fn Scene.perform(mut s: Scene, act: PaletteAct, mut cmds: ui.Cmds<Msg>) {
+    match act {
+        .ShootView => s.browser.shoot(false)
+        .ShootPage => s.browser.shoot(true)
+        .CopyUrl => s.browser.copy_url()
+        .CopyLink => s.browser.copy_link()
+        .CopyPage => s.browser.copy_page()
+        .HardReload => update_scene(mut s, .Reload { hard: true }, mut cmds)
+        .ClearSite => s.browser.clear_site()
+        .Scheme => s.browser.next_scheme()
+        .DevTools => update_scene(mut s, .DevToolsToggle, mut cmds)
+        .Dock(side) => s.dock_drawer(side)
+        .Reader => update_scene(mut s, .ReaderToggle, mut cmds)
+        .Sidebar => update_scene(mut s, .Sidebar, mut cmds)
+        .ZoomReset => update_scene(mut s, .ZoomReset, mut cmds)
+        .NewTab => update_scene(mut s, .NewTab, mut cmds)
+        .NewProfile => update_scene(mut s, .NewProfile, mut cmds)
+        .NewSpace => update_scene(mut s, .NewSpace, mut cmds)
+        .Tab { id } => update_scene(mut s, .PickTab { id }, mut cmds)
+        .Space { id } => update_scene(mut s, .PickSpace { id }, mut cmds)
+        .Profile { id } => update_scene(mut s, .PickProfile { id }, mut cmds)
+    }
+}
+
+// ---- Toasts
+
+/// Shows `text` over the page for a moment.
+pub fn Browser.say(mut b: Browser, text: str) {
+    b.toast = text.clone()
+    b.toast_at = 0
+}
+
+/// Starts the clock of a new toast, and takes one away whose time is over. True when the window must redraw.
+pub fn Browser.step_toast(mut b: Browser, now_ns: u64) -> bool {
+    if b.toast == "" { return false }
+    if b.toast_at == 0 { b.toast_at = now_ns + TOAST_NS; return true }
+    if now_ns < b.toast_at { return false }
+    b.toast = ""
+    b.toast_at = 0
+    true
+}
+
+// ---- The page on show
+
+/// Whether the tab shows a document that one can do something with.
+priv fn Browser.has_page(b: Browser) -> bool {
+    b.gone == "" && b.page.state is .Live && b.page.landed && b.failure.is_none() && b.page.url != "" && b.page.url != BLANK
+}
+
+/// Params for `Page.captureScreenshot`.
+pub fn shot_params(full: bool) -> str { if full { "{\"format\":\"png\",\"captureBeyondViewport\":true}" } else { "{\"format\":\"png\"}" } }
+
+/// The name of a screenshot taken at `when`, by the person's own clock.
+pub fn shot_name(when: std.time.DateTime) -> str { "bloodscape-shot-${std.time.format_civil(when, "%Y%m%d-%H%M%S")}.png" }
+
+fn Browser.shoot(mut b: Browser, full: bool) {
+    if !b.has_page() { b.say("There is no page here to take a picture of."); return }
+    // The window draws PDFs itself, so the page has nothing of it.
+    if b.page.pdf.is_some() { b.say("A PDF can't be a screenshot. Save it with the button above it."); return }
+    b.say("Taking a screenshot…")
+    b.tell("Page.captureScreenshot", shot_params(full), .Shot)
+}
+
+/// The picture goes to `Shown.save_shots`, which has the disk.
+fn Browser.shot_came(mut b: Browser, failed: bool, body: std.json.Value) {
+    let png: Vec<u8> = if failed { [] } else { std.enc.base64_decode_vec(std.bytes.of_str(text_of(body, "data")), .Standard) ?? [] }
+    if !std.bytes.starts_with(png, b"\x89PNG") { b.say("The screenshot didn't work. The page may be too large for one picture."); return }
+    b.shots.push(move png)
+}
+
+/// Writes the screenshots that came. True when there were any.
+fn Shown.save_shots(mut w: Shown) -> bool needs { MacXattr, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if w.scene.browser.shots.is_empty() { return false }
+    let dir = if w.scene.browser.downloads_dir == "" { default_downloads_dir() } else { w.scene.browser.downloads_dir.clone() }
+    for png in std.mem.take(mut w.scene.browser.shots) {
+        let now = std.sys.Clock.wall()
+        let name = shot_name(std.time.local(now) ?? std.time.utc(now))
+        let (path, _) = save_new(dir, name, png, if now.ns > 0 { (now.ns / 1_000_000_000).to_u64() } else { 0 })
+        w.scene.browser.say(if path == "" { "The screenshot couldn't be saved in $dir." } else { "Saved ${path[(path.rfind("/") ?? 0) + 1..]}" })
+    }
+    true
+}
+
+/// Puts `text` on the clipboard, and says `done` once it is there.
+priv fn Browser.copy_out(mut b: Browser, text: str, done: str) {
+    b.pending_clipboard_write = .Some(text.clone())
+    b.copied = done.clone()
+}
+
+fn Browser.copy_url(mut b: Browser) {
+    if !b.has_page() { b.say("There is no page here to copy."); return }
+    let url = b.page.url.clone()
+    b.copy_out(url, "Copied the page's URL")
+}
+
+/// `[title](url)`, with what would end either of them early made harmless.
+pub fn markdown_link(title: str, url: str) -> str {
+    let name = title.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    let to = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    "[$name]($to)"
+}
+
+/// What the page calls itself, or its site.
+priv fn Browser.page_name(b: Browser) -> str { if b.page.title.trim() != "" { b.page.title.trim().clone() } else { short_place(place_of(b.page.url)) } }
+
+fn Browser.copy_link(mut b: Browser) {
+    if !b.has_page() { b.say("There is no page here to copy."); return }
+    let link = markdown_link(b.page_name(), b.page.url)
+    b.copy_out(link, "Copied a Markdown link")
+}
+
+priv fn page_text_js() -> str { "(function(){var b=document.body;return b?String(b.innerText||'').slice(0,$MAX_PAGE_TEXT):'';})()" }
+
+/// Asks for the page's article as Reader Mode does, without showing it.
+fn Browser.copy_page(mut b: Browser) {
+    if !b.has_page() || b.page.pdf.is_some() { b.say("There is no text here to copy."); return }
+    b.tell("Runtime.evaluate", eval_params(READER_JS), .CopyArticle)
+}
+
+/// A page without an article gives its text as it stands there.
+fn Browser.copy_came(mut b: Browser, article: bool, failed: bool, body: std.json.Value) {
+    let name = b.page_name()
+    if article {
+        if !failed && read_article(body, 0) is .Some(a) {
+            if a.title == "" { a.title = name }
+            let text = article_markdown(a, b.page.url)
+            b.copy_out(text, "Copied the page as Markdown")
+        } else { b.tell("Runtime.evaluate", eval_params(page_text_js()), .CopyText) }
+        return
+    }
+    let text = ""
+    if !failed && eval_string_value(body) is .Some(raw) {
+        for c in raw.chars() { if c == 9 || c == 10 || !is_unsafe_char(c) { text.push_scalar(c) } }
+    }
+    if text.trim() == "" { b.say("There is no text here to copy."); return }
+    let all = "# $name\n\nSource: ${b.page.url}\n\n${text.trim()}\n"
+    b.copy_out(all, "Copied the page's text")
+}
+
+/// The article as Markdown, with where it is from.
+pub fn article_markdown(a: Article, url: str) -> str {
+    let out = "# ${a.title}\n\n"
+    if a.byline != "" { out.push("${a.byline}\n\n") }
+    out.push("Source: $url\n")
+    let in_list = false
+    for b in a.blocks {
+        // The lines of a list stay together.
+        if !(in_list && b.kind is .Item) { out.push("\n") }
+        in_list = b.kind is .Item
+        match b.kind {
+            .Text => out.push(b.text)
+            .Heading => {
+                for _ in 0..std.num.clamp(b.level, 1, 6) { out.push("#") }
+                out.push(" ${b.text}")
+            }
+            .Quote => out.push("> ${b.text.replace("\n", "\n> ")}")
+            .Code => {
+                let fence = "```"
+                while b.text.contains(fence) { fence.push("`") }
+                out.push("$fence\n${b.text}\n$fence")
+            }
+            .Item => {
+                let pad = ""
+                for _ in 0..b.level { pad.push("    ") }
+                let mark = match b.mark { "" => "   ", "•" => "- ", _ => "${b.mark} " }
+                out.push("$pad$mark${b.text.replace("\n", "\n$pad   ")}")
+            }
+            .Note => out.push(if b.text == READER_CUT { "*The article goes on at its source.*" } else { "*${b.text}*" })
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Scheme, host and port of a page of the web, none for any other.
+pub fn site_origin(url: str) -> Option<str> {
+    let u = std.url.parse(url) ?? return .None
+    if !(u.scheme is "http" | "https") || u.host == "" { return .None }
+    .Some(u.origin())
+}
+
+/// Clears what the page's site keeps here: its storage, then its cookies, one by one, as those of other sites stay.
+fn Browser.clear_site(mut b: Browser) {
+    let .Some(site) = site_origin(if b.has_page() { b.page.url } else { "" }) else { b.say("This page has no cookies or storage to clear."); return }
+    // One at a time.
+    if b.page.clearing != "" { return }
+    b.page.clearing = site.clone()
+    b.tell("Storage.clearDataForOrigin", "{\"origin\":${quoted(site)},\"storageTypes\":\"all\"}", .ClearStorage)
+}
+
+/// Which cookie `Network.deleteCookies` means, from what `Network.getCookies` says of it.
+pub fn delete_cookie_params(cookie: std.json.Value) -> str {
+    let part = if cookie.get_view("partitionKey") is .Some(p) { ",\"partitionKey\":${std.json.Value.encode(p)}" } else { "" }
+    "{\"name\":${quoted(text_of(cookie, "name"))},\"domain\":${quoted(text_of(cookie, "domain"))},\"path\":${quoted(text_of(cookie, "path"))}$part}"
+}
+
+/// The next step of `clear_site`. The site is the one it began with, wherever the page is by now.
+fn Browser.clear_came(mut b: Browser, ask: Ask, failed: bool, body: std.json.Value) {
+    let site = b.page.clearing.clone()
+    let place = short_place(place_of(site))
+    if failed {
+        b.page.clearing = ""
+        b.say(if ask is .ClearStorage { "The data of $place couldn't be cleared." } else { "The storage of $place is cleared, but not all of its cookies." })
+        return
+    }
+    if ask is .ClearStorage {
+        // Cookies may be for the page's own folder only.
+        let more = if same_site(b.page.url, site) { ",${quoted(b.page.url)}" } else { "" }
+        b.tell("Network.getCookies", "{\"urls\":[${quoted("$site/")}$more]}", .ClearCookies)
+        return
+    }
+    if ask is .ClearCookies {
+        let all = part_of(body, "cookies")
+        for i in 0..all.len() {
+            // They are done in turn, so the answer to the last one is the end.
+            if all.at_view(i) is .Some(c) { b.tell("Network.deleteCookies", delete_cookie_params(c), if i + 1 == all.len() { .Cleared } else { .Nothing }) }
+        }
+        if all.len() > 0 { return }
+    }
+    b.page.clearing = ""
+    b.say("Cleared the cookies and storage of $place")
+}
+
+/// Shows the page as on a dark system, on a light one, and as on this one again. Only this tab, until it closes or sleeps.
+fn Browser.next_scheme(mut b: Browser) {
+    if !b.has_page() { b.say("There is no page here to show in another theme."); return }
+    b.page.scheme = match b.page.scheme { .None => .Some(.Dark), .Some(.Dark) => .Some(.Light), .Some(.Light) => .None }
+    b.settle_color_scheme()
+    b.say(match b.page.scheme { .None => "The page follows the system's theme", .Some(.Dark) => "The page sees a dark system", .Some(.Light) => "The page sees a light system" })
+}
+
+// ---- Drawing
+
+fn draw_palette(s: Scene, mut v: ui.View<Msg>) {
+    let t = palette_of(s.theme)
+    let p = s.palette
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if s.theme is .Dark { 0.45 } else { 0.22 })) })
+    let wide = std.f32.min(PALETTE_W, std.f32.max((if s.wide > 0.0 { s.wide } else { START_W }) - 32.0, 200.0))
+    v.stack("palette", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
+        // For when the keyboard isn't in the field.
+        v.key(.Escape, NO_MODS, .PaletteClose)
+        v.key(.Enter, NO_MODS, .PaletteRun)
+        v.key(.Up, NO_MODS, .PaletteStep { down: false })
+        v.key(.Down, NO_MODS, .PaletteStep { down: true })
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(.PaletteClose)
+        let at = v.style(ui.Style { pad: ui.Insets { top: PALETTE_TOP } })
+        v.col("at", ui.Box { w: .Fill, h: .Fill, align: .Center, style: at }) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 12.0, pad: ui.Insets.all(8.0)
+                shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.35
+            })
+            v.col("panel", ui.Box { w: .Fixed(wide), gap: 6.0, style: panel }) { mut v =>
+                v.describe_dialog()
+                let field = v.style(ui.Style {
+                    font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(t.text), bg: .Some(t.bg)
+                    radius: 8.0, border_w: 1.0, border: .Some(t.border), pressed_border: .Some(t.accent), pad: ui.Insets { left: 12.0, right: 12.0 }
+                })
+                v.text_field("query", "Search actions, tabs, Spaces and Profiles", p.field, ui.FieldSpec { h: .Fixed(38.0), style: field }, { move c => .PaletteEdit(c) })
+                v.on_key(.Enter, NO_MODS, .PaletteRun)
+                v.on_key(.Escape, NO_MODS, .PaletteClose)
+                v.on_key(.Up, NO_MODS, .PaletteStep { down: false })
+                v.on_key(.Down, NO_MODS, .PaletteStep { down: true })
+                // The keyboard stays in the field.
+                v.on_key(.Tab, NO_MODS, .PaletteStep { down: true })
+                v.on_key(.Tab, ui.Mods { shift: true }, .PaletteStep { down: false })
+                let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), clip_children: true })
+                let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted), clip_children: true })
+                let kind = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.subtle), text_align: .Some(.Right) })
+                let side = ui.Insets { left: 10.0, right: 10.0 }
+                let off = v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.border.with_alpha(0.5)), radius: 7.0, pad: side })
+                let on = v.style(ui.Style { bg: .Some(t.border), hover_bg: .Some(t.border), radius: 7.0, pad: side })
+                v.col("list", ui.Box { w: .Fill }) { mut v =>
+                    if p.hits.is_empty() {
+                        v.row("none", ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, style: off }) { mut v => v.text("words", "Nothing matches", quiet) }
+                    }
+                    for i in p.first..std.num.min(p.hits.len(), p.first + PALETTE_ROWS) {
+                        let x = p.hits[i]
+                        let name = one_line(x.label, mut v, 13.0, ui.FACE_REGULAR, wide - 270.0)
+                        let more = one_line(x.detail, mut v, 12.0, ui.FACE_REGULAR, 150.0)
+                        v.row_at("hit", i, ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, gap: 10.0, style: if i == p.at { on } else { off } }) { mut v =>
+                            v.on_click(.PalettePick { at: i })
+                            v.text_box("label", name, .Fill, .Fixed(18.0), label)
+                            if more != "" { v.text("detail", more, quiet) }
+                            v.text_box("kind", x.kind, .Fixed(48.0), .Fixed(16.0), kind)
+                        }
+                    }
+                }
+                v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.PaletteWheel { dy }) } else { .Pass } }
+            }
+        }
+    }
+}
+
+/// What was just done, at the foot of the page.
+fn draw_toast(s: Scene, mut v: ui.View<Msg>) {
+    if s.browser.toast == "" { return }
+    let t = palette_of(s.theme)
+    let box = v.style(ui.Style {
+        bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets { left: 14.0, right: 14.0 }
+        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.25
+    })
+    let words = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    v.col("toast_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: 20.0 } }) { mut v =>
+        v.row("toast", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, style: box }) { mut v => v.text("words", s.browser.toast, words) }
+    }
+}
