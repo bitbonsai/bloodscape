@@ -1,0 +1,176 @@
+/// The tools MCP clients see: `browser_*` names over the tools there are, and the few that only make
+/// sense for a client with a person behind it. Names from before still answer, unlisted.
+namespace app
+
+/// `was` is the tool of tools.blood, or the page-side reader, that does the work.
+priv struct McpTool { tool: Tool, was: str }
+
+priv fn mcp_browser_tools() -> Vec<McpTool> {
+    let pick = "ref selector role name text frame"
+    let page = "offset limit frame"
+    [
+        McpTool { was:"goto", tool:Tool { name:"browser_navigate", description:"Open an absolute HTTP(S) URL in the current tab, or in tab_id. Wait for load.", fields:"url! tab_id", network:true, destructive:true } }
+        McpTool { was:"tabs", tool:Tool { name:"browser_tabs", description:"List, open, close or focus tabs in this browser. Use tab IDs from list.", fields:"action tab_id offset limit", destructive:true } }
+        McpTool { was:"tree", tool:Tool { name:"browser_snapshot", description:"Read the page as an accessibility tree: text, roles, names, frames and shadow roots, with short element refs that last until navigation.", fields:page.clone(), read:true } }
+        McpTool { was:"click", tool:Tool { name:"browser_click", description:"Click a unique element. May submit a form, download or change remote data.", fields:pick.clone(), network:true, destructive:true } }
+        McpTool { was:"fill", tool:Tool { name:"browser_type", description:"Replace a field with value, or pass secret as an allowed credential NAME, never a password.", fields:"$pick value secret", network:true, destructive:true } }
+        McpTool { was:"scroll", tool:Tool { name:"browser_scroll", description:"Scroll by x and y CSS pixels, down one viewport step by default.", fields:"x y", network:true } }
+        McpTool { was:"screenshot", tool:Tool { name:"browser_screenshot", description:"Capture the visible viewport, or the full page, as a PNG image.", fields:"fullPage transparent", read:true } }
+        McpTool { was:"evaluate", tool:Tool { name:"browser_eval", description:"Evaluate page JavaScript and await its result as JSON. No host APIs. Code can change data.", fields:"expression! $page", network:true, destructive:true } }
+        McpTool { was:"console", tool:Tool { name:"browser_console", description:"Read console messages and uncaught exceptions of the current page, newest first.", fields:"offset limit", read:true } }
+        McpTool { was:"network", tool:Tool { name:"browser_network", description:"List requests of the current page with method, status, type and size when known, newest first. Headers and bodies are left out.", fields:"offset limit", read:true } }
+        McpTool { was:"", tool:Tool { name:"browser_handoff", description:"Stop for a person when a page needs a login, a one-time code or a CAPTCHA. Other actions are refused until you call it again with done, after the person has answered.", fields:"kind reason done" } }
+    ]
+}
+
+/// What only reads the page's own log. tools_call knows these; the agent and saved scripts don't.
+priv fn page_log_tool(name: str) -> Option<Tool> {
+    if !(name is "console" | "network") { return .None }
+    .Some(Tool { name:base.own(name), description:"", fields:"offset limit", read:true })
+}
+
+priv fn mcp_tool(name: str) -> Option<McpTool> {
+    for t in mcp_browser_tools() { if t.tool.name == name { return .Some(t.clone()) } }
+    let tool = tool_named(name) ?? return .None
+    .Some(McpTool { tool, was:base.own(name) })
+}
+
+/// An older name is listed only when --tools asks for it and not for its successor.
+priv fn mcp_listed(allow: Vec<str>) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    let known: Vec<str> = []
+    for t in mcp_browser_tools() {
+        if !allow.is_empty() && !allow.contains(t.tool.name) { continue }
+        known.push(t.was.clone())
+        out.push(t.tool.clone())
+    }
+    for t in browser_tools() {
+        if (allow.is_empty() || allow.contains(t.name)) && !known.contains(t.name) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Arguments as the tool behind the name takes them.
+priv fn mcp_arguments(name: str, args: std.json.Value) -> std.json.Value {
+    if !(name is "browser_navigate" | "browser_tabs") { return args.clone() }
+    let out = std.json.object()
+    for k in j_keys(args) {
+        if k == "tab_id" {
+            if name == "browser_tabs" { out.push("tab",j_at(args,k)) }
+        } else if k == "action" && j_str(args,k) == "focus" { out.push(k,.Str("switch")) }
+        else { out.push(k,j_at(args,k)) }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// There is no window to take over, so say what a person can do from outside.
+priv fn handoff_steps(kind: str) -> str {
+    match kind {
+        "login" => "Ask the person how to go on. Passwords are never typed as text: they can start this server with --secret NAME=https://site, and you then pass that NAME as secret to browser_type. With --profile the sign-in is kept for later sessions."
+        "2fa" => "Ask the person for the one-time code and enter it with browser_type, or ask them to approve the sign-in on their own device."
+        "captcha" => "Show the person browser_screenshot and ask how to go on. Don't try to get around the check."
+        _ => "Tell the person what is needed, in the words of reason, and ask how to go on."
+    }
+}
+
+/// Pause or resume a browser. `waiting` is what it waits for, "" when it doesn't.
+priv fn mcp_handoff(f: Front, browser: ToolBrowser, mut waiting: str, args: std.json.Value) -> ToolResult {
+    if j_bool(args,"done",false) {
+        if waiting == "" { return tool_bad("Nothing is waiting for a person.") }
+        waiting = ""
+        return ToolResult { text:"{\"status\":\"resumed\",\"next\":\"Take a new browser_snapshot: the page may have changed.\"}", ours:true }
+    }
+    let kind = if j_has(args,"kind") { j_str(args,"kind") } else { "other" }
+    if !(kind is "login" | "2fa" | "captcha" | "other") { return tool_bad("Use kind login, 2fa, captcha or other.") }
+    let reason = tool_short(j_str(args,"reason"),500)
+    if reason.trim() == "" { return tool_bad("Give a reason the person will understand.") }
+    waiting = kind.clone()
+    let page = "null"
+    if find_target(f,browser.tab) is .Some(t) && f.targets[t].ctx == browser.context {
+        page = "{\"tab_id\":${q(f.targets[t].id)},\"url\":${q(tool_short(f.targets[t].url,400))},\"title\":${q(tool_short(f.targets[t].title,200))}}"
+    }
+    ToolResult { ours:true, text:"{\"status\":\"needs_human\",\"kind\":${q(kind)},\"reason\":${q(reason)},\"page\":$page,\"instructions\":${q(handoff_steps(kind))},\"resume\":{\"tool\":\"browser_handoff\",\"arguments\":{\"done\":true}}}" }
+}
+
+/// Where `--profile NAME` keeps an agent's cookies and storage: never inside the window's own profiles.
+priv fn agent_profile_dir(name: str) -> str needs { std.sys.Env } fails { ApiError } {
+    if name.is_empty() || name.len() > 64 { fail bad("--profile needs a name of 1 to 64 characters") }
+    // Lower case only: Work and work are one folder on a Mac.
+    for b in octets(name) {
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b is '-' | '_') { fail bad("--profile takes a-z, 0-9, - and _; for a folder use --user-data-dir") }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { fail bad("HOME is not set; use --user-data-dir PATH") }
+    let root = if std.os.target() is .MacOs { "$home/Library/Application Support/Bloodscape" } else { "$home/.local/share/bloodscape" }
+    std.path.join(std.path.join(root,"agents"),name)
+}
+
+/// Tool calls reach a browser with its cookies, so no address but this machine's will do, token or not.
+priv fn mcp_loopback(host: str) -> bool {
+    let h = host.replace("[","").replace("]","")
+    h is "localhost" | "::1" || h.starts_with("127.") && (try std.sys.Ipv4Addr.parse(h)).is_ok()
+}
+
+/// One line of a console argument, from its remote object.
+priv fn console_value(v: std.json.Value) -> str {
+    let plain = j_at(v,"value")
+    if plain.as_str() is .Some(s) { return base.own(s) }
+    if v.get_view("value").is_some() { return plain.encode() }
+    let shown = j_at(v,"preview")
+    let props = j_at(shown,"properties")
+    if props.len() > 0 {
+        let parts: Vec<str> = []
+        let list = j_str(shown,"subtype") == "array"
+        for i in 0..props.len() {
+            let .Some(p) = props.at_view(i) else { continue }
+            let item = p.to_owned()
+            let text = if j_str(item,"type") == "string" { q(j_str(item,"value")) } else { j_str(item,"value") }
+            parts.push(if list { text } else { "${j_str(item,"name")}: $text" })
+        }
+        if j_bool(shown,"overflow",false) { parts.push("…") }
+        let body = std.text.join(parts,", ")
+        return if list { "[$body]" } else { "{$body}" }
+    }
+    for k in ["unserializableValue","description"] { if j_str(v,k) != "" { return j_str(v,k) } }
+    j_str(v,"type")
+}
+
+/// Newest first, so the latest error is on the first page of a long log.
+priv fn tool_console(c: Cdp, budget: u64) -> str {
+    let text = ""
+    let i = c.past.len()
+    while i > 0 && text.len() < budget {
+        i -= 1
+        let v = std.json.Value.parse(c.past[i].params) ?? continue
+        if c.past[i].method == "Runtime.exceptionThrown" {
+            let x = j_at(v,"exceptionDetails")
+            let why = j_str(j_at(x,"exception"),"description")
+            text.push("uncaught: ${tool_short(if why == "" { j_str(x,"text") } else { why },2000)}\n")
+            continue
+        }
+        let args = j_at(v,"args")
+        let parts: Vec<str> = []
+        for k in 0..args.len() { if args.at_view(k) is .Some(a) { parts.push(console_value(a.to_owned())) } }
+        text.push("${j_str(v,"type")}: ${tool_short(std.text.join(parts," "),2000)}\n")
+    }
+    if text == "" { "No console messages." } else { text }
+}
+
+priv fn tool_network(c: Cdp, budget: u64) -> str {
+    let order: Vec<(u64,f64)> = []
+    c.net.reqs.for_each { k, r => order.push((k,r.started)) }
+    order.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { b.0.cmp(a.0) } }
+    let text = ""
+    for x in order {
+        if text.len() >= budget { break }
+        let .Some(r) = c.net.reqs.get_view(x.0) else { continue }
+        let status = if r.failed { if r.why == "" { "failed" } else { r.why.clone() } }
+            else if r.head is .Some(h) { "${h.status}" } else { "pending" }
+        // Bodies are only counted here while something reads them: go by the wire, or by what the server said.
+        let said = if r.head is .Some(h) { std.num.parse_u64(web.header(h,"content-length")) ?? r.size } else { r.size }
+        let bytes = r.encoded ?? said
+        let size = if r.done && bytes > 0 { " ${bytes}B" } else { "" }
+        text.push("${r.req.method} $status ${r.kind} ${tool_short(r.url,500)}$size\n")
+    }
+    if text == "" { "No requests." } else { text }
+}
