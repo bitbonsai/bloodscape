@@ -13,9 +13,12 @@ pub const START_H: f32 = 864.0
 /// outgoing page in the slot it was in while the incoming one takes the other, so no pixels are copied.
 const PAGE_SLOTS: [u32; 2] = [1, 3]
 
-/// The outgoing page of a Profile or Space switch: the texture slot it still has, and its size in points.
+/// A picture of a page: its texture slot, and the size in points of the viewport it is of. It may go on with what the page has
+/// `below` that.
 @derive(Copy, Eq)
-pub struct HeldPage { pub slot: u32, pub w: f32, pub h: f32 }
+pub struct HeldPage { pub slot: u32, pub w: f32, pub h: f32, pub below: f32 = 0.0 }
+
+fn HeldPage.tall(p: HeldPage) -> f32 { p.h + p.below }
 
 @derive(Copy, Eq)
 pub enum WindowId { Main }
@@ -158,6 +161,8 @@ pub struct Scene {
     wake: i32 = -1
     /// The compositor's frame is in its slot.
     pub layers_live: bool = false
+    /// `HeldPage.below` of that frame.
+    below: f32 = 0.0
     /// When it has something to do again, 0 for when something comes.
     pub layer_at: u64 = 0
     pub layer_clock: LayerClock = LayerClock {}
@@ -217,21 +222,23 @@ priv fn Scene.body_beside(s: Scene, x: f32) -> ui.Rect {
     ui.Rect { x, y, w: std.f32.max(0.0, w - x), h: std.f32.max(0.0, h - y) }
 }
 
-/// Where the page is in the window. While the drawer slides, the page has the room of a closed one, and the drawer goes over
-/// it: the page is laid out once for a slide, not for each of its frames, and no gap opens between the two.
-fn Scene.page_rect(s: Scene) -> ui.Rect { s.page_in(s.body()) }
+/// Where the page is in the window now: what the sidebar and the drawer leave of it, also while they slide.
+fn Scene.page_rect(s: Scene) -> ui.Rect { dock_split(s.body(), s.browser.devtools.dock, s.drawer_shown()).0 }
 
-priv fn Scene.page_in(s: Scene, body: ui.Rect) -> ui.Rect {
+/// What the page is told of `page_rect`: its size once the sidebar and the drawer stand still, so that it is laid out once for a
+/// slide. Where it begins is the layout's business, which gives the page its events from there.
+fn Scene.page_view(s: Scene) -> View {
     let d = s.browser.devtools
-    if !d.open || d.slide.active { return body }
-    dock_split(body, d.dock, devtools_drawer_size(d.dock, body.w, body.h)).0
+    let r = s.body_beside(if s.sidebar { SIDEBAR } else { 0.0 })
+    if d.open && !d.leaving() { r = dock_split(r, d.docked(), devtools_drawer_size(d.docked(), r.w, r.h)).0 }
+    view_of(r.w, r.h, 0.0, s.scale)
 }
 
-/// What the page is told of `page_rect`: its size once the sidebar stands still, so that it is laid out once for a slide. Where
-/// it begins is the layout's business, which gives the page its events from there.
-fn Scene.page_view(s: Scene) -> View {
-    let r = s.page_in(s.body_beside(if s.sidebar { SIDEBAR } else { 0.0 }))
-    view_of(r.w, r.h, 0.0, s.scale)
+/// Something begins to slide: the page hears at once of the size it will have, and its picture stays until it has that.
+fn Scene.resize_page(mut s: Scene) {
+    let was = s.browser.view
+    s.browser.resize(s.page_view())
+    s.begin_reflow(was)
 }
 
 /// How many points of the drawer are in sight now, on whole pixels.
@@ -248,7 +255,7 @@ fn Scene.drawer_shown(s: Scene) -> f32 {
 /// Sends the drawer to `goal`. In a window without a size yet nobody sees it move, so there it arrives at once.
 priv fn Scene.slide_drawer(mut s: Scene, goal: DockGoal) {
     s.browser.devtools.slide.begin(goal)
-    if s.wide > 0.0 { s.browser.resize(s.page_view()); return }
+    if s.wide > 0.0 { s.resize_page(); return }
     s.browser.devtools.slide.finish()
     s.land_drawer()
 }
@@ -264,9 +271,7 @@ priv fn Scene.land_drawer(mut s: Scene) {
 
 /// Moves the drawer on to `now_ns`, and does what is due where it arrives.
 pub fn Scene.step_drawer(mut s: Scene, now_ns: u64) {
-    if !s.browser.devtools.slide.step(now_ns) { return }
-    s.land_drawer()
-    if s.wide > 0.0 { s.browser.resize(s.page_view()) }
+    if s.browser.devtools.slide.step(now_ns) { s.land_drawer() }
 }
 
 /// Opens the drawer, or turns one around that is on its way out.
@@ -628,9 +633,8 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
         font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.text), radius: 7.0, border_w: 1.0, border: .Some(t.border)
         bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border)
     })
-    // While the drawer slides beside the page it covers some of this, and an article isn't wrapped anew for each frame.
     let page_w = std.f32.max(1.0, s.page_rect().w)
-    // While the page changes its width there are two pictures.
+    // While the page changes its size there are two pictures.
     let fading = if s.transition.active || s.trouble() != "" || s.browser.reading() != 0 { Option<HeldPage>.None } else { s.reflow.held }
     let page_opacity = if s.transition.active { s.transition.opacity } else if fading.is_some() { s.reflow.opacity() } else { 1.0 }
     let in_ox = if s.transition.active { s.transition.offset_x } else { 0.0 }
@@ -649,13 +653,13 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
                 v.row("prev_clip", ui.Box { w: .Fill, h: .Fill, justify: if out_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
                     if out_ox > 0.5 { v.spacer("out_l", .Fixed(out_ox), .Fixed(1.0)) }
                     v.stack("prev_frame", ui.Box { w: .Fixed(page_w), h: .Fill, style: prev_anim }) { mut v =>
-                        v.image_styled("prev_pic", ui.Size { w: old.w, h: old.h }, ui.ImageId.external(slot), ui.StyleId.none())
+                        v.image_styled("prev_pic", ui.Size { w: old.w, h: old.tall() }, ui.ImageId.external(slot), ui.StyleId.none())
                     }
                     if out_ox < -0.5 { v.spacer("out_r", .Fixed(0.0 - out_ox), .Fixed(1.0)) }
                 }
             }
         }
-        if fading is .Some(old) && (!s.reflow.on_top || s.reflow.fills) { draw_picture(s, mut v, "under", old, 1.0, true) }
+        if fading is .Some(old) && (!s.reflow.on_top || s.reflow.fills) { draw_picture(s, mut v, "under", old, 1.0, true, true) }
         // Incoming page sliding in (both directions genuinely translated) + fading in.
         v.row("in_clip", ui.Box { w: .Fill, h: .Fill, justify: if in_ox < 0.0 { .End } else { .Start }, style: clip_row }) { mut v =>
             if in_ox > 0.5 { v.spacer("in_l", .Fixed(in_ox), .Fixed(1.0)) }
@@ -672,14 +676,16 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
                 } else if pdf_words != "" {
                     v.col("pdf_wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("pdf_words", pdf_words, quiet) }
                 } else if s.picture() is .Some(p) {
-                    draw_picture(s, mut v, if s.layers_live { "layers" } else { "picture" }, p, 1.0, true)
+                    // The one beneath may go on where this one ends.
+                    let last = if fading is .Some(old) && !s.reflow.on_top { old.tall() <= p.tall() } else { true }
+                    draw_picture(s, mut v, if s.layers_live { "layers" } else { "picture" }, p, 1.0, true, last)
                 } else if s.waits_for_page() && fading.is_none() && !(s.transition.active && s.held.is_some()) {
                     v.text("wait", "Loading…", quiet)
                 }
             }
             if in_ox < -0.5 { v.spacer("in_r", .Fixed(0.0 - in_ox), .Fixed(1.0)) }
         }
-        if fading is .Some(old) && s.reflow.on_top { draw_picture(s, mut v, "over", old, 1.0 - s.reflow.fade.part, !s.reflow.fills) }
+        if fading is .Some(old) && s.reflow.on_top { draw_picture(s, mut v, "over", old, 1.0 - s.reflow.fade.part, !s.reflow.fills, false) }
         if s.browser.active_download is .Some(dl) {
             let toast_bg = v.style(ui.Style {
                 bg: .Some(t.surface)
@@ -741,23 +747,36 @@ priv fn draw_page(s: Scene, mut v: ui.View<Msg>) {
 /// The outermost pixels of a picture are drawn this many times as wide beside it, where the page area is wider than it is.
 priv const EDGE: f32 = 256.0
 
-/// A picture of the page at its own size, in the middle of a page area of another width. A wider one loses the same on both sides.
-/// Beside a narrower one its edges go on (`edges`), as the page's background would, unless they would cover a newer picture.
-priv fn draw_picture(s: Scene, mut v: ui.View<Msg>, key: str, p: HeldPage, opacity: f32, edges: bool) {
+/// A picture of the page at its own size, in the middle of a page area of another width and at its top. A wider one loses the same
+/// on both sides. Beside a narrower one its edges go on (`edges`), as the page's background would, and beneath a shorter one its last
+/// row does (`foot`), unless they would cover another picture.
+priv fn draw_picture(s: Scene, mut v: ui.View<Msg>, key: str, p: HeldPage, opacity: f32, edges: bool, foot: bool) {
     let .Some(slot) = ui.ExternalSlot.new(p.slot) else { return }
     let x = s.picture_x(p.w)
     let pixels = ui.ImageId.external(slot)
     let style = v.style(ui.Style { opacity, clip_children: true })
     let cut = v.style(ui.Style { clip_children: true })
-    let wide = ui.Size { w: p.w * EDGE, h: p.h }
+    let tall = p.tall()
+    let wide = ui.Size { w: p.w * EDGE, h: tall }
     let right = if x > 0.0 && edges { std.f32.max(0.0, s.page_rect().w - p.w - x) } else { 0.0 }
     v.row(key, ui.Box { w: .Fixed(p.w + x + right), h: .Fill, justify: if x < 0.0 { .End } else { .Start }, style }) { mut v =>
         if x > 0.0 {
             v.row("left", ui.Box { w: .Fixed(x), h: .Fill, style: cut }) { mut v => if edges { v.image_styled("edge", wide, pixels, ui.StyleId.none()) } }
         }
-        v.image_styled("pixels", ui.Size { w: p.w, h: p.h }, pixels, ui.StyleId.none())
+        v.image_styled("pixels", ui.Size { w: p.w, h: tall }, pixels, ui.StyleId.none())
         if right > 0.0 {
             v.row("right", ui.Box { w: .Fixed(right), h: .Fill, justify: .End, style: cut }) { mut v => v.image_styled("edge", wide, pixels, ui.StyleId.none()) }
+        }
+    }
+    // The compositor's pictures reach down far enough but for the first moments of a slide, those of a PDF don't.
+    let rest = if foot && s.reflows() { std.f32.max(0.0, s.page_rect().h - tall) } else { 0.0 }
+    if rest > 0.0 {
+        v.col("${key}_foot", ui.Box { w: .Fixed(p.w + x + right), h: .Fill, style }) { mut v =>
+            v.spacer("above", .Fixed(1.0), .Fixed(tall))
+            v.row("row", ui.Box { h: .Fixed(rest), justify: if x < 0.0 { .End } else { .Start }, style: cut }) { mut v =>
+                if x > 0.0 { v.spacer("left", .Fixed(x), .Fixed(1.0)) }
+                v.col("cut", ui.Box { w: .Fixed(p.w), h: .Fill, justify: .End, style: cut }) { mut v => v.image_styled("edge", ui.Size { w: p.w, h: tall * EDGE }, pixels, ui.StyleId.none()) }
+            }
         }
     }
 }
