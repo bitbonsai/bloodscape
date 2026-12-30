@@ -1,0 +1,117 @@
+/// Pure Blood PCM WAV decoder (8/16/24/32-bit PCM and 32/64-bit IEEE float)
+/// with optional macOS ExtAudioFile fallback for MP3/AAC/M4A when unsandboxed.
+namespace audio
+
+pub struct DecodedAudio {
+    pub sample_rate: u32 = 0
+    pub channels: u32 = 0
+    pub length: u32 = 0
+    /// Planar channel data: `data[ch][frame]`.
+    pub data: Vec<Vec<f32>> = []
+}
+
+priv fn u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
+}
+
+priv fn i16_le(b: [u8], off: u64) -> i32 {
+    let v = u16_le(b, off).to_i32()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+priv fn i24_le(b: [u8], off: u64) -> i32 {
+    let v = b[off].to_i32() | (b[off + 1].to_i32() << 8) | (b[off + 2].to_i32() << 16)
+    if v >= 8388608 { v - 16777216 } else { v }
+}
+
+priv fn i32_le(b: [u8], off: u64) -> i32 {
+    u32_le(b, off).to_i32()
+}
+
+/// Decode a RIFF/WAVE PCM or IEEE float file purely in Blood.
+pub fn decode_wav(bytes: [u8]) -> Option<DecodedAudio> {
+    if bytes.len() < 44 { return .None }
+    if bytes[0..4] != b"RIFF" || bytes[8..12] != b"WAVE" { return .None }
+    let fmt_found = false
+    let format_tag: u16 = 0
+    let channels: u32 = 0
+    let sample_rate: u32 = 0
+    let bits_per_sample: u16 = 0
+    let data_off: u64 = 0
+    let data_len: u64 = 0
+    let data_found = false
+    let pos: u64 = 12
+    while pos + 8 <= bytes.len() {
+        let id = bytes[pos..pos + 4]
+        let sz = u32_le(bytes, pos + 4).to_u64()
+        let body = pos + 8
+        if body > bytes.len() { break }
+        let avail = std.num.min(sz, bytes.len() - body)
+        if id == b"fmt " && avail >= 16 {
+            format_tag = u16_le(bytes, body)
+            channels = u16_le(bytes, body + 2).to_u32()
+            sample_rate = u32_le(bytes, body + 4)
+            bits_per_sample = u16_le(bytes, body + 14)
+            // WAVE_FORMAT_EXTENSIBLE (0xFFFE): real subformat is in first 2 bytes of SubFormat GUID at offset 24.
+            if format_tag == 0xFFFE && avail >= 26 {
+                format_tag = u16_le(bytes, body + 24)
+            }
+            fmt_found = true
+        } else if id == b"data" {
+            data_off = body
+            data_len = avail
+            data_found = true
+        }
+        let step = sz + (sz & 1)
+        if body + step <= pos { break }
+        pos = body + step
+    }
+    if !fmt_found || !data_found { return .None }
+    if channels == 0 || channels > 32 || sample_rate < 3000 || sample_rate > 384000 { return .None }
+    if format_tag != 1 && format_tag != 3 { return .None }
+    let bytes_per_sample = (bits_per_sample / 8).to_u64()
+    if bytes_per_sample == 0 { return .None }
+    if format_tag == 1 && !(bits_per_sample is 8 | 16 | 24 | 32) { return .None }
+    if format_tag == 3 && !(bits_per_sample is 32 | 64) { return .None }
+    let frame_bytes = bytes_per_sample * channels.to_u64()
+    let frames = data_len / frame_bytes
+    if frames == 0 || frames * channels.to_u64() > 16 * 1024 * 1024 { return .None }
+    let planar: Vec<Vec<f32>> = []
+    for _ in 0u32..channels {
+        let ch: Vec<f32> = []
+        planar.push(move ch)
+    }
+    for f in 0u64..frames {
+        let base = data_off + f * frame_bytes
+        for ch in 0u32..channels {
+            let off = base + ch.to_u64() * bytes_per_sample
+            let sample: f32 = if format_tag == 1 {
+                match bits_per_sample {
+                    8 => (bytes[off].to_f32() - 128.0) / 128.0
+                    16 => i16_le(bytes, off).to_f32() / 32768.0
+                    24 => i24_le(bytes, off).to_f32() / 8388608.0
+                    _ => (i32_le(bytes, off).to_f64() / 2147483648.0).to_f32()
+                }
+            } else if bits_per_sample == 32 {
+                std.f32.from_bits(u32_le(bytes, off))
+            } else {
+                let lo = u32_le(bytes, off).to_u64()
+                let hi = u32_le(bytes, off + 4).to_u64()
+                std.f64.from_bits(lo | (hi << 32)).to_f32()
+            }
+            planar[ch.to_u64()].push(sample)
+        }
+    }
+    .Some(DecodedAudio { sample_rate, channels, length: frames.to_u32(), data: move planar })
+}
+
+/// Decode audio bytes: tries pure-Blood PCM WAV first (works everywhere including inside Seatbelt),
+/// then falls back to macOS ExtAudioFile when available and unsandboxed.
+pub fn decode_audio(bytes: [u8]) -> Option<DecodedAudio> {
+    if decode_wav(bytes) is .Some(d) { return .Some(move d) }
+    decode_native(bytes)
+}

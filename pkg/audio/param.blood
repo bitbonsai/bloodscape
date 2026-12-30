@@ -1,0 +1,208 @@
+/// Web Audio AudioParam timeline and automation curve evaluator.
+namespace audio
+
+@derive(Copy)
+pub enum ParamEventKind {
+    SetValue,
+    LinearRamp,
+    ExponentialRamp,
+    SetTarget,
+    SetCurve,
+}
+
+pub struct ParamEvent {
+    pub kind: ParamEventKind = .SetValue
+    pub time: f64 = 0.0
+    pub value: f64 = 0.0
+    pub time_constant: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub curve: Vec<f32> = []
+}
+
+pub struct Param {
+    pub default_value: f64 = 0.0
+    pub value: f64 = 0.0
+    pub min_value: f64 = -3.4028234663852886e38
+    pub max_value: f64 = 3.4028234663852886e38
+    pub a_rate: bool = true
+    pub events: Vec<ParamEvent> = []
+}
+
+pub fn Param.new(default_value: f64, min_value: f64, max_value: f64) -> Param {
+    Param { default_value, value: default_value, min_value, max_value }
+}
+
+pub fn Param.clamp(p: Param, v: f64) -> f64 {
+    clamp_f64(v, p.min_value, p.max_value)
+}
+
+pub fn Param.set_value(mut p: Param, v: f64) {
+    if v.is_finite() { p.value = p.clamp(v) }
+}
+
+/// Spec-compliant setter for `AudioParam.value = x` at `current_time`:
+/// updates the intrinsic baseline, prunes obsolete past events at/before `current_time`
+/// so repeated 60 Hz updates stay O(1), and keeps a `SetValue` anchor whenever future
+/// automation exists so past automation cannot override it and future ramps start from here.
+pub fn Param.set_value_at(mut p: Param, v: f64, current_time: f64) {
+    if !v.is_finite() { return }
+    let c = p.clamp(v)
+    p.value = c
+    if p.events.is_empty() { return }
+    let kept: Vec<ParamEvent> = []
+    for ev in p.events {
+        let active_curve = ev.kind is .SetCurve && ev.time + ev.duration > current_time
+        if ev.time > current_time || active_curve {
+            kept.push(ev.clone())
+        }
+    }
+    p.events = move kept
+    if !p.events.is_empty() {
+        p.set_value_at_time(c, current_time)
+    }
+}
+
+priv fn insert_event(mut p: Param, move ev: ParamEvent) {
+    let idx: u64 = p.events.len()
+    for i in 0u64..p.events.len() {
+        if p.events[i].time > ev.time {
+            idx = i
+            break
+        }
+    }
+    let _ = try p.events.insert(idx, move ev)
+}
+
+priv fn has_event_before(p: Param, end_time: f64) -> bool {
+    for ev in p.events {
+        if ev.time <= end_time { return true }
+    }
+    false
+}
+
+pub fn Param.set_value_at_time(mut p: Param, value: f64, start_time: f64) {
+    insert_event(mut p, ParamEvent { kind: .SetValue, time: start_time, value })
+}
+
+pub fn Param.linear_ramp_to_value_at_time(mut p: Param, value: f64, end_time: f64) {
+    insert_event(mut p, ParamEvent { kind: .LinearRamp, time: end_time, value })
+}
+
+/// Spec-compliant linear ramp: when no prior event exists before `end_time`,
+/// anchor the ramp start at `current_time` with the current value rather than t = 0.
+pub fn Param.linear_ramp_from(mut p: Param, value: f64, end_time: f64, current_time: f64) {
+    if !has_event_before(p, end_time) {
+        let anchor_t = if current_time < end_time { current_time } else { end_time }
+        let anchor_v = p.value_at(anchor_t)
+        insert_event(mut p, ParamEvent { kind: .SetValue, time: anchor_t, value: anchor_v })
+    }
+    insert_event(mut p, ParamEvent { kind: .LinearRamp, time: end_time, value })
+}
+
+pub fn Param.exponential_ramp_to_value_at_time(mut p: Param, value: f64, end_time: f64) {
+    insert_event(mut p, ParamEvent { kind: .ExponentialRamp, time: end_time, value })
+}
+
+/// Spec-compliant exponential ramp: when no prior event exists before `end_time`,
+/// anchor the ramp start at `current_time` with the current value rather than t = 0.
+pub fn Param.exponential_ramp_from(mut p: Param, value: f64, end_time: f64, current_time: f64) {
+    if !has_event_before(p, end_time) {
+        let anchor_t = if current_time < end_time { current_time } else { end_time }
+        let anchor_v = p.value_at(anchor_t)
+        insert_event(mut p, ParamEvent { kind: .SetValue, time: anchor_t, value: anchor_v })
+    }
+    insert_event(mut p, ParamEvent { kind: .ExponentialRamp, time: end_time, value })
+}
+
+pub fn Param.set_target_at_time(mut p: Param, target: f64, start_time: f64, time_constant: f64) {
+    insert_event(mut p, ParamEvent { kind: .SetTarget, time: start_time, value: target, time_constant })
+}
+
+pub fn Param.set_value_curve_at_time(mut p: Param, values: [f32], start_time: f64, duration: f64) {
+    let curve: Vec<f32> = []
+    for v in values { curve.push(v) }
+    insert_event(mut p, ParamEvent { kind: .SetCurve, time: start_time, duration, curve: move curve })
+}
+
+pub fn Param.cancel_scheduled_values(mut p: Param, cancel_time: f64) {
+    let kept: Vec<ParamEvent> = []
+    for ev in p.events {
+        if ev.time < cancel_time { kept.push(ev.clone()) }
+    }
+    p.events = move kept
+}
+
+pub fn Param.cancel_and_hold_at_time(mut p: Param, cancel_time: f64) {
+    let held = p.value_at(cancel_time)
+    p.cancel_scheduled_values(cancel_time)
+    p.set_value_at_time(held, cancel_time)
+}
+
+/// Evaluate the intrinsic value of this AudioParam at time `t` (in seconds).
+pub fn Param.value_at(p: Param, t: f64) -> f64 {
+    if p.events.is_empty() { return p.clamp(p.value) }
+    let cur_val = p.value
+    let cur_time = 0.0
+    let n = p.events.len()
+    let i: u64 = 0
+    while i < n {
+        let ev: view ParamEvent = p.events[i]
+        if ev.time > t {
+            // Check if this upcoming event is a ramp from (cur_time, cur_val) to (ev.time, ev.value).
+            match ev.kind {
+                .LinearRamp => {
+                    let dt = ev.time - cur_time
+                    if dt <= 0.0 { return p.clamp(ev.value) }
+                    let frac = clamp_f64((t - cur_time) / dt, 0.0, 1.0)
+                    return p.clamp(cur_val + (ev.value - cur_val) * frac)
+                }
+                .ExponentialRamp => {
+                    let dt = ev.time - cur_time
+                    if dt <= 0.0 { return p.clamp(ev.value) }
+                    if cur_val == 0.0 || (cur_val > 0.0) != (ev.value > 0.0) {
+                        return p.clamp(cur_val)
+                    }
+                    let frac = clamp_f64((t - cur_time) / dt, 0.0, 1.0)
+                    return p.clamp(cur_val * pow(ev.value / cur_val, frac))
+                }
+                _ => return p.clamp(cur_val)
+            }
+        }
+        // ev.time <= t: apply this event and advance cur_val/cur_time.
+        match ev.kind {
+            .SetValue | .LinearRamp | .ExponentialRamp => {
+                cur_val = ev.value
+                cur_time = ev.time
+            }
+            .SetTarget => {
+                let next_time = if i + 1 < n { p.events[i + 1].time } else { t }
+                let end_t = if next_time < t { next_time } else { t }
+                if ev.time_constant <= 0.0 {
+                    cur_val = ev.value
+                } else {
+                    cur_val = ev.value + (cur_val - ev.value) * exp((0.0 - (end_t - ev.time)) / ev.time_constant)
+                }
+                cur_time = end_t
+            }
+            .SetCurve => {
+                let clen = ev.curve.len()
+                if clen == 0 {
+                    cur_time = ev.time + ev.duration
+                } else if t >= ev.time + ev.duration || ev.duration <= 0.0 {
+                    cur_val = ev.curve[clen - 1].to_f64()
+                    cur_time = ev.time + ev.duration
+                } else {
+                    let pos = ((t - ev.time) / ev.duration) * (clen - 1).to_f64()
+                    let lo = std.f64.floor(pos).to_u64()
+                    let hi = if lo + 1 < clen { lo + 1 } else { clen - 1 }
+                    let frac = pos - lo.to_f64()
+                    let v0 = ev.curve[lo].to_f64()
+                    let v1 = ev.curve[hi].to_f64()
+                    return p.clamp(v0 + (v1 - v0) * frac)
+                }
+            }
+        }
+        i += 1
+    }
+    p.clamp(cur_val)
+}
