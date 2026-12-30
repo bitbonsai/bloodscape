@@ -1,0 +1,78 @@
+/// Calls of one script function again and again, by a native that loops over an array. `call_rooted` finds out
+/// everything about the function each time, and builds the arguments twice. Here that is done once: the
+/// function, its receiver and room for the arguments stay on the runtime's stack for the whole loop, and
+/// each call only pushes a frame, as a call between scripts does.
+namespace js
+
+/// Room on the stack for calls of `f` with `argc` arguments, or 0 when they have to go through `call_rooted`.
+/// The native must be one that may use that. The room goes when the native returns.
+priv fn callback_window(mut rt: Runtime, f: Value, this: Value, argc: u32) -> u32 {
+    // Otherwise somebody else is waiting between this native and the script before it.
+    if rt.no_gc != rt.entry.level + 1 || rt.worlds || rt.new_target.is_object() || rt.class_of(f) != CLASS_FUNCTION { return 0 }
+    let info = rt.funcs[rt.heap[f.ix() + 2].to_u32()]
+    // `call_leaf` is faster still, and `push_frame` compiles.
+    if info.leaf != 0 || info.start == NIL || info.async_fn || info.generator || rt.units[info.unit].realm != rt.realm { return 0 }
+    let receiver = this
+    if info.kind is .Arrow {
+        receiver = if rt.units[info.unit].tree.is_module { UNDEFINED } else { rt.global() }
+    } else if info.kind is .Normal | .Method {
+        if !info.strict && info.index != 0 {
+            if this.is_nullish() { receiver = rt.global() }
+            // Each call gets a new object.
+            else if !this.is_object() { return 0 }
+        }
+    } else { return 0 }
+    let window = rt.top
+    if rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) || rt.frames.len() >= 15999 ||
+        window.to_u64() + argc.to_u64() + 2 > rt.max_stack { return 0 }
+    rt.reserve_stack(window + 2 + argc)
+    rt.stack[window] = f
+    rt.stack[window + 1] = receiver
+    for i in 0u32..argc { rt.stack[window + 2 + i] = UNDEFINED }
+    rt.top = window + 2 + argc
+    window
+}
+
+/// Call the function of `window` with the arguments the native has put there. Collections may run meanwhile,
+/// as with `call_rooted`.
+priv fn call_window(mut rt: Runtime, window: u32, argc: u32) -> Value fails { Throw } {
+    rt.tick()?
+    let f = rt.stack[window]
+    let n = rt.heap[f.ix() + 2].to_u32()
+    if rt.funcs[n].expression.op != 0 {
+        let v = inline_expr(mut rt, n, f, window, argc)
+        if !v.is_empty() { record_hit(mut rt, n); return v }
+    }
+    let top = rt.top
+    let end = top.to_u64() + rt.funcs[n].regs.to_u64()
+    if end > rt.max_stack { fail rt.range_error("Maximum call stack size exceeded") }
+    if end > rt.stack.len() { rt.reserve_stack(end.to_u32()) }
+    let depth = rt.frames.len()
+    let handler = rt.handlers.len()
+    let realm = rt.realm
+    rt.no_gc -= 1
+    rt.depth += 1
+    defer {
+        rt.frames.truncate(depth)
+        rt.handlers.truncate(handler)
+        rt.realm = realm
+        rt.top = top
+        rt.depth -= 1
+        rt.no_gc += 1
+    }
+    if rt.gc_due || rt.full_due || rt.gc_stress { rt.safepoint() }
+    let copied = std.num.min(rt.funcs[n].prefix.to_u32(), argc)
+    rt.stack[top] = UNDEFINED
+    rt.stack[top + 1] = Value { bits: rt.heap[f.ix() + 3] }
+    rt.stack[top + 2] = rt.stack[window + 1]
+    rt.stack[top + 3] = f
+    rt.stack[top + 4] = UNDEFINED
+    for i in 0u32..copied { rt.stack[top + 5 + i] = rt.stack[window + 2 + i] }
+    rt.top = end.to_u32()
+    record_hit(mut rt, n)
+    rt.frames.push(Frame {
+        pc: rt.funcs[n].start + copied, base: top, first_site: rt.funcs[n].first_site, func: n, dst: 0, argc, args: window + 2
+        handler: handler.to_u32(), flags: 0, realm, new_target: UNDEFINED
+    })
+    unwind_frames(mut rt, depth, handler)?
+}
