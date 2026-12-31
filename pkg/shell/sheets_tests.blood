@@ -1,0 +1,101 @@
+namespace shell
+
+test "deleting a Space asks first, closes its tabs, and keeps Favorites, the archive and the last Space" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 2)
+    let home = s.browser.workspace.active_space_id ?? 0
+    // The only one there is stays.
+    act_on(mut s, .AskDeleteSpace)
+    assert s.sheet.is_none() && s.browser.toast.contains("at least one Space")
+    act_on(mut s, .NewSpace)
+    let doomed = s.browser.workspace.active_space_id ?? 0
+    s.browser.go("https://star.test/")
+    let star = s.browser.tab
+    let _ = s.browser.workspace.update_tab_page(star, "https://star.test/", "Star", 0.0)
+    act_on(mut s, .ToggleFavorite { id: star })
+    act_on(mut s, .NewTab)
+    let gone = s.browser.tab
+    let _ = s.browser.workspace.push_archived(doomed, "https://old.test/", "Old")
+    act_on(mut s, .AskDeleteSpace)
+    assert s.sheet == .Some(.DeleteSpace { id: doomed })
+    // Turned down, nothing happens.
+    act_on(mut s, .SheetGone)
+    assert s.sheet.is_none() && s.browser.workspace.space_idx(doomed).is_some()
+    act_on(mut s, .AskDeleteSpace)
+    act_on(mut s, .SheetDo)
+    let b: view Browser = s.browser
+    assert s.sheet.is_none() && b.workspace.active_space_id == .Some(home) && b.workspace.space_idx(doomed).is_none() && b.workspace.profiles[0].spaces == [home]
+    assert b.tab_item(gone).is_none() && b.favorites() == [star] && b.workspace.archived.len() == 1 && b.workspace.archived[0].space_id == home
+    // What is left can be kept and read again.
+    assert workspace.decode_workspace(s.browser.saved()) is .Ok(_)
+}
+
+test "the archive of a Space comes back after a question, the newest tab in front" {
+    let f = Fake {}
+    let s = with_tabs(mut f, 1)
+    let home = s.browser.workspace.active_space_id ?? 0
+    act_on(mut s, .Sheet(.Restore))
+    assert s.sheet.is_none() && s.browser.toast.contains("no archived tabs")
+    for n in ["one", "two"] { let _ = s.browser.workspace.push_archived(home, "https://$n.test/", n) }
+    assert window_key(.Char { ch: 't' }, CMD_SHIFT) is .Some(.Sheet(.Restore))
+    act_on(mut s, .Sheet(.Restore))
+    act_on(mut s, .SheetDo)
+    assert s.browser.workspace.archived.is_empty() && s.browser.order().len() == 3 && s.browser.toast == "2 tabs restored"
+    if s.browser.tab_item(s.browser.tab) is .Some(t) { assert t.url == "https://two.test/" } else { assert false }
+}
+
+test "a sheet takes the keyboard and the clicks, never begins on the button that deletes, and Escape closes it" {
+    let s = windowed()
+    does(mut s, .NewSpace)
+    s.transition = ProfileTransition {}
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    let spaces = s.browser.workspace.spaces.len()
+    does(mut s, .PaletteToggle)
+    does(mut s, .PaletteEdit(typed(s.palette.field, "delete space")))
+    step(mut w, s)
+    put_in(mut w, mut s, .Key { key: .Enter })
+    step(mut w, s)
+    assert !s.palette.open && s.sheet is .Some(.DeleteSpace { .. }) && w.focused() == sheet_id().child("actions").child("cancel")
+    let .Some(panel) = w.rect_of(sheet_id()) else { assert false; return }
+    assert panel.w == 445.0 && (panel.x + panel.w / 2.0 - 600.0).abs() < 1.0
+    // The window's shortcuts wait, and the page hears nothing.
+    let _ = sent(mut s)
+    let tabs = s.browser.order().len()
+    put_in(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: CMD })
+    put_in(mut w, mut s, .Down { x: panel.x + 5.0, y: panel.y + 5.0 })
+    put_in(mut w, mut s, .Up { x: panel.x + 5.0, y: panel.y + 5.0 })
+    assert s.browser.order().len() == tabs && s.sheet.is_some() && !sent(mut s).contains("Input.")
+    put_in(mut w, mut s, .Key { key: .Escape })
+    assert s.sheet.is_none() && s.browser.workspace.spaces.len() == spaces
+    // Cmd+K takes its place, and it doesn't come back after.
+    does(mut s, .AskDeleteSpace)
+    does(mut s, .PaletteToggle)
+    does(mut s, .PaletteClose)
+    assert s.sheet.is_none()
+    step(mut w, s)
+    assert w.rect_of(sheet_id()).is_none()
+    // Only a press on the red button does it.
+    does(mut s, .AskDeleteSpace)
+    step(mut w, s)
+    let .Some(red) = w.rect_of(sheet_id().child("actions").child("do")) else { assert false; return }
+    put_in(mut w, mut s, .Down { x: red.x + 9.0, y: red.y + 9.0 })
+    put_in(mut w, mut s, .Up { x: red.x + 9.0, y: red.y + 9.0 })
+    assert s.browser.workspace.spaces.len() == spaces - 1
+}
+
+test "the Downloads sheet lists the newest first, with what each came to" {
+    let s = windowed()
+    s.browser.downloads = [
+        DownloadItem { guid: "a", filename: "notes.pdf", received: 2_600_000, total: 2_600_000, state: .Completed }
+        DownloadItem { guid: "b", filename: "routes.gpx", received: 50, total: 200, state: .InProgress }
+        DownloadItem { guid: "c", filename: "big.zip", state: .Canceled }
+    ]
+    assert download_note(s.browser.downloads[0]) == "2.4 MB" && download_note(s.browser.downloads[1]) == "25%" && download_note(s.browser.downloads[2]) == "Canceled"
+    does(mut s, .Sheet(.Downloads))
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    step(mut w, s)
+    let file = sheet_id().child("detail").child("file")
+    assert w.rect_of(file.index(2)).is_some() && w.rect_of(file.index(3)).is_none() && w.rect_of(sheet_id().child("actions").child("do")).is_none()
+}
