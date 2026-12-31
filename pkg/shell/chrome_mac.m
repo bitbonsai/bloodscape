@@ -1,6 +1,6 @@
-// The top of the window for a location bar that lies where macOS has its title bar, and the window's corners.
-// Minimal Objective-C is required here because pkg/ui has no way to say which part of its view moves the window or how round it is,
-// and Blood FFI cannot answer an Objective-C message.
+// The top of the window for a location bar that lies where macOS has its title bar, the window's corners, and what its glass is made of.
+// Minimal Objective-C is required here because pkg/ui has no way to say which part of its view moves the window, how round it is or which
+// material it has, and Blood FFI cannot answer an Objective-C message.
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #include <stdint.h>
@@ -24,6 +24,11 @@ static BOOL tighten(NSWindow *win) {
         CGFloat y = NSMidY(b.frame);
         at[i] = NSMakePoint(NSMidX(b.frame), bar.flipped ? y : NSHeight(bar.bounds) - y);
     }
+    // pkg/ui's glass is that of a sidebar, which hides most of the desktop on a dark system and all of it on a light one. Only this one and
+    // HUDWindow show its colours on both, and on this one words can still be read over a white desktop. pkg/ui keeps the rest: it blurs what is
+    // behind the window, and goes flat while another window is in front.
+    for (NSView *v in win.contentView.subviews)
+        if ([v isKindOfClass:NSVisualEffectView.class]) ((NSVisualEffectView *)v).material = NSVisualEffectMaterialFullScreenUI;
     win.toolbar = nil;
     for (NSUInteger i = 0; i < 3; i++) {
         NSView *b = [win standardWindowButton:(NSWindowButton)i], *bar = b.superview;
