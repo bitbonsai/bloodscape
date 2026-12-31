@@ -105,7 +105,7 @@ class SiteHandler(http.server.BaseHTTPRequestHandler):
 
 def run_probe(probe_bin, browser_bin, data_dir, url, png_path, extra_args):
     env = os.environ.copy()
-    env["NAVITA_DATA_DIR"] = str(data_dir)
+    env["BLOODSCAPE_DATA_DIR"] = str(data_dir)
     cmd = [str(probe_bin), "--browser", str(browser_bin), url, str(png_path)] + extra_args
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
     if res.returncode != 0:

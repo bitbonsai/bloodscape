@@ -71,9 +71,43 @@ test "cookie AES-256-GCM seal/open authenticates full security metadata and reje
     }
 }
 
+test "a cookie saved with the v2 AAD of the old name still opens, and is sealed as v3 from then on" {
+    provide { std.sys.Random.Live, crypto.Unaudited } {
+        let key = test_key(0xA5)
+        let c = StoredCookie {
+            domain: "example.com", path: "/", name: "sid", value: "alice", partition: "https://top.example",
+            host_only: true, secure: true, http_only: true, same_site: "Lax", expires: 1_900_000_000,
+            cross_site_ancestor: true, source_scheme: "Secure",
+        }
+        // Written out, so that a change to what saved cookies are bound to fails here.
+        let bound = "1|11:example.com|1:/|3:sid|19:https://top.example|3:Lax|6:Secure|f=15|e=1900000000"
+        let v2 = std.bytes.of_str("navita:cookie:v2|$bound")
+        let v3 = std.bytes.of_str("bloodscape:cookie:v3|$bound")
+        let nonce: [u8; 12] = [7u8; 12]
+        let old: Vec<u8> = []
+        for b in nonce { old.push(b) }
+        crypto.Crypto.aes_gcm_seal_into(key[0..32], nonce, v2, std.bytes.of_str("alice"), mut old)?
+        assert open_cookie_value(key, 1, c, old)? == "alice"
+
+        // The old version is as strict about the key, the profile and the flags.
+        assert (try open_cookie_value(test_key(0x5A), 1, c, old)).is_err()
+        assert (try open_cookie_value(key, 2, c, old)).is_err()
+        let open_to_scripts = c.clone(); open_to_scripts.http_only = false
+        assert (try open_cookie_value(key, 1, open_to_scripts, old)).is_err()
+
+        let new = seal_cookie_value(key, 1, c)?
+        for i in 0..12 { nonce[i] = new[i] }
+        let plain: Vec<u8> = []
+        assert (try crypto.Crypto.aes_gcm_open_into(key[0..32], nonce, v2, new[12..new.len()], mut plain)).is_err()
+        plain.clear()
+        crypto.Crypto.aes_gcm_open_into(key[0..32], nonce, v3, new[12..new.len()], mut plain)?
+        assert std.bytes.eq(plain, std.bytes.of_str("alice"))
+    }
+}
+
 test "bsqlite WAL profile DB keeps cross_site_ancestor variants distinct and propagates errors" {
     provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited } {
-        let root = "/navita-test-db"
+        let root = "/bloodscape-test-db"
         let key = test_key(0x33)
         let secret_val_a = "ULTRA_SECRET_SAME_SITE_ANCESTOR"
         let secret_val_b = "ULTRA_SECRET_CROSS_SITE_ANCESTOR"
@@ -215,7 +249,7 @@ test "site icons over the limits aren't written, and rows that make no sense are
 
 test "Keychain errors propagate without overwriting keys and block destructive writeback" {
     provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
-        let root = "/navita-key-err"
+        let root = "/bloodscape-key-err"
         let store = ProfileDiskStore.new(root)
         let cookies: Vec<StoredCookie> = [
             StoredCookie { domain: "app.example", name: "acct", value: "alice", expires: 1_900_000_000 },
@@ -247,13 +281,13 @@ test "StoreOpen distinguishes missing vs corrupt registry and lazy merge rejects
         assert ProfileDiskStore.open("/does-not-exist") is .Missing
 
         // Corrupt profiles.json is .Corrupt (never silently treated as .Missing).
-        let bad_root = "/navita-corrupt-reg"
+        let bad_root = "/bloodscape-corrupt-reg"
         let _ = try std.sys.Fs.make_dir_all(bad_root)
         let _ = try std.sys.Fs.write_atomic(profiles_json_path(bad_root), std.bytes.of_str("{not valid json"))
         assert ProfileDiskStore.open(bad_root) is .Corrupt
 
         // Unsupported newer schema version is .Corrupt.
-        let future_root = "/navita-future-reg"
+        let future_root = "/bloodscape-future-reg"
         let _ = try std.sys.Fs.make_dir_all(future_root)
         let _ = try std.sys.Fs.write_atomic(
             profiles_json_path(future_root),
@@ -262,7 +296,7 @@ test "StoreOpen distinguishes missing vs corrupt registry and lazy merge rejects
         assert ProfileDiskStore.open(future_root) is .Corrupt
 
         // Lazy merge rejects a profile snapshot whose space ID collides with an existing profile's space.
-        let col_root = "/navita-collide"
+        let col_root = "/bloodscape-collide"
         let w = Workspace.new()
         let p1 = w.profiles[0].id
         let s1 = w.spaces[0].id
@@ -295,14 +329,14 @@ test "sanitize_export_url redacts OAuth fragments, percent-encoded secret query 
 test "orphaned profiles dir without profiles.json returns Corrupt, invalid localStorage blocks writeback, and last_space_id persists" {
     provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
         // Orphaned profiles/1/profile.sqlite without profiles.json MUST return .Corrupt, never .Missing!
-        let orphan_root = "/navita-orphan"
+        let orphan_root = "/bloodscape-orphan"
         let _ = save_profile_storage_db(orphan_root, 1, [
             StoredOriginStorage { origin: "https://app.example", items_json: "{\"k\":\"v\"}" },
         ])
         assert ProfileDiskStore.open(orphan_root) is .Corrupt
 
         // Corrupt / injected localStorage JSON row fails load_storage and blocks writeback!
-        let inj_root = "/navita-inj"
+        let inj_root = "/bloodscape-inj"
         let store_inj = ProfileDiskStore.new(inj_root)
         {
             let db = open_profile_db(inj_root, 1)?
@@ -318,7 +352,7 @@ test "orphaned profiles dir without profiles.json returns Corrupt, invalid local
         assert validate_storage_items_json("{\"bad\":123}").is_none()
 
         // Persisting and restoring each profile's last_space_id across restarts.
-        let sp_root = "/navita-last-space"
+        let sp_root = "/bloodscape-last-space"
         let w = Workspace.new()
         let p1 = w.profiles[0].id
         let .Some(s1_second) = w.create_space(p1, "Reading", "book", 0x10B981) else { assert false; return }
@@ -341,7 +375,7 @@ test "orphaned profiles dir without profiles.json returns Corrupt, invalid local
 
 test "lazy SpacesIndex loads only active Profile on startup and keeps two Profiles isolated after restart" {
     provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
-        let root = "/navita-lazy-test"
+        let root = "/bloodscape-lazy-test"
         let w = Workspace.new()
         let p1 = w.profiles[0].id
         let s1 = w.spaces[0].id

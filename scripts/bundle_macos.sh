@@ -2,7 +2,7 @@
 # Package shell and browser binaries into a local macOS app bundle (out/Bloodscape.app).
 set -euo pipefail
 
-SHELL_BIN="out/navita"
+SHELL_BIN="out/bloodscape"
 BROWSER_BIN="out/blood-browser"
 RTC_LIB="out/libdatachannel.dylib"
 OUT_APP="out/Bloodscape.app"
@@ -13,9 +13,9 @@ SIGN_ID="${BLOODSCAPE_SIGN_ID:-}"
 
 usage() {
     cat <<EOF
-usage: $0 [--shell PATH | --navita PATH] [--browser PATH] [--rtc-lib PATH] [--out PATH] [--version VER] [--sign IDENTITY]
+usage: $0 [--shell PATH] [--browser PATH] [--rtc-lib PATH] [--out PATH] [--version VER] [--sign IDENTITY]
 
-Packages the native shell (default: out/navita) and browser engine (default: out/blood-browser)
+Packages the native shell (default: out/bloodscape) and browser engine (default: out/blood-browser)
 into a signed macOS application bundle (default: out/Bloodscape.app). With the WebRTC library that
 pkg/webrtc/build_lib.py makes (default: out/libdatachannel.dylib) pages can make calls; without it they can't.
 
@@ -29,7 +29,7 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --shell|--navita) SHELL_BIN="$2"; shift 2 ;;
+        --shell) SHELL_BIN="$2"; shift 2 ;;
         --browser) BROWSER_BIN="$2"; shift 2 ;;
         --rtc-lib) RTC_LIB="$2"; shift 2 ;;
         --out) OUT_APP="$2"; shift 2 ;;

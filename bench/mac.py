@@ -147,7 +147,7 @@ def window(who, steps=(), wait=30):
     d = fresh()
     p = subprocess.Popen(chrome('--window-size=1200,864', SITES[0], data=d), **quiet) if who == 'Chrome' else subprocess.Popen(
         [probe, '--browser', browser, SITES[0], d + '/x.png', *steps, 'wait', '90000'],
-        env=dict(os.environ, HOME=d, TMPDIR=d, NAVITA_TABS='none', NAVITA_SIDEBAR='1'), **quiet)
+        env=dict(os.environ, HOME=d, TMPDIR=d, BLOODSCAPE_TABS='none', BLOODSCAPE_SIDEBAR='1'), **quiet)
     time.sleep(wait)
     r = look(p.pid)
     stop(p)
@@ -159,7 +159,7 @@ def drive(url, *steps, data=None):
     d = data or fresh()
     at = time.time()
     p = subprocess.Popen([probe, '--browser', browser, url, d + '/x.png', *steps], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                         text=True, env=dict(os.environ, HOME=d, TMPDIR=d, NAVITA_TABS='none', NAVITA_SIDEBAR='1'))
+                         text=True, env=dict(os.environ, HOME=d, TMPDIR=d, BLOODSCAPE_TABS='none', BLOODSCAPE_SIDEBAR='1'))
     said = [((time.time() - at) * 1000, line) for line in p.stderr]
     p.wait()
     return said

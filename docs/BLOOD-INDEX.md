@@ -1,17 +1,17 @@
-# Navita Opportunity Index: Blood Ecosystem & Memory-Saving Playbook
+# Bloodscape Opportunity Index: Blood Ecosystem & Memory-Saving Playbook
 
 *Living index — updated whenever we check `anomalyco/blood` releases/packages, macOS frameworks, or memory-saving patterns. Check this before building new subsystems so we reuse Blood's std/pkg libraries and avoid Chromium-scale bloat.*
 
 **Last updated:** 2026-12-30  
-**Navita Blood toolchain:** **`v0.0.28`** (published 2026-12-30, the latest upstream release on the date above — releases drop roughly daily!).
+**Bloodscape Blood toolchain:** **`v0.0.28`** (published 2026-12-30, the latest upstream release on the date above — releases drop roughly daily!).
 
 ---
 
 ## 1. Blood First-Party Packages (`github.com/anomalyco/blood/tree/main/pkg`)
 
-Blood bundles first-party libraries directly in `anomalyco/blood/pkg/` (no external registry). High-value packages for Navita:
+Blood bundles first-party libraries directly in `anomalyco/blood/pkg/` (no external registry). High-value packages for Bloodscape:
 
-| Package | What it gives us | Navita use case |
+| Package | What it gives us | Bloodscape use case |
 |---|---|---|
 | **`pkg/bsqlite`** | Pure-Blood SQLite 3 reader, transaction engine, WAL writer | **Profiles on disk** (cookies, history, bookmarks, permissions, archive) — replaces the 16 MB JSON file with zero C deps |
 | **`pkg/cache`** | Pure-Blood O(1) LRU, Window-TinyLFU, **weighted byte-capacity bounds**, TTL/TTI expiration | **Memory caps** on decoded images, glyphs/fonts, HTTP cache, and tile caches in page & network processes |
@@ -33,7 +33,7 @@ Blood bundles first-party libraries directly in `anomalyco/blood/pkg/` (no exter
 
 Checked against the release notes of [`v0.0.27`](https://github.com/anomalyco/blood/releases/tag/v0.0.27) and [`v0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28), their `UPGRADE.md` and the source at the tag. Speedups are upstream's claims, not measured here.
 
-| Addition | What it is | For Navita |
+| Addition | What it is | For Bloodscape |
 |---|---|---|
 | **`tls.awslc`, `crypto.awslc`** (`v0.0.28`) | AWS-LC linked statically, as a backend for `tls.Tls` and `crypto.Crypto`. Runs on macOS too, and replaces `tls.openssl` and `crypto.openssl`. Needs `allow_ffi` | Not used. The network process does TLS in `pkg/tls12`. `tls.awslc` speaks TLS 1.3 only, so it can't replace that alone: sites on TLS 1.2 would stop loading |
 | **`motion.WheelEase`** (`v0.0.28`) | Smooth scrolling for wheels that turn in notches. `ui.Scroll` and `ui.List` use it by themselves; `ui.Input.Wheel` gains `notch` and `page` | The window's own lists get it for free. Pages still get raw wheel steps: easing them would be work in `pkg/shell` |
@@ -45,15 +45,15 @@ Checked against the release notes of [`v0.0.27`](https://github.com/anomalyco/bl
 
 What this upgrade asked of our code, and will ask of new code:
 - **Every root `Grant` names its `source`**, such as `.Blood`.
-- **`bsqlite` needs the `.Random` capability.** SQL `random()` and `randomblob()` fail until the database is seeded. Navita calls neither.
-- **Code that uses `http`'s client or `tls.io` must declare `needs { tls.Tls }`** and pick a backend at `main`. Navita uses only their parsers, HTTP/2 headers and WebSocket framing, so nothing changed.
+- **`bsqlite` needs the `.Random` capability.** SQL `random()` and `randomblob()` fail until the database is seeded. Bloodscape calls neither.
+- **Code that uses `http`'s client or `tls.io` must declare `needs { tls.Tls }`** and pick a backend at `main`. Bloodscape uses only their parsers, HTTP/2 headers and WebSocket framing, so nothing changed.
 - **`Vec.filled` and the like need `T: std.Clone`**, and a typed C pointer must come from `std.ffi`.
 
 ### New in `v0.0.26`
 
-Checked against the [release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.26), its `api-diff.txt` and the source at the tag. Navita uses none of it yet.
+Checked against the [release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.26), its `api-diff.txt` and the source at the tag. Bloodscape uses none of it yet.
 
-| Addition | What it is | For Navita |
+| Addition | What it is | For Bloodscape |
 |---|---|---|
 | **`ui.HostCap.QuadFrost`** | Tells whether the host can blur behind single overlay quads (`Style.frost`). **macOS only**, at most 8 per frame, blurs the window's own base layer | Frosted menus, peeks and popovers in the window chrome. Not for a page's `backdrop-filter`: that stays in `pkg/compositor` |
 | **`View.on_right_click`** (with `ui.engine.Action.Secondary`) | A right-click handler on any view, with a route of its own apart from the primary action | Right-click on sidebar tabs and toolbar buttons |
@@ -69,7 +69,7 @@ What the upgrade asked of our code, and will ask of new code:
 - **Numbers and booleans out of `get_view` are plain values.** `.to_owned()` on them is an error now.
 - **A generic value passed by `move` to a callback needs `T: std.Storable`.**
 - **`{ CONST }` in a pattern always binds a new name, silently.** Write `{ name: CONST }` to compare.
-- **`wyhash` digests changed and `kv` files of older versions are refused.** Navita stores neither.
+- **`wyhash` digests changed and `kv` files of older versions are refused.** Bloodscape stores neither.
 
 **Watchlist for upcoming Blood releases (`v0.0.29+`):**
 - `pkg/ui`: extra accessibility roles (links, headings, tables), file drop, custom macOS menus, Linux IME/Wayland improvements.
@@ -91,9 +91,9 @@ Instead of bundling multi-hundred-MB C++ libraries like Chromium:
 
 ---
 
-## 3. Memory-Saving Playbook (Lessons from myArc + Navita-Specific Wins)
+## 3. Memory-Saving Playbook (Lessons from myArc + Bloodscape-Specific Wins)
 
-*Goal: keep Navita's RAM as low as possible without compromising responsiveness, tracked in `docs/benchmarks/bench1.md`, `bench2.md`, … after every wave.*
+*Goal: keep Bloodscape's RAM as low as possible without compromising responsiveness, tracked in `docs/benchmarks/bench1.md`, `bench2.md`, … after every wave.*
 
 ### Patterns proven in `~/bit/myarc` (concepts only, no code copied)
 1. **Dormant-by-default tabs, Pins & Favorites:** Restored tabs and Pins start **dormant** (metadata only: URL, title, favicon, Space ID, scroll offset — **0 processes, 0 MiB RAM**) and spawn a page process only when clicked.
@@ -101,7 +101,7 @@ Instead of bundling multi-hundred-MB C++ libraries like Chromium:
 3. **Auto-Archive with browser-open clock:** Automatically archive inactive temporary ("Today") tabs after a configurable interval measured only in **browser-open seconds** (monotonic clock, capped at 10 min per tick so a sleeping Mac doesn't expire tabs). Skip foreground/split tabs, audio-playing tabs, captured/PiP tabs, and `beforeunload` pages. Archiving kills the page process completely while keeping the tab searchable and 1-click restorable.
 4. **Sidebar virtualization & bounded parser allocations:** Virtualize long tab/archive lists and never spawn renderers for hidden Pins.
 
-### Navita-specific memory levers (beyond Chromium/myArc)
+### Bloodscape-specific memory levers (beyond Chromium/myArc)
 1. **3-tier tab lifecycle:**
    - **Active (foreground):** full Metal layer tree + page worker.
    - **Warm / Background (immediate on tab hide):** immediately send `encode_clear` / drop Metal GPU textures (**saves ~24–64 MiB VRAM per hidden tab**), trim decoded bitmap & paint tile caches via `pkg/cache` weighted byte limits, and throttle timers — keeping DOM/JS state alive for instant switch-back.
