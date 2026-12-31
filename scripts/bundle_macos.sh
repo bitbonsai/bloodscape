@@ -18,6 +18,7 @@ usage: $0 [--shell PATH] [--browser PATH] [--rtc-lib PATH] [--out PATH] [--versi
 Packages the native shell (default: out/bloodscape) and browser engine (default: out/blood-browser)
 into a signed macOS application bundle (default: out/Bloodscape.app). With the WebRTC library that
 pkg/webrtc/build_lib.py makes (default: out/libdatachannel.dylib) pages can make calls; without it they can't.
+The lists of Shields come from resources/blocklists; fetch_blocklists.sh gets them when they are missing or old.
 
 Signing identity resolution:
   1. --sign IDENTITY
@@ -66,6 +67,15 @@ if [ -f "$RTC_LIB" ]; then
 else
     echo "bundle_macos.sh: note: no $RTC_LIB; this app has no WebRTC" >&2
 fi
+
+# EasyList and EasyPrivacy: files of their own, with their own licence.
+SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
+LISTS_SRC="$SCRIPTS_DIR/../resources/blocklists"
+"$SCRIPTS_DIR/fetch_blocklists.sh"
+mkdir -p "$RESOURCES_DIR/blocklists"
+for list in easylist.txt easyprivacy.txt LICENSE.easylist.txt; do
+    install -m 0644 "$LISTS_SRC/$list" "$RESOURCES_DIR/blocklists/$list"
+done
 
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
