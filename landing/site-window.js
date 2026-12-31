@@ -1,11 +1,17 @@
 // The film as a page in the browser. On the third beat the whole scene shrinks into the window's page area while
 // the window forms around it. From then on the scene is a tab there: its two canvases are copied frame by frame,
-// so the window's own menus, blur and tabs work over it. ?before in the address shows the earlier version.
+// so the window's own menus, blur and tabs work over it.
 (() => {
   'use strict';
   const {film} = window, frame = document.querySelector('.desk iframe');
-  if (!film || !frame || !document.documentElement.classList.contains('tab')) return;
-  const {hero, orb, view} = film, body = document.body;
+  const body = document.body;
+  if (!film) {
+    // Without WebGL there is no film, and the hero would cover the page for good.
+    document.querySelector('#hero').classList.add('landed');
+    body.classList.add('formed');
+    return;
+  }
+  const {hero, orb, view} = film;
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   let pane, tab, scene, inkCopy, badgeCopy, hello, scale = 1, ox = 0, oy = 0, on = true;
   let landed = hero.classList.contains('landed'), moving = 0;
@@ -163,6 +169,6 @@
   // Scrolling on means the visitor wants the page.
   addEventListener('scroll',()=>{ if (!landed && !moving && scrollY>24) { hurry = true; film.skip(); } },{passive:true});
   addEventListener('resize',()=>{ if (moving && pane) settle(); else fit(); });
-  if (landed) { body.classList.add('formed'); film.remote(true); loaded.then(fit); }
+  if (landed) { body.classList.add('formed'); film.remote(true); loaded.then(() => { fit(); film.redraw(); }); }
   else if (film.done) view.third();
 })();

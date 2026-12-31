@@ -1,19 +1,14 @@
 // The welcome screen of the onboarding (v4), for a page that goes on below it: the film, the ink behind it,
 // the title, the line that types itself and the slash. The film covers the whole screen (#frame). When the
-// camera pulls back, everything outside the badge is clear, so the page shows around it. Everything here
+// camera pulls back, everything outside the badge is clear, so the ink shows around it. Everything here
 // stops drawing and playing while the top of the page is out of view.
 (() => {
   'use strict';
   const hero = document.querySelector('#hero');
   const $ = sel => hero.querySelector(sel);
-  // With .tab on <html> the scene ends up as a page inside the browser below. site-window.js takes it there:
-  // it copies each frame through these hooks, and sends the pointer back.
-  const inTab = document.documentElement.classList.contains('tab');
+  // The scene ends up as a page inside the browser below. site-window.js takes it there: it copies each frame
+  // through these hooks, and sends the pointer back.
   const view = {};
-  if (inTab) {
-    hero.prepend(document.querySelector('#ink'));
-    document.querySelector('.desk').after($('#film-tools'));
-  }
   new MutationObserver(tell).observe(hero,{attributes:true,attributeFilter:['class']});
   function tell() { document.body.dataset.hero = hero.className; }
   tell();
@@ -78,7 +73,6 @@
   function beats() {
     if (done) return;
     const t = clock(), before = typed;
-    if (!film && scrollY>40) hero.classList.add('open');
     if (t>=5.42) hero.classList.add('titled');
     if (t>6.1) hero.classList.add('typing');
     while (typed<letters.length && t>=at[typed]) letters[typed++].classList.add('in');
@@ -100,7 +94,7 @@
     done = false;
     typed = 0;
     for (const u of letters) u.classList.remove('in');
-    hero.classList.remove('titled','typing','rest','cut','done','open');
+    hero.classList.remove('titled','typing','rest','cut','done');
   }
 
   // Velvet base, ink drifting through it, and the badge backlit when it lands.
@@ -125,13 +119,13 @@
       ' float crest=0.;if(Z>0.&&Z<3.2){vec2 v=p-B.xy*a;float dd=length(v)/B.z,fr=1.+4.4*(1.-exp(-Z*.62)),wd=.20+.16*Z,o=(dd-fr)/wd,am=smoothstep(0.,.05,Z)*exp(-Z*1.15)*smoothstep(3.2,2.4,Z);',
       '  float wv=exp(-o*o)-.55*exp(-(o+1.7)*(o+1.7));p-=normalize(v+1e-5)*wv*am*.12;crest=am*(exp(-o*o*2.2)+.4*exp(-(o+3.3)*(o+3.3)*2.));u=p/a;}',
       ' float d=length(p-B.xy*a)/B.z;',
-      ' vec2 e=(p-vec2(.5*a.x,'+(inTab?'.36':'.2')+'))*vec2(.95,1.15);',
+      ' vec2 e=(p-vec2(.5*a.x,.36))*vec2(.95,1.15);',
       ' vec3 col=M.y*mix(vec3(.070,.004,.018),vec3(.33,.024,.078),exp(-dot(e,e)*3.4))+(1.-min(M.y,1.))*vec3(.032,.02,.024);',
       // ink: two warps moving against each other, so it curls instead of sliding
       ' vec2 w=p*2.1+vec2(0.,-T*.018);vec2 q=vec2(f(w+T*.031),f(w+vec2(5.2,1.3)-T*.026));',
       ' vec2 r=vec2(f(w+3.2*q+vec2(1.7,9.2)+T*.022),f(w+3.2*q+vec2(8.3,2.8)-T*.018));float v=f(w+2.8*r);',
       ' float body=smoothstep(.36,.74,r.x),fil=pow(max(0.,1.-abs(v-.48)*8.),2.4);',
-      ' vec2 k=(p-vec2(.5*a.x,'+(inTab?'.72':'.41')+'))*vec2(1.5,3.6);float calm=1.-.94*exp(-dot(k,k)*1.7);',
+      ' vec2 k=(p-vec2(.5*a.x,.72))*vec2(1.5,3.6);float calm=1.-.94*exp(-dot(k,k)*1.7);',
       ' col+=M.x*calm*(body*vec3(.46,.02,.065)+fil*body*vec3(.52,.05,.075));',
       ' float o=max(d-1.,0.);col+=M.z*E*(exp(-o*mix(15.,5.,E))*vec3(.9,.16,.16)+exp(-o*mix(5.,1.5,E))*vec3(.46,.025,.07))*mix(1.,calm,.55);',
       ' col*=1.-.3*smoothstep(.45,1.05,length((u-.5)*vec2(1.1,1.)));',
@@ -920,6 +914,8 @@
     get failed() { return failed; },
     skip() { if (!done && ready) finish(); },
     remote(on) { remote=on; release(); },
+    // Without motion each picture is drawn once. A copy that comes later needs it again.
+    redraw() { if (ready && paused && !film) { draw(); ink.go(true); } },
     away(on) { if (away!==on) { away=on; sleepOrWake(); } },
     wake() { if (blocked && audible) setSound(true); },
     look, release,

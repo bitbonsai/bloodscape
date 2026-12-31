@@ -3,7 +3,6 @@
   'use strict';
   const $ = sel => document.querySelector(sel);
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  new IntersectionObserver(([e]) => $('#nav').classList.toggle('solid', !e.isIntersecting), {rootMargin:'-120px 0px 0px'}).observe($('#hero'));
   function whenSeen(el, run) {
     new IntersectionObserver((entries, seen) => { if (entries[0].isIntersecting) { seen.disconnect(); run(); } }, {threshold:.4}).observe(el);
   }
