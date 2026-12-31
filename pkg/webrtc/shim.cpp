@@ -280,9 +280,15 @@ API int bsrtc_channel_send(int id, const char *data, size_t len, int binary) {
     });
 }
 
-// Bytes of all data channels of a connection that have left the library's own queue, which has no limit.
-API int64_t bsrtc_sent(int id) {
-    try { return int64_t(find(peers, id)->bytesSent()); } catch (...) { return 0; }
+// Messages and bytes that wait in the connection's queue for data channels: the real ones, of all channels, also closed
+// ones, with what opens and closes them. The library takes any number, so whoever sends has to look here first.
+API int bsrtc_queued(int id, uint64_t *two) {
+    return guard([&] {
+        auto q = find(peers, id)->queued();
+        two[0] = q.first;
+        two[1] = q.second;
+        return 0;
+    });
 }
 
 API int bsrtc_channel_stream(int id) {

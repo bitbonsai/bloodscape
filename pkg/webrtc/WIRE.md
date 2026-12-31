@@ -82,5 +82,6 @@ Limits, checked by the window: 16 connections, 64 tracks and 256 data channels t
 an `sdp`, 32 ICE server addresses. A turn of the window takes at most 512 events or 1 MiB of a call, and what waits for a
 page beyond 32 MiB ends the connection it came from. Events about devices and states are never dropped.
 The window keeps about 1 MiB of answers that it can't pass on. Until it can, it only does what ends something (`close`,
-`dcclose`, `end`, `stop`, `enable` off); the rest waits in order, 16 MiB at most. Of what a page sends, 16 MiB over all its
-channels may be on their way; more ends the connection.
+`dcclose`, `end`, `stop`, `enable` off); the rest waits in order, 16 MiB at most. Of what a page sends, 16 MiB and
+65536 messages may wait to leave over all its channels, those that open and close one included; more ends the
+connection. Closing never has to wait for room.

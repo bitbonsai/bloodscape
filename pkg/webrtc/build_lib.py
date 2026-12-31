@@ -23,14 +23,45 @@ SOURCES = {
     "libdatachannel": ("https://github.com/paullouisageneau/libdatachannel", "v0.25.0", "af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc"),
     "mbedtls": ("https://github.com/Mbed-TLS/mbedtls", "v3.6.5", "e185d7fd85499c8ce5ca2a54f5cf8fe7dbe3f8df"),
 }
-# The only changes to the sources, both for data that is added to a call that had none.
+# The only changes to the sources. The first two are for data that is added to a call that had none.
 # - The library starts SCTP at the other side's offer, finds no answer of ours to go by, and ends the connection. It has to
 #   wait for the answer.
 # - What the other side sent before that is replayed as soon as we listen, and waits there for our own first packet, which
 #   is only sent after that, by the same thread: that thread, the window's, would stand still forever. We send first. What
 #   comes in between is kept for us.
+# - Its queue for data channels has no limit and can't be looked at. `queued` tells how many messages wait in it, and their
+#   bytes. It counts all kinds of them: what opens and closes channels takes room too.
+# - usrsctp below it says that it is full only by bytes and by chunks that are ready to go. Messages that aren't chunks yet
+#   are forgotten there, though its own blocking calls count them, so it took a million short ones. Now they count, and the
+#   queue above, which has our limit, gets the rest.
 PATCHES = {
+    "deps/usrsctp/usrsctplib/netinet/sctp_output.c": [
+        ("""		if ((SCTP_SB_LIMIT_SND(so) < (amount + inqueue_bytes + asoc->sb_send_resv)) ||
+		    (asoc->chunks_on_out_queue >= SCTP_BASE_SYSCTL(sctp_max_chunks_on_queue))) {""", """		if ((SCTP_SB_LIMIT_SND(so) < (amount + inqueue_bytes + asoc->sb_send_resv)) ||
+		    ((asoc->chunks_on_out_queue + asoc->stream_queue_cnt) >= SCTP_BASE_SYSCTL(sctp_max_chunks_on_queue))) {"""),
+    ],
+    "include/rtc/peerconnection.hpp": [
+        ("""	size_t bytesSent();
+""", """	size_t bytesSent();
+	std::pair<size_t, size_t> queued();
+"""),
+    ],
+    "src/peerconnection.cpp": [
+        ("""size_t PeerConnection::bytesSent() {""", """std::pair<size_t, size_t> PeerConnection::queued() {
+	auto sctpTransport = impl()->getSctpTransport();
+	return sctpTransport ? sctpTransport->queued() : std::make_pair(size_t(0), size_t(0));
+}
+
+size_t PeerConnection::bytesSent() {"""),
+    ],
+    "src/impl/sctptransport.hpp": [
+        ("""	size_t bytesSent();
+""", """	size_t bytesSent();
+	std::pair<size_t, size_t> queued() const { return {mSendQueue.size(), mSendQueue.amount()}; }
+"""),
+    ],
     "src/impl/sctptransport.cpp": [
+        ("""mSendQueue(0, message_size_func),""", """mSendQueue(0, [](const message_ptr &m) { return m->size(); }),"""),
         ("""	registerIncoming();
 	connect();
 }""", """	connect();

@@ -5,6 +5,7 @@
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef void (*Callback)(int pc, int kind, int number, int64_t a, const void *data, size_t len);
 #define CALLS(X) \
@@ -20,7 +21,7 @@ typedef void (*Callback)(int pc, int kind, int number, int64_t a, const void *da
     X(int, wants_offer, (int)) \
     X(int, channel, (int, const char *, size_t, const char *, size_t, int, int, int, int, int)) \
     X(int, channel_send, (int, const char *, size_t, int)) \
-    X(int64_t, sent, (int)) \
+    X(int, queued, (int, uint64_t *)) \
     X(int, channel_stream, (int)) \
     X(int, channel_close, (int, int)) \
     X(int, track, (int, const char *, size_t)) \
@@ -186,6 +187,7 @@ static void told(int pc, int kind, int number, int64_t a, const void *data, size
             return;
         }
         RtcContext *c = look(peers, (uint64_t)pc);
+        while (kind == MESSAGE && c.stalls) usleep(1000);
         [c say:(uint32_t)kind pc:pc id:number a:a data:len ? [NSData dataWithBytes:data length:len] : nil];
     }
 }
@@ -332,7 +334,15 @@ int32_t bloodscape_rtc_channel(int32_t pc, const uint8_t *label, size_t label_le
     return ready ? lib.channel(pc, (const char *)label, label_len, (const char *)protocol, protocol_len, (int)ordered, (int)negotiated, life, tries, stream) : -1;
 }
 int32_t bloodscape_rtc_channel_send(int32_t dc, const uint8_t *data, size_t len, uint32_t binary) { return ready ? lib.channel_send(dc, (const char *)data, len, (int)binary) : -1; }
-uint64_t bloodscape_rtc_sent(int32_t pc) { return ready ? (uint64_t)MAX(lib.sent(pc), 0) : 0; }
+typedef struct { uint64_t messages, bytes; } Queued;
+void bloodscape_rtc_queued(int32_t pc, Queued *q) {
+    uint64_t two[2] = { 0, 0 };
+    if (ready) lib.queued(pc, two);
+    *q = (Queued){ two[0], two[1] };
+}
+// While `on`, the first message that comes holds up the library's thread, so nothing more is read from the connection and
+// the other side soon can't send. Only between two connections of one test, and off again before anything is closed.
+void bloodscape_rtc_stall(uint64_t context, uint32_t on) { @autoreleasepool { ((RtcContext *)look(contexts, context)).stalls = on != 0; } }
 int32_t bloodscape_rtc_channel_stream(int32_t dc) { return ready ? lib.channel_stream(dc) : -1; }
 void bloodscape_rtc_channel_close(int32_t dc, uint32_t drop) { if (ready) lib.channel_close(dc, (int)drop); }
 

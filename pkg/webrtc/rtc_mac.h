@@ -17,6 +17,8 @@ enum { CANDIDATE = 1, STATE, ICE, GATHERING, SIGNALING, CHANNEL, OPEN, MESSAGE, 
 @property(strong) NSData *salt;
 // Milliseconds that made-up devices take to be allowed and to start, 0 for real ones. Tests only.
 @property uint32_t pretends;
+// Its messages aren't taken from the connection: a receiver that has stopped. Tests only.
+@property _Atomic BOOL stalls;
 // How many microphones and cameras are open, or about to be. Only the owner of the devices changes them.
 @property(readonly) _Atomic int *mics, *cameras;
 - (void)say:(uint32_t)kind pc:(int)pc id:(int)number a:(int64_t)a data:(NSData *)data;

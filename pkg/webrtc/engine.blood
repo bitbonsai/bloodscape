@@ -14,9 +14,10 @@ priv const MAX_TURN_EVENTS: u64 = 512
 priv const MAX_TURN_BYTES: u64 = 1_048_576
 /// With this much to tell and nobody asking, nothing is taken on that would add to it.
 priv const MAX_OUT: u64 = 1_048_576
-/// Bytes that a page may have on their way through its data channels. Pages keep to half of that by themselves, so one that
-/// comes here isn't following the rules. The library would take any amount.
-priv const MAX_SENT: u64 = 16_777_216
+/// Bytes and messages that may wait in the queues of a page's connections, all together. Pages keep to half of the bytes by
+/// themselves. The library would take any amount, and an empty message costs it as much as a short one.
+priv const MAX_QUEUED_BYTES: u64 = 16_777_216
+priv const MAX_QUEUED_MESSAGES: u64 = 65_536
 /// What the window numbers itself starts here.
 priv const OURS: u32 = 1_048_576
 
@@ -33,8 +34,6 @@ priv struct Peer {
     /// Transceivers that have ended, by `mid`, and whether the other side has yet to hear of one.
     retired: Vec<str> = []
     ended: bool = false
-    /// Bytes that went to the library for its data channels, with what it says itself to open them.
-    handed: u64 = 0
 }
 
 /// A transceiver. The library knows it once it has a `mid`.
@@ -81,7 +80,8 @@ pub struct Engine {
     shown: Vec<(u32, u64)> = []
     out: Vec<str> = []
     out_bytes: u64 = 0
-    most_sent: u64 = MAX_SENT
+    most_bytes: u64 = MAX_QUEUED_BYTES
+    most_messages: u64 = MAX_QUEUED_MESSAGES
     room: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Requests for devices that macOS hasn't answered.
     asking: Vec<u64> = []
@@ -610,12 +610,34 @@ priv fn Engine.add_candidate(mut e: Engine, p: u64, req: u64, line: str, mid: st
 
 // -- Data channels -----------------------------------------------------------------------------------
 
+/// What waits in the queues of all connections of the page. Read from them, so what has left doesn't count any more, whatever
+/// it was, and what a closed channel left behind does.
+fn Engine.queued(e: Engine) -> Queued needs { Native } {
+    let all = Queued {}
+    for x in e.peers {
+        let one = Queued {}
+        Native.queued(x.native, mut one)
+        all.messages += one.messages
+        all.bytes += one.bytes
+    }
+    all
+}
+
+/// Whether one more message of `size` bytes may go into a queue. Nobody waits for room. Only what adds something asks: closing
+/// a channel or a connection never does.
+priv fn Engine.has_room(e: Engine, size: u64) -> bool needs { Native } {
+    let q = e.queued()
+    q.messages < e.most_messages && q.bytes + size <= e.most_bytes
+}
+
 priv fn Engine.open_pipe(mut e: Engine, op: std.json.Value, pc: u32) needs { Native } {
     let page = id_of(op, "dc")
     let .Some(p) = e.peer(pc) else { return }
     if page == 0 || page >= OURS || e.pipe(page).is_some() { return }
     let label = text(op, "label")
     let protocol = text(op, "protocol")
+    // The library sends both to the other side, through the same queue.
+    if !e.has_room(label.len() + protocol.len()) { e.fail_peer(p); return }
     let native = if e.pipes.len() >= MAX_PIPES || label.len() > 65535 || protocol.len() > 65535 { -1 } else {
         Native.channel(e.peers[p].native, std.bytes.of_str(label), std.bytes.of_str(protocol), if flag(op, "ordered") { 1 } else { 0 }, if flag(op, "negotiated") { 1 } else { 0 },
             (whole(op, "life", 0.0, 65535.0) ?? -1).to_i32(), (whole(op, "retx", 0.0, 65535.0) ?? -1).to_i32(), (whole(op, "id", 0.0, 65534.0) ?? -1).to_i32())
@@ -626,7 +648,6 @@ priv fn Engine.open_pipe(mut e: Engine, op: std.json.Value, pc: u32) needs { Nat
         return
     }
     e.peers[p].data = true
-    e.peers[p].handed += label.len() + protocol.len() + 12
     e.pipes.push(Pipe { page, pc, native })
 }
 
@@ -638,14 +659,9 @@ priv fn Engine.send(mut e: Engine, op: std.json.Value) needs { Native } {
     let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? return
     if bytes.len() > MAX_TEXT { return }
     let .Some(p) = e.peer(e.pipes[i].pc) else { return }
-    // All connections of the page together, and also what channels that are closed by now left in the queue.
-    let waits: u64 = 0
-    for x in e.peers { if x.handed != 0 { waits += x.handed.saturating_sub(Native.sent(x.native)) } }
-    if waits + bytes.len() > e.most_sent { e.fail_peer(p); return }
-    e.peers[p].handed += bytes.len()
+    if !e.has_room(bytes.len()) { e.fail_peer(p); return }
     let left = Native.channel_send(e.pipes[i].native, bytes, if flag(op, "bin") { 1 } else { 0 })
     if left < 0 {
-        e.peers[p].handed -= bytes.len()
         e.say("{\"ev\":\"dcerror\",\"dc\":$page,\"message\":${q(e.why())}}")
         return
     }
@@ -823,13 +839,13 @@ priv fn Engine.happened(mut e: Engine, x: Event) needs { Native } {
     else if x.kind == CHANNEL {
         let s = e.said(x.len.to_i32())
         let at = std.num.min(a >> 32, s.len())
+        // Each has an answer that waits here too, when the other side opens channels and reads nothing.
+        if !e.has_room(0) { e.fail_peer(p); return }
         if e.pipes.len() >= MAX_PIPES || !s.is_char_boundary(at) { Native.channel_close(x.number, 1); return }
         let dc = e.next
         e.next += 1
         e.peers[p].data = true
         e.peers[p].app = true
-        // The answer to it.
-        e.peers[p].handed += 1
         e.pipes.push(Pipe { page: dc, pc: page, native: x.number })
         let protocol = if at + 1 <= s.len() { s[at + 1..].clone() } else { "" }
         e.say("{\"ev\":\"dc\",\"pc\":$page,\"dc\":$dc,\"label\":${q(s[..at].clone())},\"protocol\":${q(protocol)},\"id\":${a & 65535},\"ordered\":${a >> 16 & 1 == 1}}")
