@@ -62,6 +62,7 @@
     };
     win.eval(`(() => {
       logos.Bloodscape = 'bloodscape';
+      hosts.Bloodscape = 'bloodscape.org';
       samples.Bloodscape = ['article','Bloodscape',''];
       // The lab fills its sidebar to test scrolling. Three tabs are enough here.
       dense.checked = false;
@@ -75,9 +76,13 @@
       window.openFilm = () => { spaces[0].active = 'Bloodscape'; spaces[0].activeGroup = 'today'; switchSpace(0); };
       openFilm();
     })()`);
-    const url = doc.querySelector('#url'), name = () => { if (url.textContent==='bloodscape.example') url.textContent = 'bloodscape.org'; };
-    new MutationObserver(name).observe(url,{childList:true});
-    name();
+    // DevTools (⌘K) shows a copy of the page. A copied canvas is empty, so it gets the picture of that moment.
+    const study = doc.querySelector('#devStudy');
+    study.addEventListener('load',() => {
+      const there = study.contentDocument;
+      there.head.append(there.importNode(style,true));
+      there.querySelectorAll('#film canvas').forEach((c,i) => { const from = [inkCopy,badgeCopy][i]; if (from.getContext) c.getContext('2d').drawImage(from,0,0); });
+    });
     new ResizeObserver(fit).observe(pane);
     const there = e => {
       const p = pane.getBoundingClientRect(), h = hero.getBoundingClientRect();
