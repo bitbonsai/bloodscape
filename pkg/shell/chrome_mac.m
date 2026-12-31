@@ -91,16 +91,21 @@ static void begin_edge(NSWindow *win) {
 }
 
 static void end_edge(void) {
+    g_edge.sized = g_edge.late = NO;
     if (!g_edge.win) return;
     [g_edge.win enableCursorRects];
     [g_edge.win resetCursorRects];
     g_edge.win = nil;
 }
 
+static BOOL goes_on(NSEvent *e) {
+    return e.type == NSEventTypeLeftMouseDragged && e.eventNumber == AGAIN && NSEqualPoints(e.locationInWindow, NSZeroPoint);
+}
+
 static void drag_edge(NSEvent *e) {
     // pkg/ui gives the app its turn once no event waits. A size takes longer than the pointer needs for its next step, so with one for each step
     // that would never be. There is one in a turn, for the newest place: `bloodscape_edge_held` brings the rest back in the next.
-    if (e.eventNumber != AGAIN || !NSEqualPoints(e.locationInWindow, NSZeroPoint)) g_edge.to = place_of(e);
+    if (!goes_on(e)) g_edge.to = place_of(e);
     g_edge.late = e.type == NSEventTypeLeftMouseDragged && g_edge.sized;
     if (g_edge.late) return;
     g_edge.sized = YES;
@@ -152,12 +157,19 @@ void bloodscape_take_window_edge(void) {
         }];
         // A pointer that moves without a drag has no button down: the release was lost.
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp | NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *e) {
-            if (!g_edge.win) return e;
+            // One of ours may still have been on its way when the drag ended. The view must not hear of it.
+            if (!g_edge.win) return goes_on(e) ? nil : e;
             if (e.type == NSEventTypeLeftMouseDragged) { drag_edge(e); return nil; }
             if (e.type == NSEventTypeLeftMouseUp) drag_edge(e);
             end_edge();
             return e;
         }];
+        // Then the release may go to another app, or to nobody.
+        for (NSNotificationName name in @[NSApplicationDidResignActiveNotification, NSWindowDidResignKeyNotification, NSWindowWillCloseNotification,
+                                          NSWindowWillMiniaturizeNotification, NSWindowWillEnterFullScreenNotification])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+                if (n.object == NSApp || n.object == g_edge.win) end_edge();
+            }];
         // The first comes before the window is on the screen. Once it is done nothing listens any more.
         __block id seen = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidUpdateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
             if (!seen || !tighten(n.object)) return;
