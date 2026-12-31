@@ -32,6 +32,7 @@
       if (!win.Highlight || !input || doc.querySelector('#prompt-copy')) return;
       const style = doc.createElement('style'), typed = doc.createElement('span');
       style.textContent = Object.entries(colours).map(([kind,c]) => `::highlight(js-${kind}){color:${c}}`).join('') + `
+        .highlight-box,.preview-dot,.preview-hud{--accent:#b02f48}
         #prompt{position:relative}
         #prompt input{padding:0;-webkit-text-fill-color:transparent;caret-color:var(--text)}
         #prompt input::placeholder{-webkit-text-fill-color:var(--muted)}
@@ -70,6 +71,58 @@
     const ready = () => { glass(frame); colour(frame); };
     frame.addEventListener('load', ready);
     if (frame.contentDocument?.readyState==='complete') ready();
+  }
+  // The pictures in Features are the same window, each in a state of its own.
+  // Each card has a window of its own: favorites, pins and tabs.
+  const fill = (favorites,pins,tabs) => `dense.checked = false; dense.onchange(); profiles[0].favorites = ${JSON.stringify(favorites)}; spaces[0].pins = ${JSON.stringify(pins)}; spaces[0].tabs = ${JSON.stringify(tabs)}; switchSpace(0);`;
+  const narrow = '.window aside:not([hidden]){width:232px!important}';
+  const scenes = {
+    split: fill([],[],['Fieldwork','Atlas','Journal'])+`show('split')`,
+    tint: fill(['Gmail','Calendar','Maps'],[],['Journal','Music','YouTube']),
+    cmd: fill(['Gmail','HEY.com'],['Calendar'],['Atlas','Reddit','Photos'])+`show('palette'); $('#query').value = 're'; $('#query').oninput()`,
+    peek: fill([],['Gmail'],['Reader','Wikipedia','Airbnb'])+`presentRoute({url:new URL('https://atlas.example/hebrides'), target:1, mode:'Peek'})`,
+    who: `profiles[0].favorites = ['Gmail','Calendar','Maps']; profiles[1].favorites = ['Gmail','Calendar','Slack']; switchSpace(0)`,
+  };
+  const looks = {
+    // The panes are narrower than the lab expects, but the active one keeps its buttons.
+    split: narrow+'#favorites{display:none!important}.paneHead{grid-template-columns:1fr minmax(0,1.7fr) 1fr!important}.paneHead :is(.optional,button:disabled){display:inline-flex!important}',
+    tint: narrow,
+    cmd: narrow+'.window .sheet:not(.compact){width:520px!important;top:62px!important}',
+    peek: narrow+'#routePreview.peek{inset:0!important;padding:0 60px!important}',
+    nap: `#favorites,.spaceRow,#folders,#pins,.newtab,.lights{display:none!important}.scroll{margin-top:0!important}aside{padding-top:8px!important}
+      #today button{transition:color .8s,opacity .8s}.asleep #today button:not(.active){opacity:.42}${[2,3,4,5,6].map(i => `#today button:nth-child(${i}){transition-delay:${(i-2)*.35}s}`).join('')}`,
+  };
+  function paint(frame) {
+    const {value, parentElement:{style}} = $('.tint :checked'), grain = $('.noise input').value, list = value.split(' '), mixed = list.length>1;
+    const colors = list.map((color,i) => ({color, x:20+60*i/(list.length-1||1), y:28+44*i/(list.length-1||1)}));
+    $('.noise').style.setProperty('--pick', style.getPropertyValue('--g') || style.getPropertyValue('--c'));
+    frame.contentWindow.eval(`loadTint({...defaultTint(0), ${mixed ? `colors:${JSON.stringify(colors)},` : ''} gradient:${mixed}, hasGradient:${mixed}, solidColor:{color:'${list[0]}'}, shade:${mixed ? 58 : 46}}, 0);
+      $('#grain').value = ${grain}; $('#grain').oninput()`);
+  }
+  for (const frame of document.querySelectorAll('.lab')) {
+    const set = () => {
+      const win = frame.contentWindow, doc = frame.contentDocument, scene = frame.dataset.scene;
+      if (!doc?.querySelector('.window') || doc.body.dataset.scene) return;
+      doc.body.dataset.scene = scene;
+      // Nothing in a picture may scroll the page or take the keyboard while it loads.
+      win.Element.prototype.scrollIntoView = win.HTMLElement.prototype.focus = () => {};
+      const had = document.activeElement;
+      glass(frame);
+      if (looks[scene]) doc.head.append(Object.assign(doc.createElement('style'), {textContent:looks[scene]}));
+      if (scenes[scene]) win.eval(scenes[scene]);
+      if (scene==='tint') { paint(frame); $('.tint fieldset').oninput = () => paint(frame); }
+      if (scene==='nap') whenSeen(frame.parentElement, () => doc.body.classList.add('asleep'));
+      if (scene==='who' && !still) {
+        let seen = false, work = false;
+        new IntersectionObserver(([e]) => { seen = e.isIntersecting; }).observe(frame.parentElement);
+        setInterval(() => { if (seen) win.eval(`switchSpace(${(work = !work) ? 2 : 0})`); }, 2600);
+      }
+      requestAnimationFrame(() => {
+        if (document.activeElement===frame) { frame.blur(); if (had && had!==document.body) had.focus({preventScroll:true}); }
+      });
+    };
+    frame.addEventListener('load', set);
+    set();
   }
   addEventListener('keydown', e => {
     if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase()!=='k') return;
@@ -160,6 +213,25 @@
     setTimeout(() => label.textContent = 'Copy', 1600);
   };
 
+  // Until the first release both buttons ask for an email address.
+  const notify = $('#notify'), form = notify.querySelector('form'), said = $('#notify-text');
+  for (const b of document.querySelectorAll('.notify')) b.onclick = () => notify.showModal();
+  notify.querySelector('.shut').onclick = () => notify.close();
+  notify.onpointerdown = e => { if (e.target===notify) notify.close(); };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(form)), button = form.querySelector('.btn');
+    button.disabled = true;
+    // The service answers only the address that is registered for this form.
+    const sent = await fetch(form.action, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data), signal:AbortSignal.timeout(10000)}).then(r => r.ok, () => false);
+    button.disabled = false;
+    if (!sent) { said.textContent = 'That didn’t go through. Please try again in a minute.'; return; }
+    $('#notify-title').textContent = 'You’re on the list';
+    said.textContent = `We’ll write to ${data.email} when you can download Bloodscape.`;
+    for (const el of form.querySelectorAll('.field, .fine')) el.hidden = true;
+    notify.querySelector('.shut').focus();
+  };
+
   // The same window again, with DevTools open and the headline picked.
   function inspect() {
     const lab = dev.contentWindow, doc = dev.contentDocument, study = doc?.querySelector('#devStudy');
@@ -176,7 +248,7 @@
       dev.inert = false;
       if (document.activeElement===dev) { dev.blur(); if (had && had!==document.body) had.focus({preventScroll:true}); }
     }, {once:true});
-    lab.eval(`dense.checked = false; dense.onchange(); spaces[0].pins = ['Calendar']; switchSpace(0); show('devtools');`);
+    lab.eval(`spaces[0].pins = ['Calendar']; switchSpace(0); show('devtools');`);
   }
   dev.addEventListener('load', inspect);
   if (dev.contentDocument?.readyState==='complete') inspect();
