@@ -689,7 +689,9 @@
     return x*x*(3-2*x);
   }
 
-  let ready=false, film=!reduce.matches && !location.hash && scrollY<40, paused=reduce.matches, audible=true, blocked=false;
+  let ready=false, film=document.querySelector('#hero').classList.contains('film'), paused=reduce.matches, audible=true, blocked=false;
+  // Someone who turned the sound off doesn't hear it on the next visit either.
+  try { audible = localStorage.getItem('sound')!=='off'; } catch {}
   let time=film ? 0 : 6, last=0, box, w, h, density, start=0;
   let spinStart=-10;
   let mx=0, my=0, lx=0, ly=0, hovering=false, intensity=0;
@@ -802,7 +804,7 @@
   }
   function label() {
     sound.setAttribute('aria-pressed',String(audible && !blocked));
-    sound.textContent=!audible?'Sound off':blocked?'Click for sound':'Sound on';
+    sound.querySelector('span').textContent=!audible?'Sound off':blocked?'Click for sound':'Sound on';
   }
   function hold(value) { blocked=value; label(); }
   function setSound(on) {
@@ -812,7 +814,8 @@
     if (!on) silence();
     else if (ready && !paused && (film || time<audio.duration)) playSound();
   }
-  sound.onclick=()=>setSound(blocked || !audible);
+  label();
+  sound.onclick=()=>{ setSound(blocked || !audible); try { localStorage.setItem('sound',audible?'on':'off'); } catch {} };
   for (const type of ['pointerup','keydown']) window.addEventListener(type,e=>{
     if (blocked && audible && !(e.target instanceof Node && sound.contains(e.target))) setSound(true);
   },true);

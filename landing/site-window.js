@@ -5,10 +5,13 @@
   'use strict';
   const {film} = window, frame = document.querySelector('.desk iframe');
   const body = document.body;
+  // The film always plays. A link to a section waits for its end.
+  const arrive = () => { if (window.goal) { location.hash = window.goal; window.goal = ''; } };
   if (!film) {
     // Without WebGL there is no film, and the hero would cover the page for good.
     document.querySelector('#hero').classList.add('landed');
     body.classList.add('formed');
+    arrive();
     return;
   }
   const {hero, orb, view} = film;
@@ -64,10 +67,6 @@
       logos.Bloodscape = 'bloodscape';
       hosts.Bloodscape = 'bloodscape.org';
       samples.Bloodscape = ['article','Bloodscape',''];
-      // The lab fills its sidebar to test scrolling. Three tabs are enough here.
-      dense.checked = false;
-      dense.onchange();
-      profiles[0].favorites = ['Gmail','Calendar','Maps'];
       spaces[0].pins = ['Journal'];
       spaces[0].tabs = ['Bloodscape','Fieldwork','Atlas'];
       spaces[0].active = 'Bloodscape';
@@ -132,6 +131,7 @@
     film.remote(true);
     film.away(!on);
     fit();
+    arrive();
   }
   function shrink(ms) {
     const mine = moving = performance.now();
@@ -174,6 +174,6 @@
   // Scrolling on means the visitor wants the page.
   addEventListener('scroll',()=>{ if (!landed && !moving && scrollY>24) { hurry = true; film.skip(); } },{passive:true});
   addEventListener('resize',()=>{ if (moving && pane) settle(); else fit(); });
-  if (landed) { body.classList.add('formed'); film.remote(true); loaded.then(() => { fit(); film.redraw(); }); }
+  if (landed) { arrive(); body.classList.add('formed'); film.remote(true); loaded.then(() => { fit(); film.redraw(); }); }
   else if (film.done) view.third();
 })();
