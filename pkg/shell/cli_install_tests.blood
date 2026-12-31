@@ -1,0 +1,149 @@
+namespace shell
+
+/// A folder with a `blood-browser` in `app`, an empty `bin` and an empty `home`.
+priv struct CliDesk { root: str, app: str, bin: str, home: str }
+
+priv fn cli_desk(root: str) -> CliDesk needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The system's folder for temporary files can be behind a link.
+    let real = std.path.resolve(root)?
+    let d = CliDesk { root: real.clone(), app: "$real/app/blood-browser", bin: "$real/bin", home: "$real/home" }
+    for dir in ["app", "bin", "home"] { std.sys.Fs.make_dir_all("$real/$dir")? }
+    put_program(d.app)?
+    d
+}
+
+/// Puts a file there that may be started.
+priv fn put_program(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o755)?
+    f.write_all("#!/bin/sh\n") catch { err => { f.abort(); fail err } }
+    f.commit()?
+}
+
+test "the command line tool goes into a folder on PATH, once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = cli_desk(tmp.path())?
+        let link = "${d.bin}/blood-browser"
+        let path_var = "/usr/bin:${d.bin}/:/bin"
+        assert install_cli(d.app, path_var, d.home, [d.bin.clone()]) == .Installed { path: link.clone(), on_path: true }
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert std.sys.Fs.read_link(link)? == d.app
+        assert install_cli(d.app, path_var, d.home, [d.bin.clone()]) == .AlreadyInstalled { path: link.clone() }
+        // Nothing was made at home.
+        assert std.sys.Fs.list(d.home)?.is_empty()
+    }
+}
+
+test "a folder on PATH comes before a better one that isn't" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = cli_desk(tmp.path())?
+        let second = "${d.root}/second"
+        std.sys.Fs.make_dir_all(second)?
+        assert install_cli(d.app, "/bin:$second", d.home, [d.bin.clone(), second.clone()]) == .Installed { path: "$second/blood-browser", on_path: true }
+        let own = "${d.home}/.local/bin"
+        std.sys.Fs.make_dir_all(own)?
+        assert install_cli(d.app, own, d.home, [d.bin.clone()]) == .Installed { path: "$own/blood-browser", on_path: true }
+        // From the Dock PATH is short. A shared folder is still where a terminal looks.
+        assert install_cli(d.app, "/usr/bin:/bin", d.home, [d.bin.clone()]) == .Installed { path: "${d.bin}/blood-browser", on_path: true }
+    }
+}
+
+test "without a shared folder it goes to ~/.local/bin and says so" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = cli_desk(tmp.path())?
+        let own = "${d.home}/.local/bin"
+        let res = install_cli(d.app, "/usr/bin:/bin", d.home, ["${d.root}/missing"])
+        assert res == .Installed { path: "$own/blood-browser", on_path: false }
+        assert cli_install_toast(res) == "Installed at ~/.local/bin/blood-browser — add ~/.local/bin to PATH"
+        assert std.sys.Fs.read_link("$own/blood-browser")? == d.app
+        assert std.sys.Fs.lstat(own)?.mode & 0o700 == 0o700
+        assert install_cli(d.app, "", "", []) is .Failed { .. }
+    }
+}
+
+test "a link to another blood-browser is replaced, also a broken one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = cli_desk(tmp.path())?
+        let link = "${d.bin}/blood-browser"
+        let older = "${d.root}/older"
+        std.sys.Fs.make_dir_all(older)?
+        put_program("$older/blood-browser")?
+        for old in ["$older/blood-browser", "/gone/Bloodscape.app/Contents/MacOS/blood-browser"] {
+            std.sys.Fs.symlink(old, link)?
+            // One that an earlier try left behind isn't in the way.
+            std.sys.Fs.symlink("/gone", "${d.bin}/.blood-browser.new")?
+            assert install_cli(d.app, d.bin, d.home, [d.bin.clone()]) == .Installed { path: link.clone(), on_path: true }
+            assert std.sys.Fs.read_link(link)? == d.app
+            assert std.sys.Fs.list(d.bin)?.len() == 1
+            std.sys.Fs.remove(link)?
+        }
+        // The program that the old link led to is untouched.
+        assert std.sys.Fs.read_text("$older/blood-browser")? == "#!/bin/sh\n"
+    }
+}
+
+test "a file, a folder or a link to another program stays" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = cli_desk(tmp.path())?
+        let link = "${d.bin}/blood-browser"
+        std.sys.Fs.write(link, std.slice.to_vec(b"mine"))?
+        assert install_cli(d.app, d.bin, d.home, [d.bin.clone()]) == .Conflict { path: link.clone() }
+        assert std.sys.Fs.read_text(link)? == "mine"
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("/bin/sh", link)?
+        assert install_cli(d.app, d.bin, d.home, [d.bin.clone()]) == .Conflict { path: link.clone() }
+        assert std.sys.Fs.read_link(link)? == "/bin/sh"
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.make_dir_all(link)?
+        assert install_cli(d.app, d.bin, d.home, [d.bin.clone()]) == .Conflict { path: link.clone() }
+    }
+}
+
+test "there must be a blood-browser that can be started" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = cli_desk(tmp.path())?
+        let plain = "${d.root}/plain"
+        std.sys.Fs.write(plain, std.slice.to_vec(b"text"))?
+        for target in ["${d.root}/app/missing", plain.clone(), d.bin.clone()] {
+            let .Failed { why } = install_cli(target, d.bin, d.home, [d.bin.clone()]) else { assert false; return }
+            assert why.contains(target)
+        }
+        // Where macOS runs an app that was never moved.
+        let moved = "${d.root}/AppTranslocation/1/blood-browser"
+        std.sys.Fs.make_dir_all("${d.root}/AppTranslocation/1")?
+        put_program(moved)?
+        let .Failed { why } = install_cli(moved, d.bin, d.home, [d.bin.clone()]) else { assert false; return }
+        assert why.contains("Applications")
+        assert std.sys.Fs.list(d.bin)?.is_empty()
+    }
+}
+
+test "Cmd+K Install Command Line Tool action is discoverable and wired" {
+    let s = at("https://a.example/")
+    for query in ["install command line tool", "cli", "path", "blood-browser", "mcp", "terminal", "install"] {
+        let hits = palette_find(s.palette_items(), query)
+        assert !hits.is_empty() && hits[0].act == .InstallCli
+    }
+    assert !s.pending_cli_install
+    picks(mut s, "install command line tool")
+    assert !s.palette.open && s.pending_cli_install
+}
+
+test "each outcome of the install has its toast" {
+    let path = "/usr/local/bin/blood-browser"
+    assert cli_install_toast(.Installed { path: path.clone(), on_path: true }) == "Installed blood-browser at $path"
+    assert cli_install_toast(.AlreadyInstalled { path: path.clone() }) == "blood-browser already installed at $path"
+    assert cli_install_toast(.Conflict { path: path.clone() }).contains(path)
+    assert cli_install_toast(.Failed { why: "Why" }) == "Why"
+}

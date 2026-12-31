@@ -1,0 +1,112 @@
+/// "Install Command Line Tool": a link to the `blood-browser` beside this program, in a folder where a terminal finds it.
+/// It never asks for an administrator, and never replaces anything but a link to another `blood-browser`.
+namespace shell
+
+const CLI_NAME: str = "blood-browser"
+/// Folders that a shell has on `PATH` once they are in use, the best first.
+const SHARED_BINS: [str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"]
+priv const W_OK: i32 = 2
+
+@derive(Eq, Show)
+pub enum CliInstall {
+    /// `on_path` is false when the person still has to add its folder to `PATH`.
+    Installed { path: str, on_path: bool }
+    AlreadyInstalled { path: str }
+    /// Something else has the name there, and stays.
+    Conflict { path: str }
+    Failed { why: str }
+}
+
+/// Whether we may do `mode` with `name` in the folder `dir`, which must be there.
+priv fn may(dir: str, name: str, mode: i32) -> bool needs { std.os.Libc } {
+    let d = std.os.DirFd.open_dir(dir) ?? return false
+    let yes = d.access_bytes(std.bytes.of_str(name), mode)
+    std.os.DirFd.close_quiet(move d)
+    yes
+}
+
+priv fn takes_links(dir: str) -> bool needs { std.os.Libc } { may(dir, ".", W_OK | std.os.X_OK) }
+
+/// The program at `path`, free of links, if it is one that we may start.
+priv fn program_at(path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let real = std.path.resolve(path) ?? return .None
+    let st = std.sys.Fs.lstat(real) ?? return .None
+    if !(st.kind is .File) { return .None }
+    let dir = std.path.parent(real) ?? return .None
+    let name = std.path.file_name(real) ?? return .None
+    if may(dir, name, std.os.X_OK) { .Some(real) } else { .None }
+}
+
+/// Links `target` from the first of `shared` and `~/.local/bin` that is on `path_var` and may be written to. When none is,
+/// from the first of `shared` that may be written to, and at last from `~/.local/bin`, which it makes.
+/// An app started from the Dock has a short `PATH` without the folders of `shared`, so those count as on it.
+fn install_cli(target: str, path_var: str, home: str, shared: [str]) -> CliInstall needs { std.sys.Fs, std.os.Libc } {
+    let .Some(program) = program_at(target) else { return .Failed { why: "There is no blood-browser to install at $target" } }
+    // macOS runs an app that was never moved from a folder that is gone when the app ends.
+    if program.contains("/AppTranslocation/") { return .Failed { why: "Move Bloodscape to Applications first, then install the command line tool" } }
+    let on: Vec<str> = []
+    for p in std.path.split_paths(path_var) { if p != "" { on.push(std.path.normalize(p)) } }
+    let own = if home.starts_with("/") { std.path.join(home, ".local/bin") } else { "" }
+    for dir in shared { if on.contains(std.path.normalize(dir)) && takes_links(dir) { return link_cli(program, dir, true) } }
+    let own_on = own != "" && on.contains(std.path.normalize(own))
+    if own_on && takes_links(own) { return link_cli(program, own, true) }
+    for dir in shared { if takes_links(dir) { return link_cli(program, dir, true) } }
+    if own == "" { return .Failed { why: "There is no folder to install blood-browser in: HOME is not set" } }
+    match try std.sys.Fs.make_dir_all(own) {
+        .Ok(_) => {}
+        .Err(e) => return .Failed { why: "Couldn't make $own: ${e.kind.message()}" }
+    }
+    if !takes_links(own) { return .Failed { why: "Couldn't install blood-browser: $own can't be written to" } }
+    link_cli(program, own, own_on)
+}
+
+priv fn link_cli(program: str, dir: str, on_path: bool) -> CliInstall needs { std.sys.Fs } {
+    let path = std.path.join(dir, CLI_NAME)
+    let there = match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st
+        .Err(e) => {
+            if !(e.kind is .NotFound) { return link_failed(path, e) }
+            return match try std.sys.Fs.symlink(program, path) {
+                .Ok(_) => .Installed { path, on_path }
+                .Err(e) => link_failed(path, e)
+            }
+        }
+    }
+    if !(there.kind is .Symlink) { return .Conflict { path } }
+    if (std.path.resolve(path) ?? "") == program { return .AlreadyInstalled { path } }
+    let old = std.sys.Fs.read_link(path) ?? ""
+    if (std.path.file_name(old) ?? "") != CLI_NAME { return .Conflict { path } }
+    // The new link takes the old one's place in one step.
+    let temp = std.path.join(dir, ".blood-browser.new")
+    let _ = try std.sys.Fs.remove(temp)
+    match try std.sys.Fs.symlink(program, temp) {
+        .Ok(_) => {}
+        .Err(e) => return link_failed(path, e)
+    }
+    match try std.sys.Fs.rename(temp, path) {
+        .Ok(_) => .Installed { path, on_path }
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(temp)
+            link_failed(path, e)
+        }
+    }
+}
+
+priv fn link_failed(path: str, e: std.sys.IoError) -> CliInstall { .Failed { why: "Couldn't install blood-browser at $path: ${e.kind.message()}" } }
+
+/// Installs the `blood-browser` beside the running program.
+pub fn install_own_cli() -> CliInstall needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let own = std.os.self_path() ?? ""
+    let dir = std.path.parent(own) ?? return .Failed { why: "Couldn't find where Bloodscape is installed" }
+    install_cli(std.path.join(dir, CLI_NAME), std.sys.Env.var("PATH") ?? "", std.sys.Env.var("HOME") ?? "", SHARED_BINS)
+}
+
+/// What the window says of it. Only `~/.local/bin` can be missing from `PATH`.
+pub fn cli_install_toast(res: CliInstall) -> str {
+    match res {
+        .Installed { path, on_path } => if on_path { "Installed blood-browser at $path" } else { "Installed at ~/.local/bin/blood-browser — add ~/.local/bin to PATH" }
+        .AlreadyInstalled { path } => "blood-browser already installed at $path"
+        .Conflict { path } => "Another program is at $path. Move it away, then try again"
+        .Failed { why } => why.clone()
+    }
+}
