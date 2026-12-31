@@ -136,13 +136,22 @@ pub enum Msg {
     /// The PDF on show: a page back or on, and its Save button.
     PdfPage { forward: bool }
     PdfSave
-    /// Reader Mode (`Cmd+Shift+R`) and the controls above its article.
+    /// Reader Mode (`Cmd+Shift+R`), Escape in it, and the controls that float over its article.
     ReaderToggle
     ReaderClose
+    ReaderBack
+    /// Opens the choices for the text, and closes them again.
+    ReaderType
     ReaderSetFont(ReaderFont)
     ReaderSize { larger: bool }
     ReaderSetPaper(ReaderPaper)
     ReaderScroll { dy: f32 }
+    /// A link of the article, with Shift for `peek`.
+    ReaderLink { url: str, peek: bool }
+    /// Listen: begins, pauses or goes on, to another paragraph, and the next speed.
+    ReaderPlay
+    ReaderVoice { forward: bool }
+    ReaderSpeed
     /// In-window DevTools drawer controls (`Cmd+Opt+I` / `Ctrl+Shift+I` / `F12`).
     DevToolsToggle
     DevToolsClose
@@ -252,6 +261,10 @@ pub struct Scene {
     paste_over: bool = false
     /// How far a key scrolls the article, for `Shown.turn_reader`.
     pub reader_scroll: f32 = 0.0
+    /// The article whose choices for the text are open, 0 for none: `Scene.type_open`.
+    reader_type: u64 = 0
+    /// The article that is read aloud.
+    pub voice: Voice = Voice {}
     /// Why what was typed can't be opened, "" for nothing.
     pub note: str = ""
     /// Active appearance for window chrome and page `prefers-color-scheme`.
@@ -893,7 +906,7 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
                                     if s.browser.gone == "" && page.state is .Crashed { v.button_box("again", "Reload", .Fixed(96.0), .Fixed(30.0), push, .Reload { hard: false }) }
                                 }
                             } else if page.reader is .Some(a) {
-                                draw_reader(s, a, page.url, mut v)
+                                draw_reader(s, a, page.url, frame.w, k.focus, mut v)
                             } else if pdf_words != "" {
                                 v.col("pdf_wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("pdf_words", pdf_words, quiet) }
                             } else if k.show.picture() is .Some(p) {
@@ -920,7 +933,7 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
                         if s.browser.gone == "" && page.state is .Crashed { v.button_box("again", "Reload", .Fixed(96.0), .Fixed(30.0), push, .Reload { hard: false }) }
                     }
                 } else if page.reader is .Some(a) {
-                    draw_reader(s, a, page.url, mut v)
+                    draw_reader(s, a, page.url, k.area.w, k.focus, mut v)
                 } else if pdf_words != "" {
                     v.col("pdf_wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("pdf_words", pdf_words, quiet) }
                 } else if k.show.picture() is .Some(p) {
@@ -969,7 +982,7 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
         // The page beneath an article hears nothing. What is left here goes on to the article's own scrolling.
         if page.reader.is_some() && trouble == "" {
             return match e.kind {
-                .Key { key: .Escape, .. } => .Send(.ReaderClose)
+                .Key { key: .Escape, .. } => .Send(.ReaderBack)
                 .Key { key, .. } => if reader_scroll(key, e.mods, s.browser.view.h.to_f32()) is .Some(dy) { .Send(.ReaderScroll { dy }) } else { .Pass }
                 .Wheel { dx, dy, precise } => {
                     if precise && (is_horizontal_swipe(dx, dy) || s.nav_swipe.active() || s.nav_swipe.cooldown || modifier_swipe_target(e.mods).is_some()) {
@@ -1080,7 +1093,8 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             v.key(.Left, CMD, .Back)
             v.key(.Right, CMD, .Forward)
         }
-        if s.prompt is .Some(p) { v.key(.Escape, NO_MODS, .DevicesAnswer { ask: p.ask, answer: .Dismiss }) } else if s.call_panel { v.key(.Escape, NO_MODS, .DevicesPanel) } else if s.escape_leaves_settings() && s.menu.is_none() { v.key(.Escape, NO_MODS, .SettingsBack) }
+        if s.prompt is .Some(p) { v.key(.Escape, NO_MODS, .DevicesAnswer { ask: p.ask, answer: .Dismiss }) } else if s.call_panel { v.key(.Escape, NO_MODS, .DevicesPanel) } else if s.escape_leaves_settings() && s.menu.is_none() { v.key(.Escape, NO_MODS, .SettingsBack) } else if s.browser.reading() != 0 && !s.has_over() && !s.browser.devtools.open { v.key(.Escape, NO_MODS, .ReaderBack) }
+        draw_reader_type(s, mut v)
         if s.settings.open { draw_settings_bed(s, mut v); draw_settings(s, mut v) }
         if s.menu is .Some(m) { draw_menu(s, m, mut v) }
     }
@@ -1115,6 +1129,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.side.active { sh.every("sidebar_anim", std.time.millis(8), .SidebarAnim) }
     if s.settings.slide.active { sh.every("settings_anim", std.time.millis(8), .SettingsAnim) }
     if s.nav_swipe.needs_tick() || s.space_swipe.needs_tick() { sh.every("gesture_anim", std.time.millis(8), .GestureAnim) }
+    if s.voice.wake >= 0 { sh.fd(s.voice.wake, .Wake) }
     if s.browser.beside is .Some(p) { declare_beside(p.show, mut sh) }
     declare_over(s, mut sh)
     if !s.closing && s.browser.gone == "" { sh.every("tick", std.time.seconds(s.setup.tick_secs.to_i64()), .Tick) }
@@ -1412,10 +1427,16 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(s.page_id())
         }
         .ReaderClose => { s.browser.close_reader(); cmds.focus(s.page_id()) }
+        .ReaderBack => { s.leave_reader(); cmds.focus(s.page_id()) }
+        .ReaderType => { s.reader_type = if s.type_open() { 0 } else { s.browser.reading() }; cmds.focus(s.page_id()) }
         .ReaderSetFont(font) => { s.browser.reader_look.font = font; cmds.focus(s.page_id()) }
         .ReaderSize { larger } => { s.browser.reader_look.resize(larger); cmds.focus(s.page_id()) }
         .ReaderSetPaper(paper) => { s.browser.reader_look.paper = .Some(paper); cmds.focus(s.page_id()) }
         .ReaderScroll { dy } => s.reader_scroll += dy
+        .ReaderLink { url, peek } => s.follow_reader_link(url, peek, mut cmds)
+        .ReaderPlay => { s.play_voice(); cmds.focus(s.page_id()) }
+        .ReaderVoice { forward } => { s.step_voice(forward); cmds.focus(s.page_id()) }
+        .ReaderSpeed => { s.next_speed(); cmds.focus(s.page_id()) }
         .DevToolsToggle => {
             if s.browser.devtools.open && !s.browser.devtools.leaving() {
                 s.close_drawer(mut cmds)
@@ -1848,7 +1869,7 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
 
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
-pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, NativeContextMenu, DefaultBrowserHost, MacXattr, compositor.Metal, media.AV, Speakers, Calls, pdf.Native, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } {
+pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, NativeContextMenu, DefaultBrowserHost, ReaderVoiceHost, MacXattr, compositor.Metal, media.AV, Speakers, Calls, pdf.Native, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } {
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
     took = .None
     let changed = false
@@ -2059,6 +2080,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         w.scene.call_at = 0
         w.scene.prompt = .None
         w.scene.call_panel = false
+        w.end_voice()
         let _ = w.turn_layers(mut took)
         w.scene.wake = -1
         w.scene.behind = false
@@ -2093,7 +2115,12 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         if w.scene.browser.in_over() && w.turn_page(mut other) { changed = true }
         w.scene.trade_over()
     }
+    // The article may have gone in this turn, and then the voice stops in it too.
+    if w.hear_voice() { changed = true }
     if w.turn_reader() { changed = true }
+    if w.turn_voice() { changed = true }
+    if w.turn_pictures() { changed = true }
+    if w.lay_reader() { changed = true }
     if w.turn_edit() { changed = true }
     if w.save_shots() { changed = true }
     if w.scene.browser.step_toast(std.perf.now_ns()) { changed = true }
@@ -2196,7 +2223,8 @@ priv fn Shown.turn_page(mut w: Shown, mut took: Option<f64>) -> bool needs { Mac
 }
 
 /// The window goes first, so closing feels immediate, then the child and its pages. False if it had to be killed.
-pub fn Shown.close(move w: Shown) -> bool needs { DefaultBrowserHost, compositor.Metal, media.AV, Speakers, Calls, pdf.Native, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto, workspace.ProfileKeyHost } {
+pub fn Shown.close(move w: Shown) -> bool needs { DefaultBrowserHost, ReaderVoiceHost, compositor.Metal, media.AV, Speakers, Calls, pdf.Native, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto, workspace.ProfileKeyHost } {
+    w.end_voice()
     if w.scene.handoff_fd >= 0 {
         close_handoff_listener(w.scene.handoff_fd, w.scene.handoff_path)
         w.scene.handoff_fd = -1
