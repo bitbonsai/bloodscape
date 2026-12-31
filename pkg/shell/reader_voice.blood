@@ -1,0 +1,155 @@
+/// Listen: an article read aloud with the voices of macOS, one paragraph after the other. Which paragraph it is at and whether it goes on is decided
+/// here, and `Shown.turn_voice` tells the Mac only what is different from before. The Mac says through a pipe when a paragraph is over, so nothing
+/// ticks in the meantime. It belongs to the article on show in the pane in focus: once that is another one, or none, it is silent.
+namespace shell
+
+/// `reader_speech_mac.m`.
+pub shareable extern service ReaderVoiceHost {
+    @target(os: "macos")
+    fn voice_say(text: [u8], lang: [u8], number: u32, rate: f32, volume: f32) -> i32 = "bloodscape_voice_say";
+    @target(os: "macos")
+    fn voice_hold(on: i32) = "bloodscape_voice_hold";
+    @target(os: "macos")
+    fn voice_rate(rate: f32) = "bloodscape_voice_rate";
+    @target(os: "macos")
+    fn voice_stop() = "bloodscape_voice_stop";
+    @target(os: "macos")
+    fn voice_done(fetch: i32) -> u32 = "bloodscape_voice_done";
+}
+
+/// The speeds, and what `AVSpeechUtterance.rate` has to be for them. It isn't in proportion: these are measured by how long a text takes.
+pub const VOICE_SPEEDS: [(str, f32); 4] = [("1x", 0.5), ("1.25x", 0.545), ("1.5x", 0.595), ("2x", 0.68)]
+
+@derive(Copy, Eq, Show)
+pub enum VoiceState { Off, On, Held }
+
+@derive(Copy)
+pub struct Voice {
+    pub state: VoiceState = .Off
+    /// The article it reads, and the block it is at.
+    article: u64 = 0
+    pub at: u64 = 0
+    /// In `VOICE_SPEEDS`. It stays for the next article.
+    pub speed: u64 = 0
+    /// The number of the paragraph among all that were begun, from 1.
+    turn: u32 = 0
+    /// It is to begin with what the person sees, which only the layout knows.
+    seek: bool = false
+    /// The paragraph that was last brought into sight.
+    seen: u32 = 0
+    /// What the Mac was told: a paragraph, 0 for none, whether it is paused, and the speed.
+    told: u32 = 0
+    told_held: bool = false
+    told_speed: u64 = 0
+    /// Can be read once a paragraph is over, -1 while there is nothing to wait for.
+    wake: i32 = -1
+    /// Without a sound, for tests of the window.
+    pub quiet: bool = false
+}
+
+/// Whether there are voices here.
+fn can_listen() -> bool { std.os.target() is .MacOs }
+
+/// Whether `b` is something to read aloud. Code and captions aren't.
+priv fn is_spoken(b: ReaderBlock) -> bool { b.kind is .Text | .Heading | .Item | .Quote }
+
+/// The nearest block to read aloud from `from` on, itself included.
+fn Article.spoken(a: Article, from: u64, forward: bool) -> Option<u64> {
+    let i = from
+    while i < a.blocks.len() {
+        if is_spoken(a.blocks[i]) { return .Some(i) }
+        if !forward && i == 0 { return .None }
+        i = if forward { i + 1 } else { i - 1 }
+    }
+    .None
+}
+
+/// Silent, with what isn't about an article as it was.
+priv fn Voice.rest(v: Voice) -> Voice {
+    Voice { speed: v.speed, turn: v.turn, seen: v.turn, told: v.told, told_held: v.told_held, told_speed: v.told_speed, wake: v.wake, quiet: v.quiet }
+}
+
+/// The state it has for the article on show.
+pub fn Scene.listening(s: Scene) -> VoiceState {
+    if s.voice.article == 0 || s.voice.article != s.browser.reading() || s.browser.gone != "" || s.closing { .Off } else { s.voice.state }
+}
+
+/// The block that is read aloud, none in silence.
+fn Scene.spoken_block(s: Scene) -> Option<u64> { if s.listening() is .Off || s.voice.seek { .None } else { .Some(s.voice.at) } }
+
+/// Begins to read, pauses, or goes on.
+fn Scene.play_voice(mut s: Scene) {
+    match s.listening() {
+        .On => { s.voice.state = .Held; return }
+        .Held => { s.voice.state = .On; return }
+        .Off => {}
+    }
+    let .Some(a) = s.browser.page.reader else { return }
+    let .Some(at) = a.spoken(0, true) else { s.browser.say("There is nothing to read aloud here."); return }
+    let v = s.voice.rest()
+    s.voice = Voice { state: .On, article: a.id, at, seek: true, turn: v.turn + 1, ..v }
+}
+
+/// To the paragraph before or after. After the last one it is done, and before the first one it begins again with that.
+fn Scene.step_voice(mut s: Scene, forward: bool) {
+    if s.listening() is .Off { return }
+    let .Some(a) = s.browser.page.reader else { return }
+    let at = s.voice.at
+    let next = if forward { a.spoken(at + 1, true) } else if at == 0 { Option<u64>.None } else { a.spoken(at - 1, false) }
+    if next.is_none() && forward { s.voice = s.voice.rest(); return }
+    s.voice.at = next ?? at
+    s.voice.turn += 1
+    s.voice.seek = false
+}
+
+fn Scene.next_speed(mut s: Scene) { s.voice.speed = (s.voice.speed + 1) % VOICE_SPEEDS.len() }
+
+/// The Mac has said paragraph `number` to its end. True when another one is next, or none.
+fn Scene.voice_over(mut s: Scene, number: u32) -> bool {
+    if !(s.listening() is .On) || number != s.voice.turn || s.voice.told != number { return false }
+    s.step_voice(true)
+    true
+}
+
+/// Hears whether a paragraph is over, and lets go of an article that doesn't show any more. True when the window must redraw.
+fn Shown.hear_voice(mut w: Shown) -> bool needs { ReaderVoiceHost } {
+    if !(std.os.target() is .MacOs) { return false }
+    if !(w.scene.voice.state is .Off) && w.scene.listening() is .Off { w.scene.voice = w.scene.voice.rest(); return true }
+    w.scene.voice.told != 0 && w.scene.voice_over(ReaderVoiceHost.voice_done(if w.scene.voice.quiet { 1 } else { 0 }))
+}
+
+/// Has the Mac do what is wanted of it. True when the window must redraw.
+fn Shown.turn_voice(mut w: Shown) -> bool needs { ReaderVoiceHost } {
+    if !(std.os.target() is .MacOs) { return false }
+    if w.scene.voice.seek { return false }
+    let changed = false
+    let v = w.scene.voice
+    let rate = VOICE_SPEEDS[v.speed].1
+    if v.state is .Off || (v.told != v.turn && v.state is .Held) {
+        if v.told != 0 { ReaderVoiceHost.voice_stop() }
+        w.scene.voice.told = 0
+        w.scene.voice.wake = -1
+        return changed
+    }
+    if v.told != v.turn {
+        let .Some(a) = w.scene.browser.page.reader else { return changed }
+        if v.at >= a.blocks.len() { return changed }
+        let wake = ReaderVoiceHost.voice_say(std.bytes.of_str(a.blocks[v.at].text), std.bytes.of_str(a.lang), v.turn, rate, if v.quiet { 0.0 } else { 1.0 })
+        w.scene.voice = Voice { told: v.turn, told_held: false, told_speed: v.speed, wake, ..v }
+        if wake < 0 { w.scene.voice = w.scene.voice.rest(); w.scene.browser.say("This Mac can't read aloud now."); changed = true }
+        return changed
+    }
+    if v.told_speed != v.speed { ReaderVoiceHost.voice_rate(rate) }
+    let held = v.state is .Held
+    if v.told_held != held { ReaderVoiceHost.voice_hold(if held { 1 } else { 0 }) }
+    w.scene.voice = Voice { told_held: held, told_speed: v.speed, ..v }
+    changed
+}
+
+/// The window closes.
+fn Shown.end_voice(mut w: Shown) needs { ReaderVoiceHost } {
+    let told = w.scene.voice.told != 0
+    w.scene.voice = Voice {}
+    if !(std.os.target() is .MacOs) { return }
+    if told { ReaderVoiceHost.voice_stop() }
+}

@@ -39,7 +39,7 @@ Works:
 - **Video and audio.** macOS decodes them. Web Audio plays too.
 - **WebGL2.** The GPU draws it through Metal.
 - **PDFs.** They open in the tab.
-- **Reader Mode.** It shows an article as plain text, with a choice of typeface, size and theme.
+- **Reader Mode.** It shows an article with its links and pictures, with a choice of typeface, size and paper. macOS can read it aloud. Pictures over 256 KiB, AVIF and SVG are left out.
 - **DevTools.** Console, Network and Elements, docked at any edge. Text and CSS can be edited in place.
 - **Everyday tools.** Find in page, zoom, downloads, copy and paste, and a context menu.
 - **Sandbox.** Page processes can't open network connections or read your files.
