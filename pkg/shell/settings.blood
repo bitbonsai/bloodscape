@@ -1,0 +1,444 @@
+/// Settings (`Cmd+,`): a drawer of glass over the right edge of the window, with how the window looks and what is in the Profile. The page
+/// under it keeps its size. What is changed shows at once, and is kept in `window.json`. Closed, it holds nothing and draws nothing.
+namespace shell
+
+priv const SETTINGS_W: f32 = 385.0
+/// Between the drawer and the window's edges.
+priv const SETTINGS_GAP: f32 = 8.0
+priv const SETTINGS_PAD: f32 = 20.0
+priv const KNOB: f32 = 16.0
+
+// ---- How the window looks
+
+/// What a slider sets.
+@derive(Copy, Eq)
+pub enum Dial { Sidebar, Tint, Blur, Corners, Favorites }
+
+pub const DIALS: [Dial; 5] = [.Sidebar, .Tint, .Blur, .Corners, .Favorites]
+
+/// What the person chose for the window.
+@derive(Copy, Eq)
+pub struct Look {
+    /// The location bar is in the sidebar while that shows.
+    pub bar_in_side: bool = false
+    pub sidebar: f32 = SIDEBAR
+    /// How much darker the window and its glass are, or lighter on a light system, in percent.
+    pub tint: f32 = 0.0
+    pub blur: f32 = 9.0
+    pub corners: f32 = CARD
+    pub favorites: f32 = TILE
+    /// Symbols before the lines of the palette and of Settings.
+    pub icons: bool = true
+    /// Whether the tabs of Today are there again after a start. It is no part of the look, but kept with it.
+    pub restore: bool = true
+}
+
+pub fn Dial.label(d: Dial) -> str {
+    match d { .Sidebar => "Sidebar width", .Tint => "Glass tint", .Blur => "Background blur", .Corners => "Page corners", .Favorites => "Favorite icons" }
+}
+
+/// Its name in `window.json`.
+fn Dial.key(d: Dial) -> str {
+    match d { .Sidebar => "sidebar_width", .Tint => "glass_tint", .Blur => "background_blur", .Corners => "page_corners", .Favorites => "favorite_icons" }
+}
+
+priv fn Dial.unit(d: Dial) -> str { match d { .Tint => "%", .Blur => "px", _ => "pt" } }
+
+pub fn Dial.range(d: Dial) -> ui.kit.SliderSpec {
+    let (min, max): (f32, f32) = match d { .Sidebar => (220.0, 340.0), .Tint => (0.0, 100.0), .Blur => (0.0, 20.0), .Corners => (0.0, 20.0), .Favorites => (24.0, 40.0) }
+    ui.kit.SliderSpec { min, max, step: 1.0 }
+}
+
+pub fn Look.at(l: Look, d: Dial) -> f32 {
+    match d { .Sidebar => l.sidebar, .Tint => l.tint, .Blur => l.blur, .Corners => l.corners, .Favorites => l.favorites }
+}
+
+/// Sets `d` to the nearest value it can have.
+pub fn Look.turn(mut l: Look, d: Dial, to: f32) {
+    let x = ui.kit.slider_snap(to, d.range())
+    match d { .Sidebar => l.sidebar = x, .Tint => l.tint = x, .Blur => l.blur = x, .Corners => l.corners = x, .Favorites => l.favorites = x }
+}
+
+/// How much of the blur the glass shows. `pkg/ui` blurs by one fixed width, so less blur is a mix with what is sharp beneath. The first
+/// points count most: at the usual 9 hardly anything sharp is left.
+pub fn frost_of(blur: f32) -> f32 { 1.0 - std.f32.pow(1.0 - std.f32.clamp(blur / 20.0, 0.0, 1.0), 8.0) }
+
+/// How wide the sidebar is when all of it shows. In a small window a wide one leaves the page as much as the usual one would.
+fn Scene.side_w(s: Scene) -> f32 {
+    if !(s.wide > 0.0) { return s.look.sidebar }
+    std.f32.min(s.look.sidebar, std.f32.max(Dial.Sidebar.range().min, std.f32.floor(s.wide - 268.0)))
+}
+
+priv const MAX_LOOK_BYTES: u64 = 4_096
+
+/// Where the choices for the window are kept, beside the Profiles, "" for nowhere.
+pub fn look_path(setup: Setup) -> str { if setup.data_dir == "" { "" } else { "${setup.data_dir}/window.json" } }
+
+pub fn encode_look(l: Look) -> str {
+    let out = "{\"version\":1,\"location_bar\":\"${if l.bar_in_side { "sidebar" } else { "top" }}\""
+    for d in DIALS { out.push(",\"${d.key()}\":${l.at(d).to_i64()}") }
+    out.push(",\"action_icons\":${l.icons},\"restore_tabs\":${l.restore}}")
+    out
+}
+
+/// What isn't there or can't be read is as usual.
+pub fn decode_look(text: str) -> Look {
+    let l = Look {}
+    let v = std.json.decode_value_bytes(std.bytes.of_str(text), 8) catch { _e => return l }
+    l.bar_in_side = text_of(v, "location_bar") == "sidebar"
+    for d in DIALS { if v.get_view(d.key()) is .Some(x) && x.as_f64() is .Some(n) { l.turn(d, n.to_f32()) } }
+    if v.get_view("action_icons") is .Some(x) { l.icons = x.as_bool() ?? true }
+    if v.get_view("restore_tabs") is .Some(x) { l.restore = x.as_bool() ?? true }
+    l
+}
+
+fn read_look(path: str) -> Look needs { std.sys.Fs } {
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) { return Look {} }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_LOOK_BYTES) catch { _e => return Look {} }
+    decode_look(std.text.from_utf8(std.slice.to_vec(bytes.view_range(0, bytes.len()))) catch { _e => return Look {} })
+}
+
+fn write_look(path: str, l: Look) -> bool needs { std.sys.Fs } { path != "" && write_tabs(path, encode_look(l)) }
+
+/// Puts the tabs of Today of `profile` in the archive, for a start without them. Pins, Folders and Favorites stay, and so does what is
+/// private, which the archive may not have.
+fn archive_today(mut w: workspace.Workspace, profile: u64) {
+    for i in 0..w.spaces.len() {
+        let space = w.spaces[i].id
+        if w.spaces[i].profile_id != profile || w.is_space_private(space) { continue }
+        for tab in w.spaces[i].today.clone() {
+            let .Some(at) = w.tabs.find_index({ t => t.id == tab }) else { continue }
+            let (url, title) = (w.tabs[at].url.clone(), w.tabs[at].title.clone())
+            if url != "" && url != BLANK && !w.push_archived(space, url, title) { continue }
+            // Or closing it would wake the next one.
+            if w.spaces[i].active_tab == .Some(tab) { w.spaces[i].active_tab = .None }
+            let _ = w.close_tab(tab)
+        }
+    }
+}
+
+// ---- The drawer
+
+@derive(Copy, Eq)
+pub enum SettingsPane { Home, Appearance, Spaces }
+
+pub struct SettingsState {
+    pub open: bool = false
+    pub pane: SettingsPane = .Home
+    /// What is looked for on the first pane.
+    pub field: ui.TextField = ui.TextField {}
+    pub slide: DockSlide = DockSlide { spring: SIDE_SPRING, part: 0.0 }
+}
+
+/// Something in Settings that can be found.
+pub struct SettingsItem {
+    pub label: str
+    /// Where it leads, none for what isn't there yet.
+    pub pane: Option<SettingsPane>
+    /// The name of the pane it is on, "" for a pane.
+    pub on: str = ""
+    /// Other words it is found by.
+    pub also: str = ""
+}
+
+pub fn SettingsPane.title(p: SettingsPane) -> str { match p { .Home => "Settings", .Appearance => "Appearance", .Spaces => "Spaces & Profiles" } }
+
+/// What fits `query`: each word has to be in it. The panes alone for nothing.
+pub fn settings_find(query: str) -> Vec<SettingsItem> {
+    let look: fn(str, str) -> SettingsItem = { label, also => SettingsItem { label: label.clone(), pane: .Some(.Appearance), on: "Appearance", also: also.clone() } }
+    let space: fn(str, str) -> SettingsItem = { label, also => SettingsItem { label: label.clone(), pane: .Some(.Spaces), on: "Spaces & Profiles", also: also.clone() } }
+    let all: Vec<SettingsItem> = [
+        SettingsItem { label: "Appearance", pane: .Some(.Appearance), also: "theme look location address bar sidebar width glass tint transparency blur page corners radius favorite size icons" }
+        SettingsItem { label: "Spaces & Profiles", pane: .Some(.Spaces), also: "tabs startup restore review archive delete" }
+        // Its pane comes with the rules for links.
+        SettingsItem { label: "Routing", pane: .None, also: "rules open links external source domain" }
+        look("Location bar", "address url toolbar top sidebar placement")
+        look("Sidebar width", "size")
+        look("Glass tint", "transparency shade dark light")
+        look("Background blur", "frost glass")
+        look("Page corners", "radius round")
+        look("Favorite icons", "size favorites")
+        look("Action icons", "symbols palette commands")
+        look("Reset appearance", "default restore")
+        space("Restore tabs on startup", "session reopen launch start")
+        space("Switch Space", "current active")
+        space("Review tabs", "archive restore reopen session")
+        space("Delete space", "remove close")
+    ]
+    let words = std.text.lower(query.trim())
+    all.retain { x =>
+        if words == "" { return x.on == "" }
+        let text = std.text.lower("${x.label} ${x.also}")
+        for word in words.split(" ") { if !text.contains(word) { return false } }
+        true
+    }
+    all
+}
+
+fn settings_id() -> ui.Id { ui.key("root").child("settings").child("slot").child("drawer") }
+priv fn settings_field_id() -> ui.Id { settings_id().child("home").child("search").child("find") }
+priv fn settings_back_id() -> ui.Id { settings_id().child("head").child("back") }
+
+/// Whether it is on its way out.
+fn SettingsState.leaving(s: SettingsState) -> bool { s.open && s.slide.active && s.slide.goal is .Closed }
+
+/// Opens Settings on their first pane, or turns them around on their way out.
+fn Scene.open_settings(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    s.cancel_gestures()
+    s.menu = .None
+    s.sheet = .None
+    s.palette = PaletteState {}
+    s.leave_bar()
+    s.finding = false
+    let slide = s.settings.slide
+    s.settings = SettingsState { open: true, slide }
+    s.settings.slide.begin(.Open)
+    // In a window without a size yet nobody sees it move.
+    if !(s.wide > 0.0) { s.settings.slide.finish() }
+    cmds.focus(settings_field_id())
+}
+
+fn Scene.close_settings(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if !s.settings.open || s.settings.leaving() { return }
+    if s.look_dirty { s.save_due = true }
+    s.settings.slide.begin(.Closed)
+    if !(s.wide > 0.0) { s.settings = SettingsState {} }
+    s.focus_page(mut cmds)
+}
+
+/// Moves the drawer on to `now_ns`. Out of sight, nothing is left of it.
+pub fn Scene.step_settings(mut s: Scene, now_ns: u64) {
+    if s.settings.slide.step(now_ns) && s.settings.slide.goal is .Closed { s.settings = SettingsState {} }
+}
+
+fn Scene.show_settings_pane(mut s: Scene, pane: SettingsPane, mut cmds: ui.Cmds<Msg>) {
+    if !s.settings.open { return }
+    s.settings.pane = pane
+    cmds.focus(if pane is .Home { settings_field_id() } else { settings_back_id() })
+}
+
+/// Escape: to the first pane, and from there out.
+fn Scene.leave_settings_pane(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if s.settings.pane is .Home { s.close_settings(mut cmds) } else { s.show_settings_pane(.Home, mut cmds) }
+}
+
+/// Whether Escape is for Settings, wherever the keyboard is. What a page asks comes first.
+fn Scene.escape_leaves_settings(s: Scene) -> bool { s.settings.open && !s.settings.leaving() && s.prompt.is_none() && !s.call_panel }
+
+/// Shows `look` at once. It is written down with `keep`, which a slider waits with until it is let go.
+fn Scene.set_look(mut s: Scene, look: Look, keep: bool) {
+    let before = s.look
+    if look != before {
+        s.look = look
+        s.look_dirty = true
+        if look.sidebar != before.sidebar || look.bar_in_side != before.bar_in_side { s.fit_pages() }
+    }
+    if keep && s.look_dirty { s.save_due = true }
+}
+
+/// The look as it was at first. What a start does with tabs isn't part of it.
+fn Scene.reset_look(mut s: Scene) {
+    if s.look.bar_in_side { s.leave_bar() }
+    s.set_look(Look { restore: s.look.restore }, true)
+}
+
+// ---- Drawing
+
+priv fn Scene.settings_width(s: Scene) -> f32 { std.f32.max(0.0, std.f32.min(SETTINGS_W, (if s.wide > 0.0 { s.wide } else { START_W }) - SETTINGS_GAP * 2.0)) }
+
+/// How far the drawer reaches into the window now, on whole pixels.
+fn Scene.settings_shown(s: Scene) -> f32 { if s.settings.open { s.on_pixel((s.settings_width() + SETTINGS_GAP) * s.settings.slide.part) } else { 0.0 } }
+
+@derive(Copy)
+priv struct SettingsInks { label: ui.StyleId, quiet: ui.StyleId, value: ui.StyleId, row: ui.StyleId }
+
+/// It has its full size at all times: while it slides, the window's edge cuts it off.
+fn draw_settings(s: Scene, mut v: ui.View<Msg>) {
+    let c = s.chrome()
+    let wide = s.settings_width()
+    // More of its own colour than a sheet has, as there is more to read. What DevTools draws under it isn't blurred.
+    let own = if s.browser.devtools.open { std.f32.max(0.97, c.glass.a) } else { c.glass.a + (1.0 - c.glass.a) * 0.4 }
+    let glass = v.style(ui.Style { bg: .Some(c.glass.with_alpha(own)), ..sheet_glass(c, 14.0) })
+    let ink = SettingsInks {
+        label: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c.ink), clip_children: true })
+        quiet: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim) })
+        value: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(c.dim) })
+        row: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: 8.0 })
+    }
+    let line = v.style(ui.Style { bg: .Some(c.line) })
+    let title = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c.ink) })
+    let edge = ui.Insets { left: 14.0, right: 14.0 }
+    v.row("settings", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: SETTINGS_GAP, bottom: SETTINGS_GAP } }) { mut v =>
+        v.row("slot", ui.Box { w: .Fixed(s.settings_shown()), h: .Fill }) { mut v =>
+            v.col("drawer", ui.Box { w: .Fixed(wide), h: .Fill, style: glass }) { mut v =>
+                v.describe_label("Settings")
+                v.row("head", ui.Box { h: .Fixed(54.0), align: .Center, gap: 8.0, pad: edge }) { mut v =>
+                    if !(s.settings.pane is .Home) { draw_icon_button(mut v, "back", "chevron.left", 28.0, 30.0, c.ink, ink.row, "Back to Settings", .SettingsPane(.Home)) }
+                    v.text_box("title", s.settings.pane.title(), .Fill, .Fixed(22.0), title)
+                    v.describe_heading()
+                    v.row("esc", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets { left: 5.0, right: 5.0 }, style: ink.row }) { mut v =>
+                        v.on_click(.SettingsClose)
+                        draw_keycap(mut v, "key", "esc", c.ink, c.key)
+                    }
+                    v.describe_label("Close Settings")
+                }
+                v.rect("head_line", ui.Box { h: .Fixed(1.0), style: line })
+                match s.settings.pane {
+                    .Home => draw_settings_home(s, mut v, c, ink)
+                    .Appearance => draw_appearance(s, mut v, c, ink, wide - SETTINGS_PAD * 2.0)
+                    .Spaces => draw_spaces_pane(s, mut v, c, ink, wide - SETTINGS_PAD * 2.0)
+                }
+                v.rect("foot_line", ui.Box { h: .Fixed(1.0), style: line })
+                v.row("foot", ui.Box { h: .Fixed(54.0), align: .Center, gap: 8.0, pad: edge }) { mut v =>
+                    v.text_box("status", if look_path(s.setup) == "" { "Changes last until the window closes" } else { "Changes are saved" }, .Fill, .Fixed(16.0), ink.quiet)
+                    draw_push(mut v, c, "done", "Done", "", .Plain, .SettingsClose)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_home(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks) {
+    let hits = settings_find(s.settings.field.value)
+    let box = v.style(ui.Style { bg: .Some(c.hover), border_w: 1.0, border: .Some(c.line), radius: 8.0, pad: ui.Insets { left: 10.0, right: 6.0 } })
+    let field = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(if s.settings.field.value == "" { c.dim } else { c.ink }), caret_ink: .Some(c.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, right: 2.0 } })
+    v.col("home", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        v.row("search", ui.Box { h: .Fixed(38.0), align: .Center, gap: 8.0, style: box }) { mut v =>
+            draw_symbol(mut v, "icon", "magnifyingglass", 18.0, 13.0, c.dim)
+            v.text_field("find", "Search settings…", s.settings.field, ui.FieldSpec { h: .Fixed(30.0), style: field }, { move c => .SettingsFind(c) })
+            v.on_key(.Escape, NO_MODS, .SettingsBack)
+            if hits.find_index({ x => x.pane.is_some() }) is .Some(i) && hits[i].pane is .Some(p) { v.on_key(.Enter, NO_MODS, .SettingsPane(p)) }
+        }
+        v.spacer("below", .Fill, .Fixed(8.0))
+        if hits.is_empty() { v.row("none", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => v.text("words", "No matching settings", ink.quiet) } }
+        v.scroll("hits", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..hits.len() {
+                let x = hits[i]
+                let side = ui.Insets { left: 10.0, right: 10.0 }
+                let there = x.pane.is_some()
+                v.row_at("hit", i, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0, pad: side, style: if there { ink.row } else { ui.StyleId.none() } }) { mut v =>
+                    if x.pane is .Some(p) { v.on_click(.SettingsPane(p)) }
+                    if s.look.icons {
+                        let symbol = if x.pane is .Some(p) { if p is .Spaces { "square.stack" } else { "slider.horizontal.3" } } else { "link" }
+                        draw_symbol(mut v, "icon", symbol, 18.0, 14.0, c.dim)
+                    }
+                    v.text_box("label", x.label, .Fill, .Fixed(20.0), if there { ink.label } else { ink.quiet })
+                    if !there { v.text("soon", "Coming soon", ink.quiet) }
+                    if x.on != "" { v.text("on", x.on, ink.quiet) }
+                    if there { draw_symbol(mut v, "go", "chevron.right", 12.0, 10.0, c.dim) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_appearance(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, wide: f32) {
+    v.scroll("appearance", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { pad: ui.Insets { left: SETTINGS_PAD, right: SETTINGS_PAD, top: 10.0, bottom: 20.0 } }) { mut v =>
+            v.row("place", ui.Box { h: .Fixed(48.0), align: .Center }) { mut v =>
+                v.text_box("label", "Location bar", .Fill, .Fixed(20.0), ink.label)
+                let both = v.style(ui.Style { bg: .Some(c.key), radius: 8.0, pad: ui.Insets.all(2.0) })
+                v.row("both", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 2.0, style: both }) { mut v =>
+                    for (key, label, beside) in [("top", "Top", false), ("side", "Sidebar", true)] {
+                        let on = s.look.bar_in_side == beside
+                        let half = v.style(ui.Style {
+                            font: ui.Font.sized(13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), text_align: .Some(.Center), color: .Some(if on { c.primary_ink } else { c.ink }), radius: 6.0, pad: ui.Insets {}
+                            bg: .Some(if on { c.primary } else { ui.Color.clear() }), hover_bg: .Some(if on { c.primary } else { c.hover }), pressed_bg: .Some(if on { c.primary } else { c.active })
+                        })
+                        v.button_box(key, label, .Fixed(72.0), .Fixed(28.0), half, .PlaceBar { beside })
+                        v.describe_label("Location bar: $label")
+                        v.describe_radio(on)
+                    }
+                }
+            }
+            for d in DIALS { draw_dial(s, mut v, c, ink, d, wide) }
+            draw_check(mut v, c, ink, "icons", "Action icons", s.look.icons, .ActionIcons)
+            v.spacer("gap", .Fill, .Fixed(12.0))
+            draw_push(mut v, c, "reset", "Reset appearance", "", .Plain, .ResetLook)
+        }
+    }
+}
+
+/// A slider with its name and its value above it. It sets the window while it is dragged.
+priv fn draw_dial(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, d: Dial, wide: f32) {
+    let spec = d.range()
+    let now = s.look.at(d)
+    let along = (wide - KNOB) * ui.kit.slider_ratio(now, spec)
+    let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets {} })
+    v.col(d.key(), ui.Box { pad: ui.Insets { bottom: 9.0 } }) { mut v =>
+        v.row("words", ui.Box { h: .Fixed(38.0), align: .Center }) { mut v =>
+            v.text_box("label", d.label(), .Fill, .Fixed(20.0), ink.label)
+            v.text("value", "${now.to_i64()}${d.unit()}", ink.value)
+        }
+        v.stack("slider", ui.Box { w: .Fixed(wide), h: .Fixed(24.0) }) { mut v =>
+            let grip = v.scope_id().child("grip")
+            let by: fn(Dial, f32, i64) -> Msg = { d, now, n => .Turn { dial: d, to: ui.kit.slider_step_by(now, n, d.range()), keep: true } }
+            v.button_box("grip", "", .Fill, .Fill, bare, by(d, now, 1))
+            v.describe_label(d.label())
+            v.describe_range(now, spec.min, spec.max, false, true)
+            v.on_drag { e =>
+                if e.kind is .Cancel { return .Some(.Turn { dial: d, to: now, keep: true }) }
+                let to = ui.kit.slider_from_ratio((e.x - e.rect.x - KNOB / 2.0) / std.f32.max(1.0, e.rect.w - KNOB), spec)
+                let done = e.kind is .End
+                if done || to != now { .Some(.Turn { dial: d, to, keep: done }) } else { .None }
+            }
+            for (key, n) in [(ui.KeyIn.Left, -1i64), (ui.KeyIn.Down, -1i64), (ui.KeyIn.Right, 1i64), (ui.KeyIn.Up, 1i64), (ui.KeyIn.PageDown, -10i64), (ui.KeyIn.PageUp, 10i64), (ui.KeyIn.Home, -1_000i64), (ui.KeyIn.End, 1_000i64)] {
+                v.on_key(key, NO_MODS, by(d, now, n))
+            }
+            v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                let track = v.style(ui.Style { bg: .Some(c.key), border_w: 1.0, border: .Some(c.line), radius: 4.0, clip_children: true })
+                let fill = v.style(ui.Style { bg: .Some(c.accent) })
+                v.row("track", ui.Box { w: .Fill, h: .Fixed(8.0), style: track }) { mut v => v.rect("fill", ui.Box { w: .Fixed(along + KNOB / 2.0), h: .Fill, style: fill }) }
+            }
+            v.row("knob_at", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: along } }) { mut v =>
+                v.decorative()
+                let knob = v.style(ui.Style { bg: .Some(c.accent), radius: KNOB / 2.0, shadow_blur: 2.0, shadow_dy: 0.5, shadow_alpha: 0.3, focus_for: grip })
+                v.rect("knob", ui.Box { w: .Fixed(KNOB), h: .Fixed(KNOB), style: knob })
+            }
+        }
+    }
+}
+
+/// A line that is on or off.
+priv fn draw_check(mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, key: str, label: str, on: bool, move msg: Msg) {
+    let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.row(key, ui.Box { h: .Fixed(46.0), align: .Center, style: bare }) { mut v =>
+        v.on_click(move msg)
+        v.text_box("label", label, .Fill, .Fixed(20.0), ink.label)
+        let mark = v.style(ui.Style { bg: .Some(if on { c.accent } else { c.key }), border_w: 1.0, border: .Some(if on { c.accent } else { c.dim }), radius: 4.0 })
+        v.row("mark", ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), align: .Center, justify: .Center, style: mark }) { mut v => if on { draw_symbol(mut v, "check", "checkmark", 13.0, 10.0, c.primary_ink) } }
+    }
+    v.describe_label(label)
+    v.describe_switch(on)
+}
+
+priv fn draw_spaces_pane(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, wide: f32) {
+    let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c.ink), clip_children: true })
+    let whose = if s.browser.active_profile() is .Some(p) { p.name.clone() } else { "" }
+    v.scroll("spaces", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { pad: ui.Insets { left: SETTINGS_PAD, right: SETTINGS_PAD, top: 10.0, bottom: 20.0 } }) { mut v =>
+            draw_check(mut v, c, ink, "restore", "Restore tabs on startup", s.look.restore, .RestoreTabs)
+            v.text("about", "When this is off, a start puts open tabs in the archive. Pins and Favorites stay.", ink.quiet)
+            v.spacer("gap", .Fill, .Fixed(16.0))
+            v.text_box("whose", one_line("Spaces in $whose", mut v, 13.0, ui.FACE_SEMIBOLD, wide), .Fill, .Fixed(28.0), head)
+            for x in s.browser.workspace.spaces {
+                if x.profile_id != s.browser.active_profile_id() { continue }
+                let here = s.browser.workspace.active_space_id == .Some(x.id)
+                let badge = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(x.color, 1.0)), radius: 5.0 })
+                v.row_at("space", x.id, ui.Box { h: .Fixed(42.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 10.0, right: 10.0 }, style: ink.row }) { mut v =>
+                    v.on_click(.PickSpace { id: x.id })
+                    v.rect("badge", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: badge })
+                    v.text_box("name", one_line(x.name, mut v, 14.0, ui.FACE_REGULAR, wide - 72.0), .Fill, .Fixed(20.0), ink.label)
+                    if here { draw_symbol(mut v, "here", "checkmark", 16.0, 12.0, c.accent) }
+                }
+                v.describe_label(if here { "${x.name}, current Space" } else { x.name })
+            }
+            v.spacer("low", .Fill, .Fixed(16.0))
+            v.row("actions", ui.Box { h: .Fixed(34.0), gap: 8.0 }) { mut v =>
+                draw_push(mut v, c, "review", "Review tabs", "", .Plain, .Sheet(.Restore))
+                draw_push(mut v, c, "delete", "Delete space…", "", .Danger, .AskDeleteSpace)
+            }
+        }
+    }
+}

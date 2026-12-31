@@ -6,7 +6,7 @@ pub const FRAME: f32 = 8.0
 pub const BAR: f32 = 35.0
 /// What lies above the page with the location bar there. The window's own buttons are in the middle of it, over the sidebar.
 pub const TOP: f32 = FRAME + BAR + FRAME
-/// How round the page's corners are.
+/// How round the page's corners usually are.
 pub const CARD: f32 = 10.0
 pub const START_W: f32 = 1200.0
 pub const START_H: f32 = 864.0
@@ -75,8 +75,20 @@ pub enum Msg {
     AskDeleteSpace
     /// The location bar above the page, or in the sidebar.
     PlaceBar { beside: bool }
-    /// Cmd+,. Until Settings have a place of their own, the palette lists them.
+    /// Cmd+,: opens Settings, and closes them again.
     Settings
+    SettingsClose
+    /// Escape.
+    SettingsBack
+    SettingsPane(SettingsPane)
+    SettingsFind(ui.FieldChange)
+    /// Settings are on their way.
+    SettingsAnim
+    /// A slider in Settings. `keep` once it is let go.
+    Turn { dial: Dial, to: f32, keep: bool }
+    ActionIcons
+    RestoreTabs
+    ResetLook
     /// A small sheet over the window, and what its button does.
     Sheet(Sheet)
     SheetGone
@@ -190,8 +202,9 @@ pub struct Scene {
     pub finding: bool = false
     pub palette: PaletteState = PaletteState {}
     pub sheet: Option<Sheet> = .None
-    /// The location bar is in the sidebar while that shows. Kept in `window.json`.
-    pub bar_in_side: bool = false
+    pub settings: SettingsState = SettingsState {}
+    /// Kept in `window.json`.
+    pub look: Look = Look {}
     look_dirty: bool = false
     /// Whether the sidebar's list has more above and below what shows, and where it is in the window: `Shown.turn_list`.
     more_above: bool = false
@@ -293,10 +306,10 @@ priv fn Scene.top(s: Scene) -> f32 {
 }
 
 /// Whether the location bar is in the sidebar now. Without the sidebar it is above the page, or there would be none.
-fn Scene.bar_beside(s: Scene) -> bool { s.bar_in_side && s.sidebar }
+fn Scene.bar_beside(s: Scene) -> bool { s.look.bar_in_side && s.sidebar }
 
 /// How wide the location bar is.
-fn Scene.bar_width(s: Scene) -> f32 { if s.bar_beside() { SIDEBAR - PAD * 2.0 } else { s.body().w - s.title_pad() } }
+fn Scene.bar_width(s: Scene) -> f32 { if s.bar_beside() { s.side_w() - PAD * 2.0 } else { s.body().w - s.title_pad() } }
 
 /// Whether the location bar has little room: in the sidebar, and above the page in a small window. Whose page shows needs it most then.
 fn Scene.bar_tight(s: Scene) -> bool { s.bar_width() < 420.0 }
@@ -323,7 +336,7 @@ fn Scene.page_rect(s: Scene) -> ui.Rect { s.pane_part(s.body()) }
 
 /// What the page is told of `page_rect` once the sidebar stands still. Where it begins is the layout's business, which gives the page
 /// its events from there.
-fn Scene.page_view(s: Scene) -> View { s.view_beside(if s.sidebar { SIDEBAR } else { 0.0 }) }
+fn Scene.page_view(s: Scene) -> View { s.view_beside(if s.sidebar { s.side_w() } else { 0.0 }) }
 
 /// The same with `x` points of the sidebar in sight.
 fn Scene.view_beside(s: Scene, x: f32) -> View {
@@ -745,7 +758,7 @@ priv fn draw_find_bar(s: Scene, mut v: ui.View<Msg>) {
 priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
     let c = s.chrome()
     let shown = s.sidebar_shown()
-    let card = v.style(ui.Style { bg: .Some(palette_of(s.theme).bg), radius: CARD, clip_children: true })
+    let card = v.style(ui.Style { bg: .Some(palette_of(s.theme).bg), radius: s.look.corners, clip_children: true })
     v.col("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: s.left_edge(shown) - shown, right: FRAME, bottom: FRAME } }) { mut v =>
         draw_grip(mut v, "grip", .Fill, .Fixed(FRAME))
         if !s.bar_beside() {
@@ -894,6 +907,7 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
         if e.kind is .Key { key, .. } {
             if shortcut_key(key, e.mods, false) is .Some(m) { return .Send(move m) }
         }
+        if e.kind is .Key { key: .Escape, .. } && s.escape_leaves_settings() { return .Send(.SettingsBack) }
         // The page beneath an article hears nothing. What is left here goes on to the article's own scrolling.
         if page.reader.is_some() && trouble == "" {
             return match e.kind {
@@ -944,6 +958,13 @@ priv const PALETTE_KEYS: [u32; 2] = ['k', 'q']
 const RELOAD_KEYS: [u32; 3] = ['r', 'R', 0x00AE]
 priv const CMD_SHIFT_KEYS: [u32; 18] = ['t', 'T', 'r', 'R', 'd', 'D', 'm', 'M', 'w', 'W', 'g', 'G', '=', '+', '[', ']', '{', '}']
 
+/// The window's shortcuts that go on while the palette or a sheet is open. They belong inside its cover, which stops all others.
+fn draw_modal_keys(s: Scene, mut v: ui.View<Msg>) {
+    for ch in PALETTE_KEYS { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
+    if window_key(.Char { ch: 'k' }, TAB_ON) is .Some(m) { v.key(.Char { ch: 'k' }, TAB_ON, move m) }
+    if s.palette.open { v.key(.Char { ch: ',' }, CMD, .Settings) }
+}
+
 pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
     let c = s.chrome()
     let back = v.style(ui.Style { bg: .Some(c.bottom), gradient: .Some(ui.Gradient { from: c.top, to: c.bottom, vertical: true }) })
@@ -960,8 +981,6 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
         draw_device_panels(s, mut v)
         if s.palette.open || s.sheet.is_some() {
             // The rest of the window waits, its shortcuts too.
-            for ch in PALETTE_KEYS { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
-            if window_key(.Char { ch: 'k' }, TAB_ON) is .Some(m) { v.key(.Char { ch: 'k' }, TAB_ON, move m) }
             if s.palette.open { draw_palette(s, mut v) } else if s.sheet is .Some(x) { draw_sheet(s, x, mut v) }
             return
         }
@@ -988,7 +1007,8 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             v.key(.Left, CMD, .Back)
             v.key(.Right, CMD, .Forward)
         }
-        if s.prompt is .Some(p) { v.key(.Escape, NO_MODS, .DevicesAnswer { ask: p.ask, answer: .Dismiss }) } else if s.call_panel { v.key(.Escape, NO_MODS, .DevicesPanel) }
+        if s.prompt is .Some(p) { v.key(.Escape, NO_MODS, .DevicesAnswer { ask: p.ask, answer: .Dismiss }) } else if s.call_panel { v.key(.Escape, NO_MODS, .DevicesPanel) } else if s.escape_leaves_settings() && s.menu.is_none() { v.key(.Escape, NO_MODS, .SettingsBack) }
+        if s.settings.open { draw_settings(s, mut v) }
         if s.menu is .Some(m) { draw_menu(s, m, mut v) }
     }
 }
@@ -1017,6 +1037,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.transition.active { sh.every("profile_anim", std.time.millis(8), .ProfileAnim) }
     if s.browser.devtools.slide.active { sh.every("devtools_anim", std.time.millis(8), .DevToolsAnim) }
     if s.side.active { sh.every("sidebar_anim", std.time.millis(8), .SidebarAnim) }
+    if s.settings.slide.active { sh.every("settings_anim", std.time.millis(8), .SettingsAnim) }
     if s.nav_swipe.needs_tick() || s.space_swipe.needs_tick() { sh.every("gesture_anim", std.time.millis(8), .GestureAnim) }
     if s.browser.beside is .Some(p) { declare_beside(p.show, mut sh) }
     if !s.closing && s.browser.gone == "" { sh.every("tick", std.time.seconds(s.setup.tick_secs.to_i64()), .Tick) }
@@ -1063,7 +1084,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Close => { s.closing = true; cmds.quit() }
         // `Shown.turn` does what is due.
-        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim | .GestureAnim | .ExternalWake => {}
+        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim | .SettingsAnim | .GestureAnim | .ExternalWake => {}
         .ExternalUrl { url } => { let _ = s.open_external_url(url, mut cmds) }
         .SetDefaultBrowser => { s.pending_default_browser = true }
         .DevicesAnswer { ask, answer } => if s.answer_prompt(ask, answer, std.perf.now_ns()) { cmds.focus(s.page_id()) }
@@ -1135,26 +1156,30 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleFavorite { id } => { s.browser.toggle_favorite(id); s.settled(mut cmds) }
         .FileTab { id, folder } => { s.browser.file_tab(id, folder); s.settled(mut cmds) }
         .MoveTab { id, space } => { s.browser.move_tab(id, space); s.settled(mut cmds) }
-        .Folder { id } => s.browser.toggle_folder(id)
+        .Folder { id } => { s.browser.toggle_folder(id); s.save_due = true }
         .NewFolder { parent } => { s.browser.new_folder(parent); s.settled(mut cmds) }
         .NestFolder { id, parent } => { s.browser.nest_folder(id, parent); s.settled(mut cmds) }
         .DropFolder { id } => { s.browser.drop_folder(id); s.settled(mut cmds) }
         .PlaceBar { beside } => {
-            if s.bar_in_side == beside { return }
+            if s.look.bar_in_side == beside { return }
             s.leave_bar()
-            s.bar_in_side = beside
-            s.look_dirty = true
-            s.save_due = true
+            s.set_look(Look { bar_in_side: beside, ..s.look }, true)
             // There is nowhere else for it.
-            if beside && !s.sidebar { s.slide_sidebar() }
-            s.fit_pages()
+            if beside && !s.sidebar { s.slide_sidebar(); s.fit_pages() }
         }
-        .Settings => {
-            s.sheet = .None
-            s.open_palette(mut cmds)
-            s.palette.field.set("settings")
-            s.palette.hits = palette_find(s.palette_items(), "settings")
+        .Settings => if s.settings.open && !s.settings.leaving() { s.close_settings(mut cmds) } else { s.open_settings(mut cmds) }
+        .SettingsClose => s.close_settings(mut cmds)
+        .SettingsBack => s.leave_settings_pane(mut cmds)
+        .SettingsPane(pane) => s.show_settings_pane(pane, mut cmds)
+        .SettingsFind(change) => { let _ = s.settings.field.apply_change(change) }
+        .Turn { dial, to, keep } => {
+            let look = s.look
+            look.turn(dial, to)
+            s.set_look(look, keep)
         }
+        .ActionIcons => s.set_look(Look { icons: !s.look.icons, ..s.look }, true)
+        .RestoreTabs => s.set_look(Look { restore: !s.look.restore, ..s.look }, true)
+        .ResetLook => s.reset_look()
         .AskDeleteSpace => {
             let here = s.browser.workspace.active_space_id ?? 0
             if s.browser.space_after(here).is_some() { s.open_sheet(.DeleteSpace { id: here }, mut cmds) } else { s.browser.say("A Profile keeps at least one Space.") }
@@ -1602,7 +1627,8 @@ priv fn flush_profile_db_saves(mut scene: Scene) needs { std.sys.Fs, std.sys.Ran
 
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
 pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup, handoff_fd: i32 = -1, handoff_path: str = "") -> Shown needs { CoreFoundation, DefaultBrowserHost, compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } fails { std.os.Errno } {
-    let view = view_of(START_W - FRAME - (if setup.bare { FRAME } else { SIDEBAR }), START_H - FRAME, TOP, 2.0)
+    let look = read_look(look_path(setup))
+    let view = view_of(START_W - FRAME - (if setup.bare { FRAME } else { look.sidebar }), START_H - FRAME, TOP, 2.0)
     // Pages have the interfaces for calls only where the window can make one.
     let can_call = webrtc.library() != ""
     let child = Child.start(child_args(program, view.w, view.h, can_call))?
@@ -1617,13 +1643,14 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     scene.setup = move setup
     let presets_file = device_presets_path(scene.setup)
     if presets_file != "" { scene.browser.device.custom_presets = load_custom_presets(presets_file) }
-    scene.bar_in_side = read_look(look_path(scene.setup))
+    scene.look = look
     take_window_edge()
     if scene.setup.data_dir != "" {
         match workspace.ProfileDiskStore.open(scene.setup.data_dir) {
             .Opened(store) => {
                 // Lazy startup: load ONLY the active Profile's spaces.json; inactive Profiles stay unloaded.
                 if store.load_startup_workspace() is .Some(w) {
+                    if !look.restore { archive_today(mut w, w.profile_of_space(w.active_space_id ?? 0) ?? 0) }
                     scene.browser.restore(move w, url)
                     scene.profile_store = .Some(move store)
                     // Seed ONLY the active Profile's encrypted cookies & localStorage from profile.sqlite.
@@ -1715,7 +1742,7 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
         if path != "" { let _ = save_custom_presets(path, w.scene.browser.device.custom_presets) }
         w.scene.browser.device.presets_dirty = false
     }
-    if std.mem.replace(mut w.scene.look_dirty, false) { let _ = write_look(look_path(w.scene.setup), w.scene.bar_in_side) }
+    if std.mem.replace(mut w.scene.look_dirty, false) { let _ = write_look(look_path(w.scene.setup), w.scene.look) }
     flush_profile_db_saves(mut w.scene)
     if std.mem.replace(mut w.scene.profile_store, .None) is .Some(store) {
         w.scene.browser.note_tab()
@@ -1776,6 +1803,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
             let load_res = store.load_profile_into(mut w.scene.browser.workspace, target_pid)
             w.scene.profile_store = .Some(move store)
             if load_res is .Loaded && w.scene.browser.profile_index(target_pid).is_some() {
+                if !w.scene.look.restore { archive_today(mut w.scene.browser.workspace, target_pid) }
                 let _ = w.runner.send(mut w.scene, .Main, .PickProfile { id: target_pid }, update_scene)
             } else {
                 w.scene.browser.hint = "That Profile's saved spaces couldn't be read."
@@ -1798,6 +1826,10 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     }
     if w.scene.side.active {
         w.scene.step_sidebar(std.perf.now_ns())
+        w.runner.invalidate(.Main)
+    }
+    if w.scene.settings.slide.active {
+        w.scene.step_settings(std.perf.now_ns())
         w.runner.invalidate(.Main)
     }
     if w.scene.nav_swipe.needs_tick() || w.scene.space_swipe.needs_tick() {
