@@ -1,0 +1,110 @@
+namespace app
+
+/// A page at `url`, and what it asks of the network.
+priv fn with_page(url: str, policy: str, run: (mut Cdp, mut web.Page, std.sync.Channel<net.Cmd>) -> ()) {
+    let cmds = std.sync.Channel.new<net.Cmd>(16)
+    let io = net.Handle.make(cmds.sink(), std.sync.Channel.new<net.Event>(1), net.Boot.disabled(0.0, [0u8; 32]))
+    let p = web.Page.open(move io, web.PageOptions { scripts: false, visuals: false })
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: url.clone() })
+    c.sess.push(PageSess { ix: 1, sid: "", page: true })
+    let meta = if policy == "" { "" } else { "<meta http-equiv=Content-Security-Policy content=\"$policy\">" }
+    let _ = p.host.set_content("<!DOCTYPE html><head>$meta<title>A</title></head>", url)
+    p.host.io.tap.mode = .Watch
+    run(mut c, mut p, cmds)
+    p.close()
+    cmds.release()
+}
+
+priv fn asks_icon(mut c: Cdp, mut p: web.Page, url: str) -> bool { (try icon_command(mut c, mut p, 1, std.json.Value.parse("{\"url\":${q(url)}}") ?? .Null)).is_ok() }
+
+/// What was said since the last time.
+priv fn said_now(mut c: Cdp) -> str { let t = std.text.from_utf8_lossy(c.tx.view_of()); c.tx = std.bytes.Bytes.new(); t }
+
+priv fn icon_head(raw: u64, status: u16, length: str = "") -> net.TapNote {
+    let headers: Vec<net.Header> = if length == "" { [] } else { [net.Header { name: "content-length", value: length.clone() }] }
+    .Head { id: net.ReqId { raw }, head: net.Head { url: "https://a.example/i.png", status, status_text: "", protocol: "h2", redirected: false, headers: move headers }, at: 0.0 }
+}
+
+priv fn icon_data(raw: u64, bytes: Vec<u8>) -> net.TapNote { .Data { id: net.ReqId { raw }, bytes: bytes.clone(), at: 0.0 } }
+priv fn icon_done(raw: u64) -> net.TapNote { .Done { id: net.ReqId { raw }, bytes: [], at: 0.0 } }
+
+priv fn icon_req(c: Cdp) -> u64 { if c.icon is .Some(f) { f.req } else { 0 } }
+priv fn cancels(cmds: std.sync.Channel<net.Cmd>) -> u64 {
+    let n: u64 = 0
+    while move cmds.try_recv() is .Ok(m) { if m is .Cancel(_) { n += 1 } }
+    n
+}
+
+test "an icon is asked for like a picture of the page, with cookies only for its own origin" {
+    with_page("https://a.example/page", "", { mut c, mut p, cmds =>
+        for bad in ["file:///etc/passwd", "data:image/png,x", "blob:https://a.example/1", "javascript:1", "", "about:blank"] { assert !asks_icon(mut c, mut p, bad) && c.icon.is_none() }
+        let _ = cancels(cmds)
+        assert asks_icon(mut c, mut p, "https://cdn.example/i.png")
+        let sent = false
+        while move cmds.try_recv() is .Ok(m) {
+            if move m is .Start { req, .. } {
+                sent = true
+                assert req.dest is .Image && req.credentials is .SameOrigin && req.referrer == "https://a.example/page" && req.chain.secure_context && req.stream
+            }
+        }
+        assert sent && c.icon.is_some()
+    })
+}
+
+test "an icon's bytes go to the session that asked, once, and others hear nothing of the request" {
+    with_page("https://a.example/", "", { mut c, mut p, cmds =>
+        assert !c.lends_bodies() && asks_icon(mut c, mut p, "https://a.example/i.png") && c.lends_bodies()
+        // Someone who watches the network gets the bytes of everything as before.
+        c.sess[0].network = true
+        assert !c.lends_bodies()
+        c.sess[0].network = false
+        let raw = icon_req(c)
+        assert icon_note(mut c, mut p, icon_head(raw, 200, "4")) && icon_note(mut c, mut p, icon_data(raw, [1, 2])) && icon_note(mut c, mut p, icon_data(raw, [3, 4]))
+        assert said_now(mut c) == ""
+        assert icon_note(mut c, mut p, icon_done(raw)) && c.icon.is_none() && !c.lends_bodies() && !p.host.io.tap.bodies
+        let text = said_now(mut c)
+        assert text.contains("\"Page.bloodscapeIcon\"") && text.contains("\"url\":\"https://a.example/i.png\"") && text.contains("\"data\":\"AQIDBA==\"")
+        // Nor is it a request of the page's.
+        assert !icon_note(mut c, mut p, icon_data(raw + 1, [1])) && c.net.reqs.len() == 0
+    })
+}
+
+test "an icon that is missing, says it is too large, or turns out to be, is given up" {
+    with_page("https://a.example/", "", { mut c, mut p, cmds =>
+        for head in [icon_head(0, 404), icon_head(0, 302), icon_head(0, 200, "262145")] {
+            assert asks_icon(mut c, mut p, "https://a.example/i.png")
+            let raw = icon_req(c)
+            let _ = cancels(cmds)
+            let .Head { head: h, .. } = head else { assert false; return }
+            assert icon_note(mut c, mut p, .Head { id: net.ReqId { raw }, head: h.clone(), at: 0.0 })
+            assert c.icon.is_none() && cancels(cmds) == 1 && said_now(mut c).contains("\"failed\":true")
+            // What was already on its way is nobody's, and nobody hears of it twice.
+            assert icon_note(mut c, mut p, icon_data(raw, [1])) && icon_note(mut c, mut p, icon_done(raw)) && said_now(mut c) == ""
+        }
+        assert asks_icon(mut c, mut p, "https://a.example/endless.png")
+        let raw = icon_req(c)
+        let _ = cancels(cmds)
+        assert icon_note(mut c, mut p, icon_head(raw, 200)) && icon_note(mut c, mut p, icon_data(raw, Vec.filled(MAX_ICON, 1u8))) && c.icon.is_some()
+        assert icon_note(mut c, mut p, icon_data(raw, [1])) && c.icon.is_none() && cancels(cmds) == 1 && said_now(mut c).contains("\"failed\":true")
+        // Nothing at all is no icon either.
+        assert asks_icon(mut c, mut p, "https://a.example/empty.png")
+        let none = icon_req(c)
+        assert icon_note(mut c, mut p, icon_head(none, 200)) && icon_note(mut c, mut p, icon_done(none)) && said_now(mut c).contains("\"failed\":true")
+    })
+}
+
+test "the page's own policy says where its icon may come from, and a newer question ends the last one" {
+    with_page("https://a.example/", "img-src 'self'", { mut c, mut p, cmds =>
+        assert asks_icon(mut c, mut p, "https://cdn.example/i.png") && c.icon.is_none() && said_now(mut c).contains("\"failed\":true")
+        assert asks_icon(mut c, mut p, "https://a.example/one.png")
+        let one = icon_req(c)
+        let _ = cancels(cmds)
+        assert asks_icon(mut c, mut p, "https://a.example/two.png") && icon_req(c) != one && cancels(cmds) == 1
+        assert icon_note(mut c, mut p, icon_done(one)) && c.icon.is_some() && said_now(mut c) == ""
+    })
+}

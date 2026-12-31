@@ -1,0 +1,98 @@
+/// The icon of a site, for the window. It asks with `Page.bloodscapeIcon {url}` and hears `Page.bloodscapeIcon {url, data}`, or
+/// `{url, failed}`. The request goes out like a picture of the page: by its network process, with the Shields, the proxy and the policies
+/// it has, and with cookies only for the page's own origin. Nothing of it reaches the page, its timings or the Network tab, and the bytes
+/// aren't looked at here.
+namespace app
+
+/// More than this is no icon.
+priv const MAX_ICON: u64 = 262_144
+
+priv struct IconFetch {
+    req: u64
+    url: str
+    session: u32
+    ok: bool = false
+    body: std.bytes.Bytes
+}
+
+priv fn icon_command(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) fails { CdpError } {
+    let url = j_str(v, "url")
+    let u = std.url.parse(url) ?? fail cdp_params("The icon needs a valid address")
+    if !(u.scheme is "http" | "https") || u.host == "" { fail cdp_params("The icon needs an http or https address") }
+    // One at a time, and the newest counts.
+    icon_over(mut c, mut p, true)
+    if !p.host.icon_allowed(url) { icon_said(mut c, session, url, .None); return }
+    p.host.io.tap.bodies = true
+    let page = p.host.doc.url.clone()
+    let req = net.Request { url: url.clone(), dest: .Image, priority: .Low, credentials: .SameOrigin, stream: true, timeout_ms: 15_000, referer_policy: p.host.view.referer_policy.clone() }
+    req.chain.secure_context = page.starts_with("https:")
+    req.referrer = move page
+    let id = p.host.io.start(move req)
+    c.icon = .Some(IconFetch { req: id.raw, url, session, body: std.bytes.Bytes.new() })
+}
+
+priv fn icon_said(mut c: Cdp, session: u32, url: str, body: Option<str>) {
+    let what = if body is .Some(b) { "\"data\":\"$b\"" } else { "\"failed\":true" }
+    c.emit_to(session, "Page.bloodscapeIcon", "{\"url\":${q(url)},$what}")
+}
+
+/// Lets go of the request that runs. `stop` also ends it, when it hasn't by itself.
+priv fn icon_over(mut c: Cdp, mut p: web.Page, stop: bool) {
+    let .Some(f) = std.mem.replace(mut c.icon, .None) else { return }
+    if stop {
+        let id = net.ReqId { raw: f.req }
+        p.host.io.drop_response(id)
+        p.host.io.send(.Cancel(id))
+        c.icons_left.push(f.req)
+        if c.icons_left.len() > 16 { let _ = c.icons_left.remove(0) ?? 0 }
+    }
+    if c.downloads.is_empty() { net_modes(mut c, mut p) }
+}
+
+priv fn icon_failed(mut c: Cdp, mut p: web.Page, stop: bool) {
+    let .Some(f) = c.icon else { return }
+    let (session, url) = (f.session, f.url.clone())
+    icon_over(mut c, mut p, stop)
+    icon_said(mut c, session, url, .None)
+}
+
+/// Whether `raw` is, or was, a request for an icon.
+fn Cdp.is_icon(c: Cdp, raw: u64) -> bool { (c.icon is .Some(f) && f.req == raw) || c.icons_left.contains(raw) }
+
+/// Whether answers only come with their bytes because an icon is on its way. Those of other requests aren't kept then.
+fn Cdp.lends_bodies(c: Cdp) -> bool { c.icon.is_some() && c.downloads.is_empty() && !c.wanted(.Network) && !c.wanted(.Fetch) }
+
+/// What the network says of an icon. True when it was about one, and nobody else is to hear of it.
+priv fn icon_note(mut c: Cdp, mut p: web.Page, n: net.TapNote) -> bool {
+    let raw = note_id(n)
+    if !c.is_icon(raw) || n is .Pause(_) | .Hop { .. } | .ProxyPrompt { .. } { return false }
+    if n is .Start { id, held, .. } { if held { let _ = p.host.io.release(id, .None) }; return true }
+    if !(c.icon is .Some(f) && f.req == raw) { return true }
+    match n {
+        .Head { head, .. } => {
+            let size = std.num.parse_u64(web.header(head, "content-length")) ?? 0
+            if head.status < 200 || head.status > 299 || size > MAX_ICON { icon_failed(mut c, mut p, true) }
+            else if std.mem.replace(mut c.icon, .None) is .Some(f) { f.ok = true; c.icon = .Some(move f) }
+        }
+        .Data { bytes, .. } => icon_grew(mut c, mut p, bytes)
+        .Done { bytes, .. } => {
+            icon_grew(mut c, mut p, bytes)
+            let .Some(f) = c.icon else { return true }
+            if !f.ok || f.body.len() == 0 { icon_failed(mut c, mut p, false); return true }
+            let (session, url, data) = (f.session, f.url.clone(), std.enc.base64_str(f.body.view_of(), .Standard))
+            icon_over(mut c, mut p, false)
+            icon_said(mut c, session, url, .Some(data))
+        }
+        .Failed { .. } => icon_failed(mut c, mut p, false)
+        _ => {}
+    }
+    true
+}
+
+priv fn icon_grew(mut c: Cdp, mut p: web.Page, bytes: [u8]) {
+    let .Some(f) = std.mem.replace(mut c.icon, .None) else { return }
+    let fits = f.body.len() + bytes.len() <= MAX_ICON
+    if fits { f.body.push_bytes(bytes) }
+    c.icon = .Some(move f)
+    if !fits { icon_failed(mut c, mut p, true) }
+}
