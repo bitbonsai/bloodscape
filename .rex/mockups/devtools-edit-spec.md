@@ -51,7 +51,7 @@ Preview-first live editing. DevTools stays out of the way of the rendered page w
 
 Open button-levels.html and select Network. The list uses synthetic data. Translucent status pills show successes in green and errors in red. Durations of one second or more use amber. Select the footer error count to filter failures. The toolbar eraser clears the active log. Network remains empty until reload. Expand a row to inspect JSON or copy the example request as cURL.
 
-Console previews console.log with plain text, JSON or a supported expression. Bare words print literally. clear, clear() and console.clear() clear output and preserve history. Pick an element, enter $0 in Console, then enter inspect($0) to return to Elements. Arrow keys recall previous commands. Repeated output collapses into a count.
+Console previews console.log and alert with plain text, JSON or a supported expression. `alert('HA')` opens a glass dialog with the site name and HA. OK, Enter or Escape dismisses it. Bare words print literally. clear, clear() and console.clear() clear output and preserve history. Pick an element, enter $0 in Console, then enter inspect($0) to return to Elements. Arrow keys recall previous commands. Repeated output collapses into a count.
 
 Copy for agent writes the selected sample to the clipboard. Elements includes editable HTML, matching CSS and the node diff. Review user-edited text before sharing. Native exports require credential and sensitive-field redaction.
 
