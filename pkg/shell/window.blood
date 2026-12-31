@@ -12,6 +12,9 @@ pub const WINDOW_CORNER: f32 = 16.0
 pub const CARD: f32 = WINDOW_CORNER - FRAME
 pub const START_W: f32 = 1200.0
 pub const START_H: f32 = 864.0
+/// The least the window may be.
+pub const MIN_W: f32 = 544.0
+pub const MIN_H: f32 = 280.0
 /// The page's picture among the window's textures, two for each pane, the last of which is a Peek or a Drop. Only a tab on show has one, and a Profile or Space switch leaves
 /// the outgoing page in the slot it was in while the incoming one takes the other, so no pixels are copied.
 const PAGE_SLOTS: [u32; 6] = [1, 3, 5, 7, 9, 11]
@@ -202,6 +205,10 @@ pub struct Scene {
     /// True only while its `PAGE_SLOTS` slot holds pixels for the active fallback viewport (never stale across GPU tile mode).
     pub page_slot_live: bool = false
     pub scroll_y: f64 = 0.0
+    /// The line over the page while it loads.
+    pub load: LoadBar = LoadBar {}
+    /// The person asked the system for less motion, as of when a page last began to load.
+    pub calm: bool = false
     pub closing: bool = false
     /// The location bar's text. While `editing` it's the person's, otherwise it follows the page.
     pub bar: ui.TextField = ui.TextField {}
@@ -815,7 +822,8 @@ priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
                     draw_grip(mut v, "lights", .Fixed(std.f32.min(lead, LIGHTS)), .Fill)
                     if lead < LEAD { v.spacer("room", .Fixed(std.f32.max(0.0, lead - LIGHTS)), .Fixed(1.0)) } else {
                         let push = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: c.button })
-                        draw_icon_button(mut v, "sidebar", .Sidebar, LEAD - LIGHTS, 30.0, c.ink, push, "Show the sidebar", .Sidebar)
+                        draw_icon_button(mut v, "sidebar", .Sidebar, TOGGLE, 30.0, c.ink, push, "Show the sidebar", .Sidebar)
+                        v.spacer("beside", .Fixed(FRAME), .Fixed(1.0))
                     }
                 }
                 draw_bar(s, mut v)
@@ -927,6 +935,7 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
         }
         }
         draw_pane_mark(s, k, trouble != "" || page.reader.is_some(), mut v)
+        draw_load(s, k, mut v)
         draw_nav_swipe_indicator(s, k, mut v)
         let over = s.drawer_over(k.area)
         if k.focus { draw_toast(s, over, mut v) }
@@ -1084,7 +1093,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     // In a window with tabs macOS leaves Cmd+W to us, and closes the window with Cmd+Shift+W.
     // Only with a toolbar can the window be glass, and are its own buttons in the middle of the row the location bar is in. Once both are so,
     // `chrome_mac.m` takes the empty toolbar away, which makes the window's corners less round.
-    let kind = ui.app.WindowKind.Standard { initial_size: ui.Size.new(START_W, START_H), min: .Some(ui.Size.new(544.0, 280.0)), toolbar: .Unified { sidebar_w: if s.on_glass() { ALL_GLASS } else { 0.0 } }, tabbed: true }
+    let kind = ui.app.WindowKind.Standard { initial_size: ui.Size.new(START_W, START_H), min: .Some(ui.Size.new(MIN_W, MIN_H)), toolbar: .Unified { sidebar_w: if s.on_glass() { ALL_GLASS } else { 0.0 } }, tabbed: true }
     sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: ui_theme(s.theme), capacity: NODES })
     sh.on_change({ info => .Changed(info) })
     if s.wake >= 0 { sh.fd(s.wake, .Wake) }
@@ -1095,6 +1104,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
     if s.glass.at != 0 { sh.at("glass", s.glass.at, .Frame) }
     if s.pdf_at != 0 { sh.at("pdf", s.pdf_at, .Frame) }
+    if s.load.at != 0 && s.browser.gone == "" { sh.at("load", s.load.at, .Frame) }
     if s.audio_at != 0 { sh.at("audio", s.audio_at, .Frame) }
     if s.call_at != 0 { sh.at("calls", s.call_at, .Frame) }
     if s.browser.toast_at != 0 && s.browser.gone == "" { sh.at("toast", s.browser.toast_at, .Frame) }
@@ -2036,6 +2046,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         w.reader_of(w.scene.pane)
         w.scene.shown = .None
         w.scene.page_slot_live = false
+        w.scene.load = LoadBar {}
         clear_page_slot(mut w.runner, w.scene.page_slot())
         if w.child.process.status() is .Some(status) { w.scene.browser.gone = ending(status) }
         w.child.disconnect()
@@ -2065,6 +2076,8 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         w.scene.browser.can_back() != was_back || w.scene.browser.can_forward() != was_fwd ||
         w.scene.browser.can_reload() != was_reload || w.scene.browser.is_loading() != was_load ||
         w.scene.browser.reading() != was_reading || w.scene.over_words() != was_over { changed = true }
+    if w.scene.load_begins() { w.scene.calm = less_motion() }
+    if w.scene.turn_load(std.perf.now_ns()) { changed = true }
     if w.turn_calls() { changed = true }
     if w.turn_page(mut took) { changed = true }
     if w.scene.browser.beside.is_some() {

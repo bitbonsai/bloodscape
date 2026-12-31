@@ -27,8 +27,14 @@ static BOOL tighten(NSWindow *win) {
     // pkg/ui's glass is that of a sidebar, which hides most of the desktop on a dark system and all of it on a light one. Only this one and
     // HUDWindow show its colours on both, and on this one words can still be read over a white desktop. pkg/ui keeps the rest: it blurs what is
     // behind the window, and goes flat while another window is in front.
-    for (NSView *v in win.contentView.subviews)
+    // Beside its glass it lays an opaque view, which begins at the window's right edge and is 0 points wide, as the glass has all of the width.
+    // Constraints like those below have macOS hold every view here by such rules too, and none can be narrower than 0: with a fixed left margin
+    // the width of the window would be the least it may have from then on, so that it could only grow. pkg/ui places the view anew for each
+    // size, so it need only keep to the right edge.
+    for (NSView *v in win.contentView.subviews) {
         if ([v isKindOfClass:NSVisualEffectView.class]) ((NSVisualEffectView *)v).material = NSVisualEffectMaterialFullScreenUI;
+        else if ([v isMemberOfClass:NSView.class]) v.autoresizingMask = NSViewMinXMargin | NSViewHeightSizable;
+    }
     win.toolbar = nil;
     for (NSUInteger i = 0; i < 3; i++) {
         NSView *b = [win standardWindowButton:(NSWindowButton)i], *bar = b.superview;
@@ -59,6 +65,9 @@ void bloodscape_take_window_edge(void) {
         }];
     });
 }
+
+// Whether the person asked macOS for less motion.
+int32_t bloodscape_less_motion(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1 : 0; }
 
 // Moves the window with the press that is going on, or zooms it for a double click.
 void bloodscape_move_window(uint32_t clicks) {
