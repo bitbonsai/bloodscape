@@ -3,6 +3,7 @@
 // Minimal Objective-C is required here because the voices are only there as AVSpeechSynthesizer, which answers to a delegate.
 #import <AVFoundation/AVFoundation.h>
 #include <fcntl.h>
+#include <os/lock.h>
 #include <stdint.h>
 #include <unistd.h>
 
@@ -12,25 +13,33 @@
 static AVSpeechSynthesizer *g_synth;
 static BloodscapeVoice *g_ears;
 static int g_pipe[2] = { -1, -1 };
-// The paragraph, its number, where in it the utterance that runs began, and the word it is at.
+// The paragraph and how it is said. Only the main thread has these.
 static NSString *g_text, *g_lang;
-static AVSpeechUtterance *g_now;
-static uint32_t g_id, g_done;
-static NSUInteger g_from, g_word;
 static float g_rate, g_volume;
 // It has another speed since it was paused, so it can't just go on.
 static BOOL g_stale;
+// What the delegate shares with the main thread, as macOS may call it on a queue of its own: the utterance that runs, its number, the last number that
+// was said to its end, where in the paragraph the utterance began, and the word it is at. The lock is never held while the synthesizer or the pipe is
+// called, as the synthesizer may call the delegate right then.
+static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
+static AVSpeechUtterance *g_now;
+static uint32_t g_id, g_done;
+static NSUInteger g_from, g_word;
 
 @implementation BloodscapeVoice
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)s willSpeakRangeOfSpeechString:(NSRange)r utterance:(AVSpeechUtterance *)u {
     (void)s;
+    os_unfair_lock_lock(&g_lock);
     if (u == g_now) g_word = g_from + r.location;
+    os_unfair_lock_unlock(&g_lock);
 }
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)s didFinishSpeechUtterance:(AVSpeechUtterance *)u {
     (void)s;
-    if (u != g_now) return;
-    g_now = nil;
-    g_done = g_id;
+    os_unfair_lock_lock(&g_lock);
+    BOOL ours = u == g_now;
+    if (ours) { g_now = nil; g_done = g_id; }
+    os_unfair_lock_unlock(&g_lock);
+    if (!ours) return;
     ssize_t ignored = write(g_pipe[1], "!", 1);
     (void)ignored;
 }
@@ -48,17 +57,35 @@ static AVSpeechSynthesisVoice *voice_for(NSString *lang) {
     return nil;
 }
 
+// Nothing that runs counts any more: what the delegate still hears of it is dropped.
+static void forget(void) {
+    os_unfair_lock_lock(&g_lock);
+    g_now = nil;
+    os_unfair_lock_unlock(&g_lock);
+}
+
+// Whether an utterance runs, and the word it is at.
+static BOOL runs(NSUInteger *word) {
+    os_unfair_lock_lock(&g_lock);
+    BOOL now = g_now != nil;
+    *word = g_word;
+    os_unfair_lock_unlock(&g_lock);
+    return now;
+}
+
 static void speak(NSUInteger from) {
     from = MIN(from, g_text.length);
-    g_now = nil;
+    forget();
     if (g_synth.speaking || g_synth.paused) [g_synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     AVSpeechUtterance *u = [AVSpeechUtterance speechUtteranceWithString:[g_text substringFromIndex:from]];
     u.voice = voice_for(g_lang);
     u.rate = g_rate;
     u.volume = g_volume;
-    g_from = g_word = from;
     g_stale = NO;
+    os_unfair_lock_lock(&g_lock);
+    g_from = g_word = from;
     g_now = u;
+    os_unfair_lock_unlock(&g_lock);
     [g_synth speakUtterance:u];
 }
 
@@ -81,7 +108,11 @@ int32_t bloodscape_voice_say(const uint8_t *text, uint64_t len, const uint8_t *l
         }
         g_text = text_of(text, len);
         g_lang = text_of(lang, lang_len);
+        // Together, or the end of the one before could count as the end of this one.
+        os_unfair_lock_lock(&g_lock);
+        g_now = nil;
         g_id = number;
+        os_unfair_lock_unlock(&g_lock);
         g_rate = rate;
         g_volume = volume;
         speak(0);
@@ -91,9 +122,10 @@ int32_t bloodscape_voice_say(const uint8_t *text, uint64_t len, const uint8_t *l
 
 void bloodscape_voice_hold(int32_t on) {
     @autoreleasepool {
-        if (!g_now) return;
+        NSUInteger word;
+        if (!runs(&word)) return;
         if (on) [g_synth pauseSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-        else if (g_stale) speak(g_word);
+        else if (g_stale) speak(word);
         else [g_synth continueSpeaking];
     }
 }
@@ -103,16 +135,17 @@ void bloodscape_voice_rate(float rate) {
     @autoreleasepool {
         if (g_rate == rate) return;
         g_rate = rate;
-        if (!g_now) return;
+        NSUInteger word;
+        if (!runs(&word)) return;
         if (g_synth.paused) g_stale = YES;
-        else speak(g_word);
+        else speak(word);
     }
 }
 
 // Silent at once, and nothing of it is kept.
 void bloodscape_voice_stop(void) {
     @autoreleasepool {
-        g_now = nil;
+        forget();
         [g_synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
         g_synth.delegate = nil;
         g_synth = nil;
@@ -127,5 +160,8 @@ uint32_t bloodscape_voice_done(int32_t fetch) {
     if (fetch) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
     uint8_t drain[16];
     while (g_pipe[0] >= 0 && read(g_pipe[0], drain, sizeof drain) > 0) {}
-    return g_done;
+    os_unfair_lock_lock(&g_lock);
+    uint32_t done = g_done;
+    os_unfair_lock_unlock(&g_lock);
+    return done;
 }
