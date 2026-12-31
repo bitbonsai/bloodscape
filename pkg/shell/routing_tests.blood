@@ -1,0 +1,578 @@
+namespace shell
+
+priv fn rule(domain: str, source: str, space: u64, mode: RouteMode) -> RouteRule { RouteRule { domain: domain.clone(), source: source.clone(), profile: 1, space, mode } }
+
+priv fn hit(r: Routes, host: str, source: str) -> u64 { r.find(host, source) ?? 99 }
+
+/// One tab with https://t0.test/ in a window of 1200 by 864, and a second Space "Work" in a Profile of its own. Gives that Profile and Space.
+priv fn with_work(mut f: Fake) -> (Scene, u64, u64) {
+    let s = one_pane(mut f)
+    let pid = s.browser.workspace.create_profile("Work", "briefcase", 0xF97316, false) ?? 0
+    let sid = s.browser.workspace.create_space(pid, "Projects", "circle", 0xF97316) ?? 0
+    assert pid != 0 && sid != 0
+    (move s, pid, sid)
+}
+
+priv fn over_mode(s: Scene) -> Option<RouteMode> { if s.browser.over is .Some(o) { .Some(o.mode) } else { .None } }
+priv fn over_tab(s: Scene) -> u64 { if s.browser.over is .Some(o) { o.tab } else { 0 } }
+priv fn over_session(s: Scene) -> str { if s.browser.over is .Some(o) && o.pane is .Some(p) { p.held.page.session.clone() } else { "" } }
+priv fn over_epoch(s: Scene) -> u32 { if s.browser.over is .Some(o) && o.pane is .Some(p) { p.epoch } else { 0 } }
+priv fn over_url(s: Scene) -> str { if s.browser.over is .Some(o) && o.pane is .Some(p) { p.held.page.url.clone() } else { "" } }
+
+/// As `serve_panes`, for the card too.
+priv fn serve_over(mut s: Scene) -> u64 {
+    s.trade_over()
+    if s.browser.in_over() && std.mem.replace(mut s.browser.wants_screen, false) { s.browser.screen = no_gpu() }
+    s.trade_over()
+    serve_panes(mut s)
+}
+
+priv fn press_at(mut s: Scene, x: f32, y: f32, mods: u32) { act_on(mut s, .Did(.Press { x, y, mods, button: .Left, clicks: 1 })) }
+priv fn release_at(mut s: Scene, x: f32, y: f32, mods: u32) { act_on(mut s, .Did(.Release { x, y, mods, button: .Left })) }
+
+/// The page of `session` answers what is under the press.
+priv fn says_link(mut s: Scene, session: str, said: str) -> str {
+    let out = std.mem.take(mut s.browser.out).replace("\0", "\n")
+    let id: u64 = 0
+    for line in out.split("\n") { if line.contains("hasAttribute('download')") { id = number_of(std.json.decode_value_bytes(std.bytes.of_str(line), 8) catch { std.json.Bad { .. } => return "" }, "id").to_u64() } }
+    assert id != 0
+    hears(mut s, "{\"id\":$id,\"sessionId\":\"$session\",\"result\":{\"result\":{\"value\":${quoted(said)}}}}")
+    out
+}
+
+/// What `Shown.turn` does with a link that was clicked.
+priv fn follow_link(mut s: Scene) -> bool {
+    let .Some((url, peek)) = std.mem.replace(mut s.browser.pending_link, .None) else { return false }
+    act_on(mut s, .Link { url, peek })
+    true
+}
+
+test "a domain is read as a host or all below one, and nothing else is one" {
+    for (text, want) in [("github.com", "github.com"), ("  GitHub.COM ", "github.com"), ("*.Slack.com", "*.slack.com"), ("github.com.", "github.com"), ("localhost", "localhost"), ("127.0.0.1", "127.0.0.1"), ("a-b.example.co.uk", "a-b.example.co.uk"), ("bücher.example", "xn--bcher-kva.example")] {
+        assert (read_domain(text) ?? "") == want
+    }
+    for bad in ["", "*", "*.", "*.com", "*.localhost", "*.127.0.0.1", "slack", "sl*ck.com", "a.*.com", "**.slack.com", "https://slack.com", "slack.com/x", "slack.com:443", "me@slack.com", "sla ck.com", "-a.com", "a-.com", "a..com", ".com", "slack.com?x", "[::1]", "a%2eb.com"] {
+        assert read_domain(bad) == .None
+    }
+}
+
+test "a star is the site itself and all below it, but not a name that only ends alike" {
+    for host in ["slack.com", "team.slack.com", "a.b.slack.com", "TEAM.Slack.com", "slack.com."] { assert domain_fits("*.slack.com", host) }
+    for host in ["notslack.com", "slack.com.evil.test", "slack.co", "com", ""] { assert !domain_fits("*.slack.com", host) }
+    assert domain_fits("github.com", "GitHub.com") && !domain_fits("github.com", "gist.github.com") && !domain_fits("", "github.com")
+}
+
+test "the destination goes before the source, each in the person's order, and the source has to be the app" {
+    let r = Routes { rules: [rule("", "Slack", 1, .Drop), rule("*.example.com", "", 2, .Tab), rule("docs.example.com", "", 3, .Peek), rule("", "slack", 4, .Tab), rule("mail.test", "Mail", 5, .Peek)] }
+    assert hit(r, "a.example.com", "Slack") == 1 && hit(r, "docs.example.com", "Slack") == 1
+    assert hit(r, "other.test", "SLACK") == 0 && hit(r, "other.test", " slack ") == 0
+    assert hit(r, "mail.test", "Mail") == 4 && hit(r, "mail.test", "Slack") == 0
+    assert r.find("other.test", "Safari").is_none() && r.find("other.test", "").is_none() && r.find("mail.test", "").is_none() && r.find("", "Mail").is_none()
+}
+
+test "links within one website are the page's own" {
+    for (a, b) in [("https://app.slack.com/a", "https://team.slack.com/b"), ("http://x.test/", "https://x.test/"), ("https://a.b.co.uk/", "https://b.co.uk/"), ("http://10.0.0.1/", "http://10.0.0.1:80/x")] { assert same_website(a, b) }
+    for (a, b) in [("https://a.co.uk/", "https://b.co.uk/"), ("https://slack.com/", "https://notslack.com/"), ("about:blank", "about:blank"), ("http://10.0.0.1/", "http://10.1.0.1/")] { assert !same_website(a, b) }
+}
+
+test "without a rule a link goes where such links usually do, and a rule leads to its Space" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    let (home, here) = (s.browser.active_profile_id(), s.browser.workspace.active_space_id ?? 0)
+    assert s.route("https://x.test/", "Mail") == Route { profile: home, space: here, mode: .Drop }
+    assert s.route("https://x.test/", OWN_LINKS) == Route { profile: home, space: here, mode: .Tab }
+    s.browser.routes = Routes { rules: [RouteRule { domain: "*.slack.com", profile: pid, space: sid, mode: .Tab }, RouteRule { source: "Mail", profile: pid, space: sid, mode: .Peek }], web: .Peek, apps: .Tab }
+    assert s.route("https://team.slack.com/a", "Mail") == Route { profile: pid, space: sid, mode: .Tab, rule: .Some(0) }
+    assert s.route("https://x.test/", "mail") == Route { profile: pid, space: sid, mode: .Peek, rule: .Some(1) }
+    assert s.route("https://x.test/", "Terminal").mode is .Tab && s.route("https://x.test/", OWN_LINKS).mode is .Peek
+    // Names have the Profile in front while there is more than one.
+    assert s.place_name(pid, sid) == "Work / Projects" && s.place_name(pid, here) == "" && s.places().len() == 2
+}
+
+test "a rule whose Space or Profile is gone opens the link in the Space on show" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    let (home, here) = (s.browser.active_profile_id(), s.browser.workspace.active_space_id ?? 0)
+    s.browser.routes.rules = [RouteRule { domain: "a.test", profile: pid, space: sid + 500, mode: .Tab }, RouteRule { domain: "b.test", profile: pid + 500, space: sid, mode: .Peek }]
+    assert s.route("https://a.test/", "Mail") == Route { profile: home, space: here, mode: .Tab, rule: .Some(0), lost: true }
+    assert s.route("https://b.test/", "Mail") == Route { profile: home, space: here, mode: .Peek, rule: .Some(1), lost: true }
+    let n = s.browser.order().len()
+    act_on(mut s, .ExternalUrl { url: "https://a.test/", source: "Mail" })
+    assert s.browser.order().len() == n + 1 && s.browser.asked == "https://a.test/" && s.browser.workspace.active_space_id == .Some(here)
+    act_on(mut s, .ExternalUrl { url: "https://b.test/", source: "Mail" })
+    assert over_mode(s) == .Some(.Peek) && s.browser.profile_of(over_tab(s)) == home
+}
+
+test "the rules are kept and read again, and what can't be is as usual" {
+    let r = Routes { rules: [rule("*.slack.com", "", 2, .Tab), rule("", "Mail \"x\"", 3, .Drop), rule("github.com", "Slack", 4, .Peek)], web: .Peek, apps: .Tab }
+    assert decode_routes(encode_routes(r)) == r && decode_routes(encode_routes(Routes {})) == Routes {}
+    for odd in ["", "{", "[]", "null", "{\"rules\":7}", "{\"rules\":[7,{},{\"domain\":\"a.com\"}]}", "{\"external_websites\":\"left\",\"links_from_apps\":3}"] { assert decode_routes(odd) == Routes {} }
+    let some = decode_routes("{\"version\":1,\"external_websites\":\"drop\",\"rules\":[{\"domain\":\"*.com\",\"source\":\"Mail\",\"profile\":1,\"space\":2},{\"domain\":\"A.com\",\"profile\":1,\"space\":2,\"mode\":\"fly\"},{\"domain\":\"\",\"source\":\"  \",\"profile\":1,\"space\":2},{\"domain\":\"b.com\",\"profile\":-1,\"space\":2}]}")
+    assert some == Routes { rules: [rule("a.com", "", 2, .Tab)], web: .Drop }
+    let many = "{\"rules\":["
+    for i in 0u64..300 { many.push("${if i > 0 { "," } else { "" }}{\"domain\":\"a$i.com\",\"profile\":1,\"space\":2}") }
+    many.push("]}")
+    assert decode_routes(many).rules.len() == MAX_RULES
+    assert routes_path(Setup {}) == "" && routes_path(Setup { data_dir: "/d" }) == "/d/routing.json"
+    provide { std.sys.MemFs } {
+        assert read_routes("/d/routing.json") == Routes {} && read_routes("") == Routes {} && !write_routes("", r)
+        assert write_routes("/d/routing.json", r) && read_routes("/d/routing.json") == r
+        // One of a newer version is left alone.
+        assert write_tabs("/d/routing.json", "{\"version\":2,\"rules\":{}}")
+        let newer = read_routes("/d/routing.json")
+        assert newer == Routes { locked: true } && !write_routes("/d/routing.json", newer)
+        assert write_tabs("/d/routing.json", "{ not json")
+        assert read_routes("/d/routing.json") == Routes {} && write_routes("/d/routing.json", Routes {})
+    }
+}
+
+test "a private Profile keeps its links, and no rule about it is written down" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    let secret = s.browser.workspace.create_profile("Private", "person", 0x10B981, true) ?? 0
+    let hidden = s.browser.workspace.create_space(secret, "Hidden", "circle", 0x10B981) ?? 0
+    s.browser.routes.rules = [RouteRule { domain: "a.test", profile: secret, space: hidden, mode: .Tab }, RouteRule { domain: "b.test", profile: pid, space: sid, mode: .Peek }]
+    let kept = encode_routes(s.browser.kept_routes())
+    assert !kept.contains("a.test") && kept.contains("b.test") && s.browser.routes.rules.len() == 2
+    act_on(mut s, .PickSpace { id: hidden })
+    act_on(mut s, .PickProfile { id: secret })
+    assert s.browser.active_profile_id() == secret
+    assert s.route("https://b.test/", OWN_LINKS) == Route { profile: secret, space: hidden, mode: .Peek, rule: .Some(1) }
+    // One from outside was never in it.
+    assert s.route("https://b.test/", "Mail").profile == pid
+}
+
+test "a link from an app opens as a Drop, with a page of its own, and the page below stays as it is" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    let (tab, view, epoch, tabs) = (s.browser.tab, s.browser.view, s.browser.epoch, s.browser.order().len())
+    let rect = s.page_rect()
+    assert focus_after(mut s, .ExternalUrl { url: "https://news.test/a", source: "Mail" }) == .Some(over_page_id())
+    assert over_mode(s) == .Some(.Drop) && s.browser.tab == tab && s.browser.order().len() == tabs && s.browser.held.is_empty()
+    assert s.browser.workspace.tab_idx(over_tab(s)).is_none() && s.senders == ["Mail"]
+    assert serve_over(mut s) == 0
+    let out = f.serve(mut s)
+    assert told(out, "S1", "\"url\":\"https://news.test/a\"") == 1 && told(out, "S1", "\"navitaLayers\":true") == 1 && told(out, "S1", "\"width\":346,\"height\":195") == 1
+    assert out.contains("\"newWindow\":true") && told(out, "S0", "setDeviceMetricsOverride") == 0 && !out.contains("navitaTrimMemory")
+    assert s.browser.view == view && s.page_rect() == rect && s.browser.epoch == epoch && s.layers_live && s.browser.page.target == "T0"
+    lands(mut s, 1, "https://news.test/a", "News")
+    assert over_url(s) == "https://news.test/a" && s.browser.page.url == "https://t0.test/" && s.title() == "Tab 0" && s.bar.value == "https://t0.test/"
+    // Its layers are its own.
+    s.browser.hear(layer_note("S1", over_epoch(s)))
+    s.browser.hear(layer_note("S1", over_epoch(s) + 7))
+    assert s.browser.layer_notes.is_empty() && s.browser.over is .Some(o) && o.pane is .Some(p) && p.layer_notes.len() == 1 && p.show.pane == OVER_PANE
+    // Nothing of it is in what is saved.
+    assert !s.browser.saved().contains("news.test")
+}
+
+test "closing the card ends its page and its compositor, whoever closes it" {
+    for how in 0u64..4 {
+        let f = Fake {}
+        let s = one_pane(mut f)
+        act_on(mut s, .Link { url: "https://news.test/", peek: true })
+        let _ = serve_over(mut s)
+        let _ = f.serve(mut s)
+        assert over_mode(s) == .Some(.Peek) && over_session(s) == "S1"
+        if how == 3 { s.browser.target_gone("T1") } else {
+            assert focus_after(mut s, if how == 0 { .Over(.Close) } else if how == 1 { .CloseThis } else { .ExternalUrl { url: "https://b.test/", source: "" } }) == .Some(if how == 2 { over_page_id() } else { s.page_id() })
+        }
+        let out = f.serve(mut s)
+        if how != 3 { assert told(out, "T1", "Target.closeTarget") == 1 }
+        assert told(out, "T0", "Target.closeTarget") == 0 && s.browser.order().len() == 1 && s.browser.page.target == "T0"
+        assert s.browser.retired.len() == 1 && s.browser.retired[0].show.pane == OVER_PANE && s.browser.retired[0].screen.is_some()
+        if how != 2 { assert s.browser.over.is_none() && !s.browser.waits.any({ w => w.tab != s.browser.tab && w.tab != 0 }) } else { assert over_session(s) == "S2" && over_mode(s) == .Some(.Drop) }
+    }
+}
+
+test "a second link from an app takes the place of a Drop, whose page becomes a sleeping tab" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    act_on(mut s, .ExternalUrl { url: "https://a.test/", source: "Mail" })
+    let _ = serve_over(mut s)
+    let _ = f.serve(mut s)
+    act_on(mut s, .ExternalUrl { url: "https://b.test/", source: "Mail" })
+    let order = s.browser.order()
+    assert order.len() == 2 && tier(s, order[1]) is .Sleeping && s.browser.tab == order[0] && s.browser.over is .Some(o) && o.url == "https://b.test/"
+    if s.browser.tab_item(order[1]) is .Some(t) { assert t.url == "https://a.test/" }
+    assert told(f.serve(mut s), "T1", "Target.closeTarget") == 1
+}
+
+test "a card that closes before its page is there leaves none behind" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    act_on(mut s, .Link { url: "https://news.test/", peek: true })
+    act_on(mut s, .Over(.Close))
+    let out = f.serve(mut s)
+    assert told(out, "T1", "Target.closeTarget") == 1 && !out.contains("news.test") && s.browser.tab_of_target("T1") == 0 && s.browser.creating == 0
+}
+
+test "Open in tab hands the living page to a new tab, without loading it again" {
+    for ready in [true, false] {
+        let f = Fake {}
+        let s = one_pane(mut f)
+        let first = s.browser.tab
+        act_on(mut s, .ExternalUrl { url: "https://news.test/a", source: "Mail" })
+        let _ = serve_over(mut s)
+        if ready {
+            let _ = f.serve(mut s)
+            lands(mut s, 1, "https://news.test/b", "News")
+            let _ = f.serve(mut s)
+        }
+        let epoch = s.browser.epoch
+        assert focus_after(mut s, .Over(.Keep)) == .Some(s.page_id())
+        assert s.browser.over.is_none() && s.browser.tab != first && s.browser.order() == [first, s.browser.tab] && s.save_due
+        assert tier(s, s.browser.tab) is .Active && tier(s, first) is .Warm && s.browser.epoch > epoch && s.browser.retired.len() == 1
+        let out = f.serve(mut s)
+        assert !out.contains("closeTarget") && s.browser.page.target == "T1" && s.browser.page.session == "S1"
+        if ready {
+            assert !out.contains("createTarget") && !out.contains("Page.navigate\"") && s.bar.value == "https://news.test/b" && s.title() == "News"
+            assert told(out, "S1", "Page.bringToFront") == 1 && told(out, "S1", "\"width\":$BESIDE_W,\"height\":$PAGE_H") == 1
+        } else { assert told(out, "S1", "\"url\":\"https://news.test/a\"") == 1 }
+        assert told(out, "S1", "\"navitaEpoch\":${s.browser.epoch}") == 1
+        if s.browser.tab_item(s.browser.tab) is .Some(t) { assert t.url == if ready { "https://news.test/b" } else { "https://news.test/a" } }
+    }
+}
+
+test "a card for another Profile has its cookies from the start, and becomes a tab of its Space" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    let first = s.browser.tab
+    s.browser.routes.rules = [RouteRule { domain: "*.slack.com", profile: pid, space: sid, mode: .Peek }]
+    act_on(mut s, .ExternalUrl { url: "https://team.slack.com/x", source: "Mail" })
+    assert s.card_seeds == [pid] && s.browser.active_profile_id() != pid
+    let _ = serve_over(mut s)
+    let out = f.serve(mut s)
+    assert out.contains("\"bloodscapeProfileId\":\"$pid\"") && place_in(out, "createBrowserContext") < place_in(out, "createTarget") && out.contains("\"browserContextId\":\"C")
+    lands(mut s, 1, "https://team.slack.com/x", "Slack")
+    let _ = f.serve(mut s)
+    act_on(mut s, .Over(.Keep))
+    assert s.browser.active_profile_id() == pid && s.browser.workspace.active_space_id == .Some(sid) && s.browser.order() == [s.browser.tab] && s.browser.over.is_none()
+    let after = f.serve(mut s)
+    assert !after.contains("createTarget") && !after.contains("closeTarget") && s.browser.page.target == "T1" && tier(s, first) is .Warm
+}
+
+test "a tab for another Space is made there, and only that one wakes" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    let (asleep, _) = s.browser.workspace.create_tab(sid, "https://old.test/", "Old", false)
+    s.browser.put_first(sid, asleep ?? 0)
+    s.browser.routes.rules = [RouteRule { source: "Slack", profile: pid, space: sid, mode: .Tab }]
+    act_on(mut s, .ExternalUrl { url: "https://x.test/", source: "Slack" })
+    assert s.browser.workspace.active_space_id == .Some(sid) && s.browser.order().len() == 2 && s.browser.asked == "https://x.test/" && tier(s, asleep ?? 0) is .Sleeping
+    let out = f.serve(mut s)
+    assert !out.contains("old.test") && told(out, "S1", "\"url\":\"https://x.test/\"") == 1
+}
+
+test "a link for a Profile that isn't loaded waits for it" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    let r = Route { profile: 77, space: 78, mode: .Peek }
+    act_on(mut s, .OpenRoute { url: "https://x.test/", route: r })
+    act_on(mut s, .OpenRoute { url: "https://y.test/", route: Route { mode: .Tab, ..r } })
+    assert s.pending_routes == [("https://x.test/", r), ("https://y.test/", Route { mode: .Tab, ..r })] && s.browser.over.is_none() && s.browser.order().len() == 1
+}
+
+test "in an empty window a link from outside fills the empty tab, unless a rule says otherwise" {
+    let s = Scene.new(view_of(1200.0, 800.0, TOP, 2.0))
+    act_on(mut s, .ExternalUrl { url: "https://a.test/", source: "Mail" })
+    assert s.browser.over.is_none() && s.browser.order().len() == 1 && s.browser.asked == "https://a.test/"
+    let t = Scene.new(view_of(1200.0, 800.0, TOP, 2.0))
+    t.browser.routes.rules = [RouteRule { source: "Mail", profile: t.browser.active_profile_id(), space: t.browser.workspace.active_space_id ?? 0, mode: .Drop }]
+    act_on(mut t, .ExternalUrl { url: "https://a.test/", source: "Mail" })
+    assert over_mode(t) == .Some(.Drop)
+    let blank = t.browser.tab
+    act_on(mut t, .Over(.Keep))
+    assert t.browser.order() == [t.browser.tab] && t.browser.tab != blank
+}
+
+test "nothing but the web comes in from outside, and nobody there can pass for one of our pages" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    for bad in ["file:///etc/passwd", "javascript:alert(1)", "https://user:pw@x.test/", ""] { act_on(mut s, .ExternalUrl { url: bad.clone(), source: "Mail" }) }
+    assert s.browser.over.is_none() && s.browser.order().len() == 1 && s.senders.is_empty()
+    s.browser.routes.rules = [RouteRule { source: OWN_LINKS, profile: s.browser.active_profile_id(), space: s.browser.workspace.active_space_id ?? 0, mode: .Peek }]
+    act_on(mut s, .ExternalUrl { url: "https://x.test/", source: "Browser" })
+    assert over_mode(s) == .Some(.Drop)
+    assert clean_source(" Sl\nack\u{202E} ") == "Slack"
+    let long = ""
+    for _ in 0u64..400 { long.push("é") }
+    assert clean_source(long).len() <= MAX_SOURCE
+}
+
+test "a click with Shift on a link opens it in a Peek, and the page never hears of the click" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    press_at(mut s, 40.0, 50.0, SHIFT)
+    let out = says_link(mut s, "S0", "0https://t0.test/next")
+    assert !out.contains("Input.dispatchMouseEvent") && s.browser.pending_link.is_none()
+    release_at(mut s, 41.0, 50.0, SHIFT)
+    assert s.browser.pending_link == .Some(("https://t0.test/next", true)) && !s.browser.out.contains("Input.")
+    assert follow_link(mut s) && over_mode(s) == .Some(.Peek) && s.browser.link.is_none()
+
+    // Anywhere else it is the page's, whole and in order.
+    act_on(mut s, .Over(.Close))
+    let _ = f.serve(mut s)
+    press_at(mut s, 40.0, 50.0, SHIFT)
+    release_at(mut s, 40.0, 50.0, SHIFT)
+    assert !s.browser.out.contains("mousePressed")
+    let _ = says_link(mut s, "S0", "")
+    let after = f.serve(mut s)
+    assert place_in(after, "mousePressed") < place_in(after, "mouseReleased") && place_in(after, "mouseReleased") != std.u64.MAX && s.browser.pending_link.is_none()
+    // And so is a drag that begins on one.
+    press_at(mut s, 40.0, 50.0, SHIFT)
+    act_on(mut s, .Did(.Move { x: 80.0, y: 50.0, mods: SHIFT }))
+    let drag = says_link(mut s, "S0", "0https://x.test/")
+    release_at(mut s, 80.0, 50.0, SHIFT)
+    assert drag.contains("mousePressed") && f.serve(mut s).contains("mouseReleased") && s.browser.pending_link.is_none()
+}
+
+test "plain clicks are only looked at when something could come of it" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    press_at(mut s, 40.0, 50.0, 0)
+    release_at(mut s, 40.0, 50.0, 0)
+    let plain = f.serve(mut s)
+    assert !plain.contains("elementFromPoint") && plain.contains("mousePressed") && plain.contains("mouseReleased")
+
+    // Other websites in a Peek. The page gets the press at once, but it comes to no click.
+    s.browser.routes.web = .Peek
+    press_at(mut s, 40.0, 50.0, 0)
+    assert says_link(mut s, "S0", "0https://else.test/a").contains("mousePressed")
+    release_at(mut s, 40.0, 50.0, 0)
+    let out = std.mem.take(mut s.browser.out)
+    assert out.contains("mouseReleased") && out.contains("\"button\":\"none\"") && follow_link(mut s) && over_mode(s) == .Some(.Peek)
+    act_on(mut s, .Over(.Close))
+    let _ = f.serve(mut s)
+    // Its own links, downloads and what isn't of the web are as ever, also when the answer is late.
+    for said in ["0https://www.t0.test/b", "1https://t0.test/c", "", "0mailto:a@b.test", "0javascript:void(0)", "x"] {
+        press_at(mut s, 40.0, 50.0, 0)
+        release_at(mut s, 40.0, 50.0, 0)
+        assert !s.browser.out.contains("mouseReleased")
+        let _ = says_link(mut s, "S0", said)
+        assert f.serve(mut s).contains("\"button\":\"left\",\"buttons\":0") && !follow_link(mut s)
+    }
+    // An answer for a document that is gone changes nothing, and neither does its press.
+    press_at(mut s, 40.0, 50.0, 0)
+    lands(mut s, 0, "https://t0.test/later", "Later")
+    let _ = says_link(mut s, "S0", "0https://else.test/a")
+    release_at(mut s, 40.0, 50.0, 0)
+    assert !follow_link(mut s) && s.browser.link.is_none()
+}
+
+test "a rule takes a page's link to its Space, but a tab right here is left to the page" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    let here = s.browser.workspace.active_space_id ?? 0
+    s.browser.routes.rules = [RouteRule { domain: "*.slack.com", profile: pid, space: sid, mode: .Tab }, RouteRule { domain: "near.test", profile: s.browser.active_profile_id(), space: here, mode: .Tab }]
+    assert s.browser.routes.watches()
+    press_at(mut s, 9.0, 9.0, 0)
+    let _ = says_link(mut s, "S0", "0https://near.test/")
+    release_at(mut s, 9.0, 9.0, 0)
+    assert !follow_link(mut s)
+    let _ = f.serve(mut s)
+    press_at(mut s, 9.0, 9.0, 0)
+    let _ = says_link(mut s, "S0", "1https://team.slack.com/a")
+    release_at(mut s, 9.0, 9.0, 0)
+    assert follow_link(mut s) && s.browser.workspace.active_space_id == .Some(sid) && s.browser.asked == "https://team.slack.com/a"
+    s.browser.routes = Routes { rules: [RouteRule { source: "Mail", profile: pid, space: sid }] }
+    assert !s.browser.routes.watches()
+}
+
+test "a link for a new window opens on the card, and a pop-up of its page doesn't open at all" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    act_on(mut s, .Link { url: "https://news.test/", peek: true })
+    let _ = serve_over(mut s)
+    let _ = f.serve(mut s)
+    lands(mut s, 1, "https://news.test/", "News")
+    let _ = f.serve(mut s)
+    act_on(mut s, .Over(.Did(.Press { x: 5.0, y: 6.0, mods: 0, button: .Left, clicks: 1 })))
+    let _ = says_link(mut s, "S1", "1https://more.test/")
+    act_on(mut s, .Over(.Did(.Release { x: 5.0, y: 6.0, mods: 0, button: .Left })))
+    let out = f.serve(mut s)
+    assert told(out, "S1", "\"url\":\"https://more.test/\"") == 1 && told(out, "S0", "Input.") == 0 && s.browser.pending_link.is_none()
+    // The click there gives the page below no right to a window.
+    assert !s.browser.gesture
+    hears(mut s, new_page("T9", ",\"openerId\":\"T1\""))
+    assert told(f.serve(mut s), "T9", "Target.closeTarget") == 1 && s.browser.order().len() == 1 && s.browser.toast != ""
+}
+
+test "a Peek is in the middle of the page and a Drop in the corner, in any window" {
+    let s = windowed()
+    let (peek, drop) = (s.over_rect(.Peek), s.over_rect(.Drop))
+    assert drop == ui.Rect { x: 16.0, y: 608.0, w: 360.0, h: 240.0 }
+    let area = s.over_area()
+    assert area == s.page_rect() && (peek.w - area.w * 0.68).abs() < 1.0 && (peek.h - area.h * 0.74).abs() < 1.0
+    assert (peek.x + peek.w / 2.0 - area.x - area.w / 2.0).abs() <= 1.0 && (peek.y + peek.h / 2.0 - area.y - area.h / 2.0).abs() <= 1.0
+    does(mut s, .Settings)
+    assert s.over_rect(.Peek).x + s.over_rect(.Peek).w <= 1200.0 - 385.0 - 8.0
+    for (w, h) in [(1200.0f32, 864.0f32), (544.0, 280.0), (700.0, 400.0), (3000.0, 2000.0)] {
+        does(mut s, .Changed(ui.WindowInfo { w, h, scale: 2.0, focused: true }))
+        for mode in [RouteMode.Peek, .Drop] {
+            let r = s.over_rect(mode)
+            assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w && r.y + r.h <= h && r.w > 100.0 && r.h > 100.0
+        }
+    }
+}
+
+test "the card is drawn over the page, takes its clicks and keys, and Escape, its button and a click beside a Peek close it" {
+    for how in 0u64..4 {
+        let s = windowed()
+        let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+        defer w.close()
+        step(mut w, s)
+        let before = w.rect_of(page_id())
+        let view = s.browser.view
+        does(mut s, .Link { url: "https://news.test/", peek: true })
+        step(mut w, s)
+        let r = s.over_rect(.Peek)
+        assert w.rect_of(over_card_id()) == .Some(r) && w.rect_of(page_id()) == before && s.browser.view == view
+        assert w.rect_of(over_page_id()) == .Some(ui.Rect { x: r.x + 7.0, y: r.y + 38.0, w: r.w - 14.0, h: r.h - 45.0 })
+        let _ = sent(mut s)
+        assert tap(mut w, mut s, over_page_id()) && w.focused() == over_page_id() && !sent(mut s).contains("\"S\"") && s.browser.over.is_some()
+        match how {
+            0 => put_in(mut w, mut s, .Key { key: .Escape })
+            1 => { assert tap(mut w, mut s, over_card_id().child("head").child("close")) }
+            2 => { put_in(mut w, mut s, .Down { x: s.page_rect().x + 6.0, y: 500.0 }); put_in(mut w, mut s, .Up { x: s.page_rect().x + 6.0, y: 500.0 }) }
+            _ => put_in(mut w, mut s, .Key { key: .Char { ch: 'w' }, mods: CMD })
+        }
+        step(mut w, s)
+        assert s.browser.over.is_none() && w.rect_of(over_card_id()).is_none() && s.browser.order().len() == 1
+        assert !sent(mut s).contains("dispatchMouseEvent")
+    }
+    // Beside a Drop the page below goes on, and Open in tab makes a tab of it.
+    let s = windowed()
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    does(mut s, .ExternalUrl { url: "https://news.test/", source: "Mail" })
+    step(mut w, s)
+    let _ = sent(mut s)
+    assert tap(mut w, mut s, page_id()) && sent(mut s).contains("Input.dispatchMouseEvent") && s.browser.over.is_some()
+    assert tap(mut w, mut s, over_card_id().child("head").child("keep")) && s.browser.over.is_none() && s.browser.order().len() == 2
+}
+
+test "another tab takes a Peek away, and leaves a Drop" {
+    for mode in [RouteMode.Peek, .Drop] {
+        let f = Fake {}
+        let s = with_tabs(mut f, 2)
+        act_on(mut s, .OpenRoute { url: "https://x.test/", route: Route { profile: s.browser.active_profile_id(), space: s.browser.workspace.active_space_id ?? 0, mode } })
+        act_on(mut s, .PickNth { n: 1 })
+        assert s.browser.over.is_some() == (mode is .Drop)
+    }
+}
+
+test "beside a split the card is a third pane, and all three keep what is theirs" {
+    let f = Fake {}
+    let s = two_panes(mut f)
+    let (left, right) = (epoch_beside(s), s.browser.epoch)
+    act_on(mut s, .Link { url: "https://x.test/", peek: true })
+    let _ = serve_over(mut s)
+    let _ = f.serve(mut s)
+    lands(mut s, 2, "https://x.test/", "X")
+    let _ = f.serve(mut s)
+    s.browser.hear(layer_note("S0", left))
+    s.browser.hear(layer_note("S1", right))
+    s.browser.hear(layer_note("S2", over_epoch(s)))
+    assert s.browser.layer_notes.len() == 1 && s.browser.beside is .Some(b) && b.layer_notes.len() == 1 && s.browser.over is .Some(o) && o.pane is .Some(p) && p.layer_notes.len() == 1
+    act_on(mut s, .FocusPane { right: false })
+    act_on(mut s, .Over(.Close))
+    assert s.browser.beside.is_some() && s.browser.retired.len() == 1 && s.browser.order().len() == 2
+}
+
+// ---- Settings
+
+priv fn routing_of(name: str) -> ui.Id { all_of("routing").child(name) }
+
+/// Opens the list of `key` on pane `pane` and picks line `at`.
+priv fn picks_choice(mut w: ui.Scene<Msg>, mut s: Scene, pane: str, key: str, at: u64) -> bool {
+    tap(mut w, mut s, all_of(pane).child(key).child("line").child("box")) && tap(mut w, mut s, all_of(pane).child(key).child("list").child("choice").index(at)) && s.settings.routing.menu is .None
+}
+
+test "a rule is made, changed and removed in Settings, and written down each time" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    act_on(mut s, .Settings)
+    let _ = settle_settings(mut s)
+    act_on(mut s, .SettingsPane(.Routing))
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    s.save_due = false
+    assert tap(mut w, mut s, routing_of("new")) && s.settings.pane is .Rule && s.settings.routing.draft.at.is_none()
+    // It needs something to go by.
+    assert tap(mut w, mut s, all_of("rule").child("actions").child("save")) && s.settings.routing.draft.error != "" && s.browser.routes.rules.is_empty() && !s.save_due
+    act_on(mut s, .Routing(.Domain(typed(s.settings.routing.draft.domain, "slack"))))
+    assert s.settings.routing.draft.error == ""
+    act_on(mut s, .Routing(.Save))
+    assert s.settings.routing.draft.error.contains("isn't a domain")
+    s.settings.routing.draft.domain.set("*.Slack.com")
+    assert picks_choice(mut w, mut s, "rule", "target", 1) && picks_choice(mut w, mut s, "rule", "mode", 1) && picks_choice(mut w, mut s, "rule", "source", 1)
+    assert s.settings.routing.draft.source == OWN_LINKS && picks_choice(mut w, mut s, "rule", "source", 0)
+    assert tap(mut w, mut s, all_of("rule").child("domain"))
+    put_in(mut w, mut s, .Key { key: .Enter })
+    assert s.settings.pane is .Routing && s.browser.routes.rules == [RouteRule { domain: "*.slack.com", profile: pid, space: sid, mode: .Peek }] && s.save_due && s.routes_dirty
+
+    // An app that isn't in the list, and the newest rule goes first.
+    act_on(mut s, .Routing(.Edit { at: .None }))
+    act_on(mut s, .Routing(.Menu(.Source)))
+    act_on(mut s, .Routing(.Choose { at: s.route_choices(.Source).len() - 1 }))
+    act_on(mut s, .Routing(.Save))
+    assert s.settings.routing.draft.error != ""
+    act_on(mut s, .Routing(.App(typed(s.settings.routing.draft.app, "Things"))))
+    act_on(mut s, .Routing(.Save))
+    assert s.browser.routes.rules.len() == 2 && s.browser.routes.rules[0].source == "Things" && s.route_choices(.From).contains("Things")
+    assert tap(mut w, mut s, routing_of("rule").index(1)) && s.settings.routing.draft.at == .Some(1) && s.settings.routing.draft.domain.value == "*.slack.com" && s.settings.routing.draft.mode is .Peek
+    assert tap(mut w, mut s, all_of("rule").child("actions").child("remove")) && s.browser.routes.rules.len() == 1 && s.browser.routes.rules[0].source == "Things"
+    // Escape: a list, the rule, Routing, Settings.
+    act_on(mut s, .Routing(.Edit { at: .Some(0) }))
+    act_on(mut s, .Routing(.Menu(.Mode)))
+    act_on(mut s, .SettingsBack)
+    assert s.settings.routing.menu is .None && s.settings.pane is .Rule
+    act_on(mut s, .SettingsBack)
+    assert s.settings.pane is .Routing
+    act_on(mut s, .SettingsBack)
+    assert s.settings.pane is .Home
+}
+
+test "the defaults are set, and a link can be tried without anyone being asked for it" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    let here = s.browser.workspace.active_space_id ?? 0
+    s.browser.routes.rules = [RouteRule { domain: "*.slack.com", profile: pid, space: sid, mode: .Tab }]
+    act_on(mut s, .Settings)
+    let _ = settle_settings(mut s)
+    act_on(mut s, .SettingsPane(.Routing))
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    assert picks_choice(mut w, mut s, "routing", "web", 1) && s.browser.routes.web is .Peek && s.routes_dirty
+    assert picks_choice(mut w, mut s, "routing", "apps", 2) && s.browser.routes.apps is .Drop
+    assert s.route_verdict() == ("Work / Projects · Tab", "Matches *.slack.com")
+    let _ = f.serve(mut s)
+    let samples = routing_of("samples")
+    assert tap(mut w, mut s, samples.child("Website")) && s.route_verdict() == ("Personal / Default · Peek", "No rule matches")
+    act_on(mut s, .Routing(.Preview))
+    assert over_mode(s) == .Some(.Peek) && over_tab(s) == 0 && s.settings.open
+    step(mut w, s)
+    assert w.rect_of(over_page_id().child("host")).is_some()
+    // Escape is for the card first.
+    put_in(mut w, mut s, .Key { key: .Escape })
+    assert s.browser.over.is_none() && s.settings.pane is .Routing
+    assert tap(mut w, mut s, samples.child("Mail")) && s.route_verdict().0 == "Personal / Default · Drop"
+    act_on(mut s, .Routing(.Preview))
+    assert over_mode(s) == .Some(.Drop) && f.serve(mut s) == "" && s.browser.order().len() == 1
+    act_on(mut s, .Over(.Close))
+    s.settings.routing.link.set("ftp://x")
+    act_on(mut s, .Routing(.Preview))
+    assert s.browser.over.is_none() && s.route_verdict().0.contains("http")
+    // A tab shows its Space, and opens nothing.
+    assert tap(mut w, mut s, samples.child("Slack"))
+    act_on(mut s, .Routing(.Preview))
+    assert s.browser.workspace.active_space_id == .Some(sid) && s.browser.toast.contains("Work / Projects") && !f.serve(mut s).contains("slack.com") && s.settings.open
+    s.browser.routes.rules[0].space = 9_999
+    assert s.route_verdict().1.contains("gone")
+    // From the preview it opens for real.
+    s.browser.routes.rules = []
+    assert here != sid && tap(mut w, mut s, samples.child("Mail"))
+    act_on(mut s, .Routing(.Preview))
+    act_on(mut s, .Over(.Keep))
+    assert s.browser.over.is_none() && s.browser.asked == "https://journal.example/field-notes"
+}

@@ -3,6 +3,7 @@
 //
 // Minimal Objective-C is required here because Blood FFI cannot send Objective-C
 // messages, instantiate an NSObject receiver for NSAppleEventManager (kAEGetURL),
+// read which process sent an Apple Event and what that app is called (NSRunningApplication),
 // invoke NSWorkspace's default-application APIs, or activate NSApp windows directly.
 #import <AppKit/AppKit.h>
 #include <errno.h>
@@ -43,8 +44,23 @@ static const NSUInteger kMaxRawUrlBytes = 16384;
 static const int64_t kSenderTimeoutMs = 500;
 static const int64_t kReceiverTimeoutMs = 200;
 
+// The name of the app with `pid`, or of the one in front when that isn't an app (as with `open` in a
+// terminal). Never our own.
+static NSString *source_app(pid_t pid) {
+    NSRunningApplication *app = pid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:pid] : nil;
+    if (!app) app = [NSWorkspace sharedWorkspace].frontmostApplication;
+    return app && app.processIdentifier != getpid() && app.localizedName ? app.localizedName : @"";
+}
+
+// Writes `name` with a final zero into `out`. One that doesn't fit is left out.
+static void put_name(NSString *name, uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0) return;
+    if (![name getCString:(char *)out maxLength:(NSUInteger)cap encoding:NSUTF8StringEncoding]) out[0] = 0;
+}
+
 @interface BloodscapeUrlHandler : NSObject
-@property (nonatomic, strong) NSMutableArray<NSString *> *queue;
+// Each has the URL and the name of the app it came from.
+@property (nonatomic, strong) NSMutableArray<NSArray<NSString *> *> *queue;
 @property (nonatomic, assign) int wakeWriteFd;
 - (void)handleGetURLEvent:(NSAppleEventDescriptor *)event
            withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
@@ -68,9 +84,10 @@ static const int64_t kReceiverTimeoutMs = 200;
         if (!url || url.length == 0) return;
         NSUInteger utf8Len = [url lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
         if (utf8Len == 0 || utf8Len > kMaxRawUrlBytes) return;
+        NSString *source = source_app([[event attributeDescriptorForKeyword:keySenderPIDAttr] int32Value]);
         @synchronized(self.queue) {
             if (self.queue.count < kMaxQueuedUrls) {
-                [self.queue addObject:url];
+                [self.queue addObject:@[ url, source ]];
             }
         }
         if (self.wakeWriteFd >= 0) {
@@ -175,16 +192,18 @@ int32_t bloodscape_url_handler_install(void) {
     }
 }
 
-// Pops the next URL received via kAEGetURL into `buf` (up to `cap` bytes).
+// Pops the next URL received via kAEGetURL into `buf` (up to `cap` bytes), and the name of the app it
+// came from into `source`, with a final zero.
 // Returns the UTF-8 byte length (> 0), or 0 if the queue is empty or the URL exceeds `cap`.
-uint64_t bloodscape_url_handler_pop(uint8_t *buf, uint64_t cap) {
+uint64_t bloodscape_url_handler_pop(uint8_t *buf, uint64_t cap, uint8_t *source, uint64_t source_cap) {
     @autoreleasepool {
+        put_name(@"", source, source_cap);
         if (gWakeReadFd >= 0) {
             uint8_t drain[64];
             while (read(gWakeReadFd, drain, sizeof(drain)) > 0) {}
         }
         if (!gUrlHandler || !buf || cap == 0) return 0;
-        NSString *next = nil;
+        NSArray<NSString *> *next = nil;
         @synchronized(gUrlHandler.queue) {
             if (gUrlHandler.queue.count > 0) {
                 next = gUrlHandler.queue[0];
@@ -192,10 +211,18 @@ uint64_t bloodscape_url_handler_pop(uint8_t *buf, uint64_t cap) {
             }
         }
         if (!next) return 0;
-        NSData *utf8 = [next dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *utf8 = [next[0] dataUsingEncoding:NSUTF8StringEncoding];
         if (!utf8 || utf8.length == 0 || utf8.length > (NSUInteger)cap) return 0;
         memcpy(buf, utf8.bytes, utf8.length);
+        put_name(next[1], source, source_cap);
         return (uint64_t)utf8.length;
+    }
+}
+
+// The name of the app in front into `source`, with a final zero. Empty for our own.
+void bloodscape_front_app(uint8_t *source, uint64_t cap) {
+    @autoreleasepool {
+        put_name(source_app(0), source, cap);
     }
 }
 

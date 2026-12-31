@@ -57,7 +57,9 @@ pub shareable extern service DefaultBrowserHost {
     @target(os: "macos")
     fn install_url_handler() -> i32 = "bloodscape_url_handler_install";
     @target(os: "macos")
-    fn pop_url(mut buf: [u8]) -> u64 = "bloodscape_url_handler_pop";
+    fn pop_url(mut buf: [u8], mut source: [u8]) -> u64 = "bloodscape_url_handler_pop";
+    @target(os: "macos")
+    fn front_app(mut source: [u8]) = "bloodscape_front_app";
     @target(os: "macos")
     fn activate_window() = "bloodscape_activate_window";
     @target(os: "macos")
@@ -138,14 +140,30 @@ pub fn install_url_handler() -> i32 needs { DefaultBrowserHost } {
     DefaultBrowserHost.install_url_handler()
 }
 
-/// Pops one raw URL received via `kAEGetURL`, or `.None` if empty or on non-macOS.
-pub fn pop_external_url() -> Option<str> needs { DefaultBrowserHost } {
+/// Pops one raw URL received via `kAEGetURL` with the name of the app that sent it, or `.None` if empty or on non-macOS.
+pub fn pop_external_url() -> Option<(str, str)> needs { DefaultBrowserHost } {
     if !(std.os.target() is .MacOs) { return .None }
     let buf: Vec<u8> = std.Vec.filled(MAX_ADDRESS + 1, 0u8)
-    let n = DefaultBrowserHost.pop_url(mut buf)
+    let source: Vec<u8> = std.Vec.filled(MAX_SOURCE * 2, 0u8)
+    let n = DefaultBrowserHost.pop_url(mut buf, mut source)
     if n == 0 || n > MAX_ADDRESS { return .None }
     let bytes = std.slice.to_vec(buf.view_range(0, n))
-    (try std.text.from_utf8(bytes)).ok()
+    let url = (try std.text.from_utf8(bytes)).ok()?
+    .Some((url, app_name(source)))
+}
+
+/// The name in `buf`, up to its first zero. "" for one that isn't text.
+priv fn app_name(buf: Vec<u8>) -> str {
+    let end = std.bytes.find_byte(buf, 0, buf.len(), 0)
+    std.text.from_utf8(std.slice.to_vec(buf.view_range(0, end))) ?? ""
+}
+
+/// The name of the app in front, "" when that is this one or nobody knows.
+fn front_app() -> str needs { DefaultBrowserHost } {
+    if !(std.os.target() is .MacOs) { return "" }
+    let source: Vec<u8> = std.Vec.filled(MAX_SOURCE * 2, 0u8)
+    DefaultBrowserHost.front_app(mut source)
+    app_name(source)
 }
 
 /// Brings the Bloodscape window to the front on macOS (no-op on non-macOS).
@@ -251,7 +269,7 @@ pub fn close_handoff_listener(listen_fd: i32, sock_path: str) needs { DefaultBro
     DefaultBrowserHost.handoff_close(listen_fd, std.bytes.of_str(sock_path))
 }
 
-/// Handles an incoming external URL in `Scene`:
+/// Opens an external URL as a tab of the Space on show:
 /// - Fails closed on any non-`http(s)` / malformed / oversized URL without disturbing UI state.
 /// - Dismisses open modals (Command Palette, sheets, tab menu, Archive drawer, Find bar, Device menus).
 /// - Opens the URL in a new tab in the active Space (cleanly ending Split View and Device Mode),
@@ -259,14 +277,8 @@ pub fn close_handoff_listener(listen_fd: i32, sock_path: str) needs { DefaultBro
 pub fn Scene.open_external_url(mut s: Scene, raw_url: str, mut cmds: ui.Cmds<Msg>) -> bool {
     let .Some(url) = validate_external_url(raw_url) else { return false }
     if s.browser.gone != "" { return false }
-    s.cancel_gestures()
-    s.palette = PaletteState {}
-    // What a sheet asked was about the tabs from before this one.
-    s.sheet = .None
-    s.menu = .None
+    s.clear_covers()
     s.archive_open = false
-    s.browser.device.menu_open = false
-    s.browser.device.saving = false
     if s.find.open {
         s.find.close_bar()
         s.finding = false

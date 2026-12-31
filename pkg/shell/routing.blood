@@ -1,0 +1,400 @@
+/// Where a link opens: in which Profile and Space, and as a tab, a Peek or a Drop. Rules about the destination come first, in the person's
+/// order, then those about the app it comes from, and then what is usual. The rules are kept in `routing.json`, beside the Profiles.
+///
+/// A page's own links are only looked at when something could come of it: a click with Shift, or when a rule or the default for other
+/// websites isn't what a page does anyway. The page is asked what is under the pointer before it hears of the click, so a link that goes
+/// elsewhere is never requested by the wrong Profile.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum RouteMode { Tab, Peek, Drop }
+
+pub const ROUTE_MODES: [RouteMode; 3] = [.Tab, .Peek, .Drop]
+/// What links in our own pages come from.
+pub const OWN_LINKS: str = "Browser"
+pub const MAX_RULES: u64 = 128
+const MAX_SOURCE: u64 = 128
+priv const MAX_ROUTES_BYTES: u64 = 131_072
+priv const ROUTES_VERSION: u64 = 1
+
+/// A rule needs `domain`, `source` or both.
+@derive(Eq)
+pub struct RouteRule {
+    /// "github.com", or "*.slack.com" for that and all below it. "" for any.
+    pub domain: str = ""
+    /// The name of the app a link comes from, "" for any.
+    pub source: str = ""
+    pub profile: u64 = 0
+    pub space: u64 = 0
+    pub mode: RouteMode = .Tab
+}
+
+@derive(Eq)
+pub struct Routes {
+    pub rules: Vec<RouteRule> = []
+    /// Without a rule: links of a page to another website, where Tab is the page's own way, and links from other apps.
+    pub web: RouteMode = .Tab
+    pub apps: RouteMode = .Drop
+    /// The file is from a newer version, so it isn't written over.
+    pub locked: bool = false
+}
+
+/// Where one link goes.
+@derive(Copy, Eq, Show)
+pub struct Route {
+    pub profile: u64
+    pub space: u64
+    pub mode: RouteMode
+    pub rule: Option<u64> = .None
+    /// The Space or Profile of the rule is gone, so this is the one on show.
+    pub lost: bool = false
+}
+
+pub fn RouteMode.label(m: RouteMode) -> str { match m { .Tab => "Tab", .Peek => "Peek", .Drop => "Drop" } }
+priv fn RouteMode.key(m: RouteMode) -> str { match m { .Tab => "tab", .Peek => "peek", .Drop => "drop" } }
+priv fn mode_of(text: str, usual: RouteMode) -> RouteMode { match text { "tab" => .Tab, "peek" => .Peek, "drop" => .Drop, _ => usual } }
+
+// ---- Matching
+
+priv fn is_label(x: str) -> bool {
+    if x == "" || x.len() > 63 || x.starts_with("-") || x.ends_with("-") { return false }
+    for i in 0..x.len() {
+        let c = x.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// `text` as a rule has it: small letters, and names in other scripts as the network knows them. None for what isn't a host, or a star
+/// with less than a website below it.
+pub fn read_domain(text: str) -> Option<str> {
+    let low = std.text.lower(text.trim())
+    let below = low.starts_with("*.")
+    let host: str = if below { low[2..].clone() } else { low.clone() }
+    if host.ends_with(".") { host = host[..host.len() - 1].clone() }
+    if host == "" || host.len() > 253 { return .None }
+    for i in 0..host.len() { if host.byte(i) is '/' | ':' | '@' | '*' | '?' | '#' | '[' | '\\' | '%' | ' ' { return .None } }
+    let u = std.url.parse("https://$host/") ?? return .None
+    let labels: u64 = 0
+    let last = ""
+    for x in u.host.split(".") {
+        if !is_label(x) { return .None }
+        labels += 1
+        last = x.clone()
+    }
+    let numeric = last.byte(0) >= '0' && last.byte(0) <= '9'
+    // An address of numbers has nothing below it.
+    if below && (labels < 2 || numeric) { return .None }
+    if labels < 2 && u.host != "localhost" { return .None }
+    .Some(if below { "*.${u.host}" } else { u.host.clone() })
+}
+
+/// Whether `host` is what `domain` names. "*.slack.com" is slack.com too, but never notslack.com.
+pub fn domain_fits(domain: str, host: str) -> bool {
+    let h: str = std.text.lower(if host.ends_with(".") { host[..host.len() - 1] } else { host })
+    let d = std.text.lower(domain)
+    if d == "" || h == "" { return false }
+    if !d.starts_with("*.") { return h == d }
+    h == d[2..] || h.ends_with(d[1..])
+}
+
+priv fn same_app(a: str, b: str) -> bool { std.text.lower(a.trim()) == std.text.lower(b.trim()) }
+
+/// The rule for a link to `host` from `source`. One with a destination goes before all without.
+pub fn Routes.find(r: Routes, host: str, source: str) -> Option<u64> {
+    let there = r.rules.find_index({ x => x.domain != "" && (x.source == "" || same_app(x.source, source)) && domain_fits(x.domain, host) })
+    if there.is_some() { return there }
+    if source.trim() == "" { return .None }
+    r.rules.find_index({ x => x.domain == "" && x.source != "" && same_app(x.source, source) })
+}
+
+pub fn host_of(url: str) -> str { if (try std.url.parse(url)).ok() is .Some(u) && u.scheme is "http" | "https" { u.host.clone() } else { "" } }
+
+/// The part of `host` that one owner has, near enough: two names, or three below a short one as in "co.uk".
+priv fn owner_of(host: str) -> str {
+    let all: Vec<str> = []
+    for x in host.split(".") { all.push(x.clone()) }
+    let n = all.len()
+    if n <= 2 || (all[n - 1].byte(0) >= '0' && all[n - 1].byte(0) <= '9') { return host.clone() }
+    if all[n - 1].len() == 2 && all[n - 2].len() <= 3 { return "${all[n - 3]}.${all[n - 2]}.${all[n - 1]}" }
+    "${all[n - 2]}.${all[n - 1]}"
+}
+
+/// Whether a link from `from` to `to` stays with one website. Moving around in one is nobody's business but the page's.
+pub fn same_website(from: str, to: str) -> bool {
+    let (a, b) = (host_of(from), host_of(to))
+    a != "" && b != "" && owner_of(a) == owner_of(b)
+}
+
+/// Whether a plain click in a page could go anywhere but where the page sends it.
+pub fn Routes.watches(r: Routes) -> bool { !(r.web is .Tab) || r.rules.any({ x => x.source == "" || same_app(x.source, OWN_LINKS) }) }
+
+/// Whether a link to `url` in a page of Space `here` is for the rules. A tab right here is what the page does by itself.
+priv fn Routes.takes(r: Routes, url: str, here: u64) -> bool {
+    let .Some(i) = r.find(host_of(url), OWN_LINKS) else { return !(r.web is .Tab) }
+    !(r.rules[i].mode is .Tab) || r.rules[i].space != here
+}
+
+/// The name of an app as it may stand in a rule: one line, and not too long.
+pub fn clean_source(name: str) -> str {
+    let out = ""
+    for c in name.trim().chars() {
+        if out.len() >= MAX_SOURCE - 4 { break }
+        if !is_unsafe_char(c) { out.push_scalar(c) }
+    }
+    out
+}
+
+/// The Profiles and their Spaces that a rule can lead to, also those that aren't loaded: name, Profile and Space.
+fn Scene.places(s: Scene) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let all = s.profile_chips()
+    for p in all { for x in p.spaces { out.push((if all.len() > 1 { "${p.name} / ${x.name}" } else { x.name.clone() }, p.id, x.id)) } }
+    out
+}
+
+/// "Work / Projects", or the Space alone when there is only one Profile. "" for one that is gone.
+fn Scene.place_name(s: Scene, profile: u64, space: u64) -> str {
+    for (name, p, x) in s.places() { if p == profile && x == space { return name.clone() } }
+    ""
+}
+
+/// Where a link to `url` from `source` goes. What a rule leads to may be gone: then it is the Space on show, and the link still opens. A
+/// link in a private Profile never leaves it.
+pub fn Scene.route(s: Scene, url: str, source: str) -> Route {
+    let b: view Browser = s.browser
+    let here = b.workspace.active_space_id ?? 0
+    let own = same_app(source, OWN_LINKS)
+    let r = Route { profile: b.active_profile_id(), space: here, mode: if own { b.routes.web } else { b.routes.apps }, rule: b.routes.find(host_of(url), source) }
+    let .Some(i) = r.rule else { return r }
+    let x: view RouteRule = b.routes.rules[i]
+    r.mode = x.mode
+    if own && b.workspace.is_space_private(here) { return r }
+    if s.place_name(x.profile, x.space) == "" { r.lost = true } else { r.profile = x.profile; r.space = x.space }
+    r
+}
+
+// ---- The file
+
+/// Where the rules are kept, "" for nowhere.
+pub fn routes_path(setup: Setup) -> str { if setup.data_dir == "" { "" } else { "${setup.data_dir}/routing.json" } }
+
+/// The rules that may be written down: those that lead to a private Profile stay in the window.
+fn Browser.kept_routes(b: Browser) -> Routes {
+    let r = b.routes.clone()
+    r.rules.retain { x => !b.workspace.profiles.any({ p => p.id == x.profile && p.is_private }) }
+    r
+}
+
+pub fn encode_routes(r: Routes) -> str {
+    let out = "{\"version\":$ROUTES_VERSION,\"external_websites\":\"${r.web.key()}\",\"links_from_apps\":\"${r.apps.key()}\",\"rules\":["
+    for i in 0..r.rules.len() {
+        let x: view RouteRule = r.rules[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"domain\":${quoted(x.domain)},\"source\":${quoted(x.source)},\"profile\":${x.profile},\"space\":${x.space},\"mode\":\"${x.mode.key()}\"}")
+    }
+    out.push("]}")
+    out
+}
+
+/// What isn't there or can't be read is as usual, and a rule that can't be one is left out.
+pub fn decode_routes(text: str) -> Routes {
+    let r = Routes {}
+    let v = std.json.decode_value_bytes(std.bytes.of_str(text), 8) catch { _e => return r }
+    if number_of(v, "version") > ROUTES_VERSION.to_f64() { r.locked = true; return r }
+    r.web = mode_of(text_of(v, "external_websites"), r.web)
+    r.apps = mode_of(text_of(v, "links_from_apps"), r.apps)
+    let .Some(list) = v.get_view("rules") else { return r }
+    if !list.is_array() { return r }
+    for i in 0..list.len() {
+        if r.rules.len() >= MAX_RULES { break }
+        let .Some(x) = list.at_view(i) else { continue }
+        let (said, source) = (text_of(x, "domain"), clean_source(text_of(x, "source")))
+        let domain = read_domain(said) ?? ""
+        if domain == "" && (said != "" || source == "") { continue }
+        let (profile, space) = (id_of_json(x, "profile"), id_of_json(x, "space"))
+        if profile == 0 || space == 0 { continue }
+        r.rules.push(RouteRule { domain, source, profile, space, mode: mode_of(text_of(x, "mode"), .Tab) })
+    }
+    r
+}
+
+priv fn id_of_json(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+
+fn read_routes(path: str) -> Routes needs { std.sys.Fs } {
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) { return Routes {} }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_ROUTES_BYTES) catch { _e => return Routes {} }
+    decode_routes(std.text.from_utf8(std.slice.to_vec(bytes.view_range(0, bytes.len()))) catch { _e => return Routes {} })
+}
+
+fn write_routes(path: str, r: Routes) -> bool needs { std.sys.Fs } { path != "" && !r.locked && write_tabs(path, encode_routes(r)) }
+
+// ---- Clicks on links
+
+/// A press in a page while the window finds out whether it is on a link that goes elsewhere.
+struct LinkClick {
+    ask: u64
+    /// The document it is in. In another one it means nothing.
+    session: str
+    doc: u64
+    /// With Shift: any link opens in a Peek, and the page hears nothing of it until it turns out not to be one.
+    peek: bool
+    x: f32
+    y: f32
+    /// What waits for the answer.
+    held: Vec<Act> = []
+    up: bool = false
+    /// Where it leads, "" until that is known.
+    url: str = ""
+}
+
+/// How far the pointer may move in a click. Further, it is a drag.
+priv const CLICK_SLOP: f32 = 4.0
+
+/// The link at a point of the page, after "1" when it asks for a window of its own and "0" otherwise. A download stays a download.
+fn link_click_js(x: f32, y: f32) -> str {
+    "(function(x,y){for(var c=document.elementFromPoint?document.elementFromPoint(x,y):null;c;c=c.parentElement){if((c.tagName==='A'||c.tagName==='AREA')&&c.href){if(c.hasAttribute('download'))return '';return (String(c.target).toLowerCase()==='_blank'?'1':'0')+String(c.href);}}return '';})(${number(x.to_f64())},${number(y.to_f64())})"
+}
+
+/// Whether `a` begins a click that has to be looked at, and if so whether it was made with Shift.
+priv fn Browser.link_press(b: Browser, a: Act) -> Option<bool> {
+    let .Press { button: .Left, clicks, mods, .. } = a else { return .None }
+    if clicks != 1 || b.reading() != 0 || b.page.pdf.is_some() || b.failure.is_some() || host_of(b.page.url) == "" { return .None }
+    // In a Peek a link for a new window would have nowhere to go.
+    if b.in_over() { return if mods == 0 { .Some(false) } else { .None } }
+    if mods == SHIFT { return .Some(true) }
+    if mods == 0 && b.routes.watches() { .Some(false) } else { .None }
+}
+
+/// Asks the page what is under a press. True when the press has to wait.
+fn Browser.begin_link(mut b: Browser, a: Act) -> bool {
+    let .Some(peek) = b.link_press(a) else { return false }
+    let .Press { x, y, .. } = a else { return false }
+    b.link_asks += 1
+    let k = LinkClick { ask: b.link_asks, session: b.page.session.clone(), doc: b.page.icon_doc, peek, x, y }
+    if peek { k.held.push(a.clone()) }
+    b.link = .Some(move k)
+    let part = if b.device_on() { 1.0 } else { 1.0 / zoom_factor(b.page.zoom_pct) }
+    b.tell("Runtime.evaluate", eval_params(link_click_js(x * part, y * part)), .LinkAt { ask: b.link_asks })
+    peek
+}
+
+/// Whether `a` belongs to a click that is being looked at, so that the page doesn't get it now.
+fn Browser.holds_link(mut b: Browser, a: Act) -> bool {
+    let .Some(k) = std.mem.replace(mut b.link, .None) else { return false }
+    if k.session != b.page.session || k.doc != b.page.icon_doc { return false }
+    match a {
+        .Release { button: .Left, .. } => {
+            k.up = true
+            if k.url != "" { b.end_link(move k) } else { k.held.push(a.clone()); b.link = .Some(move k) }
+            return true
+        }
+        .Move { x, y, .. } => if (x - k.x).abs() <= CLICK_SLOP && (y - k.y).abs() <= CLICK_SLOP { let waits = k.peek; b.link = .Some(move k); return waits }
+        .Leave | .Mods { .. } => { b.link = .Some(move k); return false }
+        _ => {}
+    }
+    // It has become something else, which is the page's.
+    for h in k.held { b.pass(h) }
+    false
+}
+
+/// The page said what is under the press.
+fn Browser.link_came(mut b: Browser, ask: u64, failed: bool, body: std.json.Value) {
+    let .Some(k) = std.mem.replace(mut b.link, .None) else { return }
+    if k.ask != ask { b.link = .Some(move k); return }
+    if k.session != b.page.session || k.doc != b.page.icon_doc { return }
+    let said = if failed { "" } else { eval_string_value(body) ?? "" }
+    if said.len() > 1 && validate_external_url(said[1..]) is .Some(url) {
+        let takes = if b.in_over() { said.starts_with("1") } else { k.peek || (!same_website(b.page.url, url) && b.routes.takes(url, b.workspace.active_space_id ?? 0)) }
+        if takes { k.url = url }
+    }
+    if k.url == "" { for h in k.held { b.pass(h) } } else if k.up { b.end_link(move k) } else { b.link = .Some(move k) }
+}
+
+/// The click is done and the link is the window's: the page's press ends without one.
+priv fn Browser.end_link(mut b: Browser, move k: LinkClick) {
+    if !k.peek { b.pass(.Cancel) }
+    if b.in_over() { b.go(k.url) } else { b.pending_link = .Some((k.url.clone(), k.peek)) }
+}
+
+// ---- Opening
+
+/// Closes what lies over the page and was about how things were before.
+fn Scene.clear_covers(mut s: Scene) {
+    s.cancel_gestures()
+    s.palette = PaletteState {}
+    // What a sheet asked was about the tabs from before this one.
+    s.sheet = .None
+    s.menu = .None
+    s.browser.device.menu_open = false
+    s.browser.device.saving = false
+}
+
+/// A link from another app, or from the command line. False when it isn't one that may come in.
+pub fn Scene.open_from_app(mut s: Scene, raw: str, source: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    let .Some(url) = validate_external_url(raw) else { return false }
+    if s.browser.gone != "" { return false }
+    let from = clean_source(source)
+    if from != "" && !same_app(from, OWN_LINKS) && !s.senders.any({ x => same_app(x, from) }) && s.senders.len() < 16 { s.senders.push(from.clone()) }
+    // From outside nothing is one of our own pages, whatever it calls itself.
+    let r = s.route(url, if same_app(from, OWN_LINKS) { "" } else { from })
+    // Over an empty window there is nothing to keep in sight.
+    if r.rule.is_none() && s.browser.only_blank() { r.mode = .Tab }
+    s.open_route(url, r, mut cmds)
+    true
+}
+
+/// A link that was clicked in a page, with Shift for `peek`.
+fn Scene.open_link(mut s: Scene, url: str, peek: bool, mut cmds: ui.Cmds<Msg>) {
+    let r = s.route(url, OWN_LINKS)
+    if peek { r.mode = .Peek }
+    s.open_route(url, r, mut cmds)
+}
+
+/// Opens `url` where `r` says. The Spaces of a Profile that hasn't been loaded are read first, by `Shown.turn_routes`.
+fn Scene.open_route(mut s: Scene, url: str, r: Route, mut cmds: ui.Cmds<Msg>) {
+    if s.browser.gone != "" { return }
+    if s.browser.profile_index(r.profile).is_none() { s.pending_routes.push((url.clone(), r)); return }
+    if !(r.mode is .Tab) { s.open_over(url, r, false, mut cmds); return }
+    if s.browser.workspace.active_space_id == .Some(r.space) { let _ = s.open_external_url(url, mut cmds); return }
+    s.clear_covers()
+    // It is the one that shows there before the Space comes to the front, so that the last one isn't woken for nothing.
+    let (made, _) = s.browser.workspace.create_tab(r.space, url, "", false)
+    let .Some(tab) = made else { s.browser.say("That Space is full. Close a tab there first."); return }
+    s.browser.put_first(r.space, tab)
+    s.go_to_space(r.space, mut cmds)
+}
+
+fn Browser.put_first(mut b: Browser, space: u64, tab: u64) {
+    if b.workspace.space_idx(space) is .Some(i) { b.workspace.spaces[i].active_tab = .Some(tab) }
+}
+
+/// Brings `space` to the front, with its Profile.
+fn Scene.go_to_space(mut s: Scene, space: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(profile) = s.browser.workspace.profile_of_space(space) else { return }
+    if profile == s.browser.active_profile_id() { s.change_space(mut cmds, { mut b => b.pick_space(space) }); return }
+    s.browser.remember_space(profile, space)
+    // Two switches in one turn: the cookies of the first Profile are still to be read.
+    if s.pending_profile_seed is .Some(first) { s.card_seeds.push(first) }
+    s.pick_profile_in_window(profile, mut cmds)
+}
+
+/// Opens the links that wait for a Profile. True when there were any.
+fn Shown.turn_routes(mut w: Shown) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let all = std.mem.take(mut w.scene.pending_routes)
+    if all.is_empty() { return false }
+    for (url, r) in move all { w.turn_route(url, r) }
+    true
+}
+
+/// Reads the Spaces of the Profile of `r`, and opens `url`. When they can't be read it opens in the Space on show.
+priv fn Shown.turn_route(mut w: Shown, url: str, r: Route) needs { ui.WindowHost, std.sys.Fs } {
+    let loaded = false
+    if std.mem.replace(mut w.scene.profile_store, .None) is .Some(store) {
+        loaded = store.load_profile_into(mut w.scene.browser.workspace, r.profile) is .Loaded && w.scene.browser.profile_index(r.profile).is_some()
+        w.scene.profile_store = .Some(move store)
+        if loaded && !w.scene.look.restore { archive_today(mut w.scene.browser.workspace, r.profile) }
+    }
+    let to = if loaded { r } else { Route { profile: w.scene.browser.active_profile_id(), space: w.scene.browser.workspace.active_space_id ?? 0, lost: true, ..r } }
+    let _ = w.runner.send(mut w.scene, .Main, .OpenRoute { url: url.clone(), route: to }, update_scene)
+}
