@@ -207,3 +207,68 @@ test "the browser process may go while many names are open" {
         std.sys.Net.close_quiet(std.os.from_raw(left))
     }
 }
+
+test "names whose lookup has ended without the browser process give their places back" {
+    provide { std.sys.Host } {
+        let got = with_names_io({ mut io, desk, server =>
+            for i in 0..MAX_NAME_ASKS { io.dns_ask("n$i.test") }
+            io.now += NAME_WAIT_NS
+            for i in 0..MAX_NAME_ASKS { io.dns_tick(i) }
+            // The name server is asked now, and a late answer would still do.
+            let pending = server_asked(server) && desk.with_mutex({ mut d => d.asks.len() == MAX_NAME_ASKS })
+            names_told(desk, mut io, 1, ["192.0.2.1"])
+            let late = io.dns.answer("n0.test", io.now) is .Known(_)
+            for _ in 0..10 {
+                io.now += DNS_TRY_NS
+                for i in 0..MAX_NAME_ASKS { io.dns_tick(i) }
+            }
+            let over = true
+            for i in 0..MAX_NAME_ASKS { if io.lookups[i].live { over = false } }
+            let free = desk.with_mutex({ mut d => d.asks.is_empty() && d.unasked.is_empty() })
+            names_told(desk, mut io, 2, ["192.0.2.2"])
+            let dead = !(io.dns.answer("n1.test", io.now) is .Known(_))
+            let _ = server_asked(server)
+            for i in 0..MAX_NAME_ASKS { io.dns_ask("again$i.test") }
+            [pending, late, over, free, dead, !server_asked(server), desk.with_mutex({ mut d => d.asks.len() == MAX_NAME_ASKS })]
+        })
+        assert got == [true, true, true, true, true, true, true]
+    }
+}
+
+test "a page that ends gives the places of its names back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // It says that it is over, or its process is just gone.
+        for polite in [true, false] {
+            let counts: Vec<u64> = []
+            let _ = with_profile({ mut b =>
+                let _ = try std.sys.Net.set_nonblocking(b.control, true)
+                for link in 1u32..4 {
+                    let (page_raw, served_raw) = test_pair() ?? return []
+                    let _ = b.sockets.send(served_raw)
+                    b.say(.Attach { link, keep: false, opener: 0, config: b.config.clone() })
+                    let page = std.os.from_raw(page_raw)
+                    let count: u64 = 0
+                    // One by one, because the page before may still be ending. Nobody answers.
+                    for i in 0u64..400 {
+                        let out = std.bytes.Bytes.new()
+                        put_command(mut out, .Start { id: ReqId { raw: i + 1 }, req: document("http://p$link-$i.test/") })
+                        let _ = try std.sys.Net.send(page, out)
+                        std.sys.Clock.sleep(std.time.millis(2))
+                        while next_ask(mut b) is .Some(_) { count += 1 }
+                        if count >= MAX_NAME_ASKS { break }
+                    }
+                    counts.push(count)
+                    if polite {
+                        let out = std.bytes.Bytes.new()
+                        put_command(mut out, .Over)
+                        let _ = try std.sys.Net.send(page, out)
+                    }
+                    std.sys.Net.close_quiet(move page)
+                }
+                let _ = try std.sys.Net.set_nonblocking(b.control, false)
+                []
+            }, true)
+            assert counts == [MAX_NAME_ASKS, MAX_NAME_ASKS, MAX_NAME_ASKS]
+        }
+    }
+}

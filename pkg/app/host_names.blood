@@ -45,6 +45,13 @@ pub fn NameDesk.next(mut d: NameDesk, now: u64) -> Option<NameAsk> {
     .Some(move a)
 }
 
+/// Those that have waited too long for a thread. Who asked has gone to the name servers by now.
+pub fn NameDesk.expire(mut d: NameDesk, now: u64) -> Vec<NameAsk> {
+    let late = d.waiting.filter({ w => now > w.since + net.NAME_WAIT_NS })
+    d.waiting.retain { w => now <= w.since + net.NAME_WAIT_NS }
+    late
+}
+
 pub fn NameDesk.done(mut d: NameDesk, from: u64, id: u32) { d.running.retain { r => r.0 != from || r.1 != id } }
 
 /// That network process has gone.
@@ -83,7 +90,8 @@ priv fn serve_profile(move cfg: CdpConfig, profile: str) -> u8 needs { std.sys.H
         if SPLIT { for _ in 0..NAME_THREADS { threads.push_linear(fork { name_thread(asks, found, waker) }) } }
         let end = try serve_front(move cfg, profile, move poller, asks, found)
         std.sync.Channel.close(asks)
-        // Everything is saved and closed by now. The system still has a name in hand, and the process needn't stay for it.
+        // `serve_front` has saved the profile and ended sessions, pages and network processes. All that can be left is a
+        // name the system has in hand. `getaddrinfo` can't be interrupted, and the process needn't stay for it.
         if !names_over(threads, NAMES_END_NS) {
             if end is .Err(e) { std.sys.Stdio.eprintln("blood-browser: I/O error: ${e.kind} ${e.path}") }
             std.sys.ProcSys._exit(match end { .Ok(code) => code.to_i32(), .Err(_) => 3 })
@@ -102,15 +110,19 @@ priv fn serve_profile(move cfg: CdpConfig, profile: str) -> u8 needs { std.sys.H
 /// A network process asks.
 priv fn name_asked(mut f: Front, c: u64, id: u32, host: str) needs { Sys } {
     let from = f.contexts[c].net.tag
+    // While all threads hang, this is what makes room.
+    expire_names(mut f)
     if !f.names.take(NameAsk { from, id, host: base.own(host), since: std.perf.now_ns() }) { tell_name(mut f, from, id, []) }
 }
 
-/// Give free threads something to do. Who has waited too long for one has asked the name servers by now.
+priv fn expire_names(mut f: Front) needs { Sys } {
+    for a in f.names.expire(std.perf.now_ns()) { tell_name(mut f, a.from, a.id, []) }
+}
+
+/// Give free threads something to do.
 priv fn hand_names(mut f: Front, asks: std.sync.Channel<NameAsk>) needs { Sys } {
-    let now = std.perf.now_ns()
-    while f.names.next(now) is .Some(a) {
-        if now > a.since + net.NAME_WAIT_NS { tell_name(mut f, a.from, a.id, []) } else { let _ = asks.send(a.clone()) }
-    }
+    expire_names(mut f)
+    while f.names.next(std.perf.now_ns()) is .Some(a) { let _ = asks.send(a.clone()) }
 }
 
 /// Pass on what the threads have found.
