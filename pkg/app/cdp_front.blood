@@ -182,6 +182,9 @@ priv struct CdpPageConfig {
 }
 
 priv struct Front {
+    /// Names in work for the network processes: host_names.blood.
+    names: NameDesk = NameDesk {}
+
     // Worker startup and reuse
     starting: bool = false
     spares: Vec<Spare> = []
@@ -869,10 +872,11 @@ priv fn front_wait(f: Front) -> Option<u64> {
 }
 
 /// `listeners` is empty when the client is at the other end of a pipe.
-priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher)
+priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher, asks: std.sync.Channel<NameAsk>, found: std.sync.Channel<NameFound>)
     needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, webauthn.Native } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     while !f.quit {
+        hand_names(mut f, asks)
         if !f.calls.is_empty() { driver_expire(mut f) }
         expire_spares(mut f)
         assign_waiters(mut f)
@@ -897,6 +901,7 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
         for e in events {
             let tag = e.token.raw
             if tag == TAG_LISTEN { accept_peers(mut f, listeners[0]); continue }
+            if tag == TAG_NAMES { names_found(mut f, found); continue }
             if tag & TAG_SPARE != 0 { spare_event(mut f, e); continue }
             if tag & (TAG_NET | TAG_TARGET) == TAG_NET { network_event(mut f, tag); continue }
             if tag == TAG_LAUNCHER {
@@ -925,8 +930,8 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
     flush_owed(mut f)
 }
 
-/// Serve DevTools until told to stop.
-priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, webauthn.Native } fails { std.sys.IoError } {
+/// The server itself. `asks` and `found` lead to the threads for names, which wake `poller`.
+priv fn serve_front(move cfg: CdpConfig, profile:str, move poller: std.sys.Poller, asks: std.sync.Channel<NameAsk>, found: std.sync.Channel<NameFound>) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, webauthn.Native } fails { std.sys.IoError } {
     // Launchers may close the stderr pipe as soon as they read the DevTools
     // URL. The next write (often the BiDi URL) must not kill the browser.
     let sigpipe = std.sys.ignore_sigpipe_scoped() catch {
@@ -957,8 +962,8 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
     }
     page_extras(mut env)
     let f = Front {
-        cfg: move cfg, poller: std.sys.Poll.open()?, port, browser_id: uuid(), by_sid: Map.new(), env
-        scratch: std.bytes.Bytes.zeroed(262_144)
+        cfg: move cfg, poller: move poller, port, browser_id: uuid(), by_sid: Map.new(), env
+        scratch: std.bytes.Bytes.zeroed(262_144), names: NameDesk { on: SPLIT }
     }
     defer {
         for t in 0..f.targets.len() { stop_page(mut f, t) }
@@ -1033,7 +1038,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
             std.sys.Stdio.eprintln("WebDriver listening on http://$host:$port")
         }
     }
-    let end = try front_loop(mut f, profile, listeners, signals)
+    let end = try front_loop(mut f, profile, listeners, signals, asks, found)
     profile_save(f,profile)
     if end is .Err(e) { fail e }
     0

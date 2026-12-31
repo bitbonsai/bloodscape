@@ -1,0 +1,129 @@
+/// Names that network processes want looked up, by the system's own resolver.
+///
+/// macOS answers most names at once, from what any program asked before, but Seatbelt keeps a network process from
+/// asking it. So the browser process asks, on threads of its own: `net.HostSay.DnsAsk` and `net.HostCmd.DnsAnswer`.
+/// Nothing is decided here. Whether a page may go to an address the network process judges, wherever that came from.
+///
+/// The system may take half a minute for a name, and nothing can interrupt it. So nobody waits for it: the network
+/// process asks the name servers itself after `net.NAME_WAIT_NS`, and while all threads hang, new names are
+/// refused at once.
+namespace app
+
+priv const NAME_THREADS: u64 = 4
+priv const TAG_NAMES: u64 = 4
+/// How long the end of the browser may wait for the system.
+priv const NAMES_END_NS: u64 = 250_000_000
+
+/// `from` is the `NetProcess.tag` of who asks.
+priv struct NameAsk { from: u64, id: u32, host: str, since: u64 }
+priv struct NameFound { from: u64, id: u32, addrs: Vec<str> }
+
+/// The names in work. The threads have those in `running`, and get no more than they can begin with.
+pub struct NameDesk {
+    /// Whether there are threads.
+    on: bool = false
+    waiting: Vec<NameAsk> = []
+    running: Vec<(u64, u32, u64)> = []
+}
+
+/// False when nobody will look that name up.
+pub fn NameDesk.take(mut d: NameDesk, move a: NameAsk) -> bool {
+    if !d.on || !net.askable_name(a.host) { return false }
+    let from = a.from
+    let since = a.since
+    if d.waiting.count({ w => w.from == from }) + d.running.count({ r => r.0 == from }) >= net.MAX_NAME_ASKS { return false }
+    if d.running.len() >= NAME_THREADS && d.running.all({ r => since > r.2 + net.NAME_WAIT_NS }) { return false }
+    d.waiting.push(move a)
+    true
+}
+
+/// The next one for a thread, if one is free.
+pub fn NameDesk.next(mut d: NameDesk, now: u64) -> Option<NameAsk> {
+    if d.waiting.is_empty() || d.running.len() >= NAME_THREADS { return .None }
+    let a = d.waiting.remove(0) catch { _ => return .None }
+    d.running.push((a.from, a.id, now))
+    .Some(move a)
+}
+
+pub fn NameDesk.done(mut d: NameDesk, from: u64, id: u32) { d.running.retain { r => r.0 != from || r.1 != id } }
+
+/// That network process has gone.
+pub fn NameDesk.leave(mut d: NameDesk, from: u64) { d.waiting.retain { w => w.from != from } }
+
+/// One of the threads.
+priv fn name_thread(asks: std.sync.Channel<NameAsk>, found: std.sync.Channel<NameFound>, waker: std.sys.Waker) needs { std.sys.Dns } {
+    while (try asks.recv()) is .Ok(a) {
+        let addrs = std.sys.Dns.resolve(a.host) ?? []
+        addrs.truncate(std.num.min(addrs.len(), net.MAX_NAME_ADDRS))
+        let _ = found.send(NameFound { from: a.from, id: a.id, addrs: move addrs })
+        waker.wake()
+    }
+}
+
+/// Whether all threads have ended by then, once `asks` is closed.
+priv fn names_over(threads: Vec<std.tasks.Task<(), std.tasks.NoError>>, wait: u64) -> bool needs { std.sys.Clock } {
+    let until = std.perf.now_ns() + wait
+    loop {
+        let over = true
+        for i in 0..threads.len_linear() { if !threads[i].is_finished() { over = false } }
+        if over { return true }
+        if std.perf.now_ns() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Serve DevTools until told to stop, with those threads beside it.
+priv fn serve_profile(move cfg: CdpConfig, profile: str) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Sys, webauthn.Native } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.Token { raw: TAG_NAMES })?
+    let asks = std.sync.Channel.unbounded<NameAsk>()
+    let found = std.sync.Channel.unbounded<NameFound>()
+    let end = scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if SPLIT { for _ in 0..NAME_THREADS { threads.push_linear(fork { name_thread(asks, found, waker) }) } }
+        let end = try serve_front(move cfg, profile, move poller, asks, found)
+        std.sync.Channel.close(asks)
+        // Everything is saved and closed by now. The system still has a name in hand, and the process needn't stay for it.
+        if !names_over(threads, NAMES_END_NS) {
+            if end is .Err(e) { std.sys.Stdio.eprintln("blood-browser: I/O error: ${e.kind} ${e.path}") }
+            std.sys.ProcSys._exit(match end { .Ok(code) => code.to_i32(), .Err(_) => 3 })
+        }
+        Vec.drain_with(move threads, { move t => std.tasks.Task.join_ok(move t) })
+        end
+    }
+    waker.release()
+    asks.release()
+    found.release()
+    match move end { .Ok(code) => code, .Err(e) => fail e }
+}
+
+// ---- In the loop
+
+/// A network process asks.
+priv fn name_asked(mut f: Front, c: u64, id: u32, host: str) needs { Sys } {
+    let from = f.contexts[c].net.tag
+    if !f.names.take(NameAsk { from, id, host: base.own(host), since: std.perf.now_ns() }) { tell_name(mut f, from, id, []) }
+}
+
+/// Give free threads something to do. Who has waited too long for one has asked the name servers by now.
+priv fn hand_names(mut f: Front, asks: std.sync.Channel<NameAsk>) needs { Sys } {
+    let now = std.perf.now_ns()
+    while f.names.next(now) is .Some(a) {
+        if now > a.since + net.NAME_WAIT_NS { tell_name(mut f, a.from, a.id, []) } else { let _ = asks.send(a.clone()) }
+    }
+}
+
+/// Pass on what the threads have found.
+priv fn names_found(mut f: Front, found: std.sync.Channel<NameFound>) needs { Sys } {
+    while move found.try_recv() is .Ok(a) { tell_name(mut f, a.from, a.id, a.addrs) }
+}
+
+/// That is all about this name. A network process that has gone hears nothing.
+priv fn tell_name(mut f: Front, from: u64, id: u32, addrs: Vec<str>) needs { Sys } {
+    f.names.done(from, id)
+    for c in 0..f.contexts.len() {
+        if f.contexts[c].net.fd < 0 || f.contexts[c].net.tag != from { continue }
+        f.contexts[c].net.say(.DnsAnswer { id, ok: !addrs.is_empty(), addrs: addrs.clone() })
+        return
+    }
+}

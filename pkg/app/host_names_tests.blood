@@ -1,0 +1,141 @@
+namespace app
+
+priv fn name_ask(from: u64, id: u32, since: u64 = 0) -> NameAsk { NameAsk { from, id, host: "a.test", since } }
+
+test "each network process gets a share of the names, and none waits behind a system that hangs" {
+    let off = NameDesk {}
+    assert !off.take(name_ask(1, 1))
+    let d = NameDesk { on: true }
+    assert !d.take(NameAsk { from: 1, id: 1, host: "a b", since: 0 }) && !d.take(NameAsk { from: 1, id: 1, host: "printer.local", since: 0 })
+    for i in 0..net.MAX_NAME_ASKS { assert d.take(name_ask(1, i.to_u32())) }
+    assert !d.take(name_ask(1, 99)) && d.take(name_ask(2, 1))
+    for i in 0..NAME_THREADS { assert d.next(0) is .Some(a) && a.from == 1 && a.id == i.to_u32() }
+    assert d.next(0) is .None && !d.take(name_ask(1, 99))
+    d.done(1, 0)
+    assert d.take(name_ask(1, 99)) && d.next(net.NAME_WAIT_NS) is .Some(b) && b.id == 4
+    // Three of the threads have had their names for too long, and one is new.
+    assert d.take(name_ask(2, 2, net.NAME_WAIT_NS + 1))
+    assert !d.take(name_ask(2, 3, net.NAME_WAIT_NS * 2 + 1))
+    // Who has gone waits no more. What the threads have they keep.
+    d.leave(1)
+    assert d.waiting.len() == 2 && d.waiting.all({ w => w.from == 2 }) && d.running.len() == NAME_THREADS
+}
+
+/// A system that takes its time.
+priv layer SlowNames: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sys.Clock.sleep(std.time.millis(120))
+        [host.clone()]
+    }
+}
+
+test "threads look names up and end when nobody asks any more" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("two.test", ["192.0.2.1", "2001:db8::1"])
+        let many: Vec<str> = []
+        for i in 0..100 { many.push("192.0.2.$i") }
+        std.sys.DnsTable.set("many.test", many)
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.Token { raw: TAG_NAMES })?
+        let asks = std.sync.Channel.unbounded<NameAsk>()
+        let found = std.sync.Channel.unbounded<NameFound>()
+        let got: Vec<(u32, u64)> = []
+        let over = scope {
+            let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..NAME_THREADS { threads.push_linear(fork { name_thread(asks, found, waker) }) }
+            for name in [(1u32, "two.test"), (2u32, "many.test"), (3u32, "none.test")] { let _ = asks.send(NameAsk { from: 9, id: name.0, host: base.own(name.1), since: 0 }) }
+            let events: Vec<std.sys.PollEvent> = []
+            let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000_000))
+            for _ in 0..3 { if (try found.recv()) is .Ok(f) { got.push((f.id, f.addrs.len())) } }
+            std.sync.Channel.close(asks)
+            let over = events.len() == 1 && events[0].token.raw == TAG_NAMES && names_over(threads, 5_000_000_000)
+            Vec.drain_with(move threads, { move t => std.tasks.Task.join_ok(move t) })
+            over
+        }
+        waker.release()
+        asks.release()
+        found.release()
+        std.sys.Poll.close(mut poller)?
+        got.sort_by({ a, b => a.0.cmp(b.0) })
+        assert over && got == [(1u32, 2u64), (2u32, net.MAX_NAME_ADDRS), (3u32, 0u64)]
+    }
+}
+
+test "the browser's end doesn't wait for a system that hangs, and leaves no thread behind when it answers" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, SlowNames } {
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.Token { raw: TAG_NAMES })?
+        let asks = std.sync.Channel.unbounded<NameAsk>()
+        let found = std.sync.Channel.unbounded<NameFound>()
+        let (soon, later) = scope {
+            let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..NAME_THREADS { threads.push_linear(fork { name_thread(asks, found, waker) }) }
+            for i in 0..NAME_THREADS { let _ = asks.send(name_ask(1, i.to_u32())) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            // The poller goes first, as in the browser. Waking it then does nothing.
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sync.Channel.close(asks)
+            let soon = names_over(threads, 10_000_000)
+            let later = names_over(threads, 5_000_000_000)
+            Vec.drain_with(move threads, { move t => std.tasks.Task.join_ok(move t) })
+            (soon, later)
+        }
+        let count: u64 = 0
+        while move found.try_recv() is .Ok(_) { count += 1 }
+        waker.release()
+        asks.release()
+        found.release()
+        assert !soon && later && count == NAME_THREADS
+    }
+}
+
+test "a network process hears what the system says about a name, and one that has gone hears nothing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let f = Front {
+            cfg: CdpConfig { page: CdpPageConfig {} }, poller: std.sys.Poll.open()?, port: 0, browser_id: "test", by_sid: Map.new(), env: []
+            scratch: std.bytes.Bytes.zeroed(1024), names: NameDesk { on: true }
+        }
+        f.contexts.push(Context { id: "C", storage: Map.new(), names: Map.new() })
+        let (ours, theirs) = std.os.unix_pair()?
+        let far = std.os.into_raw(move theirs)
+        f.contexts[0].net.fd = std.os.into_raw(move ours)
+        f.contexts[0].net.tag = TAG_NET | 5
+        let asks = std.sync.Channel.unbounded<NameAsk>()
+        let found = std.sync.Channel.unbounded<NameFound>()
+        let out = std.bytes.Bytes.new()
+        for a in [(1u32, "a.test"), (2u32, "a b"), (3u32, "none.test"), (4u32, "slow.test")] { net.put_say(mut out, .DnsAsk { id: a.0, host: base.own(a.1) }) }
+        let _ = put(far, out.view_of(), false)
+        hear_network(mut f, 0)
+        // It asked the name servers for this one long ago.
+        f.names.waiting[2].since = 0
+        hand_names(mut f, asks)
+        let handed: Vec<u32> = []
+        while asks.try_recv() is .Ok(a) { handed.push(a.id) }
+        let _ = found.send(NameFound { from: TAG_NET | 5, id: 1, addrs: ["192.0.2.1"] })
+        let _ = found.send(NameFound { from: TAG_NET | 6, id: 1, addrs: ["192.0.2.9"] })
+        let _ = found.send(NameFound { from: TAG_NET | 5, id: 3, addrs: [] })
+        names_found(mut f, found)
+        let part = [0u8; 4096]
+        let n = Sys.recv(far, mut part, MSG_DONTWAIT) ?? 0
+        let heard: Vec<(u32, bool, u64)> = []
+        let at: u64 = 0
+        while at < n.to_u64() {
+            let size = net.frame_end(part[at..n.to_u64()]) ?? 0
+            if size == 0 { break }
+            if net.read_host_command(part[at..at + size]) is .Some(.DnsAnswer { id, ok, addrs }) { heard.push((id, ok, addrs.len())) }
+            at += size
+        }
+        // Its context closes with a name in work.
+        assert f.names.take(NameAsk { from: TAG_NET | 5, id: 8, host: "b.test", since: 0 })
+        close_network(mut f, 0, true)
+        let _ = found.send(NameFound { from: TAG_NET | 5, id: 8, addrs: ["192.0.2.1"] })
+        names_found(mut f, found)
+        let _ = Sys.close(far)
+        asks.release()
+        found.release()
+        std.sys.Poll.close(mut f.poller)?
+        assert handed == [1u32, 3u32]
+        assert heard == [(2u32, false, 0u64), (4u32, false, 0u64), (1u32, true, 1u64), (3u32, false, 0u64)]
+        assert f.names.waiting.is_empty() && f.names.running.is_empty()
+    }
+}

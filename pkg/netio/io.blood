@@ -98,7 +98,9 @@ priv struct Group {
 }
 
 /// `tx` holds what a TCP connection has still to send from `tx_at` on, and `rx` part of an answer.
-priv struct DnsWait { look: Lookup, fd: Vec<std.os.Fd>, live: bool, tx: std.bytes.Bytes, tx_at: u64 = 0, rx: std.bytes.Bytes }
+/// `asked` is the number of the question to the browser process, 0 for none, and `waits` says that no name server
+/// has been asked yet because of it.
+priv struct DnsWait { look: Lookup, fd: Vec<std.os.Fd>, live: bool, tx: std.bytes.Bytes, tx_at: u64 = 0, rx: std.bytes.Bytes, asked: u32 = 0, waits: bool = false }
 
 pub linear struct Io {
     config: net.Config
@@ -387,6 +389,7 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
         }
         // The browser process speaks first: what it said before a page did is in force when that is read.
         io.hear_browser()
+        io.hear_names()
         while true {
             match move cmds.try_recv() {
                 .Ok(c) => io.command(c.clone())
@@ -636,7 +639,26 @@ pub fn Io.dns_ask(mut io: Io, host: str) needs { std.sys.Net, std.sys.Poll, std.
         io.lookups[slot].look = move look
         io.lookups[slot].live = true
     }
+    io.lookups[slot].asked = if io.dns.follows_system() { io.ask_browser(host) } else { 0 }
+    io.lookups[slot].waits = io.lookups[slot].asked != 0
+    if io.lookups[slot].waits {
+        io.lookups[slot].look.deadline_ns = io.now + NAME_WAIT_NS
+        io.soon(io.lookups[slot].look.deadline_ns)
+        return
+    }
     io.dns_send(slot)
+}
+
+/// The browser process has answered question `id`; without addresses the name servers are asked. Addresses that come
+/// late are still good if those haven't answered. They go the way of any others, to `conn_resolved`, which judges them.
+pub fn Io.dns_told(mut io: Io, id: u32, addrs: Vec<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for i in 0..io.lookups.len_linear() {
+        if !io.lookups[i].live || io.lookups[i].asked != id { continue }
+        // The system doesn't say how long they hold.
+        if !addrs.is_empty() { io.dns_known(i, addrs, DNS_MIN_TTL); return }
+        if io.lookups[i].waits { io.lookups[i].waits = false; io.dns_send(i) }
+        return
+    }
 }
 
 pub fn Io.dns_drop_socket(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -679,10 +701,14 @@ priv fn Io.dns_send(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.s
 }
 
 priv fn Io.dns_done(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let ttl = if addrs.is_empty() { 5 } else { io.lookups[i].look.ttl() }
+    io.dns_known(i, addrs, ttl)
+}
+
+priv fn Io.dns_known(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>, ttl: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
     io.dns_drop_socket(i)
     io.lookups[i].live = false
     let host = io.lookups[i].look.host.clone()
-    let ttl = if addrs.is_empty() { 5 } else { io.lookups[i].look.ttl() }
     io.dns.remember(host, addrs, ttl, io.now)
     io.share_name(host, addrs, ttl)
     for c in 0..io.conns.len_linear() {
@@ -774,9 +800,10 @@ priv fn Io.dns_finish(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std
     io.dns_done(i, addrs)
 }
 
-priv fn Io.dns_tick(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn Io.dns_tick(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if !io.lookups[i].live { return }
     if io.now < io.lookups[i].look.deadline_ns { io.soon(io.lookups[i].look.deadline_ns); return }
+    if io.lookups[i].waits { io.lookups[i].waits = false; io.dns_send(i); return }
     match io.lookups[i].look.expired() {
         .Done => io.dns_finish(i)
         _ => io.dns_send(i)
