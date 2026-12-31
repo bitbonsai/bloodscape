@@ -1,4 +1,4 @@
-// The page below the hero: the bar, the race, the terminal and the page to edit.
+// The page below the hero: the bar, the race, the terminal and the console.
 (() => {
   'use strict';
   const $ = sel => document.querySelector(sel);
@@ -112,20 +112,59 @@
     setTimeout(() => label.textContent = 'Copy', 1600);
   };
 
-  const head = $('#head'), diff = $('#diff'), first = head.textContent;
-  const bold = $('#bold'), red = $('#red');
-  function show() {
-    const now = head.textContent.replace(/\s+/g,' ').trim(), rows = [];
-    if (now!==first) rows.push(['','h1'],['del','- '+first],['add','+ '+now]);
-    const css = [];
-    if (head.classList.contains('bold')) css.push(['del','- font-weight: 400;'],['add','+ font-weight: 700;']);
-    if (head.classList.contains('red')) css.push(['del','- color: #2a1b1c;'],['add','+ color: #a80f2b;']);
-    if (css.length) rows.push(['','.story h1 {'],...css,['','}']);
-    if (!rows.length) rows.push(['','Nothing changed yet.']);
-    diff.replaceChildren(...rows.map(([kind,line]) => { const s = document.createElement('span'); s.className = kind; s.textContent = line; return s; }));
+  // The console. Its page is a sandboxed frame that runs the line and answers with what came out.
+  const dev = $('.dev'), sample = dev.querySelector('iframe'), output = dev.querySelector('.lines');
+  const prompt = dev.querySelector('form'), field = prompt.querySelector('input'), waiting = [], past = [];
+  let ready = false, at = 0, touched = false;
+  function print(kind, text) {
+    const line = document.createElement('div');
+    line.className = kind;
+    line.textContent = text;
+    output.append(line);
+    while (output.children.length>200) output.firstChild.remove();
+    output.scrollTop = output.scrollHeight;
   }
-  head.oninput = show;
-  head.onkeydown = e => { if (e.key==='Enter') { e.preventDefault(); head.blur(); } };
-  for (const [b,name] of [[bold,'bold'],[red,'red']]) b.onclick = () => { b.setAttribute('aria-pressed', String(head.classList.toggle(name))); show(); };
-  bold.click();
+  function run(code) {
+    print('in', code);
+    if (ready) sample.contentWindow.postMessage({run:code}, '*'); else waiting.push(code);
+  }
+  addEventListener('message', e => {
+    if (e.source!==sample.contentWindow) return;
+    if (e.data.kind!=='ready') return print(String(e.data.kind), String(e.data.text));
+    ready = true;
+    for (const code of waiting.splice(0)) sample.contentWindow.postMessage({run:code}, '*');
+  });
+  sample.contentWindow.postMessage({hello:true}, '*');
+  prompt.onsubmit = e => {
+    e.preventDefault();
+    const code = field.value.trim();
+    if (!code) return;
+    at = past.push(code);
+    field.value = '';
+    run(code);
+  };
+  field.oninput = () => { touched = true; };
+  field.onkeydown = e => {
+    if (!past.length || (e.key!=='ArrowUp' && e.key!=='ArrowDown')) return;
+    e.preventDefault();
+    at = Math.max(0, Math.min(past.length, at+(e.key==='ArrowUp'?-1:1)));
+    field.value = past[at] ?? '';
+  };
+  for (const b of document.querySelectorAll('.try button')) b.onclick = () => { touched = true; run(b.textContent); };
+  $('#wipe').onclick = () => { output.replaceChildren(); field.focus({preventScroll:true}); };
+  $('#dock').onclick = e => {
+    const right = dev.dataset.side==='bottom';
+    dev.dataset.side = right ? 'right' : 'bottom';
+    e.currentTarget.ariaLabel = right ? 'Dock at the bottom' : 'Dock at the right';
+    e.currentTarget.querySelector('path').setAttribute('d', 'M3 3h14v14H3Z'+(right?'M3 12h14':'M12 3v14'));
+  };
+  // The first line types itself, unless the visitor is quicker.
+  whenSeen(dev, async () => {
+    const code = "document.querySelector('h1').textContent";
+    if (still) return run(code);
+    for (let i=1; i<=code.length && !touched; i++) { field.value = code.slice(0,i); await new Promise(ok => setTimeout(ok,28)); }
+    if (touched) return;
+    await new Promise(ok => setTimeout(ok,260));
+    if (!touched && field.value===code) { field.value = ''; run(code); }
+  });
 })();

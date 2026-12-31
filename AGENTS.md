@@ -31,6 +31,7 @@ macOS browser with its own engine, written in Blood. Fork of Blood Browser (Cont
 - `#film-tools` must keep its row while buttons sit in corner. Taking it out of flow makes browser jump when film ends.
 - Sound on by default still silent: browsers reject `play()` until click or key. Button says "Click for sound", first click joins at film time.
 - WebGL canvases have no `preserveDrawingBuffer`: copy in same task as draw (`view.ink`, `view.badge`), later copy is blank.
+- `landing/site/fieldwork.html` = page behind console, sandboxed frame, runs what visitor types. Headless Chrome shrinks it with `deviceScaleFactor` emulation, use `--force-device-scale-factor`.
 - Iframe can't blur what lies outside it. Wallpaper sits on `.desk`, blur on iframe element. `color-scheme:dark` on page makes iframe opaque white.
 - `landing/demo/index.html` = copy of UI Lab `button-levels.html`, don't edit, recopy. `site-window.js` adds Bloodscape tab through its globals: `spaces`, `samples`, `logos`, `renderPage`, `switchSpace`.
 - `docs/SUPPORT.md` "Works" and "Not yet" lists parsed by `apps/web/lib/repo.ts`: each item `- **Name.** One sentence.` on one line.
