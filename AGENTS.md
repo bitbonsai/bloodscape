@@ -2,7 +2,7 @@
 
 macOS browser with its own engine, written in Blood. Fork of Blood Browser (Context.dev). `blood-browser` = engine, CLI, agent server. `pkg/shell` = window. Start with `docs/ARCHITECTURE.md`.
 
-`landing/site.html` = landing page. `landing/gel.html`, `landing/gel.js` = approved hero reference, don't edit. Hero rules in `landing/HERO.md`.
+`landing/site.html` = landing page. Hero = welcome screen of onboarding v4 (`landing/site-hero.js`), not older `landing/gel.html` / `landing/HERO.md`.
 
 ## Gotchas
 
@@ -14,7 +14,8 @@ macOS browser with its own engine, written in Blood. Fork of Blood Browser (Cont
 - `blood build` in another worktree doubles timings for both browsers. `bench/mac.py` waits for 80% idle CPU.
 - `ps` lists Chrome's exited updater as zombie, `footprint` can't read it. Skip stat `Z`.
 - Idle CPU vs Chrome unstable: 0.1% one round, 2.3% next. Don't publish.
-- Chrome 159 loads live pages 1.6 to 3x faster. Don't claim faster browsing.
+- Page loads vs Chrome 159 mixed: new tab, ours ahead on 5 of 8 sites; fresh browser, Chrome ahead on 6 of 8. Show all sites, don't claim faster browsing.
+- "147 vs 221 MiB, one tab in window" not like for like: Chrome figure supplied, never rerun, no window stated. Show ours alone.
 - `tests/boxes` against Chrome started by Playwright: 97.84%. Plain Chrome over CDP: 99.69%. Say which.
 
 ### Product claims
@@ -26,6 +27,10 @@ macOS browser with its own engine, written in Blood. Fork of Blood Browser (Cont
 ### Landing and docs
 
 - `python3 -m http.server` has no byte ranges: hero audio seek restarts at 0. Test sound with range-capable server.
-- `#hero` styles need `#hero` prefix on every rule: `#hero button` beats bare `#sound`, breaks positioning.
-- Hero film: measure `#orb` relative to `#hero`, not viewport. Scrolling mid-film moves camera target otherwise.
+- Hero film: measure `#orb` relative to `#frame`, not viewport. Scrolling mid-film moves camera target otherwise.
+- `#film-tools` must keep its row while buttons sit in corner. Taking it out of flow makes browser jump when film ends.
+- Sound on by default still silent: browsers reject `play()` until click or key. Button says "Click for sound", first click joins at film time.
+- WebGL canvases have no `preserveDrawingBuffer`: copy in same task as draw (`view.ink`, `view.badge`), later copy is blank.
+- Iframe can't blur what lies outside it. Wallpaper sits on `.desk`, blur on iframe element. `color-scheme:dark` on page makes iframe opaque white.
+- `landing/demo/index.html` = copy of UI Lab `button-levels.html`, don't edit, recopy. `site-window.js` adds Bloodscape tab through its globals: `spaces`, `samples`, `logos`, `renderPage`, `switchSpace`.
 - `docs/SUPPORT.md` "Works" and "Not yet" lists parsed by `apps/web/lib/repo.ts`: each item `- **Name.** One sentence.` on one line.
