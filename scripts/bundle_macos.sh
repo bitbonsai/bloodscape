@@ -106,6 +106,12 @@ cat > "$CONTENTS/Info.plist" <<EOF
     </array>
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
+    <key>LSEnvironment</key>
+    <dict>
+        <!-- Else macOS keeps large blocks that the window freed, such as the pixels of pages: 80 MB after a resize. It is read as the program starts. -->
+        <key>MallocLargeCache</key>
+        <string>0</string>
+    </dict>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSCameraUsageDescription</key>
