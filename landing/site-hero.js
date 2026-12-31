@@ -1,20 +1,28 @@
-// gel.js for a page that goes on below the film. Everything it reads or changes is inside #hero,
-// and it stops drawing and playing while #hero is out of view. The shaders are the same.
+// The welcome screen of the onboarding (v4), for a page that goes on below it: the film, the ink behind it,
+// the title, the line that types itself and the slash. The film covers the whole screen (#frame). When the
+// camera pulls back, everything outside the badge is clear, so the ink shows around it. Everything here
+// stops drawing and playing while the top of the page is out of view.
 (() => {
   'use strict';
   const hero = document.querySelector('#hero');
   const $ = sel => hero.querySelector(sel);
+  // The scene ends up as a page inside the browser below. site-window.js takes it there: it copies each frame
+  // through these hooks, and sends the pointer back.
+  const view = {};
+  new MutationObserver(tell).observe(hero,{attributes:true,attributeFilter:['class']});
+  function tell() { document.body.dataset.hero = hero.className; }
+  tell();
   const canvas = $('#stage'), orb = $('#orb');
-  const skip = $('#skip'), sound = $('#sound'), replay = $('#replay'), pause = $('#pause');
+  const [skip,sound,replay] = ['#skip','#sound','#replay'].map(id => document.querySelector(id)), frame = $('#frame');
   const spin = $('#spin');
   const reduce = matchMedia('(prefers-reduced-motion: reduce)');
   const audio = new Audio();
-  audio.preload = 'none';
+  audio.preload = 'auto';
   audio.src = 'gel-myarc.m4a';
   const plop = new Audio('gel-tap.wav'), swish = new Audio('gel-twist.wav');
   // What the visitor chose is in `paused` and `audible`. Being out of view changes neither.
-  let inView = true;
-  const asleep = () => document.hidden || !inView;
+  let inView = true, away = false, remote = false;
+  const asleep = () => document.hidden || !inView || away;
   function effect(clip) {
     if (!audible || asleep()) return;
     clip.currentTime=0;
@@ -32,8 +40,136 @@
     silence();
     canvas.hidden = true;
     hero.classList.remove('film','live');
-    $('footer').hidden = true;
+    hero.classList.add('still');
+    showAll();
+    ink.go(true);
   }
+
+  // Beats of the song: 2.75 s the B lands, 5.45 s the badge is in place and the title comes up,
+  // 6.5 to 9 s the line types itself with a breath before "Blood", 9.8 s the slash.
+  const letters = [], at = [];
+  (function split(node) {
+    for (const child of [...node.childNodes]) {
+      if (child.nodeType===1) { if (child.id!=='claw') split(child); continue; }
+      const parts = document.createDocumentFragment();
+      for (const ch of child.data) {
+        const u = document.createElement('u');
+        u.textContent = ch;
+        parts.append(u);
+        letters.push(u);
+      }
+      child.replaceWith(parts);
+    }
+  })($('#typed'));
+  let sum = 0;
+  letters.forEach((u,i)=>{
+    sum += u.textContent===' ' ? .75 : u.parentNode.tagName==='EM' && !u.previousSibling ? 4 : .8+.5*Math.abs(Math.sin(i*7.3));
+    at.push(sum);
+  });
+  at.forEach((x,i,all)=>{ all[i] = 6.5+2.5*(x-1)/(sum-1); });
+  let typed = 0, done = false;
+  // Follows the song's own clock, or the film's when it is silent.
+  const clock = () => audio.paused ? time : audio.currentTime;
+  function beats() {
+    if (done) return;
+    const t = clock(), before = typed;
+    if (t>=5.42) hero.classList.add('titled');
+    if (t>6.1) hero.classList.add('typing');
+    while (typed<letters.length && t>=at[typed]) letters[typed++].classList.add('in');
+    if (t>6.1 && (typed!==before || !typed)) {
+      const line = $('#line').getBoundingClientRect(), k = letters[Math.max(0,typed-1)].getBoundingClientRect();
+      $('#caret').style.left = (typed?k.right:k.left)-line.left+1+'px';
+    }
+    if (typed===letters.length) hero.classList.add('rest');
+    if (t>=9.8) showAll();
+  }
+  function showAll() {
+    done = true;
+    typed = letters.length;
+    for (const u of letters) u.classList.add('in');
+    hero.classList.add('titled','rest','cut','done');
+    view.third?.();
+  }
+  function hideAll() {
+    done = false;
+    typed = 0;
+    for (const u of letters) u.classList.remove('in');
+    hero.classList.remove('titled','typing','rest','cut','done');
+  }
+
+  // Velvet base, ink drifting through it, and the badge backlit when it lands.
+  const ink = (() => {
+    const c = document.querySelector('#ink'), g = c.getContext('webgl',{antialias:false});
+    let raf = 0, last = 0;
+    if (!g) return { go() { c.style.background='radial-gradient(ellipse 80% 85% at 50% 38%,#5a0716,#2c020a 58%,#140105)'; }, stop() {} };
+    function sh(type,src) {
+      const o = g.createShader(type);
+      g.shaderSource(o,src);
+      g.compileShader(o);
+      if (!g.getShaderParameter(o,g.COMPILE_STATUS)) console.error(g.getShaderInfoLog(o));
+      return o;
+    }
+    const SRC=[
+      'precision highp float;uniform vec2 R,A;uniform float T,E,Z;uniform vec3 M,B;',
+      'float h(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}',
+      'float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*f*(f*(f*6.-15.)+10.);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}',
+      'float f(vec2 p){float s=0.,a=.5;for(int i=0;i<4;i++){s+=a*n(p);p=mat2(1.6,1.2,-1.2,1.6)*p+7.;a*=.5;}return s;}',
+      'vec3 bg(vec2 u){vec2 a=vec2(A.x/A.y,1.),p=u*a;',
+      // the landing sends one soft wave out from the badge. It bends the ink, and only its crest catches light.
+      ' float crest=0.;if(Z>0.&&Z<3.2){vec2 v=p-B.xy*a;float dd=length(v)/B.z,fr=1.+4.4*(1.-exp(-Z*.62)),wd=.20+.16*Z,o=(dd-fr)/wd,am=smoothstep(0.,.05,Z)*exp(-Z*1.15)*smoothstep(3.2,2.4,Z);',
+      '  float wv=exp(-o*o)-.55*exp(-(o+1.7)*(o+1.7));p-=normalize(v+1e-5)*wv*am*.12;crest=am*(exp(-o*o*2.2)+.4*exp(-(o+3.3)*(o+3.3)*2.));u=p/a;}',
+      ' float d=length(p-B.xy*a)/B.z;',
+      ' vec2 e=(p-vec2(.5*a.x,.36))*vec2(.95,1.15);',
+      ' vec3 col=M.y*mix(vec3(.070,.004,.018),vec3(.33,.024,.078),exp(-dot(e,e)*3.4))+(1.-min(M.y,1.))*vec3(.032,.02,.024);',
+      // ink: two warps moving against each other, so it curls instead of sliding
+      ' vec2 w=p*2.1+vec2(0.,-T*.018);vec2 q=vec2(f(w+T*.031),f(w+vec2(5.2,1.3)-T*.026));',
+      ' vec2 r=vec2(f(w+3.2*q+vec2(1.7,9.2)+T*.022),f(w+3.2*q+vec2(8.3,2.8)-T*.018));float v=f(w+2.8*r);',
+      ' float body=smoothstep(.36,.74,r.x),fil=pow(max(0.,1.-abs(v-.48)*8.),2.4);',
+      ' vec2 k=(p-vec2(.5*a.x,.72))*vec2(1.5,3.6);float calm=1.-.94*exp(-dot(k,k)*1.7);',
+      ' col+=M.x*calm*(body*vec3(.46,.02,.065)+fil*body*vec3(.52,.05,.075));',
+      ' float o=max(d-1.,0.);col+=M.z*E*(exp(-o*mix(15.,5.,E))*vec3(.9,.16,.16)+exp(-o*mix(5.,1.5,E))*vec3(.46,.025,.07))*mix(1.,calm,.55);',
+      ' col*=1.-.3*smoothstep(.45,1.05,length((u-.5)*vec2(1.1,1.)));',
+      ' col+=crest*(vec3(.05,.004,.009)+col*.5);return col;}'].join('\n');
+    const SCENE='void main(){vec2 u=gl_FragCoord.xy/R;u.y=1.-u.y;gl_FragColor=vec4(bg(u)+(h(gl_FragCoord.xy+fract(T)*61.)-.5)/160.,1.);}';
+    const P = g.createProgram();
+    g.attachShader(P,sh(g.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'));
+    g.attachShader(P,sh(g.FRAGMENT_SHADER,SRC+SCENE));
+    g.bindAttribLocation(P,0,'a');
+    g.linkProgram(P);
+    g.useProgram(P);
+    g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());
+    g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),g.STATIC_DRAW);
+    g.enableVertexAttribArray(0);
+    g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);
+    const U = Object.fromEntries(['R','A','T','E','Z','M','B'].map(k=>[k,g.getUniformLocation(P,k)]));
+    function frame(now,still) {
+      const W = c.clientWidth, H = c.clientHeight, cw = Math.round(W*.6), ch = Math.round(H*.6);
+      if (c.width!==cw || c.height!==ch) { c.width=cw; c.height=ch; }
+      g.viewport(0,0,cw,ch);
+      const o = orb.getBoundingClientRect(), b = c.getBoundingClientRect();
+      // The second beat hits at 5.45 s and rings out by 6.45. The glow appears over exactly that, then holds.
+      const k = still ? 1 : Math.max(0,Math.min(1,clock()-5.45));
+      g.uniform2f(U.R,cw,ch);
+      g.uniform2f(U.A,W,H);
+      g.uniform1f(U.T,still?40:now/1000*2.4);
+      g.uniform1f(U.E,.32*k*k*(3-2*k));
+      g.uniform1f(U.Z,still?0:time-5.45);
+      g.uniform3f(U.M,.5,.7,.8);
+      g.uniform3f(U.B,(o.left-b.left+o.width/2)/b.width,(o.top-b.top+o.height/2)/b.height,o.height/2/b.height);
+      g.drawArrays(g.TRIANGLES,0,3);
+      view.ink?.(c);
+    }
+    function loop(now) {
+      raf = requestAnimationFrame(loop);
+      if (now-last<31) return;
+      last = now;
+      frame(now);
+    }
+    return {
+      go(still) { cancelAnimationFrame(raf); if (still) frame(0,true); else loop(performance.now()); },
+      stop() { cancelAnimationFrame(raf); },
+    };
+  })();
   canvas.addEventListener('webglcontextlost', fallback);
   const gl = canvas.getContext('webgl', { antialias: true, depth: true, powerPreference: 'low-power' });
   if (!gl) return fallback();
@@ -301,8 +437,12 @@
 
       // --- 1. Reflection (studio softboxes + real reflection of dry ivory B) ---
       vec3 R = reflect(rd, N);
-      vec2 drift = 0.018*vec2(sin(t*0.85),cos(t*0.73)) + look.xy*vec2(-0.065,0.075);
-      vec3 reflCol = evalStudioEnv(normalize(R + vec3(drift,0.0)));
+      // The pointer turns the studio lights around the pool. No spot follows it.
+      float ax=-0.20*look.x, ay=0.13*look.y;
+      vec3 Rl = vec3(R.x*cos(ax)+R.z*sin(ax),R.y,R.z*cos(ax)-R.x*sin(ax));
+      Rl = vec3(Rl.x,Rl.y*cos(ay)+Rl.z*sin(ay),Rl.z*cos(ay)-Rl.y*sin(ay));
+      vec2 drift = 0.018*vec2(sin(t*0.85),cos(t*0.73));
+      vec3 reflCol = evalStudioEnv(normalize(Rl + vec3(drift,0.0)));
       // A long red scrim grazes the moving edges of the wave.
       float streak = R.y - 0.22 + 0.11*R.x + 0.08*sin(t*0.72+R.x*4.);
       reflCol += vec3(0.42,0.006,0.004)*exp(-streak*streak*660.)*exp(-4.*R.x*R.x);
@@ -330,7 +470,7 @@
       // Backlight is flagged off except where the ripple focuses it into the foreground.
       float depth = smoothstep(-0.5,1.34,P.z);
 
-      vec2 caustic = (P.xz-vec2(0.18+look.x*0.48,0.8+0.07*sin(t)-look.y*0.32))*vec2(4.5,6.0);
+      vec2 caustic = (P.xz-vec2(0.18-look.x*0.16,0.8+0.07*sin(t)+look.y*0.07))*vec2(4.5,6.0);
       float pool = exp(-dot(caustic,caustic));
       float light = 0.011 + 0.017*max(0.,-T.z) + 0.15*focus + pool*(1.86 + 3.2*focus);
       // Backlight shines through the thin crest, leaving the thick pool dark.
@@ -353,11 +493,6 @@
       // Grazing Fresnel crimson rim sheen on the curved dome horizon
       float grazing = pow(1.0 - NdotV, 4.0);
       col += vec3(0.16, 0.001, 0.002) * grazing * (1.0 - smoothstep(0.25, 1.10, P.z));
-      vec2 offset = P.xz - vec2(look.x,0.54-0.64*look.y);
-      float bounce = exp(-3.8*dot(offset,offset));
-      col *= 1. + look.z*(1.35*bounce-0.27);
-      col += vec3(0.16,0.008,0.005)*look.z*bounce*(0.39+focus);
-
       return col;
     }
 
@@ -398,6 +533,8 @@
       float mask = 1.-smoothstep(radius-px,radius,rad);
       if (mask<=0.) discard;
       vec3 behindCol = water ? shadeLiquid(pos,normalize(pos-eye)) : evalBackdrop(q);
+      // At the horizon the surface is seen edge-on and its highlights alias. Melt that sliver into the backdrop.
+      if (water) behindCol = mix(evalBackdrop(q),behindCol,smoothstep(0.015,0.115,dot(normalize(normal),-normalize(pos-eye))));
       float dawn = smoothstep(0.12,2.82,t);
       behindCol *= mix(0.012,1.,dawn*dawn) + 0.1*shot.z;
       behindCol += vec3(0.0028,0.0026,0.0027)*(1.-dawn);
@@ -446,7 +583,7 @@
                            texture2D(u_edge,st-e.yx).r-texture2D(u_edge,st+e.yx).r);
         float bevel = smoothstep(0.,0.15,sdf);
         vec3 n = normalize(vec3(-slopeB*(1.-bevel)*25.,1.));
-        vec2 light = vec2(-0.57,0.64)*(1.-look.z) + 1.1*look.xy - 0.5*p*look.z;
+        vec2 light = vec2(-0.57,0.64) + vec2(0.75,0.45)*look.xy;
         float key = max(0.,dot(n,normalize(vec3(light,0.51))));
         vec3 ivory = shadeDryLetter(p,-0.5-shot.y) * vec3(3.35,2.18,1.44);
         ivory *= (0.23+1.51*key)*(0.97+0.32*p.y-0.19*p.x);
@@ -472,7 +609,7 @@
       col *= 1.-0.36*smoothstep(0.75,1.,rad)*shot.w;
       col = pow(filmicToneMap(max(col,0.)),vec3(1./2.2));
       // Keep the edge dark until the camera has found the circle.
-      float reveal = smoothstep(4.58,5.32,t);
+      float reveal = smoothstep(4.95,5.45,t);
       float rim = 1.-smoothstep(0.002,0.005+px,radius-rad);
       float key = max(0.,dot(q,vec2(-0.62,0.78)));
       vec3 copper = mix(vec3(0.57,0.22,0.18),vec3(1.,0.78,0.6),key*key);
@@ -552,7 +689,7 @@
     return x*x*(3-2*x);
   }
 
-  let ready=false, film=!reduce.matches, paused=reduce.matches, audible=false;
+  let ready=false, film=!reduce.matches && !location.hash && scrollY<40, paused=reduce.matches, audible=true, blocked=false;
   let time=film ? 0 : 6, last=0, box, w, h, density, start=0;
   let spinStart=-10;
   let mx=0, my=0, lx=0, ly=0, hovering=false, intensity=0;
@@ -568,16 +705,16 @@
     gl.uniform4fv(rippleLocation,ripples);
   }
   function layout() {
-    w=hero.clientWidth; h=hero.clientHeight; density=devicePixelRatio;
-    const frame=hero.getBoundingClientRect(), r=orb.getBoundingClientRect();
-    // Measured from the hero, so scrolling during the film doesn't move where the camera ends.
-    box={left:r.left-frame.left, top:r.top-frame.top, width:r.width, height:r.height};
+    w=frame.clientWidth; h=frame.clientHeight; density=devicePixelRatio;
+    const from=frame.getBoundingClientRect(), r=orb.getBoundingClientRect();
+    // Measured from the frame, so scrolling during the film doesn't move where the camera ends.
+    box={left:r.left-from.left, top:r.top-from.top, width:r.width, height:r.height};
     const width=film?w:box.width, height=film?h:box.height;
     Object.assign(canvas.style,{
       left:(film?0:box.left)+'px', top:(film?0:box.top)+'px',
       width:width+'px',height:height+'px'
     });
-    const scale=Math.min(devicePixelRatio,2,Math.sqrt((film?1300000:485000)/(width*height)));
+    const scale=Math.min(film?2:3,devicePixelRatio*(film?1:1.5),Math.sqrt((film?2000000:1000000)/(width*height)));
     canvas.width=Math.round(width*scale);
     canvas.height=Math.round(height*scale);
     gl.viewport(0,0,canvas.width,canvas.height);
@@ -587,7 +724,7 @@
 
   function draw() {
     const t=time;
-    const pull = smooth(3.46,5.34,t);
+    const p0 = Math.max(0,Math.min(1,(t-3.45)/2)), pull = p0*p0*p0; // eases in and touches down on the second thump, at 5.45 s
     const age = Math.max(0,t-2.75);
     const energy = smooth(2.74,2.81,t)*Math.exp(-age*1.95);
     const rise = smooth(1.02,3.19,t);
@@ -601,7 +738,7 @@
       sx=w/(2*size); sy=h/(2*size);
       x=-(box.left+box.width/2-w/2)*pull/size;
       y=(box.top+box.height/2-h/2)*pull/size-0.21*(1-smooth(1.4,2.95,t));
-      radius=lerp(Math.hypot(sx+Math.abs(x),sy+Math.abs(y))+0.01,1,smooth(3.54,4.92,t));
+      radius=lerp(Math.hypot(sx+Math.abs(x),sy+Math.abs(y))+0.01,1,p0*p0*(1.6-.6*p0));
     }
     gl.uniform4f(u.view,x,y,sx,sy);
     gl.uniform1f(u.radius,radius);
@@ -618,6 +755,7 @@
     gl.drawArrays(gl.TRIANGLES,0,3);
     gl.uniform1i(u.water,1);
     gl.drawElements(gl.TRIANGLES,faces.length,gl.UNSIGNED_SHORT,0);
+    if (!film) view.badge?.(canvas);
   }
 
   function tick(now) {
@@ -627,12 +765,13 @@
       const dt=Math.min(elapsed/1000,0.08);
       time=film?(now-start)/1000:time+dt;
       last=now;
-      if (film && time>=5.5) return finish(true);
-      const follow=1-Math.exp(-dt*19);
+      if (film && time>=5.6) return finish(true);
+      const follow=1-Math.exp(-dt*5);
       lx=lerp(lx,mx,follow);
       ly=lerp(ly,my,follow);
       intensity=lerp(intensity,hovering?1:0,hovering?follow:1-Math.exp(-dt*8));
       draw();
+      beats();
     }
     raf=requestAnimationFrame(tick);
   }
@@ -641,34 +780,52 @@
     if (!ready || failed || asleep()) return;
     last=performance.now();
     start=last-time*1000;
+    ink.go(paused && !film);
     if (film && audible) playSound();
     if (film || !paused) raf=requestAnimationFrame(tick);
   }
   function finish(playTail=false) {
-    if (!playTail) audio.pause();
     film=false;
-    time=Math.max(time,5.5);
+    if (!playTail) {
+      audio.pause();
+      time=Math.max(time,10);
+      showAll();
+    }
     hero.classList.remove('film');
     layout();
     resume();
   }
   function playSound() {
-    audio.currentTime=time;
-    // A pause before the clip has loaded isn't a refusal to play it.
-    audio.play().catch(err=>{ if (err.name!=='AbortError' && film && audible && !asleep()) setSound(false); });
+    if (audio.paused || Math.abs(audio.currentTime-time)>.15) audio.currentTime=time;
+    // Browsers refuse sound until someone has clicked or typed. It then joins the film where that is.
+    audio.play().then(()=>hold(false), err=>{ if (err.name==='NotAllowedError') hold(true); });
   }
+  function label() {
+    sound.setAttribute('aria-pressed',String(audible && !blocked));
+    sound.textContent=!audible?'Sound off':blocked?'Click for sound':'Sound on';
+  }
+  function hold(value) { blocked=value; label(); }
   function setSound(on) {
     audible=on;
-    sound.setAttribute('aria-pressed',String(on));
-    sound.textContent=on?'Sound on':'Sound off';
+    blocked=false;
+    label();
     if (!on) silence();
-    else if (film && ready) playSound();
+    else if (ready && !paused && (film || time<audio.duration)) playSound();
   }
-  sound.onclick=()=>setSound(!audible);
-  skip.onclick=()=>finish();
-  window.addEventListener('keydown',e=>{ if (e.key==='Escape' && film && inView) finish(); });
+  sound.onclick=()=>setSound(blocked || !audible);
+  for (const type of ['pointerup','keydown']) window.addEventListener(type,e=>{
+    if (blocked && audible && !(e.target instanceof Node && sound.contains(e.target))) setSound(true);
+  },true);
+  skip.onclick=()=>{ finish(); replay.focus({preventScroll:true}); };
+  window.addEventListener('keydown',e=>{
+    if (e.key==='Escape' && inView && ready && !done) finish();
+  });
   replay.onclick=()=>{
     silence();
+    away=false; remote=false;
+    view.replay?.();
+    hideAll();
+    paused=false; spin.disabled=false;
     film=true; time=0; spinStart=-10;
     release(); intensity=0;
     taps.length=0;
@@ -687,11 +844,9 @@
       spinStart=-10;
       draw();
     }
-    pause.textContent=paused?'Resume motion':'Pause motion';
-    pause.setAttribute('aria-pressed',String(paused));
+    if (paused && !film) showAll();
     resume();
   }
-  pause.onclick=()=>setPause(!paused);
   spin.onclick=e=>{
     if (film || paused || time-spinStart<1.12) return;
     if (e.detail) {
@@ -711,13 +866,13 @@
     return {x:2*(e.clientX-r.left)/r.width-1, y:2*(e.clientY-r.top)/r.height-1};
   }
   function release() { hovering=false; }
-  window.addEventListener('pointermove',e=>{
+  window.addEventListener('pointermove',e=>{ if (!remote) look(e); },{passive:true});
+  function look(e) {
     if (film || paused) return;
     const {x,y}=position(e);
-    if (x*x+y*y>1) return release();
     hovering=true;
-    mx=x; my=-y;
-  },{passive:true});
+    mx=Math.max(-1,Math.min(1,x/2.4)); my=Math.max(-1,Math.min(1,-y/2));
+  }
   function ripple(x,y) {
     // Repeated clicks in the same spot should push the pool once, not stack spikes.
     if (taps.length && time-taps[0].time<.15 && Math.hypot(x-taps[0].x,y-taps[0].y)<.12) return;
@@ -738,9 +893,12 @@
   let cut=false;
   function sleepOrWake() {
     if (failed) return;
+    // Someone who scrolls past the film has seen enough of it.
+    if (film && !inView) finish();
     if (asleep()) {
       cut=cut || (!film && !audio.paused);
       cancelAnimationFrame(raf);
+      ink.stop();
       silence();
       release();
       return;
@@ -750,15 +908,38 @@
     resume();
   }
   document.addEventListener('visibilitychange',sleepOrWake);
+  window.film = {
+    hero, orb, view,
+    get done() { return done; },
+    get failed() { return failed; },
+    skip() { if (!done && ready) finish(); },
+    remote(on) { remote=on; release(); },
+    // Without motion each picture is drawn once. A copy that comes later needs it again.
+    redraw() { if (ready && paused && !film) { draw(); ink.go(true); } },
+    away(on) { if (away!==on) { away=on; sleepOrWake(); } },
+    wake() { if (blocked && audible) setSound(true); },
+    look, release,
+    // Where a click lands decides: the B spins, the blood ripples.
+    tap(e) {
+      if (film || paused || !ready) return;
+      const {x,y}=position(e);
+      if (Math.hypot(x,y)>1) return;
+      if (y>.17+.16*x*x && !onLetter(x,y)) return ripple(x,y);
+      if (Math.abs(x)<.42 && Math.abs(y)<.55 && time-spinStart>=1.12) { spinStart=time; effect(swish); }
+    },
+  };
   new IntersectionObserver(entries=>{
     const seen=entries[entries.length-1].isIntersecting;
     if (seen===inView) return;
     inView=seen;
     sleepOrWake();
-  }).observe(hero);
+  }).observe(frame);
   // Phones send a resize whenever scrolling hides the address bar. The hero keeps its size then.
   window.addEventListener('resize',()=>{
-    if (hero.clientWidth!==w || hero.clientHeight!==h || devicePixelRatio!==density) layout();
+    if (frame.clientWidth!==w || frame.clientHeight!==h || devicePixelRatio!==density) {
+      layout();
+      if (failed || paused) ink.go(true);
+    }
   });
   let mask;
   function onLetter(x,y) {
@@ -789,6 +970,7 @@
     hero.classList.add('live');
     hero.classList.toggle('film',film);
     layout();
+    if (!film) { time=10; showAll(); }
     setPause(paused);
   }).catch(fallback);
 })();
