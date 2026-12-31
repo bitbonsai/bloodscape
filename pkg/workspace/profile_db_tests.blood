@@ -129,6 +129,90 @@ test "bsqlite WAL profile DB keeps cross_site_ancestor variants distinct and pro
     }
 }
 
+priv fn icon_for(origin: str, used: i64) -> StoredFavicon {
+    StoredFavicon { origin: origin.clone(), icon_url: "$origin/favicon.ico", png: [1, 2, 3, used.to_u8()], width: 32, height: 16, updated_at: used, last_used: used }
+}
+
+/// As many icons as there may be, the first used longest ago.
+priv fn fill_icons(root: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_profile_db(root, 1)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+        for i in 0..MAX_FAVICONS {
+            let used = 1_000 + i.to_i64()
+            let _ = tx.exec_params("INSERT INTO favicons VALUES(?, 'u', ?, 16, 16, ?, ?)", [.Text(str_bytes("https://s$i.example")), .Blob([7]), .Int(used), .Int(used)])?
+        }
+        true
+    })?
+}
+
+/// Rows that nothing here would write.
+priv fn odd_icons(root: str) needs { std.sys.Fs } {
+    let db = open_profile_db(root, 1) catch { _ => { assert false; return } }
+    defer bsqlite.Database.close(move db)
+    for row in ["'https://text.example', 'u', 'not a blob', 16, 16", "'https://huge.example', 'u', x'01', 99999999999, 16", "'https://minus.example', 'u', x'01', -4, 16", "'https://word.example', 'u', x'01', 'wide', 16"] {
+        assert (try db.exec("INSERT INTO favicons VALUES($row, 1, 1)")).is_ok()
+    }
+}
+
+test "site icons are kept by origin, replaced, and cleared one by one or all at once, each Profile its own" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let a = "https://a.example"
+        let b = "https://b.example:8443"
+        // Asking makes no database.
+        assert load_profile_favicons_db("/icons", 1, [a.clone()], 5).is_empty() && clear_profile_favicons_db("/icons", 1, a)
+        assert !(std.sys.Fs.exists(profile_db_path("/icons", 1)) ?? true)
+        assert save_profile_favicon_db("/icons", 1, icon_for(a, 10)) && save_profile_favicon_db("/icons", 1, icon_for(b, 11))
+        assert load_profile_favicons_db("/icons", 1, [a.clone(), "https://none.example", b.clone()], 12) == [icon_for(a, 10), icon_for(b, 11)]
+        assert load_profile_favicons_db("/icons", 2, [a.clone(), b.clone()], 12).is_empty()
+        let newer = icon_for(a, 20)
+        newer.icon_url = "https://cdn.example/new.png"
+        assert save_profile_favicon_db("/icons", 1, newer) && load_profile_favicons_db("/icons", 1, [a.clone()], 21) == [newer.clone()]
+        // Used again after more than a day, which is written down.
+        let late: i64 = 20 + 86_401
+        assert load_profile_favicons_db("/icons", 1, [a.clone()], late)[0].last_used == late && load_profile_favicons_db("/icons", 1, [a.clone()], late + 5)[0].last_used == late
+        assert clear_profile_favicons_db("/icons", 1, a) && load_profile_favicons_db("/icons", 1, [a.clone(), b.clone()], 30) == [icon_for(b, 11)]
+        assert clear_profile_favicons_db("/icons", 1, "") && load_profile_favicons_db("/icons", 1, [a.clone(), b.clone()], 30).is_empty()
+        // The other tables are as they were.
+        assert set_profile_permission_db("/icons", 1, a, "camera", "granted", 1) && save_profile_favicon_db("/icons", 1, icon_for(a, 1))
+        assert clear_profile_favicons_db("/icons", 1, "") && load_profile_permissions_db("/icons", 1).len() == 1
+    }
+}
+
+test "the site icons used longest ago make room, and there are never more than the limit" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        fill_icons("/lru")?
+        // s0 is looked at, so s1 is now the one to go.
+        let _ = load_profile_favicons_db("/lru", 1, ["https://s0.example"], 200_000)
+        assert save_profile_favicon_db("/lru", 1, icon_for("https://new.example", 200_001))
+        let left = load_profile_favicons_db("/lru", 1, ["https://s0.example", "https://s1.example", "https://s2.example", "https://new.example"], 200_002)
+        let names: Vec<str> = []
+        for f in left { names.push(f.origin.clone()) }
+        assert names == ["https://s0.example", "https://s2.example", "https://new.example"]
+        let again = open_profile_db("/lru", 1)?
+        defer bsqlite.Database.close(move again)
+        assert again.query("SELECT COUNT(*) FROM favicons")?.rows[0].vals[0].as_i64() == .Some(MAX_FAVICONS.to_i64())
+    }
+}
+
+test "site icons over the limits aren't written, and rows that make no sense are dropped without harm to others" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let good = icon_for("https://good.example", 3)
+        let wide = good.clone(); wide.width = MAX_FAVICON_SIDE + 1
+        let flat = good.clone(); flat.height = 0
+        let heavy = good.clone(); heavy.png = Vec.filled(MAX_FAVICON_BYTES + 1, 1u8)
+        let empty = good.clone(); empty.png = []
+        let nameless = good.clone(); nameless.origin = ""
+        for f in [wide, flat, heavy, empty, nameless] { assert !save_profile_favicon_db("/odd", 1, f) }
+        assert save_profile_favicon_db("/odd", 1, good)
+        odd_icons("/odd")
+        assert load_profile_favicons_db("/odd", 1, ["https://text.example", "https://huge.example", "https://good.example", "https://minus.example", "https://word.example"], 4) == [good.clone()]
+        let again = open_profile_db("/odd", 1)?
+        defer bsqlite.Database.close(move again)
+        assert again.query("SELECT COUNT(*) FROM favicons")?.rows[0].vals[0].as_i64() == .Some(1)
+    }
+}
+
 test "Keychain errors propagate without overwriting keys and block destructive writeback" {
     provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
         let root = "/navita-key-err"

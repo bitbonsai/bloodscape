@@ -17,6 +17,11 @@ pub const MAX_PROFILE_COOKIES: u64 = 4_096
 pub const MAX_PROFILE_ORIGINS: u64 = 4_096
 pub const MAX_HISTORY_ROWS: u64 = 10_000
 pub const MAX_PERMISSION_ROWS: u64 = 2_048
+/// Site icons kept for one Profile, and the most one may measure and weigh.
+pub const MAX_FAVICONS: u64 = 512
+pub const MAX_FAVICON_SIDE: u32 = 64
+pub const MAX_FAVICON_BYTES: u64 = 32_768
+pub const MAX_FAVICON_URL: u64 = 2_048
 
 /// A cookie stored in `profile.sqlite` (value is encrypted at rest with AES-256-GCM, and all
 /// identity + security metadata fields are authenticated in GCM AAD).
@@ -60,6 +65,18 @@ pub struct SitePermission {
     pub permission: str
     pub state: str
     pub updated_at: i64
+}
+
+/// The icon of one origin, stored in `profile.sqlite` as a small PNG. Times are Unix seconds.
+@derive(Eq)
+pub struct StoredFavicon {
+    pub origin: str
+    pub icon_url: str
+    pub png: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub updated_at: i64
+    pub last_used: i64
 }
 
 /// Top-level `profiles.json` registry: lightweight metadata for all non-private Profiles so the
@@ -209,13 +226,14 @@ pub fn decode_profile_registry(text: str) -> Result<ProfileRegistry, DecodeError
 // Per-profile bsqlite WAL database (`profiles/<id>/profile.sqlite`)
 // ---------------------------------------------------------------------------
 
-priv const SCHEMA_SQL: [str; 6] = [
+priv const SCHEMA_SQL: [str; 7] = [
     "PRAGMA journal_mode=WAL",
     "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS cookies (domain TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, partition TEXT NOT NULL DEFAULT '', host_only INTEGER NOT NULL, secure INTEGER NOT NULL, http_only INTEGER NOT NULL, same_site TEXT NOT NULL DEFAULT '', expires INTEGER NOT NULL, cross_site_ancestor INTEGER NOT NULL DEFAULT 0, source_scheme TEXT NOT NULL DEFAULT '', value_enc BLOB NOT NULL, PRIMARY KEY (domain, path, name, partition, cross_site_ancestor))",
     "CREATE TABLE IF NOT EXISTS local_storage (origin TEXT PRIMARY KEY, items_json TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT NOT NULL, visited_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS permissions (origin TEXT NOT NULL, permission TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (origin, permission))",
+    "CREATE TABLE IF NOT EXISTS favicons (origin TEXT PRIMARY KEY, icon_url TEXT NOT NULL, png BLOB NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used INTEGER NOT NULL)",
 ]
 
 /// Open (or create) `profiles/<id>/profile.sqlite` in WAL mode and ensure the cache directory exists.
@@ -491,6 +509,89 @@ pub fn load_profile_permissions_db(root: str, profile_id: u64) -> Vec<SitePermis
         out.push(SitePermission { origin, permission, state, updated_at })
     }
     out
+}
+
+/// Whether an icon is within the limits. Rows that aren't are never written, and dropped when they are read.
+priv fn favicon_fits(f: StoredFavicon) -> bool {
+    f.origin != "" && f.origin.len() <= MAX_FAVICON_URL && f.icon_url.len() <= MAX_FAVICON_URL
+        && !f.png.is_empty() && f.png.len() <= MAX_FAVICON_BYTES
+        && f.width > 0 && f.width <= MAX_FAVICON_SIDE && f.height > 0 && f.height <= MAX_FAVICON_SIDE
+}
+
+priv fn write_favicon_tx(mut db: bsqlite.Database, f: StoredFavicon) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec_params(
+            "INSERT OR REPLACE INTO favicons(origin, icon_url, png, width, height, updated_at, last_used) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Text(str_bytes(f.origin)), .Text(str_bytes(f.icon_url)), .Blob(f.png.clone()),
+                .Int(f.width.to_i64()), .Int(f.height.to_i64()), .Int(f.updated_at), .Int(f.last_used),
+            ],
+        )?
+        // The ones nobody has looked at for longest make room.
+        let count = tx.query("SELECT COUNT(*) FROM favicons")?
+        let have = if count.rows.is_empty() { 0 } else { count.rows[0].vals[0].as_i64() ?? 0 }
+        let over = have - MAX_FAVICONS.to_i64()
+        if over > 0 {
+            let old = tx.query("SELECT origin FROM favicons ORDER BY last_used, updated_at, origin LIMIT $over")?
+            for row in old.rows {
+                let origin = row.vals[0].as_str() ?? continue
+                let _ = tx.exec_params("DELETE FROM favicons WHERE origin = ?", [.Text(str_bytes(origin))])?
+            }
+        }
+        true
+    })?
+}
+
+/// Keep the icon of `f.origin` in `profile.sqlite`, in place of the one before, and at most `MAX_FAVICONS` in all.
+pub fn save_profile_favicon_db(root: str, profile_id: u64, f: StoredFavicon) -> bool needs { std.sys.Fs } {
+    if !favicon_fits(f) { return false }
+    let db = open_profile_db(root, profile_id) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    (try write_favicon_tx(mut db, f)).is_ok()
+}
+
+priv fn favicon_of_row(row: bsqlite.OutRow) -> Option<StoredFavicon> {
+    if row.vals.len() < 7 { return .None }
+    let width = row.vals[3].as_i64()?
+    let height = row.vals[4].as_i64()?
+    let most = MAX_FAVICON_SIDE.to_i64()
+    if width < 1 || width > most || height < 1 || height > most { return .None }
+    let .Some(png) = row.vals[2].as_blob() else { return .None }
+    let f = StoredFavicon {
+        origin: row.vals[0].as_str()?, icon_url: row.vals[1].as_str()?, png: std.slice.to_vec(png)
+        width: width.to_u32(), height: height.to_u32(), updated_at: row.vals[5].as_i64()?, last_used: row.vals[6].as_i64()?
+    }
+    if favicon_fits(f) { .Some(move f) } else { .None }
+}
+
+/// The icons of `origins` that `profile.sqlite` has, noted as used at `now`. A row that makes no sense is dropped: the site has the icon.
+pub fn load_profile_favicons_db(root: str, profile_id: u64, origins: [str], now: i64) -> Vec<StoredFavicon> needs { std.sys.Fs } {
+    let out: Vec<StoredFavicon> = []
+    if origins.is_empty() || !(std.sys.Fs.exists(profile_db_path(root, profile_id)) ?? false) { return out }
+    let db = open_profile_db(root, profile_id) catch { _ => return out }
+    defer bsqlite.Database.close(move db)
+    for origin in origins {
+        let key = str_bytes(origin)
+        let rs = db.query_params("SELECT origin, icon_url, png, width, height, updated_at, last_used FROM favicons WHERE origin = ?", [.Text(key.clone())]) catch { _ => continue }
+        if rs.rows.is_empty() { continue }
+        let .Some(f) = favicon_of_row(rs.rows[0]) else {
+            let _ = try db.exec_params("DELETE FROM favicons WHERE origin = ?", [.Text(move key)])
+            continue
+        }
+        // Once a day is enough to tell which are in use.
+        if now - f.last_used > 86_400 && (try db.exec_params("UPDATE favicons SET last_used = ? WHERE origin = ?", [.Int(now), .Text(move key)])).is_ok() { f.last_used = now }
+        out.push(move f)
+    }
+    out
+}
+
+/// Forget the icon of `origin`, or all of the Profile's for "".
+pub fn clear_profile_favicons_db(root: str, profile_id: u64, origin: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(profile_db_path(root, profile_id)) ?? false) { return true }
+    let db = open_profile_db(root, profile_id) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    if origin == "" { return (try db.exec("DELETE FROM favicons")).is_ok() }
+    (try db.exec_params("DELETE FROM favicons WHERE origin = ?", [.Text(str_bytes(origin))])).is_ok()
 }
 
 // ---------------------------------------------------------------------------

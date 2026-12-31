@@ -1,0 +1,254 @@
+namespace shell
+
+priv fn square(side: u32, r: u8, g: u8, b: u8, a: u8 = 255) -> image.Image {
+    let px: Vec<u8> = []
+    for _ in 0..side * side { px.push(r); px.push(g); px.push(b); px.push(a) }
+    image.Image { w: side, h: side, pixels: move px }
+}
+
+priv fn put16(mut b: Vec<u8>, x: u64) { b.push((x & 255).to_u8()); b.push((x >> 8 & 255).to_u8()) }
+priv fn put32(mut b: Vec<u8>, x: u64) { put16(mut b, x & 65_535); put16(mut b, x >> 16) }
+
+/// An ICO file of these pictures: side, bits, bytes.
+priv fn ico(parts: Vec<(u64, u64, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put16(mut out, 0); put16(mut out, 1); put16(mut out, parts.len())
+    let at = 6 + parts.len() * 16
+    for p in parts {
+        out.push((p.0 & 255).to_u8()); out.push((p.0 & 255).to_u8()); out.push(0); out.push(0)
+        put16(mut out, 1); put16(mut out, p.1); put32(mut out, p.2.len()); put32(mut out, at)
+        at += p.2.len()
+    }
+    for p in parts { for x in p.2 { out.push(x) } }
+    out
+}
+
+/// The head of a bitmap in an ICO file.
+priv fn dib(w: u64, h: u64, bits: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put32(mut b, 40); put32(mut b, w); put32(mut b, h * 2); put16(mut b, 1); put16(mut b, bits)
+    for _ in 0..6 { put32(mut b, 0) }
+    b
+}
+
+priv fn pixel(p: image.Image, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let at = (y * p.w.to_u64() + x) * 4
+    (p.pixels[at], p.pixels[at + 1], p.pixels[at + 2], p.pixels[at + 3])
+}
+
+priv fn link(rel: str, href: str, sizes: str = "", kind: str = "") -> IconLink { IconLink { rel: rel.clone(), href: href.clone(), sizes: sizes.clone(), kind: kind.clone() } }
+
+test "the icon that suits a Favorite best comes first, and every site's own place comes last" {
+    let page = "https://a.example/deep/page?q=1"
+    assert icon_choices([], page) == ["https://a.example/favicon.ico"]
+    assert icon_choices([], "http://a.example:8080/") == ["http://a.example:8080/favicon.ico"]
+    // A little too large beats too small, the nearest one wins, and nothing is said twice.
+    let links: Vec<IconLink> = [
+        link("icon", "https://a.example/16.png", "16x16"), link("icon", "https://a.example/512.png", "512x512"), link("shortcut icon", "https://a.example/96.png", "32x32 96x96")
+        link("apple-touch-icon", "https://a.example/touch.png"), link("icon", "https://a.example/96.png", "96x96"), link("icon", "https://a.example/favicon.ico")
+    ]
+    assert icon_choices(links, page) == ["https://a.example/96.png", "https://a.example/touch.png", "https://a.example/512.png", "https://a.example/favicon.ico"]
+    // One without a size beats one that is certainly too small.
+    assert icon_choices([link("icon", "https://a.example/s.png", "16x16"), link("icon", "https://a.example/any.png")], page)[0] == "https://a.example/any.png"
+    // Vector icons can't be drawn here.
+    let vector: Vec<IconLink> = [link("icon", "https://a.example/i.svg?v=2"), link("icon", "https://a.example/i", "any", "image/svg+xml"), link("icon", "data:image/svg+xml;base64,AAAA")]
+    assert icon_choices(vector, page) == ["https://a.example/favicon.ico"]
+    for odd in ["about:blank", "file:///etc/passwd", "", "data:text/html,x"] { assert icon_choices([link("icon", "https://a.example/i.png")], odd).is_empty() }
+}
+
+test "an icon comes from a website or from the address itself, and from nowhere else" {
+    for bad in ["file:///etc/passwd", "FILE:///x.png", "javascript:alert(1)", "blob:https://a.example/1", "about:blank", "ftp://a.example/i.png", "data:text/html;base64,AAAA", "https://me:secret@a.example/i.png", "chrome://favicon", "", "https://"] {
+        assert icon_address(bad).is_none()
+        assert icon_choices([link("icon", bad)], "https://a.example/") == ["https://a.example/favicon.ico"]
+    }
+    assert icon_address("https://cdn.example/i.png") == .Some("https://cdn.example/i.png") && icon_address("DATA:image/png;base64,AA==").is_some()
+    assert icon_address("https://a.example/${std.text.repeat("x", 3_000)}").is_none()
+    assert icon_address("data:image/png;base64,${std.text.repeat("A", 400_000)}").is_none()
+}
+
+test "what the page says of its icons can be anything" {
+    for bad in ["", "null", "{}", "[1,null,\"x\"", "[[[[[[1]]]]]]"] { assert read_icon_links(bad).is_empty() }
+    let odd = read_icon_links("[1,{\"rel\":5,\"href\":{}},{\"rel\":\"icon\",\"href\":\"https://a.example/i.png\",\"sizes\":\"32x32\",\"type\":\"image/png\"}]")
+    assert icon_choices(odd, "https://a.example/") == ["https://a.example/i.png", "https://a.example/favicon.ico"]
+    let many = "["
+    for i in 0..100 { many.push("${if i > 0 { "," } else { "" }}{\"rel\":\"icon\",\"href\":\"https://a.example/$i.png\"}") }
+    assert read_icon_links("$many]").len() == MAX_LINKS && icon_choices(read_icon_links("$many]"), "https://a.example/").len() == MAX_TRIES
+}
+
+test "a picture is made small, and one over the limits or broken is no icon" {
+    let png = image.png_encode(square(180, 200, 30, 40))?
+    let p = read_icon(png) ?? { assert false; return }
+    assert p.w == ICON_SIDE && p.h == ICON_SIDE && pixel(p, 31, 31) == (200, 30, 40, 255)
+    let small = read_icon(image.png_encode(square(16, 1, 2, 3))?) ?? { assert false; return }
+    assert small.w == 16 && pixel(small, 15, 15) == (1, 2, 3, 255)
+    let wide = image.Image { w: 128, h: 32, pixels: Vec.filled(128 * 32 * 4, 255u8) }
+    assert read_icon(image.png_encode(wide)?) is .Some(w) && w.w == 64 && w.h == 16
+    assert read_icon(image.jpeg_encode(square(48, 90, 90, 90), 80)?) is .Some(j) && j.w == 48
+
+    assert read_icon([]).is_none() && read_icon(std.bytes.of_str("<!DOCTYPE html><title>404</title>")).is_none()
+    assert read_icon(png[0..png.len() / 2]).is_none()
+    // Within the weight, but too many pixels.
+    assert read_icon(image.png_encode(square(513, 0, 0, 0))?).is_none()
+    let heavy = png.clone()
+    while heavy.len() <= MAX_ICON_BYTES { heavy.push(0) }
+    assert read_icon(heavy).is_none()
+}
+
+test "of an ICO file the best picture is taken, and a broken one is passed over" {
+    let small = image.png_encode(square(16, 9, 9, 9))?
+    let fine = image.png_encode(square(64, 0, 200, 0))?
+    let large = image.png_encode(square(256, 0, 0, 200))?
+    assert read_icon(ico([(16, 32, small.clone()), (256, 32, large), (64, 32, fine)])) is .Some(p) && p.w == 64 && pixel(p, 3, 3) == (0, 200, 0, 255)
+    assert read_icon(ico([(16, 32, small.clone()), (64, 32, Vec.filled(64, 1u8))])) is .Some(p) && p.w == 16
+    // Its list can point anywhere.
+    let lost = ico([(16, 32, small)])
+    lost[18] = 255; lost[19] = 255; lost[20] = 255; lost[21] = 255
+    assert read_icon(lost).is_none() && read_icon(b"\x00\x00\x01\x00").is_none() && read_icon(b"\x00\x00\x01\x00\xff\xff\x10\x10").is_none()
+}
+
+test "bitmaps in ICO files stand on their head, and say in a mask or in their alpha what shows through" {
+    // Two by two with 32 bits: blue and clear below, red and green above.
+    let deep = dib(2, 2, 32)
+    for x in [255u8, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 0, 128] { deep.push(x) }
+    let p = read_icon(ico([(2, 32, deep.clone())])) ?? { assert false; return }
+    assert pixel(p, 0, 0) == (255, 0, 0, 255) && pixel(p, 1, 0) == (0, 255, 0, 128) && pixel(p, 0, 1) == (0, 0, 255, 255) && pixel(p, 1, 1).3 == 0
+    // One bit per pixel: a palette of two, then the picture, then the mask that hides the lower right one.
+    let flat = dib(2, 2, 1)
+    for x in [10u8, 20, 30, 0, 40, 50, 60, 0, 0x40, 0, 0, 0, 0x80, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0] { flat.push(x) }
+    let q = read_icon(ico([(2, 1, flat)])) ?? { assert false; return }
+    assert pixel(q, 0, 0) == (60, 50, 40, 255) && pixel(q, 1, 0) == (30, 20, 10, 255) && pixel(q, 0, 1) == (30, 20, 10, 255) && pixel(q, 1, 1).3 == 0
+    // Cut short, too large, packed, or with depths nobody uses.
+    assert read_icon(ico([(2, 32, std.slice.to_vec(deep[0..50]))])).is_none() && read_icon(ico([(0, 32, dib(257, 257, 32))])).is_none() && read_icon(ico([(2, 16, dib(2, 2, 16))])).is_none()
+    let packed = deep.clone()
+    packed[16] = 1
+    assert read_icon(ico([(2, 32, packed)])).is_none()
+}
+
+/// The commands for `method` in `out`.
+priv fn asks_for(out: str, method: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for line in out.split("\n") { if line.contains("\"method\":\"$method\"") { all.push(line.clone()) } }
+    all
+}
+
+/// Answers the question for the document's icons with `links`, and gives what the page is asked then.
+priv fn names_icons(mut f: Fake, mut s: Scene, links: str) -> str {
+    let id: u64 = 0
+    for w in s.browser.waits { if w.ask is .Icons { .. } { id = w.id } }
+    assert id != 0
+    let _ = std.mem.take(mut s.browser.out)
+    s.browser.hear(.Reply { id, failed: false, body: std.json.Value.parse("{\"result\":{\"value\":${quoted(links)}}}") ?? .Null })
+    let out = s.browser.out.replace("\0", "\n")
+    let _ = f.serve(mut s)
+    out
+}
+
+priv fn brings(mut s: Scene, url: str, bytes: [u8]) { page_event(mut s, 0, "Page.bloodscapeIcon", "{\"url\":${quoted(url)},\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"}") }
+
+/// A window with one tab that has loaded and waits for the answer about its icons.
+priv fn loaded(mut f: Fake) -> Scene {
+    let s = with_tabs(mut f, 1)
+    s.browser.icons = SiteIcons { now: 1_000_000 }
+    s.browser.page.icon_url = ""
+    page_event(mut s, 0, "Page.frameStoppedLoading", "{\"frameId\":\"T0\"}")
+    move s
+}
+
+test "the page's own process fetches the icon, the next place is tried after a failure, and only what was asked for counts" {
+    let f = Fake {}
+    let s = loaded(mut f)
+    let out = names_icons(mut f, mut s, "[{\"rel\":\"icon\",\"href\":\"https://t0.test/i.png\"}]")
+    assert asks_for(out, "Page.bloodscapeIcon").len() == 1 && out.contains("https://t0.test/i.png") && out.contains("\"sessionId\":\"S0\"")
+    let png = image.png_encode(square(32, 7, 8, 9))?
+    // Not asked for.
+    brings(mut s, "https://t0.test/other.png", png)
+    assert s.browser.icons.saves.is_empty()
+    page_event(mut s, 0, "Page.bloodscapeIcon", "{\"url\":\"https://t0.test/i.png\",\"failed\":true}")
+    assert f.serve(mut s).contains("https://t0.test/favicon.ico")
+    brings(mut s, "https://t0.test/favicon.ico", png)
+    let icons: view SiteIcons = s.browser.icons
+    assert icons.saves.len() == 1 && icons.saves[0].1.origin == "https://t0.test" && icons.saves[0].1.width == 32 && icons.saves[0].1.updated_at == 1_000_000
+    let i = icons.find(s.browser.active_profile_id(), "https://t0.test") ?? { assert false; return }
+    assert icons.all[i].w == 32 && icons.all[i].solid && icons.all[i].from == "https://t0.test/favicon.ico"
+    // It is fresh, so the next load fetches nothing.
+    page_event(mut s, 0, "Page.frameStoppedLoading", "{\"frameId\":\"T0\"}")
+    assert asks_for(names_icons(mut f, mut s, "[]"), "Page.bloodscapeIcon").is_empty()
+    s.browser.icons.now += ICON_AGE
+    page_event(mut s, 0, "Page.frameStoppedLoading", "{\"frameId\":\"T0\"}")
+    assert asks_for(names_icons(mut f, mut s, "[]"), "Page.bloodscapeIcon").len() == 1
+}
+
+test "an icon in the address itself needs no request" {
+    let f = Fake {}
+    let s = loaded(mut f)
+    let url = "data:image/png;base64,${std.enc.base64_str(image.png_encode(square(24, 5, 5, 5))?, .Standard)}"
+    let out = names_icons(mut f, mut s, "[{\"rel\":\"icon\",\"href\":${quoted(url)}}]")
+    assert asks_for(out, "Page.bloodscapeIcon").is_empty() && s.browser.icons.saves.len() == 1
+    assert s.browser.icons.saves[0].1.icon_url.starts_with("data:") && s.browser.icons.saves[0].1.icon_url.len() < 60
+}
+
+test "a site without an icon keeps its letter and isn't asked again for an hour, and an answer for the last document counts for nothing" {
+    let f = Fake {}
+    let s = loaded(mut f)
+    let _ = names_icons(mut f, mut s, "[]")
+    brings(mut s, "https://t0.test/favicon.ico", std.bytes.of_str("<html>"))
+    assert s.browser.icons.saves.is_empty()
+    let tab = s.browser.tab_item(s.browser.tab) ?? { assert false; return }
+    assert s.browser.icon_of(tab).is_none() && initial(tab) == "T"
+    page_event(mut s, 0, "Page.frameStoppedLoading", "{\"frameId\":\"T0\"}")
+    assert asks_for(names_icons(mut f, mut s, "[]"), "Page.bloodscapeIcon").is_empty()
+    s.browser.icons.now += NONE_AGE
+    page_event(mut s, 0, "Page.frameStoppedLoading", "{\"frameId\":\"T0\"}")
+    let out = names_icons(mut f, mut s, "[]")
+    assert asks_for(out, "Page.bloodscapeIcon").len() == 1
+    // The page goes elsewhere while it is on its way.
+    lands(mut s, 0, "https://bank.test/", "Bank")
+    brings(mut s, "https://t0.test/favicon.ico", image.png_encode(square(32, 1, 1, 1))?)
+    assert s.browser.icons.saves.is_empty() && !s.browser.icons.all.any({ x => x.w != 0 })
+}
+
+test "icons come back from the Profile's database for the tabs there are, and go with the site's data" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let f = Fake {}
+        let s = loaded(mut f)
+        s.profile_store = .Some(workspace.ProfileDiskStore.new("/data"))
+        let pid = s.browser.active_profile_id()
+        let _ = names_icons(mut f, mut s, "[]")
+        brings(mut s, "https://t0.test/favicon.ico", image.png_encode(square(48, 60, 70, 80))?)
+        s.store_icons()
+        assert s.browser.icons.saves.is_empty() && workspace.load_profile_favicons_db("/data", pid, ["https://t0.test"], 1).len() == 1
+        // Another start.
+        s.browser.icons = SiteIcons { now: 1_000_100 }
+        s.store_icons()
+        let i = s.browser.icons.find(pid, "https://t0.test") ?? { assert false; return }
+        assert s.browser.icons.all[i].w == 48 && s.browser.icons.all[i].rgba.len() == 48 * 48 * 4 && s.browser.icons.all[i].checked == 1_000_000
+        assert s.browser.icons.find(pid + 1, "https://t0.test").is_none() && !s.browser.icons.look
+        s.browser.forget_icon("https://t0.test")
+        assert s.browser.icons.find(pid, "https://t0.test").is_none()
+        s.store_icons()
+        assert workspace.load_profile_favicons_db("/data", pid, ["https://t0.test"], 1).is_empty()
+    }
+}
+
+test "a private Profile's icons never reach the disk" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let f = Fake {}
+        let s = loaded(mut f)
+        s.profile_store = .Some(workspace.ProfileDiskStore.new("/data"))
+        let i = s.browser.workspace.profile_idx(s.browser.active_profile_id()) ?? { assert false; return }
+        s.browser.workspace.profiles[i].is_private = true
+        let _ = names_icons(mut f, mut s, "[]")
+        brings(mut s, "https://t0.test/favicon.ico", image.png_encode(square(48, 60, 70, 80))?)
+        s.store_icons()
+        assert !(std.sys.Fs.exists(workspace.profile_db_path("/data", s.browser.active_profile_id())) ?? true) && s.browser.icons.all.any({ x => x.w == 48 })
+    }
+}
+
+test "there are only so many icons in memory, and the pictures of those that go are given back" {
+    let icons = SiteIcons {}
+    for i in 0..MAX_ICONS + 3 {
+        icons.put(1, "https://s$i.test", "", 1, square(2, 0, 0, 0))
+        icons.all[icons.all.len() - 1].full = ui.ImageId { raw: i.to_u32() + 1 }
+    }
+    assert icons.all.len() == MAX_ICONS && icons.gone.len() == 3 && icons.find(1, "https://s2.test").is_none() && icons.find(1, "https://s3.test") == .Some(0)
+}
