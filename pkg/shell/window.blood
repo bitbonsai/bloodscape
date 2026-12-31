@@ -214,6 +214,8 @@ pub struct Scene {
     /// Kept in `window.json`.
     pub look: Look = Look {}
     look_dirty: bool = false
+    /// The blurred picture that glass over the page lies on.
+    pub glass: GlassBed = GlassBed {}
     routes_dirty: bool = false
     /// Apps that links have come from since the window opened, for the rules.
     pub senders: Vec<str> = []
@@ -936,7 +938,8 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
             // Above the other toast while both show.
             let up = over.bottom + TOAST_GAP + (if s.browser.toast != "" { TOAST_H + 8.0 } else { 0.0 })
             v.col("dl_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: up, ..over } }) { mut v =>
-                v.row("dl_toast", ui.Box { w: .Hug, h: .Fixed(TOAST_H), align: .Center, gap: 10.0, style: glass }) { mut v =>
+                let w = toast_width(mut v, format_download_status(dl)) + TOAST_CLOSE
+                v.row("dl_toast", ui.Box { w: .Fixed(w), h: .Fixed(TOAST_H), align: .Center, justify: .Center, gap: 10.0, style: glass }) { mut v =>
                     v.text("dl_label", format_download_status(dl), toast_text)
                     v.button_box("dl_close", "×", .Fixed(22.0), .Fixed(22.0), toast_x, .DismissDownload)
                 }
@@ -1025,6 +1028,8 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             let on_page = e.x >= page.x && e.x < page.x + page.w && e.y >= page.y && e.y < page.y + page.h
             if !on_page && grip_from(e) is .Some(m) { .Send(move m) } else { .Pass }
         })
+        // Each bed comes right before the glass on it, so that it covers all that the glass does.
+        draw_page_beds(s, mut v)
         v.row("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             // At its full width all the way, and cut off by the window's edge.
             let shown = s.sidebar_shown()
@@ -1034,9 +1039,11 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             }
             draw_main(s, mut v)
         }
+        draw_over_bed(s, mut v)
         draw_over(s, mut v)
         draw_device_panels(s, mut v)
         if s.palette.open || s.sheet.is_some() {
+            draw_sheet_bed(s, mut v)
             // The rest of the window waits, its shortcuts too.
             if s.palette.open { draw_palette(s, mut v) } else if s.sheet is .Some(x) { draw_sheet(s, x, mut v) }
             return
@@ -1065,7 +1072,7 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             v.key(.Right, CMD, .Forward)
         }
         if s.prompt is .Some(p) { v.key(.Escape, NO_MODS, .DevicesAnswer { ask: p.ask, answer: .Dismiss }) } else if s.call_panel { v.key(.Escape, NO_MODS, .DevicesPanel) } else if s.escape_leaves_settings() && s.menu.is_none() { v.key(.Escape, NO_MODS, .SettingsBack) }
-        if s.settings.open { draw_settings(s, mut v) }
+        if s.settings.open { draw_settings_bed(s, mut v); draw_settings(s, mut v) }
         if s.menu is .Some(m) { draw_menu(s, m, mut v) }
     }
 }
@@ -1086,6 +1093,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.reaping { sh.every("reap", std.time.millis(50), .Wake) }
     if s.behind { sh.every("retry", std.time.millis(4), .Retry) }
     if s.layer_at != 0 { sh.at("layers", s.layer_at, .Frame) }
+    if s.glass.at != 0 { sh.at("glass", s.glass.at, .Frame) }
     if s.pdf_at != 0 { sh.at("pdf", s.pdf_at, .Frame) }
     if s.audio_at != 0 { sh.at("audio", s.audio_at, .Frame) }
     if s.call_at != 0 { sh.at("calls", s.call_at, .Frame) }
@@ -1919,6 +1927,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if w.scene.save_due { w.save() }
     if w.scene.browser.gone != "" {
         if w.turn_layers(mut took) { w.runner.invalidate(.Main) }
+        if w.scene.turn_glass(mut w.runner, std.perf.now_ns()) { w.runner.invalidate(.Main) }
         if w.scene.reaping { w.scene.reaping = !w.child.process.finished() }
         return open && !w.scene.closing
     }
@@ -2073,7 +2082,9 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if w.turn_edit() { changed = true }
     if w.save_shots() { changed = true }
     if w.scene.browser.step_toast(std.perf.now_ns()) { changed = true }
-    if changed { w.runner.invalidate(.Main) }
+    if w.turn_sheet() { changed = true }
+    if w.scene.turn_glass(mut w.runner, std.perf.now_ns()) { changed = true }
+    if changed { w.scene.glass_shown(); w.runner.invalidate(.Main) }
     if w.scene.browser.out != "" || w.child.behind() {
         let text = std.mem.take(mut w.scene.browser.out)
         w.child.say(text)
@@ -2102,6 +2113,18 @@ priv fn Shown.turn_list(mut w: Shown) -> bool {
     w.scene.list_y = l.y
     w.scene.list_h = l.h
     seen
+}
+
+/// Looks where the sheet is, for its bed. True when the window must redraw.
+priv fn Shown.turn_sheet(mut w: Shown) -> bool {
+    if w.scene.sheet.is_none() { w.scene.glass.sheet = .None; return false }
+    let .Some(ix) = w.runner.find_slot(.Main) else { return false }
+    let .Some(slot) = w.runner.take_slot(ix) else { return false }
+    let at = slot.session.scene.rect_of(sheet_id())
+    w.runner.restore_slot(ix, move slot)
+    if at == w.scene.glass.sheet { return false }
+    w.scene.glass.sheet = at
+    true
 }
 
 /// Has the calls of all tabs go on, and asks for the devices of the one in focus. True when the window must redraw.
@@ -2212,6 +2235,7 @@ pub fn Shown.close(move w: Shown) -> bool needs { DefaultBrowserHost, compositor
     // The window lets go of the last frame before the GPU does.
     scene.browser.stop_media()
     runner.close()
+    if std.mem.replace(mut scene.glass.back, .None) is .Some(b) { b.close() }
     if std.mem.replace(mut scene.browser.screen, .None) is .Some(s) { s.close() }
     Child.end(move child)
 }

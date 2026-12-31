@@ -1,0 +1,102 @@
+namespace compositor
+
+priv fn stripes(w: u32, h: u32, wide: u32) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h { for x in 0..w { let v: u8 = if x / wide % 2 == 0 { 0 } else { 255 }; px.push(v); px.push(v); px.push(v); px.push(255) } }
+    px
+}
+
+/// A page of stripes that has drawn a frame.
+priv fn striped_page(w: u32, h: u32) -> Screen needs { Metal } {
+    let s = Screen.open()
+    let all = Box4 { w: w.to_f32(), h: h.to_f32() }
+    assert s.receive(encode_upload(Head {}, Upload.whole(1, w, h), stripes(w, h, 8))) is .Ok(_)
+    assert s.receive(encode_commit(Head {}, Tree { layers: [Layer { id: 1, bounds: all, content: .Texture { id: 1, part: all } }] })) is .Ok(_)
+    assert s.draw(w, h, 1.0, 1) is .Some(.Turn(_)) && s.gpu.wait() > 0
+    s
+}
+
+priv fn window_of(blur: f32) -> Behind {
+    let ink = Ink.rgba(37, 28, 36, 255)
+    Behind {
+        w: 400.0, h: 300.0, top: ink, bottom: ink, card: Round { rect: Box4 { x: 100.0, y: 50.0, w: 292.0, h: 242.0 }, radii: Corners.all(8.0) }, blur
+        pages: [BehindPage { area: Box4 { x: 100.0, y: 50.0, w: 292.0, h: 242.0 }, w: 292.0, h: 242.0, turn: 1 }, BehindPage {}]
+    }
+}
+
+/// The lightest less the darkest green in a row in the middle of the page.
+priv fn contrast_in(b: Backdrop) -> i32 needs { Metal } {
+    let k = b.asked.density()
+    let (w, h) = ((b.asked.w * k).to_u64(), (b.asked.h * k).to_u64())
+    let px: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    assert b.screen.gpu.wait() == b.sent && b.screen.gpu.read(mut px) == px.len()
+    let (lo, hi) = (255i32, 0i32)
+    let y = (170.0 * k).to_u64()
+    for x in (220.0 * k).to_u64()..(280.0 * k).to_u64() {
+        let v = px[(y * w + x) * 4 + 1].to_i32()
+        lo = std.num.min(lo, v)
+        hi = std.num.max(hi, v)
+    }
+    hi - lo
+}
+
+test "saturation leaves greys as they are and makes colours stronger" {
+    let m = saturation(VIVID)
+    for row in 0u64..3 { assert (m[row * 5] + m[row * 5 + 1] + m[row * 5 + 2] - 1.0).abs() < 0.0001 && m[row * 5 + row] > 1.0 }
+    let none = saturation(1.0)
+    for i in 0u64..20 { assert (none[i] - (if i % 6 == 0 && i < 19 { 1.0 } else { 0.0 })).abs() < 0.0001 }
+}
+
+test "the window behind the glass is a tree the compositor takes, with the blur over all of it" {
+    let b = window_of(9.0)
+    let t = behind_tree(b, [(292, 242), (0, 0)])
+    assert t.check() is .None && t.layers.len() == 5
+    let top: view Layer = t.layers[4]
+    assert top.backdrop == 9.0 && top.bounds == (Box4 { w: 400.0, h: 300.0 }) && top.backdrop_matrix.is_some()
+    // A pane without a page is the card.
+    assert behind_tree(b, [(0, 0), (0, 0)]).layers.len() == 3
+    // Half of the pixels once the blur hides it.
+    assert b.density() == 0.5 && window_of(1.0).density() == 1.0 && Behind { scale: 2.0, ..b }.density() == 1.0
+}
+
+test "a wider radius blurs the page more, from sharp to nothing left of it" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let page = striped_page(292, 242)
+        defer page.close()
+        let .Some(b) = Backdrop.open(page) else { assert false; return }
+        defer b.close()
+        let last: i32 = 256
+        for blur in [0.0f32, 1.0, 3.0, 6.0, 9.0] {
+            let size = b.lend(0, page)
+            assert size == (292, 242) && b.draw(window_of(blur), [size, (0, 0)], 1) is .Turn(_)
+            let now = contrast_in(b)
+            let _ = dbg("radius $blur: $now")
+            // One of 1 is too little for the middle of a stripe.
+            assert now <= last && (blur < 3.0 || blur > 6.0 || now < last)
+            last = now
+        }
+        // Stripes of 8 points, under a blur of 9.
+        assert last <= 3
+    }
+}
+
+test "the page gets its frame back, and can go on drawing while it is blurred" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let page = striped_page(64, 64)
+        defer page.close()
+        let .Some(b) = Backdrop.open(page) else { assert false; return }
+        defer b.close()
+        for i in 0u64..12 {
+            let size = b.lend(0, page)
+            assert size == (64, 64)
+            let want = Behind { pages: [BehindPage { area: Box4 { w: 64.0, h: 64.0 }, w: 64.0, h: 64.0, turn: i + 1 }, BehindPage {}], ..window_of(9.0) }
+            assert b.draw(want, [size, (0, 0)], i) is .Turn(_) && b.screen.gpu.wait() == b.sent
+            page.state.dirty = true
+            assert page.draw(64, 64, 1.0, i) is .Some(.Turn(_)) && page.gpu.wait() > 0
+        }
+        // It outlives the page it was made beside.
+        assert b.screen.gpu.surface().is_some()
+    }
+}
