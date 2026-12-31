@@ -4,12 +4,15 @@
 /// On-disk layout under `root` (e.g. `~/Library/Application Support/Navita` or `--data-dir <dir>`):
 ///   profiles.json              (ProfileRegistry: active profile/space + SpacesIndex metadata)
 ///   profiles/<id>/
-///     spaces.json              (that profile's spaces, pins, folders, tabs, archived — no secrets)
-///     profile.sqlite           (bsqlite WAL DB: encrypted cookies, localStorage, history, permissions)
+///     profile.sqlite           (bsqlite WAL DB: spaces, folders, tabs, archived tabs, encrypted
+///                               cookies, localStorage, history, permissions, site icons)
 ///     cache/                   (per-profile HTTP cache directory)
 ///
-/// Lazy loading: opening a data directory reads ONLY `profiles.json`. Other Profiles' `spaces.json`
-/// and `profile.sqlite` are never opened until `load_profile_into` / cookie / storage methods are
+/// Older versions kept the spaces in `profiles/<id>/spaces.json`. `load_profile_into` moves such a
+/// file into `profile.sqlite` once, and removes it when that is committed.
+///
+/// Lazy loading: opening a data directory reads ONLY `profiles.json`. Other Profiles'
+/// `profile.sqlite` is never opened until `load_profile_into` / cookie / storage methods are
 /// explicitly called for that Profile.
 namespace workspace
 
@@ -100,7 +103,7 @@ pub enum StoreOpen {
     Corrupt
 }
 
-/// Result of lazily loading one Profile's `spaces.json` into a `Workspace`.
+/// Result of lazily loading one Profile's spaces into a `Workspace`.
 @derive(Copy, Eq)
 pub enum ProfileLoad {
     Missing
@@ -125,6 +128,7 @@ pub enum ProfileDbError {
 
 pub fn profiles_json_path(root: str) -> str { std.path.join(root, "profiles.json") }
 pub fn profile_dir(root: str, profile_id: u64) -> str { std.path.join(std.path.join(root, "profiles"), "$profile_id") }
+/// Where versions before the spaces moved to `profile.sqlite` kept them. Only read, to migrate.
 pub fn spaces_json_path(root: str, profile_id: u64) -> str { std.path.join(profile_dir(root, profile_id), "spaces.json") }
 pub fn profile_db_path(root: str, profile_id: u64) -> str { std.path.join(profile_dir(root, profile_id), "profile.sqlite") }
 pub fn profile_cache_dir(root: str, profile_id: u64) -> str { std.path.join(profile_dir(root, profile_id), "cache") }
@@ -226,14 +230,21 @@ pub fn decode_profile_registry(text: str) -> Result<ProfileRegistry, DecodeError
 // Per-profile bsqlite WAL database (`profiles/<id>/profile.sqlite`)
 // ---------------------------------------------------------------------------
 
-priv const SCHEMA_SQL: [str; 7] = [
+priv const SCHEMA_SQL: [str; 13] = [
     "PRAGMA journal_mode=WAL",
+    "PRAGMA foreign_keys=ON",
     "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS cookies (domain TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, partition TEXT NOT NULL DEFAULT '', host_only INTEGER NOT NULL, secure INTEGER NOT NULL, http_only INTEGER NOT NULL, same_site TEXT NOT NULL DEFAULT '', expires INTEGER NOT NULL, cross_site_ancestor INTEGER NOT NULL DEFAULT 0, source_scheme TEXT NOT NULL DEFAULT '', value_enc BLOB NOT NULL, PRIMARY KEY (domain, path, name, partition, cross_site_ancestor))",
     "CREATE TABLE IF NOT EXISTS local_storage (origin TEXT PRIMARY KEY, items_json TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT NOT NULL, visited_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS permissions (origin TEXT NOT NULL, permission TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (origin, permission))",
     "CREATE TABLE IF NOT EXISTS favicons (origin TEXT PRIMARY KEY, icon_url TEXT NOT NULL, png BLOB NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used INTEGER NOT NULL)",
+    // The one row of `profile` is there once the spaces have been saved. `rev` counts the saves.
+    "CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL, name TEXT NOT NULL, icon TEXT NOT NULL, color INTEGER NOT NULL, active_space_id INTEGER, open_secs INTEGER NOT NULL, next_id INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS spaces (id INTEGER PRIMARY KEY, pos INTEGER NOT NULL, name TEXT NOT NULL, icon TEXT NOT NULL, color INTEGER NOT NULL, active_tab INTEGER)",
+    "CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id), pos INTEGER NOT NULL, name TEXT NOT NULL, open INTEGER NOT NULL, parent INTEGER)",
+    "CREATE TABLE IF NOT EXISTS tabs (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id), kind TEXT NOT NULL, folder_id INTEGER REFERENCES folders(id), pos INTEGER NOT NULL, url TEXT NOT NULL, canonical_url TEXT NOT NULL, title TEXT NOT NULL, scroll_y REAL NOT NULL, last_viewed_open_secs INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS archived_tabs (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id), pos INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, archived_at_open_secs INTEGER NOT NULL)",
 ]
 
 /// Open (or create) `profiles/<id>/profile.sqlite` in WAL mode and ensure the cache directory exists.
@@ -595,21 +606,427 @@ pub fn clear_profile_favicons_db(root: str, profile_id: u64, origin: str) -> boo
 }
 
 // ---------------------------------------------------------------------------
+// A Profile's spaces, folders and tabs as rows of `profile.sqlite`
+//
+// IDs and seconds are u64 and stored as the i64 of the same bits. `pos` orders a list and has gaps, so
+// opening, closing or moving one tab writes one row or two and not the whole list.
+// ---------------------------------------------------------------------------
+
+priv const POS_STEP: i64 = 65_536
+/// Positions further out than this are given anew.
+priv const MAX_POS: i64 = 4_503_599_627_370_496
+
+@derive(Eq)
+priv struct ProfileRow {
+    name: str
+    icon: str
+    color: u32
+    active_space_id: Option<u64>
+    open_secs: u64
+    next_id: u64
+}
+
+@derive(Eq)
+priv struct SpaceRow {
+    id: u64
+    pos: i64
+    name: str
+    icon: str
+    color: u32
+    active_tab: Option<u64>
+}
+
+@derive(Eq)
+priv struct FolderRow {
+    id: u64
+    space_id: u64
+    pos: i64
+    name: str
+    open: bool
+    parent: Option<u64>
+}
+
+@derive(Eq)
+priv struct TabRow {
+    id: u64
+    space_id: u64
+    kind: TabKind
+    folder_id: Option<u64>
+    pos: i64
+    url: str
+    canonical_url: str
+    title: str
+    scroll_y: f64
+    last_viewed_open_secs: u64
+}
+
+@derive(Eq)
+priv struct ArchivedRow {
+    id: u64
+    space_id: u64
+    pos: i64
+    url: str
+    title: str
+    archived_at_open_secs: u64
+}
+
+/// Everything `profile.sqlite` has of one Profile's workspace, as of its save number `rev`.
+@derive(Eq)
+priv struct ProfileRows {
+    id: u64
+    rev: i64
+    profile: ProfileRow
+    spaces: Vec<SpaceRow> = []
+    folders: Vec<FolderRow> = []
+    tabs: Vec<TabRow> = []
+    archived: Vec<ArchivedRow> = []
+}
+
+priv fn label_fits(name: str, icon: str) -> bool { name != "" && name.len() <= MAX_NAME_BYTES && icon.len() <= MAX_ICON_BYTES }
+
+/// Whether a one-Profile snapshot is within the limits, so that what is written can be read again.
+priv fn snapshot_fits(snap: WorkspaceSnapshot) -> bool {
+    if snap.profiles.len() != 1 || snap.spaces.len() > MAX_SPACES_PER_PROFILE
+        || snap.tabs.len() > MAX_TOTAL_TABS || snap.archived.len() > MAX_ARCHIVED_TABS { return false }
+    let p = snap.profiles[0]
+    if !label_fits(p.name, p.icon) || p.favorites.len() > MAX_FAVORITES_PER_PROFILE || snap.next_id == 0 { return false }
+    for s in snap.spaces {
+        if !label_fits(s.name, s.icon) || s.folders.len() > MAX_FOLDERS_PER_SPACE || s.tab_count() > MAX_TABS_PER_SPACE { return false }
+        for f in s.folders { if !label_fits(f.name, "") { return false } }
+    }
+    let bytes: u64 = 0
+    for t in snap.tabs {
+        if t.url.len() > MAX_URL_BYTES || t.canonical_url.len() > MAX_URL_BYTES || t.title.len() > MAX_TITLE_BYTES { return false }
+        bytes += t.url.len() + t.canonical_url.len() + t.title.len()
+    }
+    for a in snap.archived {
+        if a.url.len() > MAX_URL_BYTES || a.title.len() > MAX_TITLE_BYTES { return false }
+        bytes += a.url.len() + a.title.len()
+    }
+    bytes <= MAX_SNAPSHOT_BYTES
+}
+
+/// Positions for the list `ids`, rising, and the `old` ones wherever these still are in order.
+priv fn place(ids: [u64], old: Map<u64, i64>) -> Vec<i64> {
+    let n = ids.len()
+    let had: Vec<Option<i64>> = Vec.with_capacity(n)
+    let top: Option<i64> = .None
+    for id in ids {
+        let at = old.get_cloned(id)
+        if at is .Some(x) && (x > MAX_POS || x < -MAX_POS) { at = .None }
+        if at is .Some(x) && x > (top ?? -MAX_POS - 1) { top = at }
+        had.push(at)
+    }
+    let out: Vec<i64> = Vec.filled(n, 0i64)
+    if n == 0 { return out }
+    // From the end, where the last one is above all others.
+    let next = if had[n - 1].is_some() && had[n - 1] == top { top ?? 0 } else { (top ?? 0) + POS_STEP }
+    out[n - 1] = next
+    for back in 1..n {
+        let i = n - 1 - back
+        let at = next - POS_STEP
+        if had[i] is .Some(x) && x < next {
+            at = x
+        } else if i > 0 && had[i - 1] is .Some(below) && below < next - 1 {
+            at = below + (next - below) / 2
+        }
+        out[i] = at
+        next = at
+    }
+    out
+}
+
+/// Note where the tabs of one list are: the Folder, 0 for none, and the position.
+priv fn place_tabs(mut spots: Map<u64, (u64, i64)>, ids: [u64], folder: u64, old: Map<u64, i64>) {
+    let at = place(ids, old)
+    for i in 0..ids.len() { spots.insert(ids[i], (folder, at[i])) }
+}
+
+/// The rows of a valid one-Profile snapshot. Positions stay as in `base` where they can.
+priv fn rows_of(snap: WorkspaceSnapshot, base: Option<ProfileRows>) -> ProfileRows {
+    let old: Map<u64, i64> = Map.new()
+    let rev: i64 = 0
+    if base is .Some(b) {
+        rev = b.rev
+        for r in b.spaces { old.insert(r.id, r.pos) }
+        for r in b.folders { old.insert(r.id, r.pos) }
+        for r in b.tabs { old.insert(r.id, r.pos) }
+        for r in b.archived { old.insert(r.id, r.pos) }
+    }
+    let p = snap.profiles[0]
+    let out = ProfileRows {
+        id: p.id
+        rev
+        profile: ProfileRow {
+            name: p.name.clone(), icon: p.icon.clone(), color: p.color & 0x00FF_FFFF
+            active_space_id: snap.active_space_id, open_secs: snap.open_secs, next_id: snap.next_id
+        }
+    }
+    let spots: Map<u64, (u64, i64)> = Map.new()
+    place_tabs(mut spots, p.favorites, 0, old)
+    let space_pos = place(p.spaces, old)
+    for k in 0..p.spaces.len() {
+        let .Some(si) = snap.spaces.find_index({ s => s.id == p.spaces[k] }) else { continue }
+        let s = snap.spaces[si]
+        out.spaces.push(SpaceRow { id: s.id, pos: space_pos[k], name: s.name.clone(), icon: s.icon.clone(), color: s.color & 0x00FF_FFFF, active_tab: s.active_tab })
+        place_tabs(mut spots, s.pins, 0, old)
+        place_tabs(mut spots, s.today, 0, old)
+        let folder_ids: Vec<u64> = [f.id for f in s.folders]
+        let folder_pos = place(folder_ids, old)
+        for fi in 0..s.folders.len() {
+            let f = s.folders[fi]
+            out.folders.push(FolderRow { id: f.id, space_id: s.id, pos: folder_pos[fi], name: f.name.clone(), open: f.open, parent: if f.parent == 0 { .None } else { .Some(f.parent) } })
+            place_tabs(mut spots, f.pins, f.id, old)
+        }
+    }
+    for t in snap.tabs {
+        let (folder, pos) = spots.get_cloned(t.id) ?? (0u64, 0i64)
+        out.tabs.push(TabRow {
+            id: t.id, space_id: t.space_id, kind: t.kind, folder_id: if folder == 0 { .None } else { .Some(folder) }, pos
+            url: t.url.clone(), canonical_url: t.canonical_url.clone(), title: t.title.clone()
+            scroll_y: if t.scroll_y.is_finite() && t.scroll_y >= 0.0 { t.scroll_y } else { 0.0 }
+            last_viewed_open_secs: t.last_viewed_open_secs
+        })
+    }
+    let archived_ids: Vec<u64> = [a.id for a in snap.archived]
+    let archived_pos = place(archived_ids, old)
+    for i in 0..snap.archived.len() {
+        let a = snap.archived[i]
+        out.archived.push(ArchivedRow { id: a.id, space_id: a.space_id, pos: archived_pos[i], url: a.url.clone(), title: a.title.clone(), archived_at_open_secs: a.archived_at_open_secs })
+    }
+    out
+}
+
+/// The snapshot that rows make, or `None` where they contradict each other or go over a limit.
+priv fn snapshot_of(rows: ProfileRows) -> Option<WorkspaceSnapshot> {
+    let r = rows.profile
+    let p = Profile { id: rows.id, name: r.name.clone(), icon: r.icon.clone(), color: r.color }
+    let snap = WorkspaceSnapshot { active_space_id: r.active_space_id, open_secs: r.open_secs, next_id: r.next_id }
+    let space_at: Map<u64, u64> = Map.new()
+    for s in rows.spaces {
+        space_at.insert(s.id, snap.spaces.len())
+        p.spaces.push(s.id)
+        snap.spaces.push(Space { id: s.id, profile_id: rows.id, name: s.name.clone(), icon: s.icon.clone(), color: s.color, active_tab: s.active_tab })
+    }
+    for f in rows.folders {
+        let si = space_at.get_cloned(f.space_id)?
+        snap.spaces[si].folders.push(Folder { id: f.id, name: f.name.clone(), open: f.open, parent: f.parent ?? 0 })
+    }
+    for t in rows.tabs {
+        let si = space_at.get_cloned(t.space_id)?
+        match t.kind {
+            .Favorite => p.favorites.push(t.id)
+            .Today => snap.spaces[si].today.push(t.id)
+            .Pinned => if t.folder_id is .Some(fid) {
+                let fi = snap.spaces[si].folder_idx(fid)?
+                snap.spaces[si].folders[fi].pins.push(t.id)
+            } else {
+                snap.spaces[si].pins.push(t.id)
+            }
+        }
+        if t.folder_id.is_some() && !(t.kind is .Pinned) { return .None }
+        snap.tabs.push(TabItem {
+            id: t.id, space_id: t.space_id, kind: t.kind, url: sanitize_url(t.url)
+            canonical_url: if t.canonical_url != "" { sanitize_url(t.canonical_url) } else { "" }
+            title: t.title.clone(), scroll_y: if t.scroll_y.is_finite() && t.scroll_y >= 0.0 { t.scroll_y } else { 0.0 }
+            last_viewed_open_secs: t.last_viewed_open_secs
+        })
+    }
+    // The lists have the order now. Tabs themselves go by ID, which is by age.
+    snap.tabs.sort_by_key({ t => t.id })
+    for a in rows.archived {
+        if !space_at.contains(a.space_id) { return .None }
+        snap.archived.push(ArchivedTab { id: a.id, space_id: a.space_id, url: sanitize_url(a.url), title: a.title.clone(), archived_at_open_secs: a.archived_at_open_secs })
+    }
+    for si in 0..snap.spaces.len() { settle_folders(mut snap.spaces[si]) }
+    snap.profiles.push(move p)
+    if !snapshot_fits(snap) || validate_snapshot(snap).is_err() { return .None }
+    .Some(move snap)
+}
+
+priv fn int_of(x: u64) -> bsqlite.OwnedVal { .Int(x.to_i64()) }
+priv fn opt_int_of(x: Option<u64>) -> bsqlite.OwnedVal { if x is .Some(n) { .Int(n.to_i64()) } else { .Null } }
+priv fn text_of(s: str) -> bsqlite.OwnedVal { .Text(str_bytes(s)) }
+
+priv fn cell_id(v: bsqlite.OwnedVal) -> Option<u64> {
+    let id = v.as_i64()?.to_u64()
+    if id == 0 || id > MAX_ENTITY_ID { .None } else { .Some(id) }
+}
+
+/// `None` for a cell that is neither an ID nor NULL.
+priv fn cell_opt_id(v: bsqlite.OwnedVal) -> Option<Option<u64>> {
+    if v is .Null { return .Some(.None) }
+    .Some(.Some(cell_id(v)?))
+}
+
+priv fn cell_text(v: bsqlite.OwnedVal, most: u64) -> Option<str> {
+    let s = v.as_str()?
+    if s.len() > most { .None } else { .Some(move s) }
+}
+
+priv fn cell_color(v: bsqlite.OwnedVal) -> Option<u32> {
+    let n = v.as_i64()?
+    if n < 0 || n > 0x00FF_FFFF { .None } else { .Some(n.to_u32()) }
+}
+
+priv fn profile_of_row(v: Vec<bsqlite.OwnedVal>) -> Option<ProfileRow> {
+    .Some(ProfileRow {
+        name: cell_text(v[2], MAX_NAME_BYTES)?, icon: cell_text(v[3], MAX_ICON_BYTES)?, color: cell_color(v[4])?
+        active_space_id: cell_opt_id(v[5])?, open_secs: v[6].as_i64()?.to_u64(), next_id: v[7].as_i64()?.to_u64()
+    })
+}
+
+priv fn space_of_row(v: Vec<bsqlite.OwnedVal>) -> Option<SpaceRow> {
+    .Some(SpaceRow { id: cell_id(v[0])?, pos: v[1].as_i64()?, name: cell_text(v[2], MAX_NAME_BYTES)?, icon: cell_text(v[3], MAX_ICON_BYTES)?, color: cell_color(v[4])?, active_tab: cell_opt_id(v[5])? })
+}
+
+priv fn folder_of_row(v: Vec<bsqlite.OwnedVal>) -> Option<FolderRow> {
+    let open = v[4].as_i64()?
+    if open != 0 && open != 1 { return .None }
+    .Some(FolderRow { id: cell_id(v[0])?, space_id: cell_id(v[1])?, pos: v[2].as_i64()?, name: cell_text(v[3], MAX_NAME_BYTES)?, open: open == 1, parent: cell_opt_id(v[5])? })
+}
+
+priv fn tab_of_row(v: Vec<bsqlite.OwnedVal>) -> Option<TabRow> {
+    .Some(TabRow {
+        id: cell_id(v[0])?, space_id: cell_id(v[1])?, kind: str_to_kind(cell_text(v[2], 16)?)?, folder_id: cell_opt_id(v[3])?, pos: v[4].as_i64()?
+        url: cell_text(v[5], MAX_URL_BYTES)?, canonical_url: cell_text(v[6], MAX_URL_BYTES)?, title: cell_text(v[7], MAX_TITLE_BYTES)?
+        scroll_y: v[8].as_f64()?, last_viewed_open_secs: v[9].as_i64()?.to_u64()
+    })
+}
+
+priv fn archived_of_row(v: Vec<bsqlite.OwnedVal>) -> Option<ArchivedRow> {
+    .Some(ArchivedRow { id: cell_id(v[0])?, space_id: cell_id(v[1])?, pos: v[2].as_i64()?, url: cell_text(v[3], MAX_URL_BYTES)?, title: cell_text(v[4], MAX_TITLE_BYTES)?, archived_at_open_secs: v[5].as_i64()?.to_u64() })
+}
+
+/// How many rows `table` has. Fails with `Corrupt` over `most` rows, or where the `texts` columns are too much to read.
+priv fn count_rows(mut db: bsqlite.Database, table: str, texts: [str], most: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sizes: Vec<str> = ["LENGTH(CAST($t AS BLOB))" for t in texts]
+    let rs = db.query("SELECT COUNT(*), COALESCE(SUM(${std.text.join(sizes, " + ")}), 0) FROM $table")?
+    if rs.rows.is_empty() { fail bsqlite.Error.Corrupt }
+    let rows = rs.rows[0].vals[0].as_i64() ?? -1
+    let bytes = rs.rows[0].vals[1].as_i64() ?? -1
+    if rows < 0 || rows > most.to_i64() || bytes < 0 || bytes > MAX_SNAPSHOT_BYTES.to_i64() { fail bsqlite.Error.Corrupt }
+    rows.to_u64()
+}
+
+/// The rows of `profile_id`, or `None` where its spaces were never saved in `db`. Rows that make no sense, or are
+/// another Profile's, fail with `Corrupt`.
+priv fn read_rows(mut db: bsqlite.Database, profile_id: u64) -> Option<ProfileRows> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let have = count_rows(mut db, "spaces", ["name", "icon"], MAX_SPACES_PER_PROFILE)?
+    have += count_rows(mut db, "folders", ["name"], MAX_SPACES_PER_PROFILE * MAX_FOLDERS_PER_SPACE)?
+    have += count_rows(mut db, "tabs", ["url", "canonical_url", "title"], MAX_TOTAL_TABS)?
+    have += count_rows(mut db, "archived_tabs", ["url", "title"], MAX_ARCHIVED_TABS)?
+    if count_rows(mut db, "profile", ["name", "icon"], 1)? == 0 {
+        if have != 0 { fail bsqlite.Error.Corrupt }
+        return .None
+    }
+    let head = db.query("SELECT id, rev, name, icon, color, active_space_id, open_secs, next_id FROM profile")?
+    if head.rows[0].vals[0].as_i64() != .Some(profile_id.to_i64()) { fail bsqlite.Error.Corrupt }
+    let rev = head.rows[0].vals[1].as_i64() ?? fail bsqlite.Error.Corrupt
+    let out = ProfileRows { id: profile_id, rev, profile: profile_of_row(head.rows[0].vals) ?? fail bsqlite.Error.Corrupt }
+    for row in db.query("SELECT id, pos, name, icon, color, active_tab FROM spaces ORDER BY pos, id")?.rows {
+        out.spaces.push(space_of_row(row.vals) ?? fail bsqlite.Error.Corrupt)
+    }
+    for row in db.query("SELECT id, space_id, pos, name, open, parent FROM folders ORDER BY pos, id")?.rows {
+        out.folders.push(folder_of_row(row.vals) ?? fail bsqlite.Error.Corrupt)
+    }
+    for row in db.query("SELECT id, space_id, kind, folder_id, pos, url, canonical_url, title, scroll_y, last_viewed_open_secs FROM tabs ORDER BY pos, id")?.rows {
+        out.tabs.push(tab_of_row(row.vals) ?? fail bsqlite.Error.Corrupt)
+    }
+    for row in db.query("SELECT id, space_id, pos, url, title, archived_at_open_secs FROM archived_tabs ORDER BY pos, id")?.rows {
+        out.archived.push(archived_of_row(row.vals) ?? fail bsqlite.Error.Corrupt)
+    }
+    .Some(move out)
+}
+
+/// Write what differs between `was` and `rows`: new and changed rows first, parents before children, then what is
+/// gone, children before parents.
+priv fn write_changes(mut db: bsqlite.Database, was: ProfileRows, rows: ProfileRows) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = rows.profile
+    let _ = db.exec_params(
+        "INSERT INTO profile(id, rev, name, icon, color, active_space_id, open_secs, next_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET rev = excluded.rev, name = excluded.name, icon = excluded.icon, color = excluded.color, active_space_id = excluded.active_space_id, open_secs = excluded.open_secs, next_id = excluded.next_id",
+        [int_of(rows.id), .Int(rows.rev), text_of(r.name), text_of(r.icon), .Int(r.color.to_i64()), opt_int_of(r.active_space_id), int_of(r.open_secs), int_of(r.next_id)],
+    )?
+    let old: Map<u64, u64> = Map.new()
+    for i in 0..was.spaces.len() { old.insert(was.spaces[i].id, i) }
+    let kept: Set<u64> = Set.new()
+    for s in rows.spaces {
+        let _ = kept.insert(s.id)
+        if old.get_cloned(s.id) is .Some(i) && was.spaces[i] == s { continue }
+        let _ = db.exec_params(
+            "INSERT INTO spaces(id, pos, name, icon, color, active_tab) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, name = excluded.name, icon = excluded.icon, color = excluded.color, active_tab = excluded.active_tab",
+            [int_of(s.id), .Int(s.pos), text_of(s.name), text_of(s.icon), .Int(s.color.to_i64()), opt_int_of(s.active_tab)],
+        )?
+    }
+    old = Map.new()
+    for i in 0..was.folders.len() { old.insert(was.folders[i].id, i) }
+    for f in rows.folders {
+        let _ = kept.insert(f.id)
+        if old.get_cloned(f.id) is .Some(i) && was.folders[i] == f { continue }
+        let _ = db.exec_params(
+            "INSERT INTO folders(id, space_id, pos, name, open, parent) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET space_id = excluded.space_id, pos = excluded.pos, name = excluded.name, open = excluded.open, parent = excluded.parent",
+            [int_of(f.id), int_of(f.space_id), .Int(f.pos), text_of(f.name), .Int(if f.open { 1 } else { 0 }), opt_int_of(f.parent)],
+        )?
+    }
+    old = Map.new()
+    for i in 0..was.tabs.len() { old.insert(was.tabs[i].id, i) }
+    for t in rows.tabs {
+        let _ = kept.insert(t.id)
+        if old.get_cloned(t.id) is .Some(i) && was.tabs[i] == t { continue }
+        let _ = db.exec_params(
+            "INSERT INTO tabs(id, space_id, kind, folder_id, pos, url, canonical_url, title, scroll_y, last_viewed_open_secs) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET space_id = excluded.space_id, kind = excluded.kind, folder_id = excluded.folder_id, pos = excluded.pos, url = excluded.url, canonical_url = excluded.canonical_url, title = excluded.title, scroll_y = excluded.scroll_y, last_viewed_open_secs = excluded.last_viewed_open_secs",
+            [int_of(t.id), int_of(t.space_id), text_of(kind_to_str(t.kind)), opt_int_of(t.folder_id), .Int(t.pos), text_of(t.url), text_of(t.canonical_url), text_of(t.title), .Real(t.scroll_y), int_of(t.last_viewed_open_secs)],
+        )?
+    }
+    old = Map.new()
+    for i in 0..was.archived.len() { old.insert(was.archived[i].id, i) }
+    let kept_archived: Set<u64> = Set.new()
+    for a in rows.archived {
+        let _ = kept_archived.insert(a.id)
+        if old.get_cloned(a.id) is .Some(i) && was.archived[i] == a { continue }
+        let _ = db.exec_params(
+            "INSERT INTO archived_tabs(id, space_id, pos, url, title, archived_at_open_secs) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET space_id = excluded.space_id, pos = excluded.pos, url = excluded.url, title = excluded.title, archived_at_open_secs = excluded.archived_at_open_secs",
+            [int_of(a.id), int_of(a.space_id), .Int(a.pos), text_of(a.url), text_of(a.title), int_of(a.archived_at_open_secs)],
+        )?
+    }
+    for a in was.archived { if !kept_archived.contains(a.id) { let _ = db.exec_params("DELETE FROM archived_tabs WHERE id = ?", [int_of(a.id)])? } }
+    for t in was.tabs { if !kept.contains(t.id) { let _ = db.exec_params("DELETE FROM tabs WHERE id = ?", [int_of(t.id)])? } }
+    for f in was.folders { if !kept.contains(f.id) { let _ = db.exec_params("DELETE FROM folders WHERE id = ?", [int_of(f.id)])? } }
+    for s in was.spaces { if !kept.contains(s.id) { let _ = db.exec_params("DELETE FROM spaces WHERE id = ?", [int_of(s.id)])? } }
+}
+
+/// Bring `db` to `snap` in one transaction and return the rows it has then. `known` are the rows of the last save or
+/// load, compared with only while the database is still at that save. Otherwise the ones there are read first.
+priv fn save_snapshot_tx(mut db: bsqlite.Database, snap: WorkspaceSnapshot, known: Option<ProfileRows>) -> ProfileRows needs { std.sys.Fs } fails { bsqlite.Error } {
+    let profile_id = snap.profiles[0].id
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> ProfileRows {
+        let at = tx.query_params("SELECT rev FROM profile WHERE id = ?", [int_of(profile_id)])?
+        let rev: Option<i64> = if at.rows.is_empty() { .None } else { at.rows[0].vals[0].as_i64() }
+        let base: Option<ProfileRows> = if known is .Some(k) && rev == .Some(k.rev) { .Some(k.clone()) } else { read_rows(mut tx, profile_id)? }
+        let rows = rows_of(snap, base)
+        rows.rev = rows.rev.wrapping_add(1)
+        write_changes(mut tx, base ?? ProfileRows { id: profile_id, rev: 0, profile: rows.profile.clone() }, rows)?
+        rows
+    })?
+}
+
+// ---------------------------------------------------------------------------
 // Lazy multi-profile disk store (`ProfileDiskStore`)
 // ---------------------------------------------------------------------------
 
-/// Coordinates lazy loading and atomic persistence of `profiles.json`, per-profile `spaces.json`,
-/// and per-profile `profile.sqlite`.
+/// Coordinates lazy loading and atomic persistence of `profiles.json` and per-profile `profile.sqlite`.
 pub struct ProfileDiskStore {
     pub root: str
     pub registry: ProfileRegistry = ProfileRegistry {}
-    /// Profiles whose `spaces.json` has been loaded into the in-memory `Workspace`.
+    /// Profiles whose spaces have been loaded into the in-memory `Workspace`.
     pub loaded_profiles: Vec<u64> = []
     /// Profiles whose `profile.sqlite` has been opened during this session.
     pub opened_dbs: Vec<u64> = []
     /// Profiles whose cookie/storage writeback is blocked after a failed load or seed, so an
     /// error never overwrites valid data on disk.
     pub blocked_writeback: Vec<u64> = []
+    /// What `profile.sqlite` has of the spaces of each Profile saved or loaded, so a save writes only what changed.
+    priv known: Vec<ProfileRows> = []
 }
 
 priv fn mark_once(mut xs: Vec<u64>, id: u64) {
@@ -712,17 +1129,34 @@ pub fn Workspace.profile_snapshot(w: Workspace, profile_id: u64) -> Option<Works
     .Some(move snap)
 }
 
-/// Persist `profiles/<profile_id>/spaces.json` atomically without secrets or cookies.
+priv fn note_rows(mut known: Vec<ProfileRows>, move rows: ProfileRows) {
+    let id = rows.id
+    known.retain({ r => r.id != id })
+    known.push(move rows)
+}
+
+/// Persist `profile_id`'s spaces, folders and tabs in its `profile.sqlite`, without secrets, in one transaction that
+/// writes only the rows that changed. Where none did, the database isn't opened.
 pub fn ProfileDiskStore.save_profile_spaces(mut s: ProfileDiskStore, w: Workspace, profile_id: u64) -> bool needs { std.sys.Fs } {
+    s.save_spaces(w, profile_id, false)
+}
+
+/// With `synced` the rows are on the disk itself when this returns true, and a power cut can't take them back. Other
+/// saves may lose the last one then, never part of one.
+priv fn ProfileDiskStore.save_spaces(mut s: ProfileDiskStore, w: Workspace, profile_id: u64, synced: bool) -> bool needs { std.sys.Fs } {
     if s.root == "" || s.is_writeback_blocked(profile_id) { return false }
     let .Some(snap) = w.profile_snapshot(profile_id) else { return false }
-    let text = match encode_snapshot(snap) {
-        .Ok(t) => t,
-        .Err(_) => return false,
-    }
-    let ok = write_text_atomic(spaces_json_path(s.root, profile_id), text)
-    if ok { mark_once(mut s.loaded_profiles, profile_id) }
-    ok
+    if !snapshot_fits(snap) || validate_snapshot(snap).is_err() { return false }
+    let known: Option<ProfileRows> = if s.known.find_index({ r => r.id == profile_id }) is .Some(i) { .Some(s.known[i].clone()) } else { .None }
+    if known is .Some(k) && rows_of(snap, known) == k && (std.sys.Fs.exists(profile_db_path(s.root, profile_id)) ?? false) { return true }
+    mark_once(mut s.opened_dbs, profile_id)
+    let db = open_profile_db(s.root, profile_id) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    if synced && ((try db.exec("PRAGMA synchronous=FULL")).is_err() || (try db.exec("PRAGMA fullfsync=ON")).is_err()) { return false }
+    let rows = save_snapshot_tx(mut db, snap, known) catch { _ => return false }
+    note_rows(mut s.known, move rows)
+    mark_once(mut s.loaded_profiles, profile_id)
+    true
 }
 
 /// Persist top-level `profiles.json`, preserving metadata for Profiles that have not been lazily
@@ -766,8 +1200,8 @@ pub fn ProfileDiskStore.save_registry(mut s: ProfileDiskStore, w: Workspace) -> 
     true
 }
 
-/// Save `spaces.json` for every currently loaded non-private Profile in `w`, and ONLY publish
-/// `profiles.json` when all snapshot writes succeed (keeps prior registry intact on failure).
+/// Save the spaces of every currently loaded non-private Profile in `w`, and ONLY publish
+/// `profiles.json` when all of those saves succeed (keeps prior registry intact on failure).
 pub fn ProfileDiskStore.save_all_loaded(mut s: ProfileDiskStore, w: Workspace) -> bool needs { std.sys.Fs } {
     if s.root == "" { return false }
     for pi in 0..w.profiles.len() {
@@ -785,19 +1219,51 @@ priv fn workspace_has_folder_id(w: Workspace, fid: u64) -> bool {
     false
 }
 
-/// Lazily load ONLY `profile_id`'s `spaces.json` into `w` without touching any other Profile's
-/// files or SQLite database. Validates all IDs & Profile ownership BEFORE mutating `w` so corrupt
-/// or conflicting snapshots can never mix Profiles or overwrite existing Spaces.
-pub fn ProfileDiskStore.load_profile_into(mut s: ProfileDiskStore, mut w: Workspace, profile_id: u64) -> ProfileLoad needs { std.sys.Fs } {
-    if s.loaded_profiles.contains(profile_id) && w.profile_idx(profile_id).is_some() { return .Loaded }
+priv enum SpacesRead {
+    Missing
+    /// From `profile.sqlite`, or from a `spaces.json` that is still to be moved there.
+    Found { part: Workspace, legacy: bool }
+    Corrupt
+}
+
+/// The spaces of `profile_id` from its `profile.sqlite`, or from the `spaces.json` of an older version where the
+/// database has none. A Profile with neither gets no database by being asked for.
+priv fn ProfileDiskStore.read_spaces(mut s: ProfileDiskStore, profile_id: u64) -> SpacesRead needs { std.sys.Fs } {
+    let there = match (try std.sys.Fs.stat(profile_db_path(s.root, profile_id))) {
+        .Ok(_) => true
+        .Err(e) => if e.kind is .NotFound { false } else { return .Corrupt }
+    }
+    if there {
+        mark_once(mut s.opened_dbs, profile_id)
+        let db = open_profile_db(s.root, profile_id) catch { _ => return .Corrupt }
+        defer bsqlite.Database.close(move db)
+        if (read_rows(mut db, profile_id) catch { _ => return .Corrupt }) is .Some(rows) {
+            let .Some(snap) = snapshot_of(rows) else { return .Corrupt }
+            note_rows(mut s.known, rows.clone())
+            return .Found { part: Workspace.from_snapshot(snap), legacy: false }
+        }
+    }
     let text = match read_text_checked(spaces_json_path(s.root, profile_id), MAX_SNAPSHOT_BYTES) {
         .Missing => return .Missing
         .Error => return .Corrupt
         .Text(t) => t
     }
-    let part = match decode_workspace(text) {
-        .Ok(p) => p,
-        .Err(_) => return .Corrupt,
+    match decode_workspace(text) {
+        .Ok(part) => .Found { part, legacy: true }
+        .Err(_) => .Corrupt
+    }
+}
+
+/// Lazily load ONLY `profile_id`'s spaces into `w` without touching any other Profile's files or
+/// SQLite database. A `spaces.json` of an older version is moved into `profile.sqlite` on the way, and
+/// stays where it is if it is corrupt or can't be moved. Validates all IDs & Profile ownership BEFORE mutating `w` so corrupt
+/// or conflicting snapshots can never mix Profiles or overwrite existing Spaces.
+pub fn ProfileDiskStore.load_profile_into(mut s: ProfileDiskStore, mut w: Workspace, profile_id: u64) -> ProfileLoad needs { std.sys.Fs } {
+    if s.loaded_profiles.contains(profile_id) && w.profile_idx(profile_id).is_some() { return .Loaded }
+    let (part, legacy) = match s.read_spaces(profile_id) {
+        .Missing => return .Missing
+        .Corrupt => return .Corrupt
+        .Found { part, legacy } => (part, legacy)
     }
     // Strict single-profile & collision validation BEFORE mutating `w`.
     if part.profiles.len() != 1 || part.profiles[0].id != profile_id || part.profiles[0].is_private {
@@ -820,6 +1286,13 @@ pub fn ProfileDiskStore.load_profile_into(mut s: ProfileDiskStore, mut w: Worksp
     for a in part.archived {
         if !part_spaces.contains(a.space_id) { return .Corrupt }
         if w.archived.any({ x => x.id == a.id }) { return .Corrupt }
+    }
+
+    // While writeback is blocked the file isn't moved, and is read as it is.
+    if !(legacy && s.is_writeback_blocked(profile_id)) {
+        if legacy && !s.save_spaces(part, profile_id, true) { return .Corrupt }
+        // The spaces are committed to `profile.sqlite`, now or by a run that ended before it got to this.
+        let _ = try std.sys.Fs.remove(spaces_json_path(s.root, profile_id))
     }
 
     // Validation passed: merge atomically into `w`, preserving validated last_space_id and setting
@@ -845,7 +1318,7 @@ pub fn ProfileDiskStore.load_profile_into(mut s: ProfileDiskStore, mut w: Worksp
     .Loaded
 }
 
-/// Lazily build a startup `Workspace` from `profiles.json` + ONLY the active Profile's `spaces.json`.
+/// Lazily build a startup `Workspace` from `profiles.json` + ONLY the active Profile's spaces.
 /// Inactive Profiles stay unloaded (metadata remains in `s.registry.index`).
 /// Returns `None` if the active Profile's snapshot is missing or corrupt.
 pub fn ProfileDiskStore.load_startup_workspace(mut s: ProfileDiskStore) -> Option<Workspace> needs { std.sys.Fs } {
