@@ -74,7 +74,7 @@
       await tool('browser_navigate','ferries.example',async () => { addr.textContent = 'ferries.example'; step('open'); await wait(650); step('there'); });
       await tool('browser_snapshot','12 elements');
       await tool('browser_click','“Fri 19”',async () => { await press('fri'); step('friday'); });
-      await say('it','Three sailings. The 07:30 is before breakfast and the 13:20 is full.');
+      await say('it','There are three sailings. The 07:30 leaves before breakfast and the 13:20 is full, so I’ll take the 09:55.');
       await tool('browser_click','“09:55”',async () => { await press('nine'); step('chosen'); await wait(500); });
       await tool('browser_click','“Hold 2 seats”',async () => { await press('hold'); await wait(150); step('asked'); });
       const hand = add(el('div','tool hand'));
@@ -104,7 +104,7 @@
       await tool('browser_type','the code',async () => { for (const [i,box] of [...site.querySelectorAll('.boxes i')].entries()) { box.textContent = CODE[i]; await wait(90); } });
       await tool('browser_click','“Confirm”',async () => { await wait(200); step('held'); });
       step('sail');
-      await say('it','Done. Two seats on the 09:55, held until Thursday. I haven’t paid for anything.');
+      await say('it','I’m holding two seats on the 09:55 until Thursday. Nothing is paid yet.');
       listen(false,true);
     } catch (e) { if (e!==STOP) throw e; }
   }
