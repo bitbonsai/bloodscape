@@ -285,12 +285,14 @@ blood-browser                 one browser context for each Profile
 - **Site icons.** When a page has loaded, the window reads which icons its document names and asks the page's own process for the best one with `Page.bloodscapeIcon`. That request goes through the Profile's network process like a picture of the page, with its Shields, and with cookies only for the page's own origin. The window takes at most 256 KiB and 262,144 pixels, makes a PNG of at most 64×64 of it, and keeps that by origin in the Profile's `profile.sqlite`, 512 of them at most. Clearing a site's data clears its icon. `pkg/shell/favicon.blood` has all of it, `pkg/app/cdp_icon.blood` the request.
 - **Where links open.** `pkg/shell/routing.blood` has the rules: those about the destination come first, then those about the app a link comes from, then a default. They lead to a Space of a Profile, as a tab, a Peek or a Drop, and are kept in `routing.json` beside the Profiles, without those for private Profiles. macOS names the app that sent a link. In a page the window asks what is under the pointer before the page hears of a click, but only for Shift+click or when a rule or default could matter, so a routed link is never requested by the wrong Profile.
 - **Peek and Drop.** `pkg/shell/over.blood` shows a page on a card over the window. It is a third pane beside the two of Split View, with a compositor of its own and a page process in the Profile it will open in. The workspace doesn't know of it, so nothing of it is saved. Closing it ends both, and "Open in tab" hands the living page to a new tab.
-- **Glass.** In a real window of macOS the sidebar is a hole in the window's background with a thin tint, and `pkg/ui` puts an `NSVisualEffectView` behind it. The probe and other systems draw the window's gradient there.
+- **Glass.** In a real window of macOS everything around the page is one surface: a hole in the window's background with a thin tint over it, and `pkg/ui` puts an `NSVisualEffectView` behind all of it. Only the page's card is solid. The probe and other systems draw the window's gradient there.
+- **Icons.** `icons` has them as SVG paths, the same on every system. The shell strokes them on the GPU at the window's scale, so no picture of them is kept.
 - **DevTools.** The drawer uses the same pipes as the rest of the window, and subscribes to nothing while it's closed.
 
 | Package | Job |
 |---|---|
 | `shell` | The window, its input, tabs, DevTools and Reader Mode |
+| `icons` | The window's icons as paths |
 | `compositor` | The layer tree and its Metal drawing |
 | `workspace` | Profiles, Spaces, tabs and what is saved of them |
 | `media`, `audio`, `pdf` | Video, sound and PDF pages, through macOS |

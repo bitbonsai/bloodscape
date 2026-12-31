@@ -535,22 +535,28 @@ priv fn glass_width(s: Scene) -> f32 {
     if sh.items[0].spec.kind is .Standard { toolbar: .Unified { sidebar_w }, .. } { sidebar_w } else { -1.0 }
 }
 
-test "in a real window of macOS the glass is as wide as the sidebar, also on its way, and elsewhere there is none" {
+test "in a real window of macOS all of it is glass, whatever the sidebar does, and elsewhere there is none" {
     let s = windowed()
     assert glass_width(s) == 0.0
     s.setup.glass = true
-    assert glass_width(s) == SIDEBAR
+    assert glass_width(s) >= 10_000.0
     s.slide_sidebar()
     let t: u64 = 1_000_000_000
     s.step_sidebar(t)
     s.step_sidebar(t + TICK * 4)
-    assert s.sidebar_shown() > 0.0 && s.sidebar_shown() < SIDEBAR && glass_width(s) == s.sidebar_shown()
+    assert s.sidebar_shown() > 0.0 && s.sidebar_shown() < SIDEBAR && glass_width(s) >= 10_000.0
     let later = t + TICK * 4
     let _ = come_to_rest(mut s, mut later)
-    assert glass_width(s) == 0.0
+    assert glass_width(s) >= 10_000.0
 }
 
-test "what is behind the window shows through the sidebar on glass, and nowhere else" {
+/// The green of the pixel at `x`, `y` in points, of a picture `w` pixels wide.
+priv fn green_at(px: Vec<u8>, w: u64, x: f32, y: f32) -> i64 {
+    let k = w.to_f32() / 1200.0
+    px[((y * k).to_u64() * w + (x * k).to_u64()) * 4 + 1].to_i64()
+}
+
+test "what is behind the window shows through all around the page as one surface, and not through the page" {
     if !(std.os.target() is .MacOs) { return }
     provide { ui.WindowHost } {
         let shots: Vec<Vec<u8>> = []
@@ -564,12 +570,94 @@ test "what is behind the window shows through the sidebar on glass, and nowhere 
             wide = w
             shots.push(move px)
         }
-        let k = wide.to_f32() / 1200.0
-        // An empty part of the sidebar. The host stands in for the desktop with something dark.
-        let at: fn(f32, f32, f32, u64) -> u64 = { x, y, k, wide => ((y * k).to_u64() * wide + (x * k).to_u64()) * 4 + 1 }
-        let side = at(4.0, 600.0, k, wide)
-        assert shots[1][side].to_i64() < shots[0][side].to_i64() - 15 && shots[1][side] > 60
-        // The frame above the page and at its right is as it was.
-        for (x, y) in [(700.0f32, 3.0f32), (1197.0, 600.0)] { let i = at(x, y, k, wide); assert shots[0][i] == shots[1][i] }
+        // The host stands in for the desktop with something dark. The sidebar, the frame above the page, at its right and below it.
+        for (x, y) in [(4.0f32, 600.0f32), (700.0, 3.0), (1197.0, 600.0), (700.0, 861.0)] { assert green_at(shots[1], wide, x, y) < green_at(shots[0], wide, x, y) - 40 }
+        // No seam where the sidebar ends, above the page and below it.
+        for y in [3.0f32, 25.0, 46.0, 861.0] { assert (green_at(shots[1], wide, SIDEBAR - 2.0, y) - green_at(shots[1], wide, SIDEBAR + 2.0 - (if y == 25.0 { 3.0 } else { 0.0 }), y)).abs() <= 2 }
+        for (x, y) in [(500.0f32, 300.0f32), (900.0, 700.0)] { assert green_at(shots[0], wide, x, y) == green_at(shots[1], wide, x, y) }
+    }
+}
+
+test "the page's picture is cut to its card's round corners, all four of them" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost } {
+        for corners in [CARD, 20.0] {
+            let s = windowed()
+            s.follow_system = false
+            let _ = s.set_theme(.Dark)
+            s.look.corners = corners
+            let r = s.page_rect()
+            // Something to show, which is white on every other four pixels.
+            s.shown = .Some((r.w, r.h))
+            s.page_slot_live = true
+            let (px, w, _) = pixels_of(mut s)
+            let brightest: fn(Vec<u8>, u64, f32, f32) -> i64 = { px, w, x, y =>
+                let most: i64 = 0
+                for i in 0u64..12 { most = std.num.max(most, green_at(px, w, x + i.to_f32() * 0.5 - 3.0, y)) }
+                most
+            }
+            assert brightest(px, w, r.x + r.w / 2.0, r.y + r.h / 2.0) > 200
+            for (x, y) in [(r.x + 0.75, r.y + 0.75), (r.x + r.w - 0.75, r.y + 0.75), (r.x + 0.75, r.y + r.h - 0.75), (r.x + r.w - 0.75, r.y + r.h - 0.75)] {
+                assert green_at(px, w, x, y) < 70
+            }
+        }
+    }
+}
+
+test "the location bar is as round as the page below it, and both follow the window's own corners" {
+    let s = windowed()
+    assert s.look.corners == CARD && CARD + FRAME == WINDOW_CORNER && s.bar_round() == CARD
+    // The frame is as wide on every side of the page that is at the window's edge.
+    let r = s.page_rect()
+    assert 1200.0 - r.x - r.w == FRAME && 864.0 - r.y - r.h == FRAME && r.y == TOP
+    for corners in [0.0f32, 6.0, 20.0] {
+        s.look.corners = corners
+        assert s.bar_round() == std.f32.min(corners, BAR / 2.0)
+    }
+}
+
+test "Aa and the zoom are at the right end of the bar, and the address stays in the middle" {
+    for (zoom, reader) in [(100u32, true), (150u32, false), (150u32, true), (100u32, false)] {
+        let s = at("https://a.example/")
+        does(mut s, .Changed(ui.WindowInfo { w: 1200.0, h: 864.0, scale: 2.0, focused: true }))
+        s.leave_bar()
+        s.browser.set_zoom(zoom)
+        if reader { s.browser.page.reader = .Some(Article { id: 7, title: "Words" }) }
+        let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+        defer w.close()
+        step(mut w, s)
+        let .Some(all) = w.rect_of(bar_id()) else { assert false; return }
+        let .Some(room) = w.rect_of(bar_id().child("where")) else { assert false; return }
+        assert (room.x + room.w / 2.0 - all.x - all.w / 2.0).abs() <= 0.51
+        let last = if zoom != 100 { "zoom_badge" } else { "reader" }
+        if reader || zoom != 100 {
+            let .Some(end) = w.rect_of(bar_id().child(last)) else { assert false; return }
+            assert (end.x + end.w + BAR_PAD - all.x - all.w).abs() <= 0.01
+        }
+    }
+}
+
+test "an icon has the colour it is given" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost } {
+        for a in [Appearance.Dark, Appearance.Light] {
+            let s = windowed()
+            s.follow_system = false
+            let _ = s.set_theme(a)
+            let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+            defer w.close()
+            step(mut w, s)
+            let .Some(r) = w.rect_of(sidebar_id().child("lights").child("sidebar").child("icon")) else { assert false; return }
+            assert r.w == ICON && r.h == ICON
+            let (px, wide, _) = pixels_of(mut s)
+            let (low, high): (i64, i64) = (255, 0)
+            for y in 0u64..34 { for x in 0u64..34 {
+                let g = green_at(px, wide, r.x + x.to_f32() * 0.5, r.y + y.to_f32() * 0.5)
+                low = std.num.min(low, g)
+                high = std.num.max(high, g)
+            } }
+            // Its ink, or nearly, on what is behind it.
+            if a is .Dark { assert high >= 225 && low <= 45 } else { assert low <= 40 && high >= 220 }
+        }
     }
 }
