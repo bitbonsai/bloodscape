@@ -1,17 +1,20 @@
 # Plans
 
 ## Active
+Nothing right now.
 
 ## Planned
-- Landing page: copy the UI Lab's browser into `landing/demo/` again once it settles. Its new version opens the command bar with ⌘T and DevTools with ⌘K, while the page and the app still say ⌘K for the command bar
-- Landing page: the DevTools section has the UI Lab's Console. Add Elements with editing and `Copy Diff`, and Network, once Mauricio's design for them is done
+- App: ⌘T for the command bar and ⌘K for DevTools before release, as the UI Lab and the landing page show them. `main` still has ⌘K for the command bar
 - `apps/web/content/docs/mcp*.mdx`: use the `browser_*` tool names, as `docs/MCP.md` does
 - Landing page: try it in Safari and on a real phone, and check the sound against the film by ear
 - First GitHub release. Both Download buttons go to `releases/latest`, which doesn't exist yet
 
 ## Recently shipped
+- Landing page: DevTools section and browser demo copied from the UI Lab at `d2e9fc1b`, with JavaScript in colour. The demo keeps the real sites
+- App: "Install Command Line Tool", and a line about it below the terminal on the landing page
+- Landing page: charts as blood and chrome, plainer texts, links that fill, an MCP command that works from the app
+- Memory with both windows open: 168 MiB against Chrome's 297 (`bench/mac.py --only shown`)
 - Landing page redesign, with `docs/MCP.md` and `docs/benchmarks/bench5.md` brought up to date with it
-- Landing page `landing/site.html` below the older hero, in the order of myarc.dev
 - README with logo and shields, and docs that describe Bloodscape and its window
 - Benchmark 5: the engine against Chrome without a window (`docs/benchmarks/bench5.md`)
 

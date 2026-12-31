@@ -1,4 +1,4 @@
-// The page below the hero: the bar, the race, the terminal and the console.
+// The page below the hero: the bar, the race, the terminal and DevTools.
 (() => {
   'use strict';
   const $ = sel => document.querySelector(sel);
@@ -8,27 +8,75 @@
   }
 
   // ⌘K belongs to the window in the picture while that is on screen.
-  const demo = $('#browser iframe');
+  const demo = $('#browser iframe'), dev = $('#devtools iframe');
   // The frame does the blurring for the window in it, so it follows Blur and Roundness in that window's Settings.
-  function glass() {
-    const inside = demo.contentDocument, win = inside?.querySelector('.window');
+  function glass(frame) {
+    const inside = frame.contentDocument, win = inside?.querySelector('.window');
     if (!win) return;
     const follow = () => {
-      demo.style.setProperty('--blur', getComputedStyle(win).getPropertyValue('--blur'));
-      demo.style.borderRadius = getComputedStyle(win).borderRadius;
+      frame.style.setProperty('--blur', getComputedStyle(win).getPropertyValue('--blur'));
+      frame.style.borderRadius = getComputedStyle(win).borderRadius;
     };
     const watch = new MutationObserver(follow);
     for (const el of [inside.documentElement, inside.body, win]) watch.observe(el, {attributes:true, attributeFilter:['style','class']});
     follow();
   }
-  demo.addEventListener('load', glass);
-  if (demo.contentDocument?.readyState==='complete') glass();
+  // DevTools from the UI Lab colours HTML only. This adds JavaScript: the console and what is typed there, responses, and objects.
+  // Highlights lie over the text and leave its nodes alone. Browsers without them show it in one colour.
+  const token = /(?<note>\/\/.*|\/\*[^]*?\*\/)|(?<text>"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|`(?:\\.|[^`\\])*`?)|(?<number>(?<![\w$])\d[\d.]*)|(?<word>(?<![\w$.])(?:async|await|break|case|catch|class|const|continue|default|delete|do|else|export|extends|false|finally|for|from|function|if|import|in|instanceof|let|new|null|of|return|super|switch|this|throw|true|try|typeof|undefined|var|void|while|yield)(?![\w$]))|(?<name>[\w$-]+(?=:)|[\w$]+(?=\())/g;
+  const colours = {note:'#b9adb9', text:'#a7e6be', number:'#ffcf80', word:'#dfbaff', name:'#93caff'};
+  function colour(frame) {
+    const study = frame.contentDocument?.querySelector('#devStudy');
+    study?.addEventListener('load', () => {
+      const win = study.contentWindow, doc = study.contentDocument, input = doc.querySelector('#prompt input');
+      if (!win.Highlight || !input || doc.querySelector('#prompt-copy')) return;
+      const style = doc.createElement('style'), typed = doc.createElement('span');
+      style.textContent = Object.entries(colours).map(([kind,c]) => `::highlight(js-${kind}){color:${c}}`).join('') + `
+        #prompt{position:relative}
+        #prompt input{padding:0;-webkit-text-fill-color:transparent;caret-color:var(--text)}
+        #prompt input::placeholder{-webkit-text-fill-color:var(--muted)}
+        #prompt-copy{position:absolute;overflow:hidden;white-space:pre;pointer-events:none;color:var(--text);font:13px var(--mono)}`;
+      doc.head.append(style);
+      typed.id = 'prompt-copy';
+      typed.ariaHidden = 'true';
+      input.after(typed);
+      const paint = () => {
+        // An input can't hold colours, so its text is clear and this copy lies on it.
+        typed.textContent = input.value;
+        Object.assign(typed.style, {left:input.offsetLeft+'px', top:input.offsetTop+'px', width:input.offsetWidth+'px', lineHeight:input.offsetHeight+'px'});
+        typed.scrollLeft = input.scrollLeft;
+        const found = Object.fromEntries(Object.keys(colours).map(kind => [kind, new win.Highlight()]));
+        const nodes = [typed.firstChild];
+        for (const {firstChild:asked, childNodes:[,answer]} of doc.querySelectorAll('.consoleLine > span')) nodes.push(asked, answer?.nodeType===3 && !isNaN(answer.data) && answer);
+        for (const box of doc.querySelectorAll('.jsonTree, .netContent')) {
+          const walk = doc.createTreeWalker(box, 4);
+          while (walk.nextNode()) if (!walk.currentNode.parentElement.closest('[class^=hl-]')) nodes.push(walk.currentNode);
+        }
+        for (const node of nodes) for (const m of node ? node.data.matchAll(token) : []) {
+          const range = doc.createRange();
+          range.setStart(node, m.index);
+          range.setEnd(node, m.index+m[0].length);
+          found[Object.keys(colours).find(kind => m.groups[kind]!==undefined)].add(range);
+        }
+        for (const kind in found) win.CSS.highlights.set('js-'+kind, found[kind]);
+      };
+      const watch = new MutationObserver(paint);
+      for (const id of ['#log','#requests']) watch.observe(doc.querySelector(id), {childList:true, subtree:true});
+      for (const type of ['input','keydown','scroll','focus']) input.addEventListener(type, () => win.requestAnimationFrame(paint));
+      paint();
+    });
+  }
+  for (const frame of [demo,dev]) {
+    const ready = () => { glass(frame); colour(frame); };
+    frame.addEventListener('load', ready);
+    if (frame.contentDocument?.readyState==='complete') ready();
+  }
   addEventListener('keydown', e => {
     if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase()!=='k') return;
-    const r = demo.getBoundingClientRect(), inside = demo.contentDocument;
-    if (r.bottom<200 || r.top>innerHeight-120 || !inside?.body) return;
+    const frame = [demo,dev].find(f => { const r = f.getBoundingClientRect(); return r.bottom>=200 && r.top<=innerHeight-120; }), inside = frame?.contentDocument;
+    if (!inside?.body) return;
     e.preventDefault();
-    demo.contentWindow.focus();
+    frame.contentWindow.focus();
     inside.body.dispatchEvent(new KeyboardEvent('keydown', {key:'k', metaKey:true, bubbles:true}));
   });
 
@@ -112,59 +160,24 @@
     setTimeout(() => label.textContent = 'Copy', 1600);
   };
 
-  // The console. Its page is a sandboxed frame that runs the line and answers with what came out.
-  const dev = $('.dev'), sample = dev.querySelector('iframe'), output = dev.querySelector('.lines');
-  const prompt = dev.querySelector('form'), field = prompt.querySelector('input'), waiting = [], past = [];
-  let ready = false, at = 0, touched = false;
-  function print(kind, text) {
-    const line = document.createElement('div');
-    line.className = kind;
-    line.textContent = text;
-    output.append(line);
-    while (output.children.length>200) output.firstChild.remove();
-    output.scrollTop = output.scrollHeight;
+  // The same window again, with DevTools open and the headline picked.
+  function inspect() {
+    const lab = dev.contentWindow, doc = dev.contentDocument, study = doc?.querySelector('#devStudy');
+    if (!study || study.src) return;
+    // DevTools takes the keyboard when it loads, and picking a node scrolls to it. Neither may move a visitor who is elsewhere on the page.
+    const had = document.activeElement;
+    dev.inert = true;
+    study.addEventListener('load', () => {
+      const tools = study.contentWindow, nodes = tools.Element.prototype, scroll = nodes.scrollIntoView;
+      nodes.scrollIntoView = () => {};
+      tools.document.querySelectorAll('.dt-tab')[2].click();
+      tools.selectNode(tools.document.querySelector('#pageRoot h1'));
+      requestAnimationFrame(() => requestAnimationFrame(() => { nodes.scrollIntoView = scroll; }));
+      dev.inert = false;
+      if (document.activeElement===dev) { dev.blur(); if (had && had!==document.body) had.focus({preventScroll:true}); }
+    }, {once:true});
+    lab.eval(`dense.checked = false; dense.onchange(); spaces[0].pins = ['Calendar']; switchSpace(0); show('devtools');`);
   }
-  function run(code) {
-    print('in', code);
-    if (ready) sample.contentWindow.postMessage({run:code}, '*'); else waiting.push(code);
-  }
-  addEventListener('message', e => {
-    if (e.source!==sample.contentWindow) return;
-    if (e.data.kind!=='ready') return print(String(e.data.kind), String(e.data.text));
-    ready = true;
-    for (const code of waiting.splice(0)) sample.contentWindow.postMessage({run:code}, '*');
-  });
-  sample.contentWindow.postMessage({hello:true}, '*');
-  prompt.onsubmit = e => {
-    e.preventDefault();
-    const code = field.value.trim();
-    if (!code) return;
-    at = past.push(code);
-    field.value = '';
-    run(code);
-  };
-  field.oninput = () => { touched = true; };
-  field.onkeydown = e => {
-    if (!past.length || (e.key!=='ArrowUp' && e.key!=='ArrowDown')) return;
-    e.preventDefault();
-    at = Math.max(0, Math.min(past.length, at+(e.key==='ArrowUp'?-1:1)));
-    field.value = past[at] ?? '';
-  };
-  for (const b of document.querySelectorAll('.try button')) b.onclick = () => { touched = true; run(b.textContent); };
-  $('#wipe').onclick = () => { output.replaceChildren(); field.focus({preventScroll:true}); };
-  $('#dock').onclick = e => {
-    const right = dev.dataset.side==='bottom';
-    dev.dataset.side = right ? 'right' : 'bottom';
-    e.currentTarget.ariaLabel = right ? 'Dock at the bottom' : 'Dock at the right';
-    e.currentTarget.querySelector('path').setAttribute('d', 'M3 3h14v14H3Z'+(right?'M3 12h14':'M12 3v14'));
-  };
-  // The first line types itself, unless the visitor is quicker.
-  whenSeen(dev, async () => {
-    const code = "document.querySelector('h1').textContent";
-    if (still) return run(code);
-    for (let i=1; i<=code.length && !touched; i++) { field.value = code.slice(0,i); await new Promise(ok => setTimeout(ok,28)); }
-    if (touched) return;
-    await new Promise(ok => setTimeout(ok,260));
-    if (!touched && field.value===code) { field.value = ''; run(code); }
-  });
+  dev.addEventListener('load', inspect);
+  if (dev.contentDocument?.readyState==='complete') inspect();
 })();
