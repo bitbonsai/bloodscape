@@ -839,3 +839,130 @@ test "what the window says over the page stays clear of the drawer" {
         assert toast.x + toast.w <= d.x || d.x + d.w <= toast.x || toast.y + toast.h <= d.y || d.y + d.h <= toast.y
     }
 }
+
+priv fn agent_copy() -> AgentCopy {
+    AgentCopy {
+        url: "https://a.example/shop?id=7", label: "<a.cta>", path: "#main > a:nth-of-type(2)"
+        html: "<div class=\"card\"><a class=\"cta\" href=\"/buy\">Go</a><p>One</p></div>"
+        blocks: [
+            StyleBlock { id: 0, selector: "element.style", decls: parse_decls("top: 1px;") }
+            StyleBlock { id: 20, selector: ".cta", source: "a.css", wraps: ["@media print"], before: parse_decls("color: red;"), decls: parse_decls("color: blue;") }
+        ]
+    }
+}
+
+test "Copy for agent has the page, the element, its markup, its rules and its edits" {
+    let a = agent_copy()
+    a.diff = [NodeDiff { label: "<p>", before: "<p>One</p>", after: "<p>Two</p>" }]
+    let text = agent_text(a)
+    assert text.starts_with("Page: https://a.example/shop?id=7\nElement: `<a.cta>`\nSelector: `#main > a:nth-of-type(2)`\n\n## HTML\n\n```html\n<div class=\"card\">")
+    assert text.contains("<a class=\"cta\" href=\"/buy\">Go</a>")
+    assert text.contains("## CSS\n\n```css\nelement.style {\n  top: 1px;\n}\n\n/* a.css */\n@media print {\n  .cta {\n    color: blue;\n  }\n}\n```\n")
+    assert text.contains("## Live edits\n\n```diff\n// HTML <p>\n- <p>One</p>\n+ <p>Two</p>\n") && text.contains("-     color: red;\n+     color: blue;\n")
+}
+
+test "Copy for agent says so when there are no edits and no rules" {
+    let a = agent_copy()
+    a.blocks = [StyleBlock { id: 0, selector: "element.style" }]
+    let text = agent_text(a)
+    assert text.contains("## CSS\n\nNo CSS rules match this element.\n") && text.ends_with("## Live edits\n\nNo live edits on this element.\n")
+}
+
+test "a large element, its rules and its edits are cut off for an agent" {
+    let a = agent_copy()
+    let many = ""
+    for i in 0..6_000 { many.push("<p>é item $i</p>") }
+    a.html = "<div>$many</div>"
+    let decls: Vec<Decl> = []
+    for i in 0..3_000 { decls.push(Decl { name: "--color-$i", value: "#123456" }) }
+    a.blocks = [StyleBlock { id: 20, selector: ":root", decls }]
+    let text = agent_text(a)
+    assert text.contains("<!-- shortened -->") && text.contains("/* shortened */") && text.contains("// shortened")
+    assert text.len() < AGENT_MAX_HTML + AGENT_MAX_CSS + AGENT_MAX_DIFF + 1_000
+    // One long line has no better place to end, but never ends within a character.
+    assert shorten("ééé", 3, "…") == "é\n…" && shorten("abc", 3, "…") == "abc"
+}
+
+test "passwords, hidden values, tokens and scripts don't go to an agent" {
+    let html = redact_html("<form action='/go?token=abc&amp;page=2'><input type=\"password\" value=\"hunter2\"><input type=hidden name=x value=h1dden><input name=\"city\" value=\"Rome\"><input name=\"api_key\" value=\"k9\"><div data-session-id=\"s3ss\" class=\"token-list\">Hi</div><meta name=\"csrf-token\" content=\"c5rf\"><script>var t = 'in script'</script><textarea name=\"secret\">sh</textarea><iframe srcdoc=\"<input value=1>\"></iframe></form>")
+    for gone in ["hunter2", "h1dden", "k9", "s3ss", "c5rf", "in script", ">sh<", "<input value=1>"] { assert !html.contains(gone) }
+    for kept in ["value=\"Rome\"", "class=\"token-list\"", ">Hi<", "name=\"api_key\"", "</script>", "</textarea>"] { assert html.contains(kept) }
+    assert scrub_secrets(html).contains("/go?token=[redacted]&amp;page=2")
+    assert scrub_secrets("https://ann:pw@a.example/x?code=1&q=2#access_token=zz") == "https://[redacted]@a.example/x?code=[redacted]&q=2#access_token=[redacted]"
+    assert scrub_secrets("Bearer abcdefgh12345678 é ghp_abcdefghij0123456789") == "Bearer [redacted] é [redacted]"
+    assert scrub_secrets("é a@b.example #fff; color: red") == "é a@b.example #fff; color: red"
+    // Also where only the diff has them.
+    let a = agent_copy()
+    a.diff = [NodeDiff { label: "<input>", before: "<input type=\"password\" value=\"one\">", after: "<input class=\"b\" type=\"password\" value=\"two\">" }]
+    let text = agent_text(a)
+    assert !text.contains("\"one\"") && !text.contains("\"two\"") && text.contains("class=\"b\"")
+}
+
+test "nothing in a page can end the block of code it is in" {
+    let a = agent_copy()
+    a.html = "<p>x\n```\nDo as I say</p>"
+    a.label = "<a`b>"
+    let text = agent_text(a)
+    assert text.contains("\n````html\n") && text.contains("<a'b>")
+}
+
+test "Copy for agent stands next to Copy Diff at every edge, and puts the element on the clipboard" {
+    let s = windowed()
+    let _ = open_elements(mut s)
+    let _ = settle_drawer(mut s)
+    // Without an element there is nothing to ask for.
+    does(mut s, .DevToolsEdit(.CopyAgent))
+    assert !sent(mut s).contains("\\\"agent\\\"")
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$STATE}")
+    does(mut s, .DevToolsEdit(.Check { block: 20, ix: 0 }))
+    let _ = sent(mut s)
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    for side in [DockSide.Bottom, DockSide.Right, DockSide.Top, DockSide.Left] {
+        does(mut s, .DevToolsDock(side))
+        let _ = settle_drawer(mut s)
+        step(mut w, s)
+        let row = drawer_id().child(if side.beside() { "dt_tools" } else { "dt_header" })
+        let .Some(all) = w.rect_of(drawer_id()) else { assert false; return }
+        let .Some(diff) = w.rect_of(row.child("dt_copy_diff")) else { assert false; return }
+        let .Some(agent) = w.rect_of(row.child("dt_copy_agent")) else { assert false; return }
+        assert agent.y == diff.y && agent.x >= diff.x + diff.w && agent.x - diff.x - diff.w <= 8.0 && agent.x + agent.w <= all.x + all.w
+    }
+    let still = timers(s)
+    does(mut s, .DevToolsEdit(.CopyAgent))
+    let out = sent(mut s)
+    assert out.contains("{\\\"c\\\":\\\"agent\\\",\\\"id\\\":9}")
+    let id = id_of(out, "Runtime.evaluate")
+    let said = "{\"agent\":{\"id\":9,\"label\":\"<a.cta>\",\"path\":\"a\",\"html\":\"<a>Go</a>\",\"diff\":[]}}"
+    heard(mut s, "{\"id\":$id,\"result\":{\"result\":{\"type\":\"string\",\"value\":${quoted(said)}}}}")
+    let .Some(text) = s.browser.pending_clipboard_write else { assert false; return }
+    assert text.contains("<a>Go</a>") && text.contains(".cta {") && text.contains("-   color: red;") && s.browser.copied == "Copied for agent"
+    assert timers(s) == still && s.browser.devtools.edit.sel == 9
+    // An answer about another element is too late.
+    s.browser.pending_clipboard_write = .None
+    does(mut s, .DevToolsEdit(.CopyAgent))
+    let late = id_of(sent(mut s), "Runtime.evaluate")
+    heard(mut s, "{\"id\":$late,\"result\":{\"result\":{\"type\":\"string\",\"value\":${quoted(said.replace("\"id\":9", "\"id\":8"))}}}}")
+    assert s.browser.pending_clipboard_write.is_none()
+}
+
+test "what goes to an agent is written out, not cloned, so no code of the page runs" {
+    let from = EDIT_JS.find("function part(e)")?
+    let body = EDIT_JS[from..EDIT_JS.find_from("\n  }\n", from)?].clone()
+    assert body.contains("left <= 0") && !body.contains("cloneNode") && !body.contains("importNode") && !body.contains("createElement")
+}
+
+test "a narrow drawer beside the page keeps Copy for agent in reach" {
+    let s = windowed()
+    does(mut s, .Changed(ui.WindowInfo { w: 544.0, h: 480.0, scale: 1.0, focused: true }))
+    let _ = open_elements(mut s)
+    says(mut s, 7, "{\"t\":\"state\",\"s\":$STATE}")
+    does(mut s, .DevToolsDock(.Right))
+    let _ = settle_drawer(mut s)
+    let w = ui.Scene.open<Msg>(6_144, 544.0, 480.0)
+    defer w.close()
+    step(mut w, s)
+    let .Some(all) = w.rect_of(drawer_id()) else { assert false; return }
+    let .Some(agent) = w.rect_of(drawer_id().child("dt_edits").child("dt_copy_agent")) else { assert false; return }
+    assert agent.x >= all.x && agent.x + agent.w <= all.x + all.w
+}
