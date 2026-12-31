@@ -1,5 +1,5 @@
-// The top of the window for a location bar that lies where macOS has its title bar.
-// Minimal Objective-C is required here because pkg/ui has no way to say which part of its view moves the window,
+// The top of the window for a location bar that lies where macOS has its title bar, and the window's corners.
+// Minimal Objective-C is required here because pkg/ui has no way to say which part of its view moves the window or how round it is,
 // and Blood FFI cannot answer an Objective-C message.
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
@@ -7,6 +7,34 @@
 
 static BOOL never(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
 static NSEvent *g_down;
+
+// macOS 26 rounds a window by what is at its top: 26 points with a toolbar, 16 without. pkg/ui needs one to open a window that is glass, but not
+// after that. The window's buttons are held where it had put them, which macOS would undo if they were only moved.
+static BOOL tighten(NSWindow *win) {
+    Class view = NSClassFromString(@"UiMetalView");
+    if (!view || !win.toolbar) return NO;
+    BOOL ours = NO;
+    for (NSView *v in win.contentView.subviews) ours |= [v isKindOfClass:view];
+    if (!ours) return NO;
+    NSPoint at[3];
+    [win layoutIfNeeded];
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSView *b = [win standardWindowButton:(NSWindowButton)i], *bar = b.superview;
+        if (!bar) return NO;
+        CGFloat y = NSMidY(b.frame);
+        at[i] = NSMakePoint(NSMidX(b.frame), bar.flipped ? y : NSHeight(bar.bounds) - y);
+    }
+    win.toolbar = nil;
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSView *b = [win standardWindowButton:(NSWindowButton)i], *bar = b.superview;
+        if (!bar) continue;
+        b.translatesAutoresizingMaskIntoConstraints = NO;
+        [b.centerXAnchor constraintEqualToAnchor:bar.leftAnchor constant:at[i].x].active = YES;
+        [b.centerYAnchor constraintEqualToAnchor:bar.topAnchor constant:at[i].y].active = YES;
+    }
+    [win layoutIfNeeded];
+    return YES;
+}
 
 // macOS takes every click beneath the title bar to move the window by, unless the view there says it doesn't want that.
 void bloodscape_take_window_edge(void) {
@@ -17,6 +45,12 @@ void bloodscape_take_window_edge(void) {
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
             g_down = e;
             return e;
+        }];
+        // The first comes before the window is on the screen. Once it is done nothing listens any more.
+        __block id seen = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidUpdateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            if (!seen || !tighten(n.object)) return;
+            [NSNotificationCenter.defaultCenter removeObserver:seen];
+            seen = nil;
         }];
     });
 }
