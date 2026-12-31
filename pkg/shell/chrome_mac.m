@@ -47,6 +47,94 @@ static BOOL tighten(NSWindow *win) {
     return YES;
 }
 
+// While the person drags the window's edge, macOS stays in a loop of its own until the button is up, and nothing else of the app runs: the page
+// would keep its old size until then. So macOS only says that a press is on an edge. Its loop ends at once, and the drag goes on as ordinary
+// events, each of which gives the window its next size.
+enum { LEFT = 1, RIGHT = 2, BOTTOM = 4, TOP = 8 };
+static struct { __weak NSWindow *win; NSRect from; NSPoint at, to; NSUInteger sides; BOOL sized, late; } g_edge;
+// The number of an event of ours that only says to go on. macOS keeps 16 bits of it.
+static const NSInteger AGAIN = 0x5E1F;
+
+// Where on the screens, which only the event itself knows for sure once the window has moved under it.
+static NSPoint place_of(NSEvent *e) {
+    CGEventRef c = e.CGEvent;
+    if (!c) return e.window ? [e.window convertPointToScreen:e.locationInWindow] : e.locationInWindow;
+    CGPoint p = CGEventGetLocation(c);
+    return NSMakePoint(p.x, NSMaxY(NSScreen.screens.firstObject.frame) - p.y);
+}
+
+// The sides that a press at `p` in a window of `size` moves. The last 17 points of a side are its corner's, as in macOS.
+static NSUInteger sides_at(NSPoint p, NSSize size) {
+    const CGFloat edge = 4, corner = 17;
+    BOOL side = p.x <= edge || p.x >= size.width - edge, level = p.y <= edge || p.y >= size.height - edge;
+    // Neither: in the curve of a round corner.
+    CGFloat x = level ? corner : edge, y = side ? corner : edge;
+    if (!side && !level) { x = size.width / 2; y = size.height / 2; }
+    return (p.x <= x ? LEFT : p.x >= size.width - x ? RIGHT : 0) | (p.y <= y ? BOTTOM : p.y >= size.height - y ? TOP : 0);
+}
+
+static void begin_edge(NSWindow *win) {
+    NSEvent *down = g_down, *now = NSApp.currentEvent;
+    // Not when the window gets another size without a press. A double click and the modifier keys mean more to macOS, which keeps those.
+    if (!down || down.window != win || down.clickCount != 1 || (now.type != NSEventTypeLeftMouseDown && now.type != NSEventTypeLeftMouseDragged) ||
+        now.eventNumber != down.eventNumber || (down.modifierFlags & (NSEventModifierFlagOption | NSEventModifierFlagShift))) return;
+    g_edge.win = win;
+    g_edge.from = win.frame;
+    g_edge.at = g_edge.to = place_of(down);
+    g_edge.sized = g_edge.late = NO;
+    g_edge.sides = sides_at(down.locationInWindow, win.frame.size);
+    [win disableCursorRects];
+    [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:down.locationInWindow modifierFlags:0
+                                       timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber context:nil
+                                     eventNumber:down.eventNumber clickCount:1 pressure:0]
+             atStart:YES];
+}
+
+static void end_edge(void) {
+    if (!g_edge.win) return;
+    [g_edge.win enableCursorRects];
+    [g_edge.win resetCursorRects];
+    g_edge.win = nil;
+}
+
+static void drag_edge(NSEvent *e) {
+    // pkg/ui gives the app its turn once no event waits. A size takes longer than the pointer needs for its next step, so with one for each step
+    // that would never be. There is one in a turn, for the newest place: `bloodscape_edge_held` brings the rest back in the next.
+    if (e.eventNumber != AGAIN || !NSEqualPoints(e.locationInWindow, NSZeroPoint)) g_edge.to = place_of(e);
+    g_edge.late = e.type == NSEventTypeLeftMouseDragged && g_edge.sized;
+    if (g_edge.late) return;
+    g_edge.sized = YES;
+    NSWindow *win = g_edge.win;
+    NSRect f = g_edge.from;
+    NSPoint p = g_edge.to;
+    CGFloat dx = round(p.x - g_edge.at.x), dy = round(p.y - g_edge.at.y);
+    NSSize least = [win frameRectForContentRect:(NSRect){ NSZeroPoint, win.contentMinSize }].size;
+    if (g_edge.sides & RIGHT) f.size.width = MAX(least.width, NSWidth(f) + dx);
+    if (g_edge.sides & LEFT) { CGFloat w = MAX(least.width, NSWidth(f) - dx); f.origin.x = NSMaxX(f) - w; f.size.width = w; }
+    // Not under the menu bar.
+    if (g_edge.sides & TOP) f.size.height = MAX(least.height, MIN(NSHeight(f) + dy, MAX(NSHeight(f), NSMaxY(win.screen.visibleFrame) - NSMinY(f))));
+    if (g_edge.sides & BOTTOM) { CGFloat h = MAX(least.height, NSHeight(f) - dy); f.origin.y = NSMaxY(f) - h; f.size.height = h; }
+    if (!NSEqualRects(f, win.frame)) [win setFrame:f display:NO];
+    NSCursorFrameResizePosition at = (g_edge.sides & TOP ? NSCursorFrameResizePositionTop : 0) | (g_edge.sides & LEFT ? NSCursorFrameResizePositionLeft : 0) |
+        (g_edge.sides & BOTTOM ? NSCursorFrameResizePositionBottom : 0) | (g_edge.sides & RIGHT ? NSCursorFrameResizePositionRight : 0);
+    [[NSCursor frameResizeCursorFromPosition:at inDirections:NSCursorFrameResizeDirectionsAll] set];
+}
+
+// Whether the person is dragging an edge, for a turn of the app: the window may have its next size in the one after.
+int32_t bloodscape_edge_held(void) {
+    NSWindow *win = g_edge.win;
+    if (!win) return 0;
+    g_edge.sized = NO;
+    if (g_edge.late) {
+        g_edge.late = NO;
+        [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:NSZeroPoint modifierFlags:0
+                                           timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber context:nil
+                                         eventNumber:AGAIN clickCount:1 pressure:1]
+                 atStart:NO];
+    }
+    return 1;
+}
+
 // macOS takes every click beneath the title bar to move the window by, unless the view there says it doesn't want that.
 void bloodscape_take_window_edge(void) {
     static dispatch_once_t once;
@@ -55,6 +143,19 @@ void bloodscape_take_window_edge(void) {
         if (view) class_addMethod(view, @selector(mouseDownCanMoveWindow), (IMP)never, "c@:");
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
             g_down = e;
+            end_edge();
+            return e;
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillStartLiveResizeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            NSWindow *win = n.object;
+            for (NSView *v in win.contentView.subviews) if ([v isKindOfClass:view]) { begin_edge(win); break; }
+        }];
+        // A pointer that moves without a drag has no button down: the release was lost.
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp | NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *e) {
+            if (!g_edge.win) return e;
+            if (e.type == NSEventTypeLeftMouseDragged) { drag_edge(e); return nil; }
+            if (e.type == NSEventTypeLeftMouseUp) drag_edge(e);
+            end_edge();
             return e;
         }];
         // The first comes before the window is on the screen. Once it is done nothing listens any more.
