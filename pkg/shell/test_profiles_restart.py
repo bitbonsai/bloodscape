@@ -6,8 +6,9 @@ Runs real browser launches (`out/probe` + `out/blood-browser`) against one local
      same window, sets HTTP cookies + JS localStorage (including a 60,000-comma >49,152-byte
      payload to exercise multi-chunk base64 transfer + revision checking), switches profiles
      in-window, and exits cleanly.
-  2. Inspects on-disk layout (`profiles.json`, `profiles/<id>/{spaces.json,profile.sqlite,cache}`)
-     and verifies `cookies.value_enc` in SQLite contains no plaintext cookie values.
+  2. Inspects on-disk layout (`profiles.json`, `profiles/<id>/{profile.sqlite,cache}`, no `spaces.json`)
+     and verifies that the spaces and tabs are rows of `profile.sqlite`, and that `cookies.value_enc`
+     contains no plaintext cookie values.
   3. Launch 2 (full restart, server in READ-ONLY mode where `/login` serves `/whoami` without
      setting cookies or localStorage): verifies inactive Profile 1 is NOT loaded (`loaded=false`,
      `db_open=false`, `ctx_live=false`) before switching, verifies Work has
@@ -15,6 +16,9 @@ Runs real browser launches (`out/probe` + `out/blood-browser`) against one local
      and verifies Personal lazily loads `cookie=alice|ls=alice-acct|csv=0` strictly from disk.
   4. Negative proof: deletes Personal's DB rows (and separately Work's DB rows) in isolated copies
      and confirms read-only Launch 2 sees `cookie=none|ls=none|csv=0` for the erased profile.
+  5. Migration: turns a copy back into the layout of older versions (`spaces.json`, no tables for
+     spaces) and confirms that a launch moves each Profile's file into `profile.sqlite` when it is
+     loaded, with the same tabs and logins, and leaves a corrupt `spaces.json` as it is.
 """
 import argparse
 import http.server
@@ -120,6 +124,59 @@ def erase_profile_db(data_dir, profile_id):
     conn.close()
 
 
+SPACE_TABLES = ("archived_tabs", "tabs", "folders", "spaces", "profile")
+
+
+def tab_rows(data_dir, profile_id):
+    """The Spaces and tabs in `profile.sqlite`, without what a launch changes by itself."""
+    conn = sqlite3.connect(str(data_dir / "profiles" / str(profile_id) / "profile.sqlite"))
+    spaces = conn.execute("SELECT id, name, icon, color FROM spaces ORDER BY pos").fetchall()
+    tabs = conn.execute("SELECT id, space_id, kind, folder_id, url FROM tabs ORDER BY id").fetchall()
+    conn.close()
+    return spaces, tabs
+
+
+def make_legacy(data_dir, profile_id):
+    """Put a Profile's spaces back into the `spaces.json` that older versions wrote, and drop the tables."""
+    pdir = data_dir / "profiles" / str(profile_id)
+    conn = sqlite3.connect(str(pdir / "profile.sqlite"))
+    conn.row_factory = sqlite3.Row
+    head = dict(conn.execute("SELECT * FROM profile").fetchone())
+    spaces = [dict(r) for r in conn.execute("SELECT * FROM spaces ORDER BY pos")]
+    folders = [dict(r) for r in conn.execute("SELECT * FROM folders ORDER BY pos")]
+    tabs = [dict(r) for r in conn.execute("SELECT * FROM tabs ORDER BY pos")]
+    archived = [dict(r) for r in conn.execute("SELECT * FROM archived_tabs ORDER BY pos")]
+
+    def listed(kind, space=None, folder=None):
+        return [t["id"] for t in tabs if t["kind"] == kind and space in (None, t["space_id"]) and t["folder_id"] == folder]
+
+    doc = {
+        "schema_version": 1,
+        "active_space_id": head["active_space_id"],
+        "open_secs": head["open_secs"],
+        "next_id": head["next_id"],
+        "profiles": [{
+            "id": head["id"], "name": head["name"], "icon": head["icon"], "color": head["color"], "is_private": False,
+            "favorites": listed("favorite"), "spaces": [s["id"] for s in spaces],
+        }],
+        "spaces": [{
+            "id": s["id"], "profile_id": head["id"], "name": s["name"], "icon": s["icon"], "color": s["color"],
+            "pins": listed("pinned", s["id"]), "today": listed("today", s["id"]), "active_tab": s["active_tab"],
+            "folders": [
+                {"id": f["id"], "name": f["name"], "open": bool(f["open"]), "pins": listed("pinned", s["id"], f["id"]), "parent": f["parent"] or 0}
+                for f in folders if f["space_id"] == s["id"]
+            ],
+        } for s in spaces],
+        "tabs": [{k: t[k] for k in ("id", "space_id", "kind", "url", "canonical_url", "title", "scroll_y", "last_viewed_open_secs")} for t in tabs],
+        "archived": [{k: a[k] for k in ("id", "space_id", "url", "title", "archived_at_open_secs")} for a in archived],
+    }
+    for table in SPACE_TABLES:
+        conn.execute(f"DROP TABLE {table}")
+    conn.commit()
+    conn.close()
+    (pdir / "spaces.json").write_text(json.dumps(doc))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--probe", default="out/probe")
@@ -130,7 +187,7 @@ def main():
     # Reading the window back works in a headless window only, and costs a full copy per frame. The recorder
     # in `probe.blood` may do it, the window itself never.
     for src in pathlib.Path(__file__).parent.glob("*.blood"):
-        if src.name != "probe.blood":
+        if src.name != "probe.blood" and not src.name.endswith("_tests.blood"):
             assert "read_pixels(" not in src.read_text(), f"{src.name} reads the window back"
 
     srv = ReusableTCPServer(("127.0.0.1", 0), SiteHandler)
@@ -179,13 +236,16 @@ def main():
             p1_id, p2_id = entries[0]["profile_id"], entries[1]["profile_id"]
             for pid, secret in ((p1_id, b"alice"), (p2_id, b"bob")):
                 pdir = data_dir / "profiles" / str(pid)
-                sp = pdir / "spaces.json"
                 db = pdir / "profile.sqlite"
                 cache = pdir / "cache"
-                assert sp.exists() and db.exists() and cache.is_dir(), f"missing files in {pdir}"
-                sp_txt = sp.read_text()
-                assert "user=alice" not in sp_txt and "user=bob" not in sp_txt
+                assert db.exists() and cache.is_dir(), f"missing files in {pdir}"
+                assert not (pdir / "spaces.json").exists(), f"spaces.json written in {pdir}"
                 conn = sqlite3.connect(str(db))
+                assert conn.execute("SELECT id FROM profile").fetchall() == [(pid,)]
+                saved_tabs = conn.execute("SELECT url, title FROM tabs").fetchall()
+                assert any(f"/login?u={secret.decode()}" in url for url, _ in saved_tabs), f"tabs missing in {db}: {saved_tabs}"
+                assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+                assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
                 rows = conn.execute("SELECT name, value_enc FROM cookies").fetchall()
                 conn.close()
                 assert len(rows) >= 1, f"expected cookies in {db}"
@@ -197,6 +257,10 @@ def main():
             erase_p2_dir = tmp_path / "data_erase_p2"
             shutil.copytree(data_dir, erase_p1_dir)
             shutil.copytree(data_dir, erase_p2_dir)
+            legacy_dir = tmp_path / "data_legacy"
+            broken_dir = tmp_path / "data_broken"
+            shutil.copytree(data_dir, legacy_dir)
+            shutil.copytree(data_dir, broken_dir)
 
             # --- LAUNCH 2 (FULL RESTART, STRICTLY READ-ONLY SERVER) ---
             srv.read_only = True
@@ -264,6 +328,35 @@ def main():
             assert "title: cookie=none|ls=none|csv=0" in out_e2, f"Erasing Work DB should lose bob:\n{out_e2}"
             assert "cookie=bob" not in out_e2, f"Erased Work unexpectedly saw bob:\n{out_e2}"
 
+            # --- MIGRATION: spaces.json of older versions, moved when its Profile is loaded ---
+            before = {pid: tab_rows(legacy_dir, pid) for pid in (p1_id, p2_id)}
+            for pid in (p1_id, p2_id):
+                make_legacy(legacy_dir, pid)
+            out_m1 = run_probe(
+                args.probe, args.browser, legacy_dir, "", tmp_path / "legacy1.png",
+                ["wait", "1000", "profiles", "0", "say", "0"],
+            )
+            assert "title: cookie=bob|ls=bob-acct|csv=60000" in out_m1, f"Migrated Work lost its tab or login:\n{out_m1}"
+            assert not (legacy_dir / "profiles" / str(p2_id) / "spaces.json").exists(), "Work's spaces.json is still there"
+            assert (legacy_dir / "profiles" / str(p1_id) / "spaces.json").exists(), "Personal was migrated without being loaded"
+            out_m2 = run_probe(
+                args.probe, args.browser, legacy_dir, "", tmp_path / "legacy2.png",
+                ["wait", "900", "profile", "1", "wait", "1200", "say", "0"],
+            )
+            assert "title: cookie=alice|ls=alice-acct|csv=0" in out_m2, f"Migrated Personal lost its tab or login:\n{out_m2}"
+            for pid in (p1_id, p2_id):
+                assert not (legacy_dir / "profiles" / str(pid) / "spaces.json").exists()
+                assert tab_rows(legacy_dir, pid) == before[pid], f"Profile {pid} changed in the migration"
+
+            # A corrupt one is kept, and its Profile isn't written over.
+            make_legacy(broken_dir, p2_id)
+            broken = broken_dir / "profiles" / str(p2_id) / "spaces.json"
+            broken.write_text(broken.read_text()[:-20])
+            kept = broken.read_bytes()
+            run_probe(args.probe, args.browser, broken_dir, "", tmp_path / "broken.png", ["wait", "900", "say", "0"])
+            assert broken.read_bytes() == kept, "A corrupt spaces.json was changed"
+            assert tab_rows(broken_dir, p2_id) == ([], []), "Something was written for a Profile that couldn't be read"
+
             if args.record_mp4:
                 subprocess.run(
                     [
@@ -277,7 +370,7 @@ def main():
                     capture_output=True,
                 )
 
-            print("OK: full-restart integration test passed (read-only Launch 2, lazy startup, encrypted SQLite, 60k-byte multi-chunk sync, negative DB-erase checks for both profiles)")
+            print("OK: full-restart integration test passed (read-only Launch 2, lazy startup, encrypted SQLite, 60k-byte multi-chunk sync, negative DB-erase checks for both profiles, spaces.json migration)")
     finally:
         srv.shutdown()
         srv.server_close()
