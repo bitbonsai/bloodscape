@@ -1,6 +1,6 @@
-// Memory and disk size as liquid, drawn to scale. Two scenes, each on one WebGL canvas:
-// vials (height is memory, since both are the same width) and drops (volume is size on disk).
-// Both pour at the same rate for Bloodscape and Chrome. They draw only while they are on screen.
+// Start time, memory and disk size as liquid, drawn to scale. Three scenes, each on one WebGL canvas:
+// a race (length is time), vials (height is memory, since both are the same width) and drops (volume is size on
+// disk). Each runs at the same rate for Bloodscape and Chrome. They draw only while they are on screen.
 (() => {
   'use strict';
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -26,6 +26,20 @@
       c += vec3(.55,.36,.33)*box(r,normalize(vec3(.16,.86,-.48)),vec3(1.,0.,0.),vec2(.62,.05));
       return c;
     }
+    // What polished chrome sees: a dark studio, light only along the horizon, with a big lamp overhead and
+    // three tall ones around it. The hard edges between them are what makes it a mirror.
+    vec3 chrome(vec3 r) {
+      float y = r.y+.012*sin(5.*r.x+1.);
+      vec2 h = r.xz/max(length(r.xz),.001);
+      float round_ = .30+.70*smoothstep(.0,.85,abs(h.x)), tall = smoothstep(.80,.62,abs(r.y));
+      vec3 sky = mix(vec3(.60,.585,.58),vec3(.026,.025,.029),smoothstep(.0,.30,y));
+      vec3 ground = vec3(.007)+vec3(.33,.325,.325)*round_*smoothstep(-.05,-.34,y)*smoothstep(-1.02,-.40,y);
+      vec3 c = mix(ground,sky,smoothstep(-.010,.010,y));
+      c += vec3(.95,.92,.90)*box(r,normalize(vec3(0.,.80,.60)),vec3(1.,0.,0.),vec2(.42,.08));
+      float a = dot(h,vec2(-.80,.60)), b = dot(h,vec2(.94,.34)), d = dot(h,vec2(-.78,-.626));
+      c += tall*(vec3(.80,.78,.77)*smoothstep(.965,.985,a)*(.35+.65*smoothstep(.96,1.,a))+vec3(.42,.41,.40)*smoothstep(.990,.996,b)+vec3(.16,.155,.15)*smoothstep(.955,.985,d));
+      return c;
+    }
     vec3 tone(vec3 c) { c = c/(1.+c*.32); return pow(max(c,0.),vec3(1./2.2)); }
     float hash(vec2 p) { vec3 q=fract(vec3(p.xyx)*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
   `;
@@ -33,7 +47,7 @@
   const VIALS = LIGHT+`
     uniform vec4 S[2];   // level, tilt x, tilt z, ripple
     uniform float P[2];  // radius of the stream
-    const float H = 2.1, RI = .47, RO = .53, TICK = .4375;  // TICK is 50 MiB
+    const float H = 2.1, RI = .47, RO = .53, TICK = .4375;  // TICK is one line on the glass
     float cyl(vec3 p, float r, float a, float b, float k) {
       vec2 d = vec2(length(p.xz)-r+k,abs(p.y-.5*(a+b))-.5*(b-a)+k);
       return min(max(d.x,d.y),0.)+length(max(d,0.))-k;
@@ -81,6 +95,15 @@
         float f = .03+.97*pow(1.-ndv,5.);
         c += env(reflect(FW,n))*(f*.9+.03)*(.25+.75*top);
         if (p.y>s.x+.09) c = deep*1.3+edge*(.5*pow(clamp(n.x*.5+.5,0.,1.),3.)+.12)+vec3(1.5,1.2,1.1)*smoothstep(.93,.99,dot(n,normalize(vec3(-.5,.1,.86))));
+        if (deep.g>.005) {
+          c = chrome(reflect(FW,n));
+          // Where the side meets the top, the measured normal is a mix of both, and a mirror shows that as dirt.
+          float rim = smoothstep(.11,.05,abs(surf(p.xz,s)-p.y))*step(p.y,s.x+.2);
+          vec2 q = p.xz*.78; // short of the wall, where the liquid climbs the glass
+          vec3 lid = normalize(vec3(surf(q-e.xy,s)-surf(q+e.xy,s),2.*e.x,surf(q-e.yx,s)-surf(q+e.yx,s)));
+          c = mix(c,mix(chrome(reflect(FW,normalize(vec3(p.x,0.,p.z)))),chrome(reflect(FW,lid)),top),rim);
+          c *= 1.-.45*pow(b,8.)*(1.-top);
+        }
         col = vec4(c,1.);
       }
       // The glass in front of it.
@@ -152,6 +175,7 @@
       c += edge*.35*clear*pow(far,14.);
       c += env(reflect(FW,n))*(f+.035);
       float a = smoothstep(0.,1.,clamp(ndv/(px*7./s.x+.02),0.,1.));
+      if (clear<.9) c = chrome(reflect(FW,n));
       return vec4(c,a);
     }
     void main() {
@@ -162,6 +186,84 @@
       vec4 b = drop(ro-vec3(X,0.,0.),S[1],2.4,vec3(.026,.020,.021),vec3(.27,.215,.205),.8);
       vec4 c = a.a>0. ? a : b;
       gl_FragColor = vec4(tone(c.rgb)*c.a+(hash(gl_FragCoord.xy)-.5)/255.*c.a,c.a);
+    }
+  `;
+
+  // The race is laid out in pixels, where the page keeps room for it.
+  const RACE = LIGHT+`
+    uniform vec4 D;  // drops: top, width and height of a cell, columns
+    uniform vec4 B;  // bar: middle, radius, length, waves
+    uniform float C; // seconds since the start
+    float smin(float a, float b, float k) { float h=max(k-abs(a-b),0.)/k; return min(a,b)-h*h*k*.25; }
+    // A drop that has just let go: a ball with what is left of its neck.
+    float pear(vec3 p, float s) {
+      p = vec3(p.x/(1.+.6*s),(p.y+s)/(1.-s),p.z/(1.+.6*s));
+      float y = clamp(p.y,0.,1.62);
+      return smin(length(p)-1.,length(p-vec3(0.,y,0.))-mix(.66,.05,y/1.62),.6)*.72;
+    }
+    // A run of liquid with a heavy front. Waves travel back from it.
+    float run(vec3 p, float len) {
+      // Both ends round off without an edge. A mirror would show it.
+      float o = len-.98-p.x, x = len-.98-.5*(o+sqrt(o*o+.03));
+      o = x-.7; x = .7+.5*(o+sqrt(o*o+.03));
+      float back = len-x;
+      float tip = back-.98;
+      float r = .60+.36*exp(-tip*tip*.20)+B.w*.10*sin(2.3*back+9.*T)*exp(-back*.10)*smoothstep(0.,1.6,tip)
+        +.045*sin(.41*x-.55*T)+.028*sin(1.13*x+.8*T);
+      return (length(p-vec3(x,.03*sin(.6*x+.9*T),0.))-r)*.8;
+    }
+    float map(vec3 p, float bar, float s) { return bar>.5 ? run(p,s) : pear(p,s); }
+    vec4 liquid(vec3 ro, float bar, float s, float px, vec3 deep, vec3 edge) {
+      float t = 2.6, d; bool hit = false;
+      for (int i=0;i<64;i++) {
+        d = map(ro+FW*t,bar,s);
+        if (d<.002) { hit = true; break; }
+        t += d; if (t>7.4) break;
+      }
+      if (!hit) return vec4(0.);
+      vec3 p = ro+FW*t; vec2 e = vec2(.006,0.);
+      vec3 n = normalize(vec3(map(p+e.xyy,bar,s)-map(p-e.xyy,bar,s),map(p+e.yxy,bar,s)-map(p-e.yxy,bar,s),map(p+e.yyx,bar,s)-map(p-e.yyx,bar,s)));
+      float ndv = max(dot(n,-FW),0.), f = .025+.975*pow(1.-ndv,5.);
+      // Light gathers inside the edge that is away from the lamp.
+      float far = max(dot(n,normalize(vec3(.60,-.62,.50))),0.), a = smoothstep(0.,1.,clamp(ndv/(px*7.+.02),0.,1.));
+      vec3 r = reflect(FW,n);
+      if (bar>.5) return vec4(chrome(r),a);
+      vec3 c = deep*(.55+.9*(1.-ndv))+edge*(pow(far,3.2)*smoothstep(0.,.32,ndv)+.3*pow(far,14.)+.06*pow(1.-ndv,1.5));
+      c += env(r)*(f+.035);
+      return vec4(c,a);
+    }
+    vec4 shade(vec2 at) {
+      float dot1 = 2.*V.y/R.y; // one pixel of the canvas
+      vec4 c = vec4(0.);
+      if (abs(at.y-B.x)<B.y*1.5 && at.x<B.z+3. && B.z>1.) {
+        vec3 ro = vec3(at.x/B.y,0.,0.)+UP*((B.x-at.y)/B.y)-FW*5.;
+        c = liquid(ro,1.,B.z/B.y,dot1/B.y,vec3(.026,.020,.021),vec3(.27,.215,.205));
+      } else if (at.y<D.x+D.z*ceil(23./D.w)) {
+        float col = floor(at.x/D.y), row = D.w>22.5 ? 0. : max(0.,floor((at.y-D.x)/D.z)), id = col+row*D.w;
+        float age = C-.12*(id+1.);
+        if (id<22.5 && age>0.) {
+          float size = min(11.,D.y*.36), up = 1.-min(age/.17,1.), b = max(age-.17,0.);
+          vec2 mid = vec2((col+.5)*D.y,D.x+row*D.z+D.z-size*1.12-(1.-(1.-up)*(1.-up))*(D.w>22.5?30.:6.));
+          vec3 ro = vec3((at.x-mid.x)/size,0.,0.)+UP*((mid.y-at.y)/size)-FW*5.;
+          if (abs(at.x-mid.x)<size*1.4) {
+            float squash = .20*exp(-6.5*b)*sin(23.*b)-.10*up+.012*sin(1.7*T+id*2.1);
+            // Only the first one is a start that happened. The others are there to count.
+            c = id<.5 ? liquid(ro,0.,squash,dot1/size,vec3(.075,.0005,.004),vec3(1.05,.014,.026))
+              : liquid(ro,0.,squash,dot1/size,vec3(.022),vec3(.26));
+            c.a *= min(age/.1,1.)*(id<.5 ? 1. : .36);
+          }
+        }
+      }
+      return vec4(tone(c.rgb)*c.a,c.a);
+    }
+    void main() {
+      // Four samples a pixel: the reflections are thinner than that.
+      vec4 c = vec4(0.);
+      for (int i=0;i<4;i++) {
+        vec2 o = i==0 ? vec2(-.125,-.375) : i==1 ? vec2(.375,-.125) : i==2 ? vec2(.125,.375) : vec2(-.375,.125);
+        c += .25*shade(vec2(gl_FragCoord.x+o.x,R.y-gl_FragCoord.y-o.y)/R*V*2.);
+      }
+      gl_FragColor = vec4(c.rgb+(hash(gl_FragCoord.xy)-.5)/255.*c.a,c.a);
     }
   `;
 
@@ -198,8 +300,8 @@
       if (!w || !h) return;
       const s = Math.min(devicePixelRatio,2,Math.sqrt(900000/(w*h)));
       const cw = Math.round(w*s), ch = Math.round(h*s);
-      if (canvas.width!==cw || canvas.height!==ch) { canvas.width=cw; canvas.height=ch; gl.viewport(0,0,cw,ch); }
-      const vh = Math.max(view.high,view.wide*h/w)/2, vw = vh*w/h;
+      if (canvas.width!==cw || canvas.height!==ch) { canvas.width=cw; canvas.height=ch; gl.viewport(0,0,cw,ch); sim.place?.(); }
+      const vh = view ? Math.max(view.high,view.wide*h/w)/2 : h/2, vw = vh*w/h;
       gl.uniform2f(uR,cw,ch);
       gl.uniform2f(uV,vw,vh);
       gl.uniform1f(uT,t);
@@ -232,7 +334,8 @@
       run();
     },{threshold:[0,.45]}).observe(canvas);
     document.addEventListener('visibilitychange',run);
-    card.querySelector('button').onclick = () => { begun = true; sim.reset(); sim.pour(); };
+    const again = card.querySelector('button');
+    if (again) again.onclick = () => { begun = true; sim.reset(); sim.pour(); };
     let px = null, py = null;
     canvas.addEventListener('pointermove',e=>{
       const r = canvas.getBoundingClientRect(), x = (e.clientX-r.left)/r.width;
@@ -244,10 +347,48 @@
     addEventListener('scroll',()=>{ if (seen) sim.shake(Math.max(-90,Math.min(90,scrollY-sy))); sy = scrollY; },{passive:true});
   }
 
+  // ---- From start to ready, ten times slower. A drop falls for each start of Bloodscape. ----
+  const race = document.querySelector('.race');
+  if (race) scene(race,RACE,null,(gl,at,out)=>{
+    const goal = [12,272], END = 2.72;
+    const uD = at('D'), uB = at('B'), uC = at('C');
+    const drops = race.querySelector('.drops'), track = race.querySelector('.track');
+    let clock = 0, on = false, wave = 0, cells = [0,1,1,23], bar = [0,1,1];
+    const show = () => out.forEach((el,i)=>say(el,Math.min(goal[i],clock*100)));
+    return {
+      // Where the page has the drops and the bar.
+      place() {
+        const top = track.closest('.lanes').getBoundingClientRect().top, d = drops.getBoundingClientRect(), t = track.getBoundingClientRect();
+        const cols = getComputedStyle(drops).gridTemplateColumns.split(' ').length;
+        cells = [d.top-top, d.width/cols, d.height/Math.ceil(23/cols), cols];
+        bar = [t.top-top+t.height/2, t.height/2, t.width];
+      },
+      reset() { clock = 0; on = false; wave = 0; show(); },
+      pour() { on = true; wave = .6; },
+      finish() { clock = 99; show(); },
+      push(i,dx,dy) { wave = Math.min(1.4,wave+Math.hypot(dx,dy)*2.4); },
+      shake(d) { wave = Math.min(1.2,wave+Math.abs(d)*.004); },
+      step(dt) {
+        if (on) {
+          const before = clock;
+          clock += dt;
+          if (before<END) { wave += (.6-wave)*dt*3; if (clock>=END) wave = 1.5; }
+        }
+        if (!on || clock>=END) wave *= Math.exp(-dt*1.5);
+        show();
+      },
+      send() {
+        gl.uniform4f(uD,...cells);
+        gl.uniform4f(uB,bar[0],bar[1],bar[2]*Math.min(1,clock/END),wave);
+        gl.uniform1f(uC,clock);
+      },
+    };
+  });
+
   // ---- Memory. The same stream fills both vials. ----
-  const memory = document.querySelector('#memory');
-  if (memory) scene(memory,VIALS,{high:2.62,wide:3.0},(gl,at,out)=>{
-    const goal = [35,216], unit = .4375/50, RATE = 62; // MiB a second
+  // Each line on the glass is LINE MiB, and it fills at RATE MiB a second.
+  const vials = (goal,LINE,RATE) => (gl,at,out) => {
+    const unit = .4375/LINE;
     const uS = at('S[0]'), uP = at('P[0]');
     const v = goal.map(()=>({mib:0,x:0,z:0,vx:0,vz:0,rip:0,flow:0,on:false}));
     const S = new Float32Array(8), P = new Float32Array(2);
@@ -286,7 +427,10 @@
         gl.uniform1fv(uP,P);
       },
     };
-  });
+  };
+  const memory = document.querySelector('#memory'), tab = document.querySelector('#tab');
+  if (memory) scene(memory,VIALS,{high:2.62,wide:3.0},vials([35,216],50,62));
+  if (tab) scene(tab,VIALS,{high:2.5,wide:3.0},vials([168,297],100,124));
 
   // ---- Size on disk. Volume grows evenly, so the radius follows its cube root. ----
   const disk = document.querySelector('#disk');

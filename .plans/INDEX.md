@@ -7,7 +7,6 @@
 - `apps/web/content/docs/mcp*.mdx`: use the `browser_*` tool names, as `docs/MCP.md` does
 - Landing page: try it in Safari and on a real phone, and check the sound against the film by ear
 - First GitHub release. Both Download buttons go to `releases/latest`, which doesn't exist yet
-- Compare Bloodscape and Chrome with both windows open, to settle memory for one tab
 
 ## Recently shipped
 - Landing page redesign, with `docs/MCP.md` and `docs/benchmarks/bench5.md` brought up to date with it

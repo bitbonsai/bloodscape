@@ -53,8 +53,11 @@
   function restart(el) { el.classList.remove('play'); void el.offsetWidth; el.classList.add('play'); }
   const times = [...race.querySelectorAll('strong')].map(el => [el, +el.textContent, el.textContent*10]);
   function go() { restart(race); if (!still) count(race, times); }
-  $('#again').onclick = go;
-  whenSeen(race, go);
+  // With WebGL the race is liquid, and site-liquid.js runs it.
+  if (!race.classList.contains('wet')) {
+    $('#again').onclick = go;
+    whenSeen(race, go);
+  }
 
   // Every bar takes as long as its page did, times eight. So the first to stop is the first that loaded.
   const loads = $('.loads'), bars = [...loads.querySelectorAll('.pair i')];
@@ -63,15 +66,20 @@
   $('#reload').onclick = load;
   whenSeen(loads, load);
 
-  const stats = $('.stats'), figures = [...stats.querySelectorAll('dd')].map(dd => [dd.firstChild, +dd.firstChild.data]);
-  if (!still) whenSeen(stats, () => {
-    const from = performance.now();
-    (function step(now) {
-      const p = Math.min(1, Math.max(0, (now-from)/1300)), e = 1-(1-p)**4;
-      for (const [node,to] of figures) node.data = Math.round(to*e);
-      if (p<1) requestAnimationFrame(step);
-    })(from);
-  });
+  // The window takes as long to open as the app did. Closing it first is only for the show.
+  const app = $('.launch'), took = $('.app h3 b');
+  let opening;
+  function open() {
+    clearTimeout(opening);
+    app.classList.remove('up');
+    opening = setTimeout(() => { app.classList.add('up'); if (!still) count(app, [[took,125,125]]); }, 450);
+  }
+  app.querySelector('button').onclick = open;
+  if (!still) {
+    whenSeen(app, open);
+    const beat = $('.beat');
+    new IntersectionObserver(([e]) => beat.classList.toggle('on', e.isIntersecting)).observe(beat);
+  }
 
   // Types what a real run printed. Without motion, or before it is seen, all of it is there.
   const term = $('#term'), stage = $('.stage2'), lines = [...term.querySelectorAll('span')], text = lines.map(l => l.textContent);

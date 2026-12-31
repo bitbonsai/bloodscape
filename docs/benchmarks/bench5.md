@@ -52,7 +52,18 @@ These ran Bloodscape's window without showing it. Its Metal surfaces count.
 
 **One tab takes less since 31 December: 147 MiB** (147, 146, 147), measured the same way with build `a0aeafa`. The window used to draw a frame every second while nothing moved, which kept memory of the graphics driver in use. The rows with five tabs are from before.
 
-**There is no Chrome number for this table.** Headless Chrome used 218 MiB for the same tab, less than Bloodscape, but it had no window to draw. A fair comparison needs both windows on screen.
+**There is no Chrome number for this table**, because nothing here was on the screen. The next one has both.
+
+### Both windows on the screen
+
+Measured on 31 December with the app built at 18:23 that day. Each browser had one window of 1200 by 864 on the built-in 2x display, with mauriciowolff.com open and an empty profile. The windows took turns, and the numbers were read after 40 seconds. The Mac was in use meanwhile.
+
+| | Bloodscape | Chrome 159 |
+|---|---|---|
+| Memory, one tab (MiB) | **168** (168, 168, 171) | **297** (297, 301, 297) |
+| Processes | 4 | 7 |
+
+Chrome gives up the pixels of a window that others cover, and Bloodscape doesn't. Chrome ran with `--disable-backgrounding-occluded-windows`, so that both kept theirs.
 
 ### Launch and scrolling
 
@@ -87,7 +98,11 @@ blood build shell.probe.main -o out/probe
 python3 bench/mac.py --probe out/probe --browser out/blood-browser
 ```
 
-It takes about 20 minutes and needs a network connection. The pages are listed in [bench/mac.py](../../bench/mac.py).
+It takes about 20 minutes and needs a network connection. The pages are listed in [bench/mac.py](../../bench/mac.py). The windows on the screen are a run of their own, which opens them behind the others:
+
+```sh
+python3 bench/mac.py --probe out/probe --browser out/blood-browser --only shown
+```
 
 The page loads have a script of their own, [bench/load.mjs](../../bench/load.mjs). `--fresh` starts a new browser for each load.
 
