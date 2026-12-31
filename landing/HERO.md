@@ -1,5 +1,7 @@
 # Bloodscape hero handoff
 
+> Superseded on 31 December 2026. `site.html` now uses the welcome screen of onboarding v4: `site-hero.js` draws it and `site-window.js` puts it in the browser. This file describes the older `gel.html`.
+
 `gel.html` is the approved first screen. Preview it at `/gel.html` with `landing/` as the HTTP root. It runs without a build step. The other studies, including the old `index.html`, are separate experiments.
 
 ## Integration
