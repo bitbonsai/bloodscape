@@ -4,7 +4,10 @@ namespace fonts
 
 const SAVED_MAGIC: [u8; 6] = b"bbfont"
 /// Goes up whenever `FaceInfo` or the way it's filled in changes.
-const SAVED_VERSION: u8 = 2
+const SAVED_VERSION: u8 = 3
+/// Byte offset and end of the fixed-width 8-byte total length field in a v3 index.
+const SAVED_LEN_AT: u64 = 7
+const SAVED_BODY_AT: u64 = 15
 
 @derive(bind.Pack)
 priv struct SavedFace { info: FaceInfo, at: u64 }
@@ -41,23 +44,54 @@ pub fn FontDb.save_index(db: FontDb) -> Vec<u8> {
     let out: buf<u8> = std.buf.new()
     for b in SAVED_MAGIC { out.push(b) }
     out.push(SAVED_VERSION)
+    for _ in 0..8 { out.push(0) }
     bind.Pack.pack(files, mut out)
     let bytes = Vec { items: move out }
     bytes.push_bytes(ranges.view_of())
+    let total = bytes.len()
+    for i in 0u64..8 { bytes[SAVED_LEN_AT + i] = ((total >> (i * 8)) & 0xFF).to_u8() }
     move bytes
 }
 
-/// After a successful v1 read, refresh in the background rather than
+priv fn load_u64_le(bytes: [u8], at: u64) -> u64 {
+    let lo = std.bytes.load_u32_le(bytes, at).to_u64()
+    let hi = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+    lo | (hi << 32)
+}
+
+/// After a successful v1 or v2 read, refresh in the background rather than
 /// re-indexing all installed fonts just because the representation changed.
-pub fn old_index(bytes: [u8]) -> bool { bytes.len() > SAVED_MAGIC.len() && bytes[SAVED_MAGIC.len()] == 1 }
+pub fn old_index(bytes: [u8]) -> bool {
+    if bytes.len() <= SAVED_MAGIC.len() { return false }
+    for i in 0..SAVED_MAGIC.len() { if bytes[i] != SAVED_MAGIC[i] { return false } }
+    let v = bytes[SAVED_MAGIC.len()]
+    v == 1 || v == 2
+}
+
+/// Read the expected total byte length from the 15-byte v3 header without unpacking
+/// any entries. Returns `.None` for older versions or invalid headers.
+pub fn index_total_bytes(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < SAVED_BODY_AT { return .None }
+    for i in 0..SAVED_MAGIC.len() { if bytes[i] != SAVED_MAGIC[i] { return .None } }
+    if bytes[SAVED_MAGIC.len()] != SAVED_VERSION { return .None }
+    let total = load_u64_le(bytes, SAVED_LEN_AT)
+    if total < SAVED_BODY_AT { return .None }
+    .Some(total)
+}
 
 /// Take from a saved index the files that are still as they were. `now` gives size and time by path.
 /// Returns how many were taken; bytes that aren't an index give none.
 pub fn FontDb.load_index(mut db: FontDb, bytes: [u8], now: Map<str, (u64, i64)>) -> u64 {
+    if bytes.len() <= SAVED_MAGIC.len() { return 0 }
+    let ver = bytes[SAVED_MAGIC.len()]
+    if ver != 1 && ver != 2 && ver != SAVED_VERSION { return 0 }
     let r = bind.reader_with_budget(0, 268_435_456, 1_048_576)
-    let legacy = old_index(bytes)
     let files: Vec<SavedFile> = try {
-        bind.expect_header(bytes, mut r, SAVED_MAGIC, if legacy { 1 } else { SAVED_VERSION })?
+        bind.expect_header(bytes, mut r, SAVED_MAGIC, ver)?
+        if ver == SAVED_VERSION {
+            if bytes.len() < SAVED_BODY_AT || load_u64_le(bytes, SAVED_LEN_AT) != bytes.len() { return 0 }
+            r.at = SAVED_BODY_AT
+        }
         let v: Vec<SavedFile> = bind.Pack.unpack(bytes, mut r)?
         move v
     } catch { std.Malformed { .. } => return 0 }
@@ -67,7 +101,7 @@ pub fn FontDb.load_index(mut db: FontDb, bytes: [u8], now: Map<str, (u64, i64)>)
         if file.faces.len() > 256 { return 0 }
         for face in mut file.faces {
             if face.at > 0xFFFFFFFF || face.info.upem == 0 || face.info.upem > 65535 || face.info.axes.len() > 64 { return 0 }
-            if legacy {
+            if ver == 1 {
                 if face.info.coverage.len() % 2 != 0 || face.info.coverage.len() > 2 * 1_114_112 { return 0 }
                 continue
             }

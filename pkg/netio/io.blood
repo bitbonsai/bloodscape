@@ -98,7 +98,9 @@ priv struct Group {
 }
 
 /// `tx` holds what a TCP connection has still to send from `tx_at` on, and `rx` part of an answer.
-priv struct DnsWait { look: Lookup, fd: Vec<std.os.Fd>, live: bool, tx: std.bytes.Bytes, tx_at: u64 = 0, rx: std.bytes.Bytes }
+/// `asked` is the number of the question to the browser process, 0 for none, and `waits` says that no name server
+/// has been asked yet because of it.
+priv struct DnsWait { look: Lookup, fd: Vec<std.os.Fd>, live: bool, tx: std.bytes.Bytes, tx_at: u64 = 0, rx: std.bytes.Bytes, asked: u32 = 0, waits: bool = false }
 
 pub linear struct Io {
     config: net.Config
@@ -122,7 +124,12 @@ pub linear struct Io {
     dns: Dns
     lookups: Vec<DnsWait>
     roots: Vec<tls12.Client>
+    /// `roots` has the certificates already.
+    trusting: bool = false
     root_checks: Vec<RootCheck>
+    /// Native ad & tracker blocker (reversed-hostname radix trie + per-site allowlist + page count).
+    blocklist: Blocklist
+    reported_blocks: u64 = 0
     jar: std.sync.Shared<std.sync.Mutex<Jar>>
     cache: Cache
     /// One when there are two processes: the other's end of the wire (`link.blood`).
@@ -144,6 +151,9 @@ pub linear struct Io {
     public_hops: Vec<str> = []
     homes: Vec<str> = []
     back: bool = false
+    /// Where the documents for windows came from that this page process got: `space.blood`. It goes on for as long as the
+    /// page process, whatever else is forgotten.
+    documents: Vec<str> = []
     spaces: Map<str, Space>
     permissions: Vec<PreflightPermission> = []
     sockets: Vec<WsState>
@@ -265,7 +275,7 @@ priv fn send_boot(boot: std.sync.Channel<net.Boot>, move w: std.sys.Waker, ms: f
     }
 }
 
-priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>) -> Io
+priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, served: bool = false) -> Io
     needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let rng = Entropy { pool: [], at: 0 }
     let seed: [u8; 32] = [0u8; 32]
@@ -295,6 +305,7 @@ priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.
         conns: Vec.new_linear<Conn>(), free_conns: [], open: 0
         dns: blank_dns(sip), lookups: Vec.new_linear<DnsWait>()
         roots: [], root_checks: Vec.new_linear<RootCheck>()
+        blocklist: if served || config.link >= 0 { Blocklist.empty() } else { Blocklist.builtin() }
         jar: std.sync.Shared.new_mutex(Jar.new()), link: Vec.new_linear<Link>(), exposed: config.exposed, desk: Vec.new_linear<std.sync.Shared<std.sync.Mutex<Desk>>>(), spaces: Map.new(), cache: Cache.new(config.cache_bytes, config.cache_dir), sockets: []
         rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
         net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
@@ -327,7 +338,8 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
 }
 
 pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
-    for i in 0..io.conns.len_linear() { io.conn_shut(i.to_u32(), true) }
+    for i in 0..io.lookups.len_linear() { io.unask_browser(i) }
+    for i in 0..io.conns.len_linear() { if !io.conn_leave(i.to_u32()) { io.conn_shut(i.to_u32(), true) } }
     let Io { events, bell, poller, conns, lookups, root_checks, font_lock, jar, link, desk, .. } = move io
     jar.release_mutex()
     Vec.drain_with(move link, { move l => l.close() })
@@ -378,6 +390,7 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
         }
         // The browser process speaks first: what it said before a page did is in force when that is read.
         io.hear_browser()
+        io.hear_names()
         while true {
             match move cmds.try_recv() {
                 .Ok(c) => io.command(c.clone())
@@ -397,7 +410,7 @@ pub fn Io.soon(mut io: Io, at: u64) { if at < io.next { io.next = at } }
 
 /// Give waiting jobs their connections until nothing changes.
 priv fn Io.settle(mut io: Io)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Process } {
     let rounds: u64 = 0
     while !io.dirty.is_empty() && rounds < 10_000 {
         rounds += 1
@@ -565,7 +578,7 @@ pub fn Io.command(mut io: Io, move c: net.Cmd)
             let hit = !watch.is_empty() && unchanged(watch) && unchanged(files)
             io.emit(.Fonts { id, files: move files, watch: move watch, hit })
         }
-        .WsOpen { inspect, id, url, protocols, origin } => io.ws_open(inspect, id, url, protocols, origin)
+        .WsOpen { inspect, id, url, protocols, origin, top } => io.ws_open(inspect, id, url, protocols, origin, top)
         .WsSend { id, text, bytes } => io.ws_send(id, text, bytes)
         .WsClose { id, code, reason } => io.ws_close(id, code, reason)
         .ProxyLogin { user, password } => {
@@ -593,6 +606,7 @@ pub fn Io.command(mut io: Io, move c: net.Cmd)
         .SetHeaders(h) => { io.config.headers = move h }
         .AllowNavigation(url) => io.allow_navigation(url)
         .AllowHistory => io.back = true
+        .Preconnect(url) => io.preconnect(url)
         .CookieOverride(x) => io.allow_override(move x)
         .RetryOverride(token) => io.retry_override(token)
         .Windows(n) => io.windows = n
@@ -626,7 +640,26 @@ pub fn Io.dns_ask(mut io: Io, host: str) needs { std.sys.Net, std.sys.Poll, std.
         io.lookups[slot].look = move look
         io.lookups[slot].live = true
     }
+    io.lookups[slot].asked = if io.dns.follows_system() { io.ask_browser(host) } else { 0 }
+    io.lookups[slot].waits = io.lookups[slot].asked != 0
+    if io.lookups[slot].waits {
+        io.lookups[slot].look.deadline_ns = io.now + NAME_WAIT_NS
+        io.soon(io.lookups[slot].look.deadline_ns)
+        return
+    }
     io.dns_send(slot)
+}
+
+/// The browser process has answered question `id`; without addresses the name servers are asked. Addresses that come
+/// late are still good if those haven't answered. They go the way of any others, to `conn_resolved`, which judges them.
+pub fn Io.dns_told(mut io: Io, id: u32, addrs: Vec<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for i in 0..io.lookups.len_linear() {
+        if !io.lookups[i].live || io.lookups[i].asked != id { continue }
+        // The system doesn't say how long they hold.
+        if !addrs.is_empty() { io.dns_known(i, addrs, DNS_MIN_TTL); return }
+        if io.lookups[i].waits { io.lookups[i].waits = false; io.dns_send(i) }
+        return
+    }
 }
 
 pub fn Io.dns_drop_socket(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -669,11 +702,17 @@ priv fn Io.dns_send(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.s
 }
 
 priv fn Io.dns_done(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let ttl = if addrs.is_empty() { 5 } else { io.lookups[i].look.ttl() }
+    io.dns_known(i, addrs, ttl)
+}
+
+priv fn Io.dns_known(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>, ttl: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
     io.dns_drop_socket(i)
+    io.unask_browser(i)
     io.lookups[i].live = false
     let host = io.lookups[i].look.host.clone()
-    let ttl = if addrs.is_empty() { 5 } else { io.lookups[i].look.ttl() }
     io.dns.remember(host, addrs, ttl, io.now)
+    io.share_name(host, addrs, ttl)
     for c in 0..io.conns.len_linear() {
         if io.conns[c].live && io.conns[c].asking == host { io.conn_resolved(c.to_u32(), addrs.clone()) }
     }
@@ -763,9 +802,10 @@ priv fn Io.dns_finish(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std
     io.dns_done(i, addrs)
 }
 
-priv fn Io.dns_tick(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn Io.dns_tick(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if !io.lookups[i].live { return }
     if io.now < io.lookups[i].look.deadline_ns { io.soon(io.lookups[i].look.deadline_ns); return }
+    if io.lookups[i].waits { io.lookups[i].waits = false; io.dns_send(i); return }
     match io.lookups[i].look.expired() {
         .Done => io.dns_finish(i)
         _ => io.dns_send(i)

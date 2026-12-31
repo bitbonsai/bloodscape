@@ -7,6 +7,8 @@ priv const KIND_HOST: u8 = 5
 
 @derive(bind.Pack)
 pub enum HostCmd {
+    ShieldRules(str)
+    Shields { enabled: bool, off: Vec<str> }
     /// A page's end of the network. Its socket comes separately, in the same order (`HAND`).
     /// `opener`: another page of this process, 0 for none, whose standing towards the home network it takes over.
     /// `keep`: a pooled worker, which runs one job after the other over it.
@@ -25,15 +27,20 @@ pub enum HostCmd {
     IgnoreCertificateErrors { link: u32, ignore: bool }
     AllowNavigation { link: u32, url: str }
     AllowHistory(u32)
+    /// Speculative DNS + TCP + TLS preconnect for `link`'s Profile pool (no HTTP request, no cookies).
+    Preconnect { link: u32, url: str }
     Windows { link: u32, count: u32 }
     /// Cookies a client named for a request that this page is about to send.
     Override { link: u32, change: CookieOverride }
     /// A client gave the password that the request with this `CookieOverride.token` was asked for: it may go once more.
     RetryOverride { link: u32, token: str }
+    /// What the system says about the name in that `HostSay.DnsAsk`. Not `ok`: nothing, or nobody had time to ask it.
+    DnsAnswer { id: u32, ok: bool, addrs: Vec<str> }
 }
 
 @derive(bind.Pack)
 pub enum HostSay {
+    BlockedCount { link: u32, count: u64 }
     /// Up, and locked.
     Ready
     /// Servers or scripts changed cookies: all there are now.
@@ -43,8 +50,37 @@ pub enum HostSay {
     Attached(u32)
     /// What is under a mask that a page process is about to get.
     Secret(Secret)
+    /// A page process is about to get a document for a window from a server or from the cache. `origin` is where that
+    /// came from, after all redirects. `alone`: every document of a window that this page process ever had is from there.
+    /// Only this process sees what was really fetched, so who may have the camera and microphone rests on it.
+    Document { link: u32, origin: str, alone: bool }
     /// `ok`: the page process had finished with the job, and the link is ready for the next.
     Snapshot { link: u32, ok: bool, cookies: Vec<Cookie>, http: str }
+    /// It wants the addresses of a name from the system, which it can't ask itself. Always answered.
+    DnsAsk { id: u32, host: str }
+}
+
+/// Names that one network process may wait for at a time.
+pub const MAX_NAME_ASKS: u64 = 16
+/// After this it asks the name servers itself.
+pub const NAME_WAIT_NS: u64 = 150_000_000
+/// More addresses than this of one name are left out.
+pub const MAX_NAME_ADDRS: u64 = 64
+
+/// Whether the system may be asked for the addresses of `host`. Both processes check it. Between its dots a name has
+/// 1 to 63 characters, as in a question to a name server. Not for `.local` names:
+/// for those macOS asks every device around, and may ask the user first.
+pub fn askable_name(host: str) -> bool {
+    if host.len() > 253 { return false }
+    let name = lower(if host.ends_with(".") { host[..host.len() - 1] } else { host })
+    let label: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        label = if c == '.' { 0 } else { label + 1 }
+        if label > 63 { return false }
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') { return false }
+    }
+    !name.is_empty() && !name.starts_with(".") && !name.ends_with(".") && !name.contains("..") && name != "local" && !name.ends_with(".local")
 }
 
 /// The same for page `id`, where it is for one.
@@ -56,6 +92,7 @@ pub fn HostCmd.to_link(move c: HostCmd, id: u32) -> HostCmd {
         .IgnoreCertificateErrors { ignore, .. } => .IgnoreCertificateErrors { link: id, ignore }
         .AllowNavigation { url, .. } => .AllowNavigation { link: id, url: move url }
         .AllowHistory(_) => .AllowHistory(id)
+        .Preconnect { url, .. } => .Preconnect { link: id, url: move url }
         .Windows { count, .. } => .Windows { link: id, count }
         .Override { change, .. } => .Override { link: id, change: move change }
         .RetryOverride { token, .. } => .RetryOverride { link: id, token: move token }

@@ -34,7 +34,7 @@ for (const modern of [false,true]) {
     const browser=modern&&endpoint?result.content[0].text.match(/browser=([A-F0-9]+)/)[1]:undefined;
     const r=await client.callTool({name:'evaluate',arguments:{browser,expression:'answer'}});
     assert.match(r.content[0].text,/41/);
-    const shot=tools.find(t=>t.name==='screenshot');
+    const shot=tools.find(t=>t.name==='browser_screenshot');
     assert.equal(shot.inputSchema.properties.transparent.type,'boolean');
     // Keep an opaque patch next to the unpainted background.
     await client.callTool({name:'evaluate',arguments:{browser,

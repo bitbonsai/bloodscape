@@ -1,0 +1,640 @@
+/// Calls in the window. A page process has no sockets, camera or microphone, so what its `RTCPeerConnection`s and
+/// `getUserMedia` ask for comes as `Page.bloodscapeRtc` and is done here by `pkg/webrtc`: see `pkg/webrtc/WIRE.md`.
+///
+/// Each page has one `Call`. It goes on while its tab is in the background, and ends at once with its document, its page
+/// process, its tab or the window. The devices are the person's to give: `rtc_prompt.blood` asks, and what was answered
+/// is kept for each origin and Profile.
+///
+/// The address in the bar is what the page process says it is, so it isn't enough to hand out a camera. The browser
+/// process puts a stamp on each message: a secret that no page process knows, the origin of the page if the last document
+/// that came over the network to that process is of it, and whether that process never had a document of another origin.
+/// Without the stamp nothing is heard. When the stamp changes, whatever was asked for under the old one is over. An answer from before counts without asking only for a process that was never
+/// anywhere else: another site that had taken it over could otherwise go there and use what the person allowed that one.
+namespace shell
+
+/// Requests for devices of one page that wait at the same time.
+pub const MAX_ASKS: u64 = 8
+/// What waits for one call at most, in bytes as the page sent them. More is no call, and ends this one alone.
+const MAX_CALL_WAIT: u64 = 16_777_216
+/// What one call gets done in a turn of the window, and all calls together. The rest comes in the next turn, which
+/// doesn't wait for anything.
+const MAX_TURN_OPS: u64 = 256
+const MAX_TURN_TEXT: u64 = 2_097_152
+const MAX_TURN_OPS_ALL: u64 = 1024
+const MAX_TURN_TEXT_ALL: u64 = 6_291_456
+/// JSON delimiters in one message. Its tree is made in the window's memory.
+priv const MAX_CALL_NODES: u64 = 262_144
+/// With more than this on its way to the browser process the engines keep what they have to tell.
+const MAX_UNSENT: u64 = 8_388_608
+/// After so many prompts that were closed without an answer the document gets no more of them.
+priv const MAX_DISMISSED: u32 = 3
+/// How often a call is looked at. Its sound needs that at least every 20 ms.
+const CALL_POLL: u64 = 10_000_000
+/// Events that go to the page in one message.
+priv const MAX_EVENT_TEXT: u64 = 524_288
+
+/// A picture of a source: a `CVPixelBuffer` that is borrowed until the next one of that source, 0 for nothing new.
+@derive(Copy)
+pub struct CallFrame { pub pixel: u64 = 0, pub w: u32 = 0, pub h: u32 = 0 }
+
+/// The engines of `pkg/webrtc` by number, so that tests need no camera and no network.
+pub service Calls {
+    /// 0 when there is none.
+    fn open() -> u64
+    fn apply(call: u64, op: std.json.Value)
+    /// It has as much to tell as it keeps. Until `poll` only ops that end something may go to it.
+    fn full(call: u64) -> bool
+    /// Opens the devices that the person allowed, and answers `op`.
+    fn media(call: u64, op: std.json.Value, audio: bool, video: bool)
+    fn refuse(call: u64, op: std.json.Value, error: str, message: str)
+    /// `mic` and `camera`: the page may know the names of those.
+    fn devices(call: u64, op: std.json.Value, mic: bool, camera: bool)
+    /// What to tell the page, each a JSON object.
+    fn poll(call: u64) -> Vec<str>
+    fn busy(call: u64) -> bool
+    /// `poll` left something: look again at once.
+    fn behind(call: u64) -> bool
+    /// Texture slots and the source that each shows.
+    fn views(call: u64) -> Vec<(u32, u64)>
+    fn frame(call: u64, src: u64) -> CallFrame
+    /// Whether the microphone and the camera are open, until they are really off.
+    fn using(call: u64) -> (bool, bool)
+    /// Closes the devices, also those that are about to open. The page hears that they ended.
+    fn revoke(call: u64)
+    /// Closes what is opening. Devices that the page has stay.
+    fn cancel(call: u64)
+    fn close(call: u64)
+}
+
+// ---- What the person allowed
+
+@derive(Copy, Eq)
+pub enum Device { Microphone, Camera }
+
+pub fn Device.name(d: Device) -> str { match d { .Microphone => "microphone", .Camera => "camera" } }
+
+priv struct Grant { profile: u64, origin: str, device: Device, allow: bool }
+
+/// A choice on its way to `profile.sqlite`. `state` is "granted", "denied" or "prompt".
+priv struct GrantSave { profile: u64, origin: str, device: Device, state: str }
+
+/// The answers so far. Those of private Profiles and of a window without Profiles are only here.
+pub struct Grants {
+    /// Profiles whose answers were read.
+    pub loaded: Vec<u64> = []
+    all: Vec<Grant> = []
+    saves: Vec<GrantSave> = []
+}
+
+/// Whether `origin` may use `device`, none when the person hasn't said.
+pub fn Grants.answer(g: Grants, profile: u64, origin: str, device: Device) -> Option<bool> {
+    let i = g.all.find_index({ x => x.profile == profile && x.device == device && x.origin == origin })?
+    .Some(g.all[i].allow)
+}
+
+priv fn Grants.put(mut g: Grants, profile: u64, origin: str, device: Device, allow: Option<bool>) {
+    g.all.retain { x => !(x.profile == profile && x.device == device && x.origin == origin) }
+    if allow is .Some(yes) { g.all.push(Grant { profile, origin: origin.clone(), device, allow: yes }) }
+}
+
+/// The person's answer, or with none that they are to be asked again.
+fn Grants.set(mut g: Grants, profile: u64, origin: str, device: Device, allow: Option<bool>) {
+    if g.answer(profile, origin, device) == allow { return }
+    g.put(profile, origin, device, allow)
+    let state = match allow { .Some(yes) => if yes { "granted" } else { "denied" }, .None => "prompt" }
+    g.saves.push(GrantSave { profile, origin: origin.clone(), device, state })
+}
+
+/// Reads the answers of the Profiles that have a call, and writes new ones down. `root` is "" for a window that keeps nothing.
+pub fn Browser.settle_grants(mut b: Browser, root: str, now_secs: i64) needs { std.sys.Fs } {
+    let wanted: Vec<u64> = []
+    for c in b.calls {
+        let p = b.profile_of(c.tab)
+        if !b.grants.loaded.contains(p) && !wanted.contains(p) { wanted.push(p) }
+    }
+    for p in wanted {
+        if root != "" && b.keeps_grants(p) {
+            for x in workspace.load_profile_permissions_db(root, p) {
+                let device: Device = match x.permission { "camera" => .Camera, "microphone" => .Microphone, _ => continue }
+                if x.state is "granted" | "denied" { b.grants.put(p, x.origin, device, .Some(x.state == "granted")) }
+            }
+        }
+        b.grants.loaded.push(p)
+    }
+    for x in move std.mem.take(mut b.grants.saves) {
+        if root == "" || !b.keeps_grants(x.profile) { continue }
+        if !workspace.set_profile_permission_db(root, x.profile, x.origin, x.device.name(), x.state, now_secs) {
+            b.hint = "Couldn't save what you chose for the camera and microphone. It counts until you close the window."
+        }
+    }
+}
+
+/// Whether what the person answers in `profile` may go to the disk.
+priv fn Browser.keeps_grants(b: Browser, profile: u64) -> bool {
+    if profile == 0 { return false }
+    if b.workspace.profile_idx(profile) is .Some(i) { !b.workspace.profiles[i].is_private } else { false }
+}
+
+/// The origin of `url` when it may have devices: an https one, or one of this Mac. None for every other.
+pub fn device_origin(url: str) -> Option<str> {
+    let u = parsed(url)?
+    if u.host == "" { return .None }
+    let near = u.host is "localhost" | "127.0.0.1" | "[::1]" | "::1" || u.host.ends_with(".localhost")
+    if u.scheme != "https" && !(u.scheme == "http" && near) { return .None }
+    .Some(if u.port is .Some(p) { "${u.scheme}://${u.host}:$p" } else { "${u.scheme}://${u.host}" })
+}
+
+// ---- The calls
+
+/// A `getUserMedia` that waits for the person.
+pub struct DeviceAsk {
+    pub id: u64
+    op: std.json.Value
+    pub audio: bool
+    pub video: bool
+    /// The person closed the prompt.
+    dismissed: bool = false
+    /// It was made under a stamp that has changed since.
+    stale: bool = false
+}
+
+/// Something of the page with the number of the stamp it came under.
+priv struct Under<T> { stamp: u64, it: T }
+
+pub struct Call {
+    pub session: str
+    pub tab: u64
+    /// The document it is of. A later one has a higher number.
+    pub page: u64
+    /// Whether anything of that document has come. Before, `page` is the last one whose calls are over.
+    heard: bool = false
+    /// What the browser process says about the page: `Browser.hear_call`.
+    pub origin: str = ""
+    pub alone: bool = false
+    pub doc: u64 = 0
+    /// What the page sent, unread until it has its turn, and what is left of the message that is being worked on.
+    texts: std.VecDeque<Under<str>> = std.VecDeque.new<Under<str>>()
+    ops: std.VecDeque<std.json.Value> = std.VecDeque.new<std.json.Value>()
+    /// How often the stamp has changed, and under which one `ops` came.
+    stamp: u64 = 0
+    ops_stamp: u64 = 0
+    /// Ops that wait because nothing can be told to the page now, as text, which is a fraction of what their trees take.
+    held: std.VecDeque<Under<str>> = std.VecDeque.new<Under<str>>()
+    held_size: u64 = 0
+    /// What is opening has to close.
+    cancelled: bool = false
+    /// The size of all that, a message counting until its last op.
+    waits: u64 = 0
+    now_at: u64 = 0
+    /// What the person answered for this document.
+    said: Vec<(Device, bool)> = []
+    /// Its Profile isn't the one on show.
+    away: bool = false
+    pub asks: Vec<DeviceAsk> = []
+    /// Its number in `Calls`, 0 before the first op.
+    engine: u64 = 0
+    /// Another document of the same page process took over, and the engine is still the old one's.
+    renewed: bool = false
+    /// Its page is gone, and `turn_calls` has to close it.
+    over: bool = false
+    revoked: bool = false
+    pub busy: bool = false
+    pub mic: bool = false
+    pub camera: bool = false
+    /// The page was refused because the person had blocked it.
+    pub blocked: bool = false
+    dismissed: u32 = 0
+}
+
+/// What a prompt is about. When any of it changes, an answer to the old one is no answer to the new one.
+@derive(Eq)
+pub struct AskFor { pub id: u64, pub origin: str, pub doc: u64, pub page: u64, pub mic: bool, pub camera: bool }
+
+/// What the answers so far mean for a request.
+@derive(Copy, Eq)
+priv enum Verdict { Wait, Allow, Blocked, Never, Ask { mic: bool, camera: bool } }
+
+fn Browser.call_ix(b: Browser, session: str) -> Option<u64> {
+    if session == "" { return .None }
+    b.calls.find_index({ c => !c.over && c.session == session })
+}
+
+/// Where the page of `session` is, as the window knows it. "" without a document.
+fn Browser.address_of(b: Browser, session: str) -> str {
+    if session == "" { return "" }
+    if b.page.session == session { return if b.page.landed { b.page.url.clone() } else { "" } }
+    if b.beside is .Some(p) && p.held.page.session == session { return if p.held.page.landed { p.held.page.url.clone() } else { "" } }
+    let i = b.held.find_index({ h => h.page.session == session }) ?? return ""
+    if b.held[i].page.landed { b.held[i].page.url.clone() } else { "" }
+}
+
+/// This window makes the calls of pages, and `key` is on what the browser process says about them. "" for none that is good
+/// enough: then there are no calls.
+fn Browser.make_calls(mut b: Browser, key: str) {
+    if key.len() < 32 { return }
+    b.webrtc = true
+    b.call_key = key.clone()
+    b.ask_for(0, "", "Browser.bloodscapeCalls", "{\"key\":${quoted(key)}}", .Nothing)
+}
+
+/// `Page.bloodscapeRtc` of the page that has its turn, as the browser process made it (`app/front_calls.blood`).
+fn Browser.hear_call(mut b: Browser, params: std.json.Value) {
+    if !b.webrtc || b.call_key == "" || text_of(params, "key") != b.call_key { return }
+    if !(b.page.state is .Live) || b.page.session == "" { return }
+    let doc = whole(params, "doc", 9007199254740991.0) ?? return
+    let session = b.page.session.clone()
+    if b.call_ix(session) is .Some(i) { b.calls[i].stamped(text_of(params, "origin"), flag_of(params, "alone"), doc) }
+    if b.page.calls_over == .Some(doc) { return }
+    if flag_of(params, "over") { b.flood_call(doc); return }
+    let .Some(value) = params.get_view("text") else { return }
+    let .Some(text) = value.as_str() else { return }
+    let i = b.call_ix(session) ?? {
+        b.calls.push(Call { session, tab: b.tab, page: b.page.calls_left, origin: text_of(params, "origin"), alone: flag_of(params, "alone"), doc })
+        b.calls.len() - 1
+    }
+    if b.calls[i].waits + b.calls[i].held_size + text.len() > MAX_CALL_WAIT { b.flood_call(doc); return }
+    b.calls[i].waits += text.len()
+    let stamp = b.calls[i].stamp
+    b.calls[i].texts.push_back(Under<str> { stamp, it: text })
+}
+
+/// What the browser process says about the page now. When that is something else than before, the page process may be in other
+/// hands, whatever its own count of documents says: questions, answers and requests from before are over. With another
+/// origin, or none, the devices go too.
+priv fn Call.stamped(mut c: Call, origin: str, alone: bool, doc: u64) {
+    if c.origin == origin && c.alone == alone && c.doc == doc { return }
+    if c.origin != origin { c.revoked = true } else { c.cancelled = true }
+    c.origin = origin.clone()
+    c.alone = alone
+    c.doc = doc
+    c.stamp += 1
+    c.said.clear()
+    for a in mut c.asks { a.stale = true }
+}
+
+/// The page that has its turn says more than the window can work off. Its call ends, and nothing more of this document is heard.
+priv fn Browser.flood_call(mut b: Browser, doc: u64) {
+    b.leave_call()
+    b.page.calls_over = .Some(doc)
+}
+
+/// The page of `session` is gone. Its devices go off in this turn of the window.
+fn Browser.end_call(mut b: Browser, session: str) {
+    let i = b.call_ix(session) ?? return
+    b.calls[i].finish()
+}
+
+priv fn Call.finish(mut c: Call) {
+    c.over = true
+    c.texts = std.VecDeque.new<Under<str>>()
+    c.ops = std.VecDeque.new<std.json.Value>()
+    c.let_go()
+    c.waits = 0
+    c.now_at = 0
+    c.asks.clear()
+}
+
+priv fn Call.let_go(mut c: Call) {
+    c.held = std.VecDeque.new<Under<str>>()
+    c.held_size = 0
+}
+
+/// The page that has its turn shows another document. What the old one still has on its way is too late.
+fn Browser.leave_call(mut b: Browser) {
+    let session = b.page.session.clone()
+    let i = b.call_ix(session) ?? return
+    b.page.calls_left = std.num.max(b.page.calls_left, b.calls[i].page)
+    b.end_call(session)
+}
+
+fn Browser.end_calls(mut b: Browser) { for c in mut b.calls { c.finish() } }
+
+/// Where the page of `c` is, when the window and the browser process agree on it and devices are possible there.
+priv fn Browser.call_origin(b: Browser, c: Call) -> Option<str> {
+    let address = b.address_of(c.session)
+    let origin = device_origin(address)?
+    if c.origin == "" || c.origin != parsed(address)?.origin() { return .None }
+    .Some(origin)
+}
+
+/// Whether the Profile of `c` is the one on show. The others have no devices, whatever was answered in them.
+priv fn Browser.call_near(b: Browser, c: Call) -> bool { b.profile_of(c.tab) == b.active_profile_id() }
+
+/// The answer that counts for `device` now, none when the person has to be asked.
+priv fn Browser.call_answer(b: Browser, c: Call, origin: str, device: Device) -> Option<bool> {
+    let kept = b.grants.answer(b.profile_of(c.tab), origin, device)
+    if kept == .Some(false) { return kept }
+    if c.said.find_index({ s => s.0 == device }) is .Some(i) { return .Some(c.said[i].1) }
+    if c.alone { kept } else { .None }
+}
+
+priv fn Browser.verdict(b: Browser, c: Call, audio: bool, video: bool) -> Verdict {
+    if !b.call_near(c) { return .Never }
+    let origin = b.call_origin(c) ?? return .Never
+    if !b.grants.loaded.contains(b.profile_of(c.tab)) { return .Wait }
+    let mic: Option<bool> = if audio { b.call_answer(c, origin, .Microphone) } else { .Some(true) }
+    let camera: Option<bool> = if video { b.call_answer(c, origin, .Camera) } else { .Some(true) }
+    if mic == .Some(false) || camera == .Some(false) { return .Blocked }
+    if mic.is_none() || camera.is_none() { return .Ask { mic: mic.is_none(), camera: camera.is_none() } }
+    .Allow
+}
+
+/// The request to ask the person about: the first of the tab on show, with the devices they haven't answered for.
+fn Browser.open_ask(b: Browser) -> Option<AskFor> {
+    let i = b.call_ix(b.page.session)?
+    for a in b.calls[i].asks {
+        if a.dismissed || a.stale { continue }
+        if b.verdict(b.calls[i], a.audio, a.video) is .Ask { mic, camera } {
+            return .Some(AskFor { id: a.id, origin: b.call_origin(b.calls[i])?, doc: b.calls[i].doc, page: b.calls[i].page, mic, camera })
+        }
+    }
+    .None
+}
+
+/// The person's answer to a prompt about `what`, none for closing it. False when that isn't what the page asks any more.
+fn Browser.answer_ask(mut b: Browser, what: AskFor, allow: Option<bool>) -> bool {
+    if b.open_ask() is .Some(now) { if now != what { return false } } else { return false }
+    let i = b.call_ix(b.page.session) ?? return false
+    let k = b.calls[i].asks.find_index({ a => a.id == what.id }) ?? return false
+    let .Some(yes) = allow else {
+        b.calls[i].asks[k].dismissed = true
+        b.calls[i].dismissed += 1
+        return true
+    }
+    let profile = b.profile_of(b.tab)
+    for x in [(Device.Microphone, what.mic), (Device.Camera, what.camera)] {
+        if !x.1 { continue }
+        b.grants.set(profile, what.origin, x.0, .Some(yes))
+        let device = x.0
+        b.calls[i].said.retain { s => s.0 != device }
+        b.calls[i].said.push((device, yes))
+    }
+    true
+}
+
+/// Forgets what the person answered for the site on show, and takes the devices from all its pages in this Profile.
+fn Browser.forget_devices(mut b: Browser) {
+    let origin = device_origin(b.page.url) ?? return
+    let profile = b.profile_of(b.tab)
+    b.grants.set(profile, origin, .Microphone, .None)
+    b.grants.set(profile, origin, .Camera, .None)
+    for i in 0..b.calls.len() {
+        if b.calls[i].over || b.profile_of(b.calls[i].tab) != profile { continue }
+        if device_origin(b.address_of(b.calls[i].session)) is .Some(o) && o == origin {
+            b.calls[i].revoked = true
+            b.calls[i].blocked = false
+            b.calls[i].said.clear()
+        }
+    }
+}
+
+/// Whether the page of `tab` has the microphone and the camera now.
+pub fn Browser.using_devices(b: Browser, tab: u64) -> (bool, bool) {
+    if tab == 0 { return (false, false) }
+    let i = b.calls.find_index({ c => !c.over && c.tab == tab }) ?? return (false, false)
+    (b.calls[i].mic, b.calls[i].camera)
+}
+
+/// A tab out of sight that has a device, 0 for none.
+pub fn Browser.tab_using_unseen(b: Browser) -> u64 {
+    let i = b.calls.find_index({ c => !c.over && (c.mic || c.camera) && c.tab != b.tab && !b.is_beside(c.tab) }) ?? return 0
+    b.calls[i].tab
+}
+
+/// Whether the site on show wanted a device that the person had blocked.
+pub fn Browser.devices_blocked(b: Browser) -> bool {
+    if b.call_ix(b.page.session) is .Some(i) { b.calls[i].blocked } else { false }
+}
+
+/// A tab with a call doesn't fall asleep and isn't archived.
+priv fn Browser.flag_call(mut b: Browser, tab: u64, on: bool) {
+    let .Some(t) = b.tab_item(tab) else { return }
+    if t.flags.captured != on { let _ = b.workspace.set_tab_flags(tab, workspace.TabFlags { captured: on, ..t.flags }) }
+}
+
+/// Does what the pages asked for, as much as fits into one turn, and tells them what came of it. Gives when to look again, 0
+/// for when something comes, and whether the marks of the devices have changed.
+pub fn Browser.turn_calls(mut b: Browser, now: u64) -> (u64, bool) needs { Calls } {
+    let at: u64 = 0
+    let changed = false
+    let again = false
+    let kept: Vec<Call> = []
+    let budget = TurnBudget { ops: MAX_TURN_OPS_ALL, text: MAX_TURN_TEXT_ALL }
+    let all = std.mem.take(mut b.calls)
+    for c in move all {
+        if c.over {
+            if c.engine != 0 { Calls.close(c.engine) }
+            if c.mic || c.camera || c.blocked { changed = true }
+            b.flag_call(c.tab, false)
+            continue
+        }
+        b.turn_call(mut c, mut budget)
+        // A message that made no sense, or an address that did.
+        if c.over { again = true; kept.push(move c); continue }
+        if c.engine != 0 {
+            let (mic, camera) = Calls.using(c.engine)
+            if mic != c.mic || camera != c.camera { changed = true }
+            c.mic = mic
+            c.camera = camera
+            c.busy = Calls.busy(c.engine)
+            b.flag_call(c.tab, c.busy || mic || camera)
+            if c.busy || mic || camera { at = now + CALL_POLL }
+            if b.unsent <= MAX_UNSENT && Calls.behind(c.engine) { again = true }
+        }
+        if !c.ops.is_empty() || !c.texts.is_empty() { again = true }
+        // It goes on when the pipe has room, which nobody tells.
+        else if !c.held.is_empty() { if b.unsent <= MAX_UNSENT { again = true } else { at = now + CALL_POLL } }
+        // All it had was from a document that is gone.
+        else if !c.heard && c.engine == 0 { continue }
+        kept.push(move c)
+    }
+    // Whoever was first is last next time, so that nobody uses up every turn.
+    if kept.len() > 1 { if move (try kept.remove(0)) is .Ok(first) { kept.push(move first) } }
+    b.calls = move kept
+    (if again { now } else { at }, changed)
+}
+
+/// What is left of a turn for all calls.
+priv struct TurnBudget { ops: u64, text: u64 }
+
+/// The next op, none when the call has had its share of this turn.
+priv fn Call.next_op(mut c: Call, mut all: TurnBudget, mut own: TurnBudget) -> Option<std.json.Value> {
+    if own.ops == 0 || all.ops == 0 { return .None }
+    while c.ops.is_empty() {
+        c.waits -= std.mem.replace(mut c.now_at, 0)
+        if own.text == 0 || all.text == 0 { return .None }
+        let next = c.texts.pop_front() ?? return .None
+        let text = next.it.clone()
+        c.ops_stamp = next.stamp
+        c.now_at = text.len()
+        own.text = own.text.saturating_sub(text.len())
+        all.text = all.text.saturating_sub(text.len())
+        if !c.read(text) { c.finish(); return .None }
+    }
+    own.ops -= 1
+    all.ops -= 1
+    c.ops.pop_front()
+}
+
+/// Takes a message of the page apart. False when it is none.
+priv fn Call.read(mut c: Call, text: str) -> bool {
+    if text.len() > MAX_TURN_TEXT * 2 || delimiters(std.bytes.of_str(text), MAX_CALL_NODES) > MAX_CALL_NODES { return false }
+    let v = (try std.json.decode_value_bytes(std.bytes.of_str(text), 32)).ok() ?? return false
+    let page = whole(v, "page", 9007199254740991.0) ?? return false
+    let .Some(ops) = v.get_view("ops") else { return false }
+    if page == 0 || !ops.is_array() { return false }
+    // Of a document that is gone.
+    if page < c.page || page == c.page && !c.heard { return true }
+    if page > c.page && c.heard {
+        // The one before is over, with all it had.
+        c.renewed = true
+        c.let_go()
+        c.asks.clear()
+        c.said.clear()
+        c.blocked = false
+        c.dismissed = 0
+    }
+    c.page = page
+    c.heard = true
+    for k in 0..ops.len() { if ops.at_view(k) is .Some(op) { c.ops.push_back(op.to_owned()) } }
+    true
+}
+
+priv fn Browser.turn_call(mut b: Browser, mut c: Call, mut all: TurnBudget) needs { Calls } {
+    let away = !b.call_near(c)
+    if away && !c.away && c.engine != 0 { Calls.revoke(c.engine) }
+    c.away = away
+    let own = TurnBudget { ops: MAX_TURN_OPS, text: MAX_TURN_TEXT }
+    // First of all, and whatever else has to wait.
+    if c.engine != 0 {
+        if std.mem.replace(mut c.revoked, false) { Calls.revoke(c.engine); c.cancelled = false }
+        if std.mem.replace(mut c.cancelled, false) { Calls.cancel(c.engine) }
+    }
+    while !b.call_stuck(c) && own.ops > 0 && all.ops > 0 {
+        let next = c.held.pop_front() ?? break
+        c.held_size -= next.it.len()
+        own.ops -= 1
+        all.ops -= 1
+        if (try std.json.decode_value_bytes(std.bytes.of_str(next.it), 32)).ok() is .Some(op) { b.do_op(mut c, op, next.stamp) }
+    }
+    while c.next_op(mut all, mut own) is .Some(op) {
+        if std.mem.replace(mut c.renewed, false) && c.engine != 0 {
+            Calls.close(c.engine)
+            c.engine = 0
+            c.revoked = false
+        }
+        if c.engine == 0 {
+            c.engine = Calls.open()
+            if c.engine == 0 { c.finish(); return }
+        }
+        // An engine that is new has nothing open.
+        c.revoked = false
+        c.cancelled = false
+        if c.held.is_empty() && !b.call_stuck(c) { b.do_op(mut c, op, c.ops_stamp); continue }
+        // Its turn comes after those before it. What ends something is also done at once: it does no harm twice.
+        if webrtc.shuts(op) { Calls.apply(c.engine, op) }
+        let text = op.encode()
+        if c.held_size + text.len() > MAX_CALL_WAIT { c.finish(); return }
+        c.held_size += text.len()
+        c.held.push_back(Under<str> { stamp: c.ops_stamp, it: text })
+    }
+    // A document that only says that it is there ends the calls of the one before.
+    if std.mem.replace(mut c.renewed, false) && c.engine != 0 { Calls.close(c.engine); c.engine = 0 }
+    if c.over || c.engine == 0 { return }
+    let waiting: Vec<DeviceAsk> = []
+    let asks = std.mem.take(mut c.asks)
+    for a in move asks {
+        if a.stale { Calls.refuse(c.engine, a.op, "NotAllowedError", "Permission denied"); continue }
+        let v = b.verdict(c, a.audio, a.video)
+        if v is .Wait { waiting.push(move a); continue }
+        if v is .Allow { Calls.media(c.engine, a.op, a.audio, a.video); continue }
+        if v is .Ask { .. } {
+            if a.dismissed { Calls.refuse(c.engine, a.op, "NotAllowedError", "Permission dismissed"); continue }
+            if c.dismissed < MAX_DISMISSED { waiting.push(move a); continue }
+        }
+        if v is .Blocked { c.blocked = true }
+        Calls.refuse(c.engine, a.op, "NotAllowedError", "Permission denied")
+    }
+    c.asks = move waiting
+    if b.unsent <= MAX_UNSENT { b.tell_call(c, Calls.poll(c.engine)) }
+}
+
+/// Whether nothing can be told to the page of `c` now, so that nothing may be begun that has an answer.
+priv fn Browser.call_stuck(b: Browser, c: Call) -> bool needs { Calls } { b.unsent > MAX_UNSENT || c.engine != 0 && Calls.full(c.engine) }
+
+/// `stamp` is the one that `op` came under. Only the present one can open or name a device.
+priv fn Browser.do_op(mut b: Browser, mut c: Call, op: std.json.Value, stamp: u64) needs { Calls } {
+    let now = stamp == c.stamp
+    match text_of(op, "op") {
+        "media" => {
+            let audio = flag_of(op, "audio")
+            let video = flag_of(op, "video")
+            if !audio && !video {
+                Calls.refuse(c.engine, op, "TypeError", "At least one of audio and video must be requested")
+            } else if !now || c.away || c.asks.len() >= MAX_ASKS {
+                Calls.refuse(c.engine, op, "NotAllowedError", "Permission denied")
+            } else {
+                b.ask_serial += 1
+                c.asks.push(DeviceAsk { id: b.ask_serial, op: op.clone(), audio, video })
+            }
+        }
+        "devices" => {
+            let mic = false
+            let camera = false
+            if now && !c.away && b.call_origin(c) is .Some(origin) {
+                mic = b.call_answer(c, origin, .Microphone) == .Some(true)
+                camera = b.call_answer(c, origin, .Camera) == .Some(true)
+            }
+            Calls.devices(c.engine, op, mic, camera)
+        }
+        _ => Calls.apply(c.engine, op)
+    }
+}
+
+priv fn Browser.tell_call(mut b: Browser, c: Call, events: Vec<str>) {
+    let text = ""
+    for i in 0..events.len() {
+        if text != "" { text.push(",") }
+        text.push(events[i])
+        if text.len() < MAX_EVENT_TEXT && i + 1 < events.len() { continue }
+        b.unsent += text.len()
+        b.ask_for(c.tab, c.session, "Page.bloodscapeRtc", "{\"page\":${c.page},\"events\":[$text]}", .Nothing)
+        text = ""
+    }
+}
+
+/// Closes every call at once, for a window that ends or has lost its browser.
+pub fn Browser.close_calls(mut b: Browser) needs { Calls } {
+    b.end_calls()
+    let _ = b.turn_calls(0)
+}
+
+/// Puts the newest pictures of the call on show into their texture slots. Gives when to come again, 0 without any.
+fn Browser.draw_calls(mut b: Browser, mut s: compositor.Screen, now: u64) -> u64 needs { Calls, compositor.Metal } {
+    let views: Vec<(u32, u64)> = []
+    let engine: u64 = 0
+    if b.call_ix(b.page.session) is .Some(i) && b.calls[i].engine != 0 {
+        engine = b.calls[i].engine
+        for v in Calls.views(engine) {
+            // A slot of a player is the player's.
+            if v.0 >= compositor.FIRST_VIDEO && v.0 <= compositor.MAX_TEXTURES && !b.players.any({ p => p.slot == v.0 }) { views.push(v) }
+        }
+    }
+    for id in std.mem.take(mut b.page.call_slots) {
+        if views.any({ v => v.0 == id }) || b.players.any({ p => p.slot == id }) { continue }
+        s.state.drop_texture(id)
+        s.gpu.free_texture(id)
+    }
+    // A source gives each picture once, also when two elements show it.
+    let seen: Vec<(u64, CallFrame)> = []
+    for v in views {
+        let f = if seen.find_index({ x => x.0 == v.1 }) is .Some(k) { seen[k].1 } else {
+            let next = Calls.frame(engine, v.1)
+            seen.push((v.1, next))
+            next
+        }
+        if f.pixel != 0 { let _ = s.video(v.0, f.pixel, f.w, f.h) }
+        b.page.call_slots.push(v.0)
+    }
+    if views.is_empty() { 0 } else { now + LAYER_FRAME }
+}

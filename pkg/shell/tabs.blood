@@ -53,6 +53,7 @@ fn Browser.tab_of_target(b: Browser, target: str) -> u64 {
     if target == "" { return 0 }
     if b.page.target == target { return b.tab }
     if b.beside is .Some(p) && p.held.page.target == target { return p.held.tab }
+    if b.over is .Some(o) && o.pane is .Some(p) && p.held.page.target == target { return p.held.tab }
     if b.held.find_index({ h => h.page.target == target }) is .Some(i) { b.held[i].tab } else { 0 }
 }
 
@@ -60,6 +61,7 @@ fn Browser.tab_of_session(b: Browser, session: str) -> u64 {
     if session == "" { return 0 }
     if b.page.session == session { return b.tab }
     if b.beside_says(session) { return b.beside_tab() }
+    if b.over_says(session) { return b.over_other() }
     if b.held.find_index({ h => h.page.session == session }) is .Some(i) { b.held[i].tab } else { 0 }
 }
 
@@ -85,6 +87,7 @@ fn Browser.at_tab(mut b: Browser, tab: u64, run: (mut Browser) -> ()) -> bool {
     if tab == 0 { return false }
     if tab == b.tab { run(mut b); return true }
     if b.is_beside(tab) { b.at_beside(run); return true }
+    if b.is_over(tab) { b.at_over(run); return true }
     let .Some(i) = b.held_ix(tab) else { return false }
     let h = b.held.remove(i) catch { std.NotFound { .. } => return false }
     b.trade(mut h)
@@ -122,7 +125,7 @@ pub fn Browser.tab_item(b: Browser, tab: u64) -> Option<workspace.TabItem> {
 fn Browser.new_target(mut b: Browser, tab: u64) {
     let profile = b.profile_of(tab)
     // Of the tabs in one browser window only one is visible to scripts, so a page beside another gets a window of its own.
-    let own = if b.beside.is_some() { ",\"newWindow\":true" } else { "" }
+    let own = if b.beside.is_some() || b.over.is_some() { ",\"newWindow\":true" } else { "" }
     let params = "{\"url\":\"about:blank\"$own}"
     if profile != 0 && profile != b.home_profile {
         let .Some(j) = b.jars.find_index({ j => j.profile == profile }) else {
@@ -138,7 +141,8 @@ fn Browser.new_target(mut b: Browser, tab: u64) {
     b.ask_for(tab, "", "Target.createTarget", params, .Create)
 }
 
-priv fn Browser.profile_of(b: Browser, tab: u64) -> u64 {
+fn Browser.profile_of(b: Browser, tab: u64) -> u64 {
+    if b.over is .Some(o) && o.tab != 0 && o.tab == tab { return o.profile }
     if b.tab_item(tab) is .Some(t) { b.workspace.profile_of_space(t.space_id) ?? 0 } else { 0 }
 }
 
@@ -156,7 +160,7 @@ fn Browser.context_came(mut b: Browser, tab: u64, profile: u64, failed: bool, bo
     }
     // Apply any queued cookie/localStorage seed for this Profile BEFORE creating its page target.
     b.flush_pending_seed(profile, context)
-    if tab == b.tab || b.is_beside(tab) || b.held_ix(tab).is_some() { b.new_target(tab) }
+    if tab == b.tab || b.is_beside(tab) || b.is_over(tab) || b.held_ix(tab).is_some() { b.new_target(tab) }
 }
 
 priv fn Browser.flush_pending_seed(mut b: Browser, profile: u64, context: str) {
@@ -420,6 +424,12 @@ priv fn Browser.popup(mut b: Browser, info: std.json.Value) {
     if b.tab_of_target(id) != 0 { return }
     // A noopener popup has no openerId.
     let opener = text_of(info, "openerId")
+    // A card has no room for a second page. Its links for new windows open on it, before they come here.
+    if b.over is .Some(o) && o.pane is .Some(p) && (if opener == "" { o.gesture } else { opener == p.held.page.target }) {
+        b.close_target(id)
+        b.say("Open the preview in a tab to use its pop-up windows.")
+        return
+    }
     if !b.gesture || (opener != "" && opener != b.page.target) {
         b.hint = "Closed a pop-up window that nobody asked for."
         b.close_target(id)
@@ -451,6 +461,7 @@ priv fn Browser.popup(mut b: Browser, info: std.json.Value) {
 fn Browser.target_gone(mut b: Browser, target: str) {
     let tab = b.tab_of_target(target)
     let closes = false
+    if b.is_over(tab) { b.drop_over(); return }
     if !b.at_tab(tab, { mut b => if b.page.adopted { closes = true } else { b.crash_page() } }) { return }
     if closes { let _ = b.close_tab(tab) }
 }
@@ -478,6 +489,7 @@ fn Browser.execute(mut b: Browser, acts: Vec<workspace.TabAction>) {
 /// From the front to the background: its textures go at once, and then the page lets go of what it can make again.
 fn Browser.demote(mut b: Browser, tab: u64) {
     if tab != b.tab || tab == 0 { return }
+    b.device_exit()
     b.devtools_disable_domains()
     b.act(.Blur)
     b.rest_pdf()
@@ -525,6 +537,7 @@ priv fn Browser.activate(mut b: Browser, tab: u64) {
     b.tell("Page.bringToFront", "{}", .Nothing)
     b.settle_view()
     b.settle_color_scheme()
+    b.settle_user_agent()
     b.start_cast()
     b.fetch_pdf()
     if b.devtools.open { b.devtools_sync_tab() }
@@ -536,6 +549,7 @@ priv fn Browser.terminate(mut b: Browser, tab: u64) {
     let gone = empty_held()
     if tab == b.tab {
         // The workspace has what it wants to keep: one that moves to another Profile has lost the login in its address.
+        b.device_exit()
         b.devtools_disable_domains()
         b.devtools.reset_tab_data()
         b.blank_show()
@@ -544,6 +558,7 @@ priv fn Browser.terminate(mut b: Browser, tab: u64) {
         gone = b.held.remove(i) catch { std.NotFound { .. } => return }
     } else { return }
     b.forget_asked(tab)
+    b.end_call(gone.page.session)
     b.close_target(gone.page.target)
 }
 
@@ -601,13 +616,23 @@ pub fn Browser.close_tab(mut b: Browser, tab: u64) -> bool {
     b.open_tab(BLANK)
 }
 
-/// The tabs of the Space on show, as the sidebar has them: Favorites, Pinned, Folders, Today.
+/// The tabs in the Folders of `parent`, and in those inside them, as the sidebar has them.
+priv fn push_folder_tabs(s: workspace.Space, parent: u64, depth: u64, mut out: Vec<u64>) {
+    if depth >= workspace.MAX_FOLDER_DEPTH { return }
+    for f in s.folders {
+        if f.parent != parent { continue }
+        push_folder_tabs(s, f.id, depth + 1, mut out)
+        for id in f.pins { out.push(id) }
+    }
+}
+
+/// The tabs of the Space on show, as the sidebar has them: Favorites, Folders, Pinned, Today.
 pub fn Browser.order(b: Browser) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(s) = b.space() else { return out }
     for id in b.favorites() { out.push(id) }
+    push_folder_tabs(s, 0, 0, mut out)
     for id in s.pins { out.push(id) }
-    for f in s.folders { for id in f.pins { out.push(id) } }
     for id in s.today { out.push(id) }
     out
 }
@@ -639,7 +664,7 @@ pub fn Browser.next_tab(b: Browser, forward: bool) -> u64 {
     all[(i + if forward { 1 } else { n - 1 }) % n]
 }
 
-priv fn Browser.remember_space(mut b: Browser, profile_id: u64, space_id: u64) {
+fn Browser.remember_space(mut b: Browser, profile_id: u64, space_id: u64) {
     if profile_id == 0 || space_id == 0 { return }
     if b.last_space_by_profile.find_index({ p => p.0 == profile_id }) is .Some(i) {
         b.last_space_by_profile[i] = (profile_id, space_id)
@@ -708,7 +733,8 @@ pub fn Browser.pick_profile(mut b: Browser, profile_id: u64) -> Option<(u64, u64
     } else {
         b.workspace.create_space(profile_id, to_profile.name.clone(), "circle", to_profile.color)?
     }
-    // Snapshot outgoing Profile's cookies & localStorage before leaving.
+    // Snapshot outgoing Profile's cookies & localStorage before leaving, and clear speculative preconnect state.
+    b.preconnect.reset()
     if from_id != 0 { b.request_profile_sync(from_id) }
     b.pick_space(target_space)
     .Some((from_idx, to_idx, from_color, to_profile.color))
@@ -815,6 +841,85 @@ pub fn Browser.file_tab(mut b: Browser, tab: u64, folder: u64) {
 
 pub fn Browser.toggle_folder(mut b: Browser, folder: u64) {
     if b.workspace.active_space_id is .Some(space) { let _ = b.workspace.toggle_folder(space, folder) }
+}
+
+/// Makes an empty Folder in the Space on show, inside `parent` or at the top for 0.
+pub fn Browser.new_folder(mut b: Browser, parent: u64) {
+    let .Some(space) = b.workspace.active_space_id else { return }
+    let .Some(made) = b.workspace.create_folder(space, "Folder") else { b.hint = "There is no room for another Folder."; return }
+    if parent == 0 || b.workspace.nest_folder(space, made, parent) { return }
+    let _ = b.workspace.delete_folder(space, made, false)
+    b.hint = "Folders can't go deeper than this."
+}
+
+/// Puts `folder` inside `parent`, or at the top for 0.
+pub fn Browser.nest_folder(mut b: Browser, folder: u64, parent: u64) {
+    let .Some(space) = b.workspace.active_space_id else { return }
+    if !b.workspace.nest_folder(space, folder, parent) { b.hint = "Folders can't go deeper than this." }
+}
+
+/// Takes `folder` away. Its tabs become pins of the Space, and the Folders in it move up.
+pub fn Browser.drop_folder(mut b: Browser, folder: u64) {
+    let .Some(s) = b.space() else { return }
+    let .Some(i) = s.folders.find_index({ f => f.id == folder }) else { return }
+    for tab in s.folders[i].pins { let _ = b.workspace.remove_pin_from_folder(s.id, folder, tab) }
+    let acts = b.workspace.delete_folder(s.id, folder, false)
+    b.settle(acts)
+}
+
+/// The Space of the same Profile that is there when `space` is gone, none when it is the only one.
+pub fn Browser.space_after(b: Browser, space: u64) -> Option<u64> {
+    let pid = b.workspace.profile_of_space(space)?
+    let all: Vec<u64> = []
+    for x in b.workspace.spaces { if x.profile_id == pid { all.push(x.id) } }
+    let i = all.find_index({ x => x == space })?
+    if i > 0 { .Some(all[i - 1]) } else if all.len() > 1 { .Some(all[1]) } else { .None }
+}
+
+/// Deletes `space` and closes its tabs. Favorites are the Profile's, so they stay, and so does what was archived. A Profile keeps
+/// its last Space.
+pub fn Browser.delete_space(mut b: Browser, space: u64) -> bool {
+    if b.gone != "" { return false }
+    let .Some(next) = b.space_after(space) else { return false }
+    if b.workspace.active_space_id == .Some(space) { b.pick_space(next) }
+    let closing: Vec<u64> = []
+    for i in 0..b.workspace.tabs.len() {
+        if b.workspace.tabs[i].space_id != space { continue }
+        if b.workspace.tabs[i].kind is .Favorite { b.workspace.tabs[i].space_id = next } else { closing.push(b.workspace.tabs[i].id) }
+    }
+    for tab in closing {
+        let acts = b.workspace.close_tab(tab)
+        b.execute(acts)
+    }
+    for i in 0..b.workspace.archived.len() { if b.workspace.archived[i].space_id == space { b.workspace.archived[i].space_id = next } }
+    b.workspace.spaces.retain { x => x.id != space }
+    for i in 0..b.workspace.profiles.len() {
+        b.workspace.profiles[i].spaces.retain { x => x != space }
+        if b.workspace.profiles[i].last_space_id == .Some(space) { b.workspace.profiles[i].last_space_id = .Some(next) }
+    }
+    b.last_space_by_profile.retain { p => p.1 != space }
+    true
+}
+
+/// The tabs archived from the Space on show, the newest last.
+pub fn Browser.archived_here(b: Browser) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let here = b.workspace.active_space_id
+    for a in b.workspace.archived { if here == .Some(a.space_id) { out.push(a.id) } }
+    out
+}
+
+/// Brings the tabs archived from the Space on show back. They sleep, and the newest comes to the front. Gives how many came.
+pub fn Browser.restore_here(mut b: Browser) -> u64 {
+    if b.gone != "" { return 0 }
+    let all = b.archived_here()
+    let n: u64 = 0
+    for i in 0..all.len() {
+        let (made, acts) = b.workspace.restore_archived(all[i], i + 1 == all.len())
+        b.settle(acts)
+        if made.is_some() { n += 1 }
+    }
+    n
 }
 
 pub fn Browser.move_tab(mut b: Browser, tab: u64, space: u64) {

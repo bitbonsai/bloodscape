@@ -1,0 +1,765 @@
+/// Settings (`Cmd+,`): a drawer of glass over the right edge of the window, with how the window looks and what is in the Profile. The page
+/// under it keeps its size. What is changed shows at once, and is kept in `window.json`. Closed, it holds nothing and draws nothing.
+namespace shell
+
+priv const SETTINGS_W: f32 = 385.0
+/// Between the drawer and the window's edges.
+priv const SETTINGS_GAP: f32 = 8.0
+priv const SETTINGS_PAD: f32 = 20.0
+
+// ---- How the window looks
+
+/// What a slider sets.
+@derive(Copy, Eq)
+pub enum Dial { Tint, Blur, Grain, Sidebar, Round }
+
+/// Those for the window's colour, and those for where things are.
+pub const COLOR_DIALS: [Dial; 3] = [.Tint, .Blur, .Grain]
+pub const LAYOUT_DIALS: [Dial; 2] = [.Sidebar, .Round]
+pub const DIALS: [Dial; 5] = [.Tint, .Blur, .Grain, .Sidebar, .Round]
+
+/// What the person chose for the window.
+@derive(Copy, Eq)
+pub struct Look {
+    pub color: WindowColor = WindowColor {}
+    /// How much of the window's colour lies over what is behind it, in percent. macOS dims and blurs the desktop by itself, so little is needed
+    /// for the words.
+    pub tint: f32 = 24.0
+    /// The radius of the blur behind Settings, the palette and other overlays, as CSS has it: glass.blood.
+    pub blur: f32 = 9.0
+    /// In percent, as is how round everything is above the least.
+    pub grain: f32 = 8.0
+    pub roundness: f32 = 0.0
+    pub sidebar: f32 = SIDEBAR
+    /// The location bar is in the sidebar while that shows.
+    pub bar_in_side: bool = false
+    /// Whether the tabs of Today are there again after a start. It is no part of the look, but kept with it.
+    pub restore: bool = true
+}
+
+pub fn Dial.label(d: Dial) -> str {
+    match d { .Tint => "Tint opacity", .Blur => "Background blur", .Grain => "Grain", .Sidebar => "Sidebar width", .Round => "Roundness" }
+}
+
+/// Its name in `window.json`.
+fn Dial.key(d: Dial) -> str {
+    match d { .Tint => "tint", .Blur => "blur", .Grain => "grain", .Sidebar => "sidebar_width", .Round => "roundness" }
+}
+
+fn Dial.icon(d: Dial) -> icons.Icon { match d { .Tint => .Tint, .Blur => .Blur, .Grain => .Grain, .Sidebar => .Sidebar, .Round => .Corner } }
+
+/// `x` as it is shown.
+pub fn Dial.words(d: Dial, x: f32) -> str { "${x.to_i64()}${match d { .Blur | .Sidebar => " px", _ => "%" }}" }
+
+pub fn Dial.range(d: Dial) -> ui.kit.SliderSpec {
+    let (min, max): (f32, f32) = match d { .Tint | .Round => (0.0, 100.0), .Blur => (0.0, 36.0), .Grain => (0.0, 60.0), .Sidebar => (240.0, 350.0) }
+    ui.kit.SliderSpec { min, max, step: 1.0 }
+}
+
+/// What it is at first.
+pub fn Dial.usual(d: Dial) -> f32 { let l = Look {}; l.at(d) }
+
+pub fn Look.at(l: Look, d: Dial) -> f32 {
+    match d { .Tint => l.tint, .Blur => l.blur, .Grain => l.grain, .Sidebar => l.sidebar, .Round => l.roundness }
+}
+
+/// Sets `d` to the nearest value it can have.
+pub fn Look.turn(mut l: Look, d: Dial, to: f32) {
+    let x = ui.kit.slider_snap(to, d.range())
+    match d { .Tint => l.tint = x, .Blur => l.blur = x, .Grain => l.grain = x, .Sidebar => l.sidebar = x, .Round => l.roundness = x }
+}
+
+/// What gets rounder with "Roundness".
+@derive(Copy, Eq)
+pub enum Edge { Page, Drawer, Dialog, Button, Bar, Row, Toast }
+
+pub const EDGES: [Edge; 7] = [.Page, .Drawer, .Dialog, .Button, .Bar, .Row, .Toast]
+
+/// Its least and its largest radius. The least of the page and of Settings is `FRAME` inside the window's own corners.
+pub fn Edge.range(e: Edge) -> (f32, f32) {
+    match e { .Page | .Drawer => (CARD, 20.0), .Dialog => (16.0, 24.0), .Button => (7.0, 12.0), .Bar => (CARD, 14.0), .Row => (7.0, 11.0), .Toast => (10.0, 16.0) }
+}
+
+pub fn Look.round(l: Look, e: Edge) -> f32 { let (least, most) = e.range(); least + (most - least) * l.roundness / 100.0 }
+
+/// How wide the sidebar is when all of it shows. In a small window a wide one leaves the page as much as the usual one would.
+fn Scene.side_w(s: Scene) -> f32 {
+    if !(s.wide > 0.0) { return s.look.sidebar }
+    std.f32.min(s.look.sidebar, std.f32.max(Dial.Sidebar.range().min, std.f32.floor(s.wide - 268.0)))
+}
+
+priv const MAX_LOOK_BYTES: u64 = 4_096
+
+/// Where the choices for the window are kept, beside the Profiles, "" for nowhere.
+pub fn look_path(setup: Setup) -> str { if setup.data_dir == "" { "" } else { "${setup.data_dir}/window.json" } }
+
+pub fn encode_look(l: Look) -> str {
+    let out = "{\"version\":4,\"window_color\":${encode_color(l.color)}"
+    for d in DIALS { out.push(",\"${d.key()}\":${l.at(d).to_i64()}") }
+    out.push(",\"location_bar\":\"${if l.bar_in_side { "sidebar" } else { "top" }}\",\"restore_tabs\":${l.restore}}")
+    out
+}
+
+/// What isn't there or can't be read is as usual. Before version 4 the window had no colour of its own, the tint began at what is 24 now, and
+/// the page's corners had a radius alone. That was chosen in a window that was much rounder before version 2, and a blur from before version 3
+/// wasn't a radius: it said how much of a fixed one lay over the sharp page.
+pub fn decode_look(text: str) -> Look {
+    let l = Look {}
+    let v = std.json.decode_value_bytes(std.bytes.of_str(text), 8) catch { _e => return l }
+    l.bar_in_side = text_of(v, "location_bar") == "sidebar"
+    let version = number_of(v, "version")
+    for d in DIALS { if v.get_view(d.key()) is .Some(x) && x.as_f64() is .Some(n) { l.turn(d, n.to_f32()) } }
+    if version < 4.0 {
+        let old: fn(std.json.Value, str) -> Option<f32> = { v, key => if v.get_view(key) is .Some(x) && x.as_f64() is .Some(n) { .Some(n.to_f32()) } else { .None } }
+        if old(v, "glass_tint") is .Some(x) { l.turn(.Tint, 24.0 + std.f32.clamp(x, 0.0, 100.0) * 0.76) }
+        if version >= 3.0 && old(v, "background_blur") is .Some(x) { l.turn(.Blur, x) }
+        if version >= 2.0 && old(v, "page_corners") is .Some(x) { l.turn(.Round, (x - CARD) / (20.0 - CARD) * 100.0) }
+    }
+    if v.get_view("window_color") is .Some(x) { l.color = decode_color(x) }
+    if v.get_view("restore_tabs") is .Some(x) { l.restore = x.as_bool() ?? true }
+    l
+}
+
+fn read_look(path: str) -> Look needs { std.sys.Fs } {
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) { return Look {} }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_LOOK_BYTES) catch { _e => return Look {} }
+    decode_look(std.text.from_utf8(std.slice.to_vec(bytes.view_range(0, bytes.len()))) catch { _e => return Look {} })
+}
+
+fn write_look(path: str, l: Look) -> bool needs { std.sys.Fs } { path != "" && write_tabs(path, encode_look(l)) }
+
+/// Puts the tabs of Today of `profile` in the archive, for a start without them. Pins, Folders and Favorites stay, and so does what is
+/// private, which the archive may not have.
+fn archive_today(mut w: workspace.Workspace, profile: u64) {
+    for i in 0..w.spaces.len() {
+        let space = w.spaces[i].id
+        if w.spaces[i].profile_id != profile || w.is_space_private(space) { continue }
+        for tab in w.spaces[i].today.clone() {
+            let .Some(at) = w.tabs.find_index({ t => t.id == tab }) else { continue }
+            let (url, title) = (w.tabs[at].url.clone(), w.tabs[at].title.clone())
+            if url != "" && url != BLANK && !w.push_archived(space, url, title) { continue }
+            // Or closing it would wake the next one.
+            if w.spaces[i].active_tab == .Some(tab) { w.spaces[i].active_tab = .None }
+            let _ = w.close_tab(tab)
+        }
+    }
+}
+
+// ---- The drawer
+
+@derive(Copy, Eq)
+pub enum SettingsPane { Home, Appearance, Spaces, Routing, Rule }
+
+pub struct SettingsState {
+    pub open: bool = false
+    pub pane: SettingsPane = .Home
+    /// What is looked for on the first pane.
+    pub field: ui.TextField = ui.TextField {}
+    pub routing: RoutingPane = RoutingPane {}
+    pub lab: ColorLab = ColorLab {}
+    pub slide: DockSlide = DockSlide { spring: SIDE_SPRING, part: 0.0 }
+}
+
+/// Something in Settings that can be found.
+pub struct SettingsItem {
+    pub label: str
+    /// Where it leads, none for what isn't there yet.
+    pub pane: Option<SettingsPane>
+    /// The name of the pane it is on, "" for a pane.
+    pub on: str = ""
+    /// Other words it is found by.
+    pub also: str = ""
+}
+
+pub fn SettingsPane.title(p: SettingsPane) -> str { match p { .Home => "Settings", .Appearance => "Appearance", .Spaces => "Spaces & Profiles", .Routing => "Routing", .Rule => "Rule" } }
+
+/// What fits `query`: each word has to be in it. The panes alone for nothing.
+pub fn settings_find(query: str) -> Vec<SettingsItem> {
+    let look: fn(str, str) -> SettingsItem = { label, also => SettingsItem { label: label.clone(), pane: .Some(.Appearance), on: "Appearance", also: also.clone() } }
+    let space: fn(str, str) -> SettingsItem = { label, also => SettingsItem { label: label.clone(), pane: .Some(.Spaces), on: "Spaces & Profiles", also: also.clone() } }
+    let route: fn(str, SettingsPane, str) -> SettingsItem = { label, pane, also => SettingsItem { label: label.clone(), pane: .Some(pane), on: "Routing", also: also.clone() } }
+    let all: Vec<SettingsItem> = [
+        SettingsItem { label: "Appearance", pane: .Some(.Appearance), also: "theme look window color gradient tint opacity glass transparency blur grain noise location address bar sidebar width roundness corners radius" }
+        SettingsItem { label: "Spaces & Profiles", pane: .Some(.Spaces), also: "tabs startup restore review archive delete" }
+        SettingsItem { label: "Routing", pane: .Some(.Routing), also: "rules open links external source domain app peek drop" }
+        look("Window color", "solid gradient palette theme swatch picker alpha hex")
+        look("Tint opacity", "glass transparency shade dark light")
+        look("Background blur", "frost glass")
+        look("Grain", "noise texture film")
+        look("Location bar", "address url toolbar top sidebar placement")
+        look("Sidebar width", "size")
+        look("Roundness", "radius round corners page buttons")
+        look("Reset appearance", "default restore")
+        space("Restore tabs on startup", "session reopen launch start")
+        space("Switch Space", "current active")
+        space("Review tabs", "archive restore reopen session")
+        space("Delete space", "remove close")
+        route("New rule", .Rule, "domain host website source app slack mail")
+        route("External websites", .Routing, "default peek links")
+        route("Links from apps", .Routing, "default drop slack mail messages")
+        route("Try a link", .Routing, "test preview route url")
+    ]
+    let words = std.text.lower(query.trim())
+    all.retain { x =>
+        if words == "" { return x.on == "" }
+        let text = std.text.lower("${x.label} ${x.also}")
+        for word in words.split(" ") { if !text.contains(word) { return false } }
+        true
+    }
+    all
+}
+
+fn settings_id() -> ui.Id { ui.key("root").child("settings").child("slot").child("drawer") }
+priv fn settings_field_id() -> ui.Id { settings_id().child("home").child("search").child("find") }
+priv fn settings_back_id() -> ui.Id { settings_id().child("head").child("back") }
+
+/// Whether it is on its way out.
+fn SettingsState.leaving(s: SettingsState) -> bool { s.open && s.slide.active && s.slide.goal is .Closed }
+
+/// Opens Settings on their first pane, or turns them around on their way out.
+fn Scene.open_settings(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    s.cancel_gestures()
+    s.menu = .None
+    s.sheet = .None
+    s.palette = PaletteState {}
+    s.leave_bar()
+    s.finding = false
+    let slide = s.settings.slide
+    s.settings = SettingsState { open: true, slide }
+    s.settings.slide.begin(.Open)
+    // In a window without a size yet nobody sees it move.
+    if !(s.wide > 0.0) { s.settings.slide.finish() }
+    cmds.focus(settings_field_id())
+}
+
+fn Scene.close_settings(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if !s.settings.open || s.settings.leaving() { return }
+    if s.look_dirty { s.save_due = true }
+    s.settings.slide.begin(.Closed)
+    if !(s.wide > 0.0) { s.settings = SettingsState {} }
+    s.focus_page(mut cmds)
+}
+
+/// Moves the drawer on to `now_ns`. Out of sight, nothing is left of it.
+pub fn Scene.step_settings(mut s: Scene, now_ns: u64) {
+    if s.settings.slide.step(now_ns) && s.settings.slide.goal is .Closed { s.settings = SettingsState {} }
+}
+
+fn Scene.show_settings_pane(mut s: Scene, pane: SettingsPane, mut cmds: ui.Cmds<Msg>) {
+    if !s.settings.open { return }
+    if pane is .Rule && !(s.settings.pane is .Rule) { s.settings.routing.draft = s.new_rule() }
+    s.settings.pane = pane
+    s.settings.routing.menu = .None
+    s.settings.lab = ColorLab {}
+    cmds.focus(if pane is .Home { settings_field_id() } else { settings_back_id() })
+}
+
+/// Escape: to the pane before, and from the first one out. A list that is open closes first, and so does the picker.
+fn Scene.leave_settings_pane(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if !(s.settings.routing.menu is .None) { s.settings.routing.menu = .None; return }
+    if s.settings.lab.open { s.edit_look(.Picker { open: false }, mut cmds); return }
+    match s.settings.pane {
+        .Home => s.close_settings(mut cmds)
+        .Rule => s.show_settings_pane(.Routing, mut cmds)
+        _ => s.show_settings_pane(.Home, mut cmds)
+    }
+}
+
+/// Whether Escape is for Settings, wherever the keyboard is. What a page asks comes first.
+fn Scene.escape_leaves_settings(s: Scene) -> bool { s.settings.open && !s.settings.leaving() && s.prompt.is_none() && !s.call_panel }
+
+/// Shows `look` at once. It is written down with `keep`, which a slider waits with until it is let go.
+fn Scene.set_look(mut s: Scene, look: Look, keep: bool) {
+    let before = s.look
+    if look != before {
+        s.look = look
+        s.look_dirty = true
+        if look.sidebar != before.sidebar || look.bar_in_side != before.bar_in_side { s.fit_pages() }
+    }
+    if keep && s.look_dirty { s.save_due = true }
+}
+
+/// The look as it was at first. What a start does with tabs isn't part of it.
+fn Scene.reset_look(mut s: Scene) {
+    if s.look.bar_in_side { s.leave_bar() }
+    s.settings.lab = ColorLab {}
+    s.set_look(Look { restore: s.look.restore }, true)
+}
+
+// ---- Drawing
+
+fn Scene.settings_width(s: Scene) -> f32 { std.f32.max(0.0, std.f32.min(SETTINGS_W, (if s.wide > 0.0 { s.wide } else { START_W }) - SETTINGS_GAP * 2.0)) }
+
+/// How far the drawer reaches into the window now, on whole pixels.
+fn Scene.settings_shown(s: Scene) -> f32 { if s.settings.open { s.on_pixel((s.settings_width() + SETTINGS_GAP) * s.settings.slide.part) } else { 0.0 } }
+
+@derive(Copy)
+struct SettingsInks { label: ui.StyleId, name: ui.StyleId, quiet: ui.StyleId, value: ui.StyleId, row: ui.StyleId }
+
+/// It has its full size at all times: while it slides, the window's edge cuts it off.
+fn draw_settings(s: Scene, mut v: ui.View<Msg>) {
+    let c = s.sheet_chrome(s.browser.devtools.open)
+    let wide = s.settings_width()
+    let glass = v.style(sheet_glass(c, s.look.round(.Drawer)))
+    let ink = SettingsInks {
+        label: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c.ink), clip_children: true })
+        name: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.ink), clip_children: true })
+        quiet: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim) })
+        value: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(c.dim) })
+        row: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: c.button })
+    }
+    let line = v.style(ui.Style { bg: .Some(c.line) })
+    let title = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c.ink) })
+    let edge = ui.Insets { left: 14.0, right: 14.0 }
+    v.row("settings", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: SETTINGS_GAP, bottom: SETTINGS_GAP } }) { mut v =>
+        v.row("slot", ui.Box { w: .Fixed(s.settings_shown()), h: .Fill }) { mut v =>
+            v.col("drawer", ui.Box { w: .Fixed(wide), h: .Fill, style: glass }) { mut v =>
+                v.describe_label("Settings")
+                v.row("head", ui.Box { h: .Fixed(54.0), align: .Center, gap: 8.0, pad: edge }) { mut v =>
+                    if !(s.settings.pane is .Home) { draw_icon_button(mut v, "back", .Back, 28.0, 30.0, c.ink, ink.row, if s.settings.pane is .Rule { "Back to Routing" } else { "Back to Settings" }, .SettingsPane(if s.settings.pane is .Rule { .Routing } else { .Home })) }
+                    v.text_box("title", if s.settings.pane is .Rule { if s.settings.routing.draft.at.is_some() { "Edit rule" } else { "New rule" } } else { s.settings.pane.title() }, .Fill, .Fixed(22.0), title)
+                    v.describe_heading()
+                    v.row("esc", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets { left: 5.0, right: 5.0 }, style: ink.row }) { mut v =>
+                        v.on_click(.SettingsClose)
+                        draw_keycap(mut v, "key", "esc", c.ink, c.key)
+                    }
+                    v.describe_label("Close Settings")
+                }
+                v.rect("head_line", ui.Box { h: .Fixed(1.0), style: line })
+                match s.settings.pane {
+                    .Home => draw_settings_home(s, mut v, c, ink)
+                    .Appearance => draw_appearance(s, mut v, c, ink)
+                    .Spaces => draw_spaces_pane(s, mut v, c, ink, wide - SETTINGS_PAD * 2.0)
+                    .Routing => draw_routing(s, mut v, c, ink, wide - SETTINGS_PAD * 2.0)
+                    .Rule => draw_rule(s, mut v, c, ink)
+                }
+                v.rect("foot_line", ui.Box { h: .Fixed(1.0), style: line })
+                v.row("foot", ui.Box { h: .Fixed(54.0), align: .Center, gap: 10.0, pad: edge }) { mut v =>
+                    if s.settings.pane is .Appearance { draw_push(mut v, c, "reset", "Reset appearance", "", .Plain, .ResetLook) }
+                    v.text_box("status", if s.settings.pane is .Rule { "Save the rule to keep it" } else if look_path(s.setup) == "" { if s.settings.pane is .Appearance { "" } else { "Changes last until the window closes" } } else { "Changes are saved" }, .Fill, .Fixed(16.0), ink.quiet)
+                    draw_push(mut v, c, "done", "Done", "", .Plain, .SettingsClose)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_home(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks) {
+    let hits = settings_find(s.settings.field.value)
+    let box = v.style(ui.Style { bg: .Some(c.hover), border_w: 1.0, border: .Some(c.line), radius: c.button, pad: ui.Insets { left: 10.0, right: 6.0 } })
+    let field = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(if s.settings.field.value == "" { c.dim } else { c.ink }), caret_ink: .Some(c.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, right: 2.0 } })
+    v.col("home", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        v.row("search", ui.Box { h: .Fixed(38.0), align: .Center, gap: 8.0, style: box }) { mut v =>
+            draw_symbol(mut v, "icon", .Search, 18.0, ICON, c.dim)
+            v.text_field("find", "Search settings…", s.settings.field, ui.FieldSpec { h: .Fixed(30.0), style: field }, { move c => .SettingsFind(c) })
+            v.on_key(.Escape, NO_MODS, .SettingsBack)
+            if hits.find_index({ x => x.pane.is_some() }) is .Some(i) && hits[i].pane is .Some(p) { v.on_key(.Enter, NO_MODS, .SettingsPane(p)) }
+        }
+        v.spacer("below", .Fill, .Fixed(8.0))
+        if hits.is_empty() { v.row("none", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => v.text("words", "No matching settings", ink.quiet) } }
+        v.scroll("hits", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..hits.len() {
+                let x = hits[i]
+                let side = ui.Insets { left: 10.0, right: 10.0 }
+                let there = x.pane.is_some()
+                v.row_at("hit", i, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0, pad: side, style: if there { ink.row } else { ui.StyleId.none() } }) { mut v =>
+                    if x.pane is .Some(p) { v.on_click(.SettingsPane(p)) }
+                    let icon: icons.Icon = match x.pane { .Some(.Spaces) => .Layers, .Some(.Routing) | .Some(.Rule) => .Compass, _ => .Settings }
+                    draw_symbol(mut v, "icon", icon, 18.0, ICON, c.dim)
+                    v.text_box("label", x.label, .Fill, .Fixed(20.0), if there { ink.label } else { ink.quiet })
+                    if x.on != "" { v.text("on", x.on, ink.quiet) }
+                    if there { draw_symbol(mut v, "go", .Right, ICON_SMALL, ICON_SMALL, c.dim) }
+                }
+            }
+        }
+    }
+}
+
+/// A line that is on or off.
+priv fn draw_check(mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, key: str, label: str, on: bool, move msg: Msg) {
+    let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.row(key, ui.Box { h: .Fixed(46.0), align: .Center, style: bare }) { mut v =>
+        v.on_click(move msg)
+        v.text_box("label", label, .Fill, .Fixed(20.0), ink.label)
+        let mark = v.style(ui.Style { bg: .Some(if on { c.accent } else { c.key }), border_w: 1.0, border: .Some(if on { c.accent } else { c.dim }), radius: 4.0 })
+        v.row("mark", ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), align: .Center, justify: .Center, style: mark }) { mut v => if on { draw_symbol(mut v, "check", .Check, 13.0, ICON_SMALL, c.primary_ink) } }
+    }
+    v.describe_label(label)
+    v.describe_switch(on)
+}
+
+priv fn draw_spaces_pane(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, wide: f32) {
+    let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c.ink), clip_children: true })
+    let whose = if s.browser.active_profile() is .Some(p) { p.name.clone() } else { "" }
+    v.scroll("spaces", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { pad: ui.Insets { left: SETTINGS_PAD, right: SETTINGS_PAD, top: 10.0, bottom: 20.0 } }) { mut v =>
+            draw_check(mut v, c, ink, "restore", "Restore tabs on startup", s.look.restore, .RestoreTabs)
+            v.text("about", "When this is off, a start puts open tabs in the archive. Pins and Favorites stay.", ink.quiet)
+            v.spacer("gap", .Fill, .Fixed(16.0))
+            v.text_box("whose", one_line("Spaces in $whose", mut v, 13.0, ui.FACE_SEMIBOLD, wide), .Fill, .Fixed(28.0), head)
+            for x in s.browser.workspace.spaces {
+                if x.profile_id != s.browser.active_profile_id() { continue }
+                let here = s.browser.workspace.active_space_id == .Some(x.id)
+                let badge = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(x.color, 1.0)), radius: 5.0 })
+                v.row_at("space", x.id, ui.Box { h: .Fixed(42.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 10.0, right: 10.0 }, style: ink.row }) { mut v =>
+                    v.on_click(.PickSpace { id: x.id })
+                    v.rect("badge", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: badge })
+                    v.text_box("name", one_line(x.name, mut v, 14.0, ui.FACE_REGULAR, wide - 72.0), .Fill, .Fixed(20.0), ink.label)
+                    if here { draw_symbol(mut v, "here", .Check, 16.0, ICON_SMALL, c.accent) }
+                }
+                v.describe_label(if here { "${x.name}, current Space" } else { x.name })
+            }
+            v.spacer("low", .Fill, .Fixed(16.0))
+            v.row("actions", ui.Box { h: .Fixed(34.0), gap: 8.0 }) { mut v =>
+                draw_push(mut v, c, "review", "Review tabs", "", .Plain, .Sheet(.Restore))
+                draw_push(mut v, c, "delete", "Delete space…", "", .Danger, .AskDeleteSpace)
+            }
+        }
+    }
+}
+
+// ---- Routing
+
+/// The lists of the Routing pane and of its rule, one of which may be open.
+@derive(Copy, Eq)
+pub enum RouteMenu { None, Web, Apps, From, Source, Target, Mode }
+
+pub struct RoutingPane {
+    pub menu: RouteMenu = .None
+    /// The link to try, and where it comes from.
+    pub link: ui.TextField = tried_link("https://team.slack.com/archives/example")
+    pub from: str = OWN_LINKS
+    pub draft: RuleDraft = RuleDraft {}
+}
+
+/// A rule while it is edited.
+pub struct RuleDraft {
+    /// Its place among the rules, none for a new one.
+    pub at: Option<u64> = .None
+    /// "" for any app. `other` when it is typed in `app`.
+    pub source: str = ""
+    pub other: bool = false
+    pub app: ui.TextField = ui.TextField {}
+    pub domain: ui.TextField = ui.TextField {}
+    pub profile: u64 = 0
+    pub space: u64 = 0
+    pub mode: RouteMode = .Tab
+    /// Why it can't be saved, "" for nothing.
+    pub error: str = ""
+}
+
+pub enum RoutingMsg {
+    /// The rule at that place, or a new one.
+    Edit { at: Option<u64> }
+    Save
+    Remove
+    /// Opens a list, or closes it.
+    Menu(RouteMenu)
+    /// Line `at` of the list that is open.
+    Choose { at: u64 }
+    App(ui.FieldChange)
+    Domain(ui.FieldChange)
+    Link(ui.FieldChange)
+    /// One of the links to try.
+    Sample { at: u64 }
+    Preview
+}
+
+priv const KNOWN_APPS: [str; 4] = ["Slack", "Messages", "Mail", "Terminal"]
+/// Their name, where they come from, and where they go.
+priv const SAMPLES: [(str, str, str); 3] = [
+    ("Slack", "Slack", "https://team.slack.com/archives/example")
+    ("Website", "Browser", "https://atlas.example/coastal-trails")
+    ("Mail", "Mail", "https://journal.example/field-notes")
+]
+priv const ANY_APP: str = "Any app"
+priv const OTHER_APP: str = "Other app…"
+/// Lines of an open list that show at once.
+priv const LIST_ROWS: u64 = 6
+priv const LIST_ROW: f32 = 30.0
+
+priv fn tried_link(url: str) -> ui.TextField { let f = ui.TextField {}; f.set(url); f }
+
+fn Scene.new_rule(s: Scene) -> RuleDraft { RuleDraft { profile: s.browser.active_profile_id(), space: s.browser.workspace.active_space_id ?? 0 } }
+
+/// Where links can come from: our own pages, the usual apps, those with a rule, and those that have sent one.
+fn Scene.known_sources(s: Scene) -> Vec<str> {
+    let out: Vec<str> = [OWN_LINKS]
+    for x in KNOWN_APPS { out.push(x.clone()) }
+    for x in s.browser.routes.rules { if x.source != "" && !out.any({ k => same_app(k, x.source) }) { out.push(x.source.clone()) } }
+    for x in s.senders { if !out.any({ k => same_app(k, x) }) { out.push(x.clone()) } }
+    out
+}
+
+/// What the list `m` offers.
+pub fn Scene.route_choices(s: Scene, m: RouteMenu) -> Vec<str> {
+    let out: Vec<str> = []
+    match m {
+        .None => {}
+        // Without a rule a page's link opens where the page says.
+        .Web => for x in ROUTE_MODES { out.push(if x is .Tab { "As usual" } else { x.label() }) }
+        .Apps | .Mode => for x in ROUTE_MODES { out.push(x.label()) }
+        .From => out = s.known_sources()
+        .Source => { out.push(ANY_APP.clone()); for x in s.known_sources() { out.push(x.clone()) }; out.push(OTHER_APP.clone()) }
+        .Target => for (name, _, _) in s.places() { out.push(name.clone()) }
+    }
+    out
+}
+
+/// What the list `m` is set to.
+fn Scene.route_choice(s: Scene, m: RouteMenu) -> str {
+    let d: view RuleDraft = s.settings.routing.draft
+    match m {
+        .None => ""
+        .Web => if s.browser.routes.web is .Tab { "As usual" } else { s.browser.routes.web.label() }
+        .Apps => s.browser.routes.apps.label()
+        .From => s.settings.routing.from.clone()
+        .Source => if d.other { OTHER_APP } else if d.source == "" { ANY_APP } else { d.source.clone() }
+        .Target => { let name = s.place_name(d.profile, d.space); if name == "" { "Choose a Space" } else { name } }
+        .Mode => d.mode.label()
+    }
+}
+
+priv fn Scene.set_routes(mut s: Scene) {
+    s.routes_dirty = true
+    s.save_due = true
+}
+
+fn Scene.choose_route(mut s: Scene, at: u64) {
+    let m = std.mem.replace(mut s.settings.routing.menu, .None)
+    let all = s.route_choices(m)
+    if at >= all.len() { return }
+    let name = all[at].clone()
+    match m {
+        .None => {}
+        .Web => { s.browser.routes.web = ROUTE_MODES[at]; s.set_routes() }
+        .Apps => { s.browser.routes.apps = ROUTE_MODES[at]; s.set_routes() }
+        .From => s.settings.routing.from = name
+        .Source => {
+            s.settings.routing.draft.other = name == OTHER_APP
+            s.settings.routing.draft.source = if name == ANY_APP || name == OTHER_APP { "" } else { name }
+        }
+        .Target => { let (_, profile, space) = s.places()[at].clone(); s.settings.routing.draft.profile = profile; s.settings.routing.draft.space = space }
+        .Mode => s.settings.routing.draft.mode = ROUTE_MODES[at]
+    }
+    s.settings.routing.draft.error = ""
+}
+
+/// The rule as it was filled in, or why it can't be one.
+priv fn Scene.drafted(s: Scene) -> Result<RouteRule, str> {
+    let d: view RuleDraft = s.settings.routing.draft
+    let source = if d.other { clean_source(d.app.value) } else { d.source.clone() }
+    let said = d.domain.value.trim().clone()
+    let domain = read_domain(said) ?? ""
+    if said != "" && domain == "" { return .Err("That isn't a domain. Try one like github.com or *.slack.com.") }
+    if d.other && source == "" { return .Err("Enter the name of the app.") }
+    if domain == "" && source == "" { return .Err("Choose an app or enter a domain like *.slack.com.") }
+    if s.place_name(d.profile, d.space) == "" { return .Err("Choose the Space it opens in.") }
+    .Ok(RouteRule { domain, source, profile: d.profile, space: d.space, mode: d.mode })
+}
+
+fn Scene.edit_routing(mut s: Scene, move m: RoutingMsg, mut cmds: ui.Cmds<Msg>) {
+    if !s.settings.open { return }
+    match move m {
+        .Edit { at } => {
+            let d = s.new_rule()
+            if at is .Some(i) {
+                if i >= s.browser.routes.rules.len() { return }
+                let x = s.browser.routes.rules[i].clone()
+                d = RuleDraft { at, source: x.source, profile: x.profile, space: x.space, mode: x.mode }
+                d.domain.set(x.domain)
+            }
+            s.show_settings_pane(.Rule, mut cmds)
+            s.settings.routing.draft = move d
+        }
+        .Save => match s.drafted() {
+            .Err(why) => s.settings.routing.draft.error = why
+            .Ok(rule) => {
+                let at = s.settings.routing.draft.at
+                if at is .Some(i) && i < s.browser.routes.rules.len() {
+                    s.browser.routes.rules[i] = move rule
+                } else if s.browser.routes.rules.len() >= MAX_RULES {
+                    s.settings.routing.draft.error = "There is no room for another rule."
+                    return
+                } else {
+                    // The newest goes first, so that it does something.
+                    let _ = try s.browser.routes.rules.insert(0, move rule)
+                }
+                s.set_routes()
+                s.show_settings_pane(.Routing, mut cmds)
+            }
+        }
+        .Remove => {
+            if s.settings.routing.draft.at is .Some(i) && i < s.browser.routes.rules.len() { let _ = try s.browser.routes.rules.remove(i); s.set_routes() }
+            s.show_settings_pane(.Routing, mut cmds)
+        }
+        .Menu(menu) => s.settings.routing.menu = if s.settings.routing.menu == menu { .None } else { menu }
+        .Choose { at } => s.choose_route(at)
+        .App(change) => { let _ = s.settings.routing.draft.app.apply_change(change); s.settings.routing.draft.error = "" }
+        .Domain(change) => { let _ = s.settings.routing.draft.domain.apply_change(change); s.settings.routing.draft.error = "" }
+        .Link(change) => { let _ = s.settings.routing.link.apply_change(change) }
+        .Sample { at } => if at < SAMPLES.len() {
+            s.settings.routing.from = SAMPLES[at].1.clone()
+            s.settings.routing.link.set(SAMPLES[at].2)
+        }
+        .Preview => s.preview_route(mut cmds)
+    }
+}
+
+/// Shows where the link to try would open, without asking anyone for it: its card, or its Space.
+fn Scene.preview_route(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    let .Some(url) = validate_external_url(s.settings.routing.link.value.trim().clone()) else { return }
+    let r = s.route(url, s.settings.routing.from)
+    if !(r.mode is .Tab) { s.open_over(url, r, true, mut cmds); return }
+    s.browser.drop_over()
+    let name = s.place_name(r.profile, r.space)
+    if s.browser.workspace.active_space_id == .Some(r.space) { s.browser.say("It would open right here, in $name."); return }
+    if s.browser.profile_index(r.profile).is_none() {
+        s.browser.remember_space(r.profile, r.space)
+        s.pick_profile_in_window(r.profile, mut cmds)
+    } else { s.go_to_space(r.space, mut cmds) }
+    s.browser.say("It would open here, in $name.")
+}
+
+/// Where the link to try goes, and why.
+pub fn Scene.route_verdict(s: Scene) -> (str, str) {
+    let from = s.settings.routing.from.clone()
+    let .Some(url) = validate_external_url(s.settings.routing.link.value.trim().clone()) else { return ("Enter an http or https address.", "") }
+    let r = s.route(url, from)
+    let how = if r.rule.is_none() && same_app(from, OWN_LINKS) && r.mode is .Tab { "Where the page opens it" } else { "${s.place_name(r.profile, r.space)} · ${r.mode.label()}" }
+    let why = if r.rule is .Some(i) { "Matches ${rule_name(s.browser.routes.rules[i])}" } else { "No rule matches" }
+    (how, if r.lost { "$why. Its Space is gone, so it opens here." } else { why })
+}
+
+fn rule_name(x: RouteRule) -> str { if x.source != "" && x.domain != "" { "${x.source} → ${x.domain}" } else if x.domain != "" { x.domain.clone() } else { x.source.clone() } }
+
+/// A line with a list: what is chosen shows at its end, and a click opens the choices below.
+priv fn draw_choice(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, key: str, label: str, menu: RouteMenu) {
+    let now = s.route_choice(menu)
+    let open = s.settings.routing.menu == menu
+    let box = v.style(ui.Style { bg: .Some(c.key), hover_bg: .Some(c.active), pressed_bg: .Some(c.active), border_w: 1.0, border: .Some(c.line), radius: c.button, pad: ui.Insets { left: 12.0, right: 8.0 } })
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(46.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("label", label, .Fill, .Fixed(20.0), ink.label)
+            v.row("box", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 6.0, style: box }) { mut v =>
+                v.on_click(.Routing(.Menu(menu)))
+                v.text("now", one_line(now, mut v, 14.0, ui.FACE_REGULAR, 190.0), ink.label)
+                draw_symbol(mut v, "mark", if open { .Up } else { .Down }, 14.0, ICON_SMALL, c.dim)
+            }
+            v.describe_label("$label: $now")
+        }
+        if !open { return }
+        let all = s.route_choices(menu)
+        let list = v.style(ui.Style { bg: .Some(c.hover), border_w: 1.0, border: .Some(c.line), radius: 8.0, pad: ui.Insets.all(4.0) })
+        v.scroll("list", ui.Box { h: .Fixed(std.num.min(all.len(), LIST_ROWS).to_f32() * LIST_ROW + 10.0), style: list }) { mut v =>
+            for i in 0..std.num.min(all.len(), 256) {
+                v.row_at("choice", i, ui.Box { h: .Fixed(LIST_ROW), align: .Center, pad: ui.Insets { left: 8.0, right: 8.0 }, style: ink.row }) { mut v =>
+                    v.on_click(.Routing(.Choose { at: i }))
+                    v.text_box("name", one_line(all[i], mut v, 14.0, ui.FACE_REGULAR, 280.0), .Fill, .Fixed(20.0), ink.label)
+                    if all[i] == now { draw_symbol(mut v, "here", .Check, 14.0, ICON_SMALL, c.accent) }
+                }
+                v.describe_radio(all[i] == now)
+            }
+        }
+    }
+}
+
+/// A field in Settings. Enter does `enter`.
+priv fn draw_entry(mut v: ui.View<Msg>, c: Chrome, key: str, hint: str, f: ui.TextField, enter: RouteEntry) {
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(if f.value == "" { c.dim } else { c.ink }), caret_ink: .Some(c.ink), bg: .Some(c.hover), border_w: 1.0, border: .Some(c.line), radius: c.button
+        pad: ui.Insets { left: 10.0, right: 10.0 }
+    })
+    v.text_field(key, hint, f, ui.FieldSpec { h: .Fixed(38.0), style }, { move change => .Routing(match enter { .App => .App(change), .Domain => .Domain(change), .Link => .Link(change) }) })
+    v.on_key(.Enter, NO_MODS, .Routing(if enter is .Link { .Preview } else { .Save }))
+}
+
+@derive(Copy)
+priv enum RouteEntry { App, Domain, Link }
+
+priv fn draw_routing(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, wide: f32) {
+    let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c.ink) })
+    let line = v.style(ui.Style { bg: .Some(c.line) })
+    v.scroll("routing", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { pad: ui.Insets { left: SETTINGS_PAD, right: SETTINGS_PAD, top: 16.0, bottom: 20.0 } }) { mut v =>
+            v.text("about", "Match the destination first, then the source app.", ink.quiet)
+            v.spacer("gap", .Fill, .Fixed(10.0))
+            for i in 0..s.browser.routes.rules.len() {
+                let x: view RouteRule = s.browser.routes.rules[i]
+                let place = s.place_name(x.profile, x.space)
+                let name = rule_name(x)
+                v.row_at("rule", i, ui.Box { h: .Fixed(46.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 8.0 }, style: ink.row }) { mut v =>
+                    v.on_click(.Routing(.Edit { at: .Some(i) }))
+                    v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text_box("name", one_line(name, mut v, 14.0, ui.FACE_REGULAR, wide - 50.0), .Fill, .Fixed(18.0), ink.label)
+                        v.text_box("to", one_line("${if place == "" { "Space deleted, opens in the current one" } else { place }} · ${x.mode.label()}", mut v, 12.0, ui.FACE_REGULAR, wide - 50.0), .Fill, .Fixed(16.0), ink.quiet)
+                    }
+                    draw_symbol(mut v, "go", .Right, ICON_SMALL, ICON_SMALL, c.dim)
+                }
+                v.describe_label("Edit the rule for $name")
+            }
+            v.spacer("low", .Fill, .Fixed(8.0))
+            draw_push(mut v, c, "new", "+ New rule", "", .Plain, .Routing(.Edit { at: .None }))
+            v.spacer("gap2", .Fill, .Fixed(22.0))
+            v.text("else", "When no rule matches", head)
+            v.describe_heading()
+            draw_choice(s, mut v, c, ink, "web", "External websites", .Web)
+            draw_choice(s, mut v, c, ink, "apps", "Links from apps", .Apps)
+            v.spacer("gap3", .Fill, .Fixed(12.0))
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+            v.spacer("gap4", .Fill, .Fixed(18.0))
+            v.text("try", "Try a link", head)
+            v.describe_heading()
+            v.spacer("gap5", .Fill, .Fixed(8.0))
+            v.row("samples", ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v =>
+                for i in 0..SAMPLES.len() {
+                    let (name, from, url) = SAMPLES[i]
+                    let on = s.settings.routing.from == from && s.settings.routing.link.value == url
+                    let chip = v.style(ui.Style {
+                        font: ui.Font.sized(13.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(c.ink), bg: .Some(if on { c.active } else { c.key }), hover_bg: .Some(c.active), pressed_bg: .Some(c.active)
+                        radius: c.button, border_w: 1.0, border: .Some(if on { c.dim } else { ui.Color.clear() }), pad: ui.Insets {}
+                    })
+                    v.button_box(name, name, .Fixed(v.measure_text(name, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 22.0), .Fixed(28.0), chip, .Routing(.Sample { at: i }))
+                    v.describe_radio(on)
+                }
+            }
+            draw_choice(s, mut v, c, ink, "from", "From", .From)
+            draw_entry(mut v, c, "link", "https://", s.settings.routing.link, .Link)
+            v.spacer("gap6", .Fill, .Fixed(12.0))
+            let (how, why) = s.route_verdict()
+            v.text_box("how", one_line(how, mut v, 14.0, ui.FACE_REGULAR, wide), .Fill, .Fixed(20.0), ink.label)
+            v.describe_live_polite()
+            if why != "" { v.text("why", why, ink.quiet) }
+            v.spacer("gap7", .Fill, .Fixed(12.0))
+            draw_push(mut v, c, "preview", "Preview route", "↵", .Primary, .Routing(.Preview))
+        }
+    }
+}
+
+priv fn draw_rule(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks) {
+    let d: view RuleDraft = s.settings.routing.draft
+    let wrong = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.danger_ink) })
+    v.scroll("rule", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { pad: ui.Insets { left: SETTINGS_PAD, right: SETTINGS_PAD, top: 10.0, bottom: 20.0 } }) { mut v =>
+            draw_choice(s, mut v, c, ink, "source", "From", .Source)
+            if d.other {
+                draw_entry(mut v, c, "app", "Name of the app", d.app, .App)
+                v.spacer("gap0", .Fill, .Fixed(8.0))
+            }
+            v.row("domain_line", ui.Box { h: .Fixed(38.0), align: .Center }) { mut v => v.text("label", "Destination domain", ink.label) }
+            draw_entry(mut v, c, "domain", "*.slack.com", d.domain, .Domain)
+            v.spacer("gap1", .Fill, .Fixed(6.0))
+            v.text("about", "Leave blank to match all links from one app.", ink.quiet)
+            v.spacer("gap2", .Fill, .Fixed(8.0))
+            draw_choice(s, mut v, c, ink, "target", "Open in", .Target)
+            draw_choice(s, mut v, c, ink, "mode", "Using", .Mode)
+            v.spacer("gap3", .Fill, .Fixed(8.0))
+            if d.error != "" { v.text("error", d.error, wrong); v.describe_live_polite(); v.spacer("gap4", .Fill, .Fixed(8.0)) }
+            v.row("actions", ui.Box { h: .Fixed(34.0), gap: 8.0 }) { mut v =>
+                draw_push(mut v, c, "save", "Save rule", "↵", .Primary, .Routing(.Save))
+                draw_push(mut v, c, "cancel", "Cancel", "", .Plain, .SettingsPane(.Routing))
+                if d.at.is_some() { draw_push(mut v, c, "remove", "Remove", "", .Danger, .Routing(.Remove)) }
+            }
+        }
+    }
+}

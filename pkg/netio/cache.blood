@@ -16,15 +16,57 @@ priv struct Metadata {
     until: i64
     disk: bool
 }
-priv struct CacheKeep { meta: Metadata, bytes: Vec<u8> = [] }
+/// Addresses come from the internet and the tables' hash has no seed, so their keys are digests.
+@derive(Copy, Eq)
+priv struct CacheKey { digest: [u8; 32] }
+priv impl std.Hash for CacheKey {
+    fn hash(k: CacheKey) -> u64 { std.bytes.load_u64_le(k.digest, 0) }
+}
+priv struct CacheKeep {
+    meta: Metadata
+    bytes: Vec<u8> = []
+    /// `Cache.clock` when it was last stored or used.
+    seen: u64 = 0
+}
+/// Window-TinyLFU over the bytes of the answers: something asked for once doesn't push out what is asked for
+/// again and again.
 pub struct Cache {
     limit: u64
     dir: str
-    entries: Vec<CacheKeep> = []
-    used: u64 = 0
+    entries: cache.Cache<CacheKey, CacheKeep>
+    /// The keys of `entries` by address without its query, because one address has variants, a change drops them
+    /// all, and `No-Vary-Search` joins queries. `entries` doesn't tell what it evicts, so some keys lead nowhere:
+    /// `sweep` bounds those.
+    keys: Map<CacheKey, Vec<CacheKey>> = Map.new()
+    /// How many keys are in `keys`.
+    named: u64 = 0
+    clock: u64 = 0
 }
 
-pub fn Cache.new(n: u64, dir: str) -> Cache { Cache { limit: n, dir: net.own(dir) } }
+priv const MAX_CACHE_ENTRIES: u64 = 1024
+
+pub fn Cache.new(n: u64, dir: str) -> Cache { Cache { limit: n, dir: net.own(dir), entries: cache_entries(n) } }
+
+/// A weight of 0 would mean no limit. `save` keeps nothing when the limit is 0.
+priv fn cache_entries(limit: u64) -> cache.Cache<CacheKey, CacheKeep> {
+    let made = try cache.Cache.new<CacheKey, CacheKeep>(cache.Config {
+        max_entries: MAX_CACHE_ENTRIES, max_weight: std.num.max(limit, 1), policy: .TinyLfu
+    })
+    // These bounds are always valid.
+    let .Ok(entries) = move made else { assert false; return cache_entries(limit) }
+    entries
+}
+
+/// Each part has its length in front, so no two answers spell the same key.
+priv fn cache_key(m: Metadata) -> CacheKey {
+    let text = "${m.partition.len()} ${m.partition}${m.url.len()} ${m.url}${m.vary.len()} "
+    for h in m.vary { text.push("${h.name.len()} ${h.name}${h.value.len()} ${h.value}") }
+    for name in m.absent { text.push("${name.len()} $name") }
+    CacheKey { digest: std.hash.blake3(text) }
+}
+
+/// Two addresses that `search_match` can join have the same group.
+priv fn cache_group(url: str) -> CacheKey { CacheKey { digest: std.hash.blake3(url[..url.find("?") ?? url.len()]) } }
 
 /// A malformed or repeated freshness directive is not a freshness grant.
 priv fn cache_seconds(cc: str, key: str) -> Option<i64> {
@@ -127,16 +169,60 @@ priv fn cache_load(dir: str, url: str, limit: u64) -> Option<CacheKeep> needs { 
     .Some(CacheKeep { meta: move meta, bytes: raw.slice(n + 1, raw.len()) })
 }
 
+/// What an answer costs: its text, its body, and its places in the tables.
 priv fn charge(k: CacheKeep) -> u64 {
-    let n = k.meta.partition.len() + k.bytes.len() + k.meta.url.len() + k.meta.reason.len() + 256
+    let n = k.meta.partition.len() + k.bytes.len() + k.meta.url.len() + k.meta.reason.len() + 512
+    for name in k.meta.absent { n += name.len() + 24 }
     for h in k.meta.headers { n += h.name.len() + h.value.len() + 48 }
     for h in k.meta.vary { n += h.name.len() + h.value.len() + 48 }
     n
 }
 
-priv fn Cache.evict(mut cache: Cache, i: u64) {
-    cache.used -= charge(cache.entries[i])
-    let _ = try cache.entries.remove(i)
+/// The answer for a request: of those that fit, the one stored or used last.
+priv fn Cache.find(cache: Cache, url: str, partition: str, sent: Vec<Header>, req: Request, mode: CacheMode, now: i64) -> Option<CacheKey> {
+    let best: Option<CacheKey> = .None
+    let seen: u64 = 0
+    let .Some(keys) = cache.keys.get_view(cache_group(url)) else { return .None }
+    for key in keys {
+        if cache.entries.peek_view_at(key, 0) is .Some(k) && k.seen > seen && k.meta.partition == partition &&
+           search_match(k.meta.url, url, k.meta.headers) && matches_vary(k.meta, sent) &&
+           (k.meta.url == url || cache_reusable(k.meta, req, mode, now)) {
+            best = .Some(key)
+            seen = k.seen
+        }
+    }
+    best
+}
+
+/// A copy of an answer that stays where it is. Only a use in place moves it among those that a scan can't push out:
+/// taken out and saved again, it would start as a newcomer.
+priv fn use_entry(mut cache: Cache, key: CacheKey) -> Option<CacheKeep> {
+    cache.clock += 1
+    let now = cache.clock
+    cache.entries.with_get_mut_at(key, 0, { mut k => k.seen = now; k.clone() })
+}
+
+/// All keys that lead somewhere, the last used first.
+priv fn recent_keys(cache: Cache) -> Vec<CacheKey> {
+    let order: Vec<(u64, CacheKey)> = []
+    for keys in cache.keys.values_view() {
+        for key in keys { if cache.entries.peek_view_at(key, 0) is .Some(k) { order.push((k.seen, key)) } }
+    }
+    order.sort_by({ a, b => b.0.cmp(a.0) })
+    order.map({ x => x.1 })
+}
+
+/// Forget the keys of what was evicted. It runs once per as many new keys as there are entries, or 64.
+priv fn Cache.sweep(mut cache: Cache) {
+    let old = std.mem.take(mut cache.keys).into_entries()
+    cache.named = 0
+    for item in move old {
+        let (group, keys) = move item
+        keys.retain({ key => cache.entries.contains(key) })
+        if keys.is_empty() { continue }
+        cache.named += keys.len()
+        cache.keys.insert(move group, move keys)
+    }
 }
 
 /// Maximum size of a single response retained in the in-memory HTTP cache (4 MiB).
@@ -155,14 +241,31 @@ priv fn Cache.save(mut cache: Cache, move k: CacheKeep, write: bool) needs { std
         let _ = try std.sys.Fs.make_dir_all(cache.dir)
         let _ = try std.sys.Fs.write_atomic(cache_path(cache.dir, k.meta.url), data)
     }
-    let i = cache.entries.len()
-    while i > 0 {
-        i -= 1
-        if cache.entries[i].meta.url == k.meta.url && cache.entries[i].meta.partition == k.meta.partition && cache.entries[i].meta.vary == k.meta.vary && cache.entries[i].meta.absent == k.meta.absent { cache.evict(i) }
+    // A body that came in pieces has up to twice its length reserved.
+    if k.bytes.cap() - k.bytes.len() > k.bytes.len() / 8 + 1024 { k.bytes = k.bytes.slice(0, k.bytes.len()) }
+    cache.clock += 1
+    k.seen = cache.clock
+    let key = cache_key(k.meta)
+    let group = cache_group(k.meta.url)
+    if !(cache.keys.get_view(group) is .Some(keys) && keys.contains(key)) {
+        cache.keys.push_entry(group, key)
+        cache.named += 1
     }
-    while cache.used > cache.limit - n || cache.entries.len() >= 1024 { cache.evict(0) }
-    cache.used += n
-    cache.entries.push(move k)
+    let _ = cache.entries.put_weighted(key, move k, n)
+    if cache.named > cache.entries.len() * 2 + 64 { cache.sweep() }
+}
+
+/// Where an answer goes once a request has had it.
+@derive(Copy, Eq)
+priv enum Keep {
+    /// It's a copy of what is in memory.
+    Stored
+    Memory
+    Disk
+}
+
+priv fn Cache.keep(mut cache: Cache, move k: CacheKeep, place: Keep) needs { std.sys.Fs } {
+    if place != .Stored { cache.save(move k, place == .Disk) }
 }
 
 priv fn disk_ok(io: Io, h: Vec<Header>) -> bool {
@@ -209,17 +312,10 @@ pub fn Io.cache_try(mut io: Io, j: u32) -> bool needs { std.sys.Fs, std.sys.Net,
         let partition = cache_partition(io,ji)
         let sent = io.job_headers(ji, false)
         let item: Option<CacheKeep> = .None
-        let i = io.cache.entries.len()
-        while i > 0 {
-            i -= 1
-            if io.cache.entries[i].meta.partition == partition &&
-               search_match(io.cache.entries[i].meta.url,url,io.cache.entries[i].meta.headers) &&
-               matches_vary(io.cache.entries[i].meta, sent) &&
-               (io.cache.entries[i].meta.url == url || cache_reusable(io.cache.entries[i].meta,io.jobs[ji].req,mode,io.unix)) {
-                io.cache.used -= charge(io.cache.entries[i])
-                item = io.cache.entries.try_remove(i)
-                break
-            }
+        let place: Keep = .Memory
+        if io.cache.find(url,partition,sent,io.jobs[ji].req,mode,io.unix) is .Some(key) {
+            if io.cache.entries.peek_view_at(key,0) is .Some(k) && cache_reusable(k.meta,io.jobs[ji].req,mode,io.unix) { place = .Stored }
+            item = if place == .Stored { use_entry(mut io.cache,key) } else { io.cache.entries.remove(key) }
         }
         if item is .None && !io.cache.dir.is_empty() && disk_ok(io, sent) {
             let disk = cache_load(io.cache.dir, url, std.num.min(io.cache.limit, io.config.max_body))
@@ -229,7 +325,7 @@ pub fn Io.cache_try(mut io: Io, j: u32) -> bool needs { std.sys.Fs, std.sys.Net,
             // The body of a followed redirect is never read. A manual
             // redirect, however, may need it and must use the network.
             if cache_redirect(k.meta.status,k.meta.headers) && (io.jobs[ji].req.redirect == .Manual || io.jobs[ji].hops >= 32) {
-                io.cache.save(move k,false)
+                io.cache.keep(move k,place)
                 if mode == .OnlyIfCached { cache_miss(mut io,j); return true }
                 return false
             }
@@ -238,12 +334,12 @@ pub fn Io.cache_try(mut io: Io, j: u32) -> bool needs { std.sys.Fs, std.sys.Net,
                 if k.meta.status == 200 && !range.is_empty() {
                     let span = cache_range(range,k.bytes.len())
                     if has_header(k.meta.headers,"content-encoding") || span.is_none() {
-                        io.cache.save(move k,false)
+                        io.cache.keep(move k,place)
                         if mode == .OnlyIfCached { cache_miss(mut io,j); return true }
                         return false
                     }
                 }
-                io.cache_answer(j, move k, false)
+                io.cache_answer(j, move k, place)
                 return true
             }
             if mode == .OnlyIfCached || !range.is_empty() {
@@ -266,24 +362,26 @@ pub fn Io.cache_try(mut io: Io, j: u32) -> bool needs { std.sys.Fs, std.sys.Net,
     false
 }
 
-priv fn Io.cache_answer(mut io: Io, j: u32, move k: CacheKeep, write: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn Io.cache_answer(mut io: Io, j: u32, move k: CacheKeep, place: Keep) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let ji = j.to_u64()
     if io.jobs[ji].cors && cors_refusal(k.meta.headers, io.job_origin(ji), io.jobs[ji].req.credentials) is .Some(why) {
+        // The next request asks the server, which may allow it.
+        if place == .Stored { let _ = io.cache.entries.remove(cache_key(k.meta)) }
         io.job_fail(j, .Cors, why)
         return
     }
     io.jobs[ji].hollow = false
     if !io.check_opaque(j,k.meta.status,k.meta.headers) {
-        io.cache.save(move k,false)
+        io.cache.keep(move k,if place == .Disk { .Memory } else { place })
         return
     }
     if cache_redirect(k.meta.status,k.meta.headers) {
         let status = k.meta.status
         let reason = k.meta.reason.clone()
         let fields = k.meta.headers.clone()
-        if write && (header_has(header_all(fields,"cache-control"),"no-store") || header_has(header_all(fields,"vary"),"*")) {
+        if place == .Disk && (header_has(header_all(fields,"cache-control"),"no-store") || header_has(header_all(fields,"vary"),"*")) {
             io.cache.invalidate(k.meta.url)
-        } else { io.cache.save(move k,write) }
+        } else { io.cache.keep(move k,place) }
         // Repeat the normal redirect checks, including origin, method,
         // referrer, credentials, the configured hop limit and cache mode.
         let _ = io.job_head(j,status,reason,fields,"cache")
@@ -306,7 +404,7 @@ priv fn Io.cache_answer(mut io: Io, j: u32, move k: CacheKeep, write: bool) need
         k.bytes.slice(pair.0,pair.1)
     } else {
         io.emit_head(ji,k.meta.status,k.meta.reason,mut_headers,if protocol == "" { "cache" } else { protocol })
-        k.bytes.clone()
+        if place == .Stored { std.mem.take(mut k.bytes) } else { k.bytes.clone() }
     }
     let id = io.jobs[ji].id
     if io.jobs[ji].method == "HEAD" || io.jobs[ji].hollow { io.emit(.Done { id,bytes:[] }) }
@@ -314,9 +412,9 @@ priv fn Io.cache_answer(mut io: Io, j: u32, move k: CacheKeep, write: bool) need
         if !bytes.is_empty() { io.emit(.Data { id, bytes:move bytes }) }
         io.emit(.Done { id, bytes: [] })
     } else { io.emit(.Done { id, bytes:move bytes }) }
-    if write && (header_has(header_all(k.meta.headers, "cache-control"), "no-store") || header_has(header_all(k.meta.headers, "vary"), "*")) {
+    if place == .Disk && (header_has(header_all(k.meta.headers, "cache-control"), "no-store") || header_has(header_all(k.meta.headers, "vary"), "*")) {
         io.cache.invalidate(k.meta.url)
-    } else { io.cache.save(move k, write) }
+    } else { io.cache.keep(move k,place) }
     io.job_free(j)
 }
 
@@ -335,12 +433,15 @@ pub fn Io.cache_revalidated(mut io: Io, j: u32, headers: Vec<Header>) needs { st
     k.meta.until = lifetime(k.meta.headers,k.meta.status,io.unix)
     k.meta.age = response_age(k.meta.headers,io.unix)
     k.meta.stored = io.unix
-    io.cache_answer(j, move k, true)
+    io.cache_answer(j, move k, .Disk)
 }
 
 priv fn Cache.invalidate(mut cache: Cache, url: str) needs { std.sys.Fs } {
-    let i = cache.entries.len()
-    while i > 0 { i -= 1; if search_match(cache.entries[i].meta.url,url,cache.entries[i].meta.headers) { cache.evict(i) } }
+    let gone: Vec<CacheKey> = []
+    if cache.keys.get_view(cache_group(url)) is .Some(keys) {
+        for key in keys { if cache.entries.peek_view_at(key, 0) is .Some(k) && search_match(k.meta.url,url,k.meta.headers) { gone.push(key) } }
+    }
+    for key in gone { let _ = cache.entries.remove(key) }
     if !cache.dir.is_empty() { let _ = try std.sys.Fs.remove(cache_path(cache.dir, url)) }
 }
 

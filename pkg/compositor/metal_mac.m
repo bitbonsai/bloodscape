@@ -101,6 +101,26 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
 }
 @end
 
+// A frame that another set of frames reads. It counts as in use for as long.
+@interface NavitaLoan : NSObject {
+    IOSurfaceRef surface;
+}
+- (instancetype)initWith:(IOSurfaceRef)s;
+@end
+@implementation NavitaLoan
+- (instancetype)initWith:(IOSurfaceRef)s {
+    if ((self = [super init])) {
+        surface = (IOSurfaceRef)CFRetain(s);
+        IOSurfaceIncrementUseCount(s);
+    }
+    return self;
+}
+- (void)dealloc {
+    IOSurfaceDecrementUseCount(surface);
+    CFRelease(surface);
+}
+@end
+
 static NavitaGpu *gpu_of(uint64_t g) { return (__bridge NavitaGpu *)(void *)(uintptr_t)g; }
 
 // Returns freed large/small empty malloc magazines to macOS at most once every 2s so
@@ -219,6 +239,22 @@ uint64_t navita_gpu_video(uint64_t handle, uint32_t slot, uint64_t pixel) {
     }
 }
 
+// Another set of frames on the same device and queue, with the shaders that are there already: for what the window draws of its own.
+uint64_t navita_gpu_beside(uint64_t handle) {
+    if (!handle) return 0;
+    @autoreleasepool {
+        NavitaGpu *of = gpu_of(handle), *g = [NavitaGpu new];
+        g->device = of->device;
+        g->queue = of->queue;
+        for (int i = 0; i < PIPES; i++) g->pipes[i] = of->pipes[i];
+        g->turns = [NavitaTurns new];
+        g->next = 1;
+        g->gl_next = 1;
+        g->canvases = [NSMutableDictionary new];
+        return (uint64_t)(uintptr_t)CFBridgingRetain(g);
+    }
+}
+
 // Copies pixels into a texture after the frames already sent, which still show the old ones.
 uint64_t navita_gpu_upload(uint64_t handle, uint32_t slot, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *px, size_t len) {
     if (!handle || slot == 0 || slot >= FIRST_TARGET || !px || w == 0 || h == 0 || w > 16384 || h > 16384 || len != (size_t)w * h * 4) return 0;
@@ -244,6 +280,24 @@ static int newest(NavitaGpu *g) {
     uint64_t good = atomic_load(&g->turns->good);
     for (int i = 0; i < RING; i++) if (good && g->turn[i] == good) return i;
     return -1;
+}
+
+// Puts the newest finished frame of `from` in a slot, without a copy. Its width and height, or 0 when there is none. Command buffers retain
+// the texture, and that the loan, so `from` doesn't draw on the surface before the last one that reads it is through.
+uint64_t navita_gpu_borrow(uint64_t handle, uint32_t slot, uint64_t from) {
+    if (!handle || !from || !slot || slot >= FIRST_TARGET) return 0;
+    @autoreleasepool {
+        NavitaGpu *g = gpu_of(handle), *o = gpu_of(from);
+        g->slots[slot] = nil;
+        int i = newest(o);
+        if (i < 0 || !o->frames[i] || o->device != g->device) return 0;
+        id<MTLTexture> t = [o->frames[i] newTextureViewWithPixelFormat:o->frames[i].pixelFormat];
+        if (!t) return 0;
+        static char key;
+        objc_setAssociatedObject(t, &key, [[NavitaLoan alloc] initWith:o->surfaces[i]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        g->slots[slot] = t;
+        return (uint64_t)t.width << 32 | t.height;
+    }
 }
 
 static bool make_frame(NavitaGpu *g, int i, uint32_t w, uint32_t h) {
@@ -353,6 +407,23 @@ uint64_t navita_gpu_wait(uint64_t handle) {
         }
         int i = newest(g);
         return i < 0 ? 0 : g->turn[i];
+    }
+}
+
+// Keep the newest frame and any surface the window still shows.
+void navita_gpu_trim(uint64_t handle) {
+    @autoreleasepool {
+        NavitaGpu *g = gpu_of(handle);
+        if (!g || atomic_load(&g->turns->done) != g->next - 1) return;
+        g->last = nil;
+        int keep = newest(g);
+        for (int i = 0; i < RING; i++) {
+            if (i == keep || !g->surfaces[i] || IOSurfaceIsInUse(g->surfaces[i])) continue;
+            g->frames[i] = nil;
+            CFRelease(g->surfaces[i]);
+            g->surfaces[i] = NULL;
+            g->turn[i] = 0;
+        }
     }
 }
 

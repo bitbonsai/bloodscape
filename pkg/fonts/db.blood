@@ -461,6 +461,104 @@ priv fn field_span(average: f32, widest: f32, columns: f32) -> f32 {
     ((columns-1.0)*advance + widest.round()).ceil()
 }
 
+/// Sort system files and their entries into canonical path order in place,
+/// matching `load_index(save_index())` without serializing or re-decoding.
+/// Preserves loaded file bytes, active `FaceId`s, and `@font-face` rules.
+pub fn FontDb.normalize_order(mut db: FontDb) {
+    let n_files = db.files.len()
+    let sys_order: Vec<u32> = []
+    let web_order: Vec<u32> = []
+    for i in 0..n_files {
+        if db.files[i].web { web_order.push(i.to_u32()) }
+        else { sys_order.push(i.to_u32()) }
+    }
+    sys_order.sort_by { a, b => db.files[a.to_u64()].path.cmp(db.files[b.to_u64()].path) }
+    let order: Vec<u32> = Vec.with_capacity(n_files)
+    for ix in sys_order { order.push(ix) }
+    for ix in web_order { order.push(ix) }
+
+    // Fast path: already in canonical file and entry order.
+    let ordered = true
+    for i in 0..n_files {
+        if order[i].to_u64() != i { ordered = false; break }
+    }
+    if ordered {
+        let prev_file: u32 = 0
+        for e in db.entries {
+            if e.file < prev_file { ordered = false; break }
+            prev_file = e.file
+        }
+    }
+    if ordered { return }
+
+    let file_map: Vec<u32> = Vec.with_capacity(n_files)
+    for _ in 0..n_files { file_map.push(0) }
+    for new_ix in 0..n_files { file_map[order[new_ix].to_u64()] = new_ix.to_u32() }
+
+    let old_files = std.mem.take(mut db.files)
+    let slots: Vec<Option<FontFile>> = Vec.with_capacity(n_files)
+    for f in move old_files { slots.push(.Some(move f)) }
+    let new_files: Vec<FontFile> = Vec.with_capacity(n_files)
+    for old_ix in order {
+        if move std.mem.replace(mut slots[old_ix.to_u64()], .None) is .Some(f) {
+            new_files.push(move f)
+        }
+    }
+    db.files = move new_files
+
+    // Group entries by new file index while preserving intra-file face order.
+    let buckets: Vec<Vec<u32>> = Vec.with_capacity(n_files)
+    for _ in 0..n_files { buckets.push([]) }
+    for i in 0..db.entries.len() {
+        let nf = file_map[db.entries[i].file.to_u64()]
+        buckets[nf.to_u64()].push(i.to_u32())
+    }
+
+    let n_entries = db.entries.len()
+    let old_entries = std.mem.take(mut db.entries)
+    let eslots: Vec<Option<Entry>> = Vec.with_capacity(n_entries)
+    for e in move old_entries { eslots.push(.Some(move e)) }
+    let entry_map: Vec<u32> = Vec.with_capacity(n_entries)
+    for _ in 0..n_entries { entry_map.push(0) }
+
+    db.by_path = Map.new()
+    for i in 0..db.files.len() {
+        if !db.files[i].web { db.by_path.insert(base.own(db.files[i].path), i.to_u32()) }
+    }
+    db.by_family = Map.new()
+    db.by_full = Map.new()
+
+    for nf in 0..n_files {
+        let is_web = db.files[nf].web
+        for old_e in buckets[nf] {
+            if move std.mem.replace(mut eslots[old_e.to_u64()], .None) is .Some(e) {
+                let Entry { info, base, .. } = move e
+                let new_e = db.entries.len().to_u32()
+                entry_map[old_e.to_u64()] = new_e
+                if is_web {
+                    db.entries.push(Entry { info: move info, file: nf.to_u32(), base })
+                } else {
+                    db_add_entry(mut db, move info, nf.to_u32(), base)
+                }
+            }
+        }
+    }
+
+    for i in 0..db.faces.len() {
+        db.faces[i].file = file_map[db.faces[i].file.to_u64()]
+        db.faces[i].entry = entry_map[db.faces[i].entry.to_u64()]
+    }
+    for i in 0..db.web.len() {
+        if db.web[i].entry is .Some(old_e) {
+            db.web[i].entry = .Some(entry_map[old_e.to_u64()])
+        }
+    }
+    if db.last_resort is .Some(old_e) {
+        db.last_resort = .Some(entry_map[old_e.to_u64()])
+    }
+    db_changed(mut db)
+}
+
 /// Strip all page state before returning an installed index to a worker.
 /// Never carry rules, downloaded data, shaped text, faces, fallback choices or
 /// scratch across requests. Keep at most 8 MiB of local files in addition to

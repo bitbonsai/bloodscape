@@ -11,8 +11,6 @@ test "AppleInterfaceStyle values map to dark or light appearance" {
 test "appearance maps to UI theme, palette, and Emulation.setEmulatedMedia params" {
     assert ui_theme(.Dark) is .Dark
     assert ui_theme(.Light) is .Light
-    assert palette_of(.Dark) == ui.Theme.dark()
-    assert palette_of(.Light) == ui.Theme.light()
     assert color_scheme_name(.Dark) == "dark"
     assert color_scheme_name(.Light) == "light"
     assert emulated_media_params(.Dark) == "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"dark\"}]}"
@@ -24,4 +22,82 @@ test "system_appearance returns without crashing and matches macOS defaults" {
         let got = system_appearance()
         assert got == .Dark || got == .Light
     }
+}
+
+priv fn luminance(c: ui.Color) -> f32 { c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722 }
+
+/// Contrast as WCAG counts it.
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+test "the window is plum-espresso on a dark system and alabaster on a light one, and its words can be read everywhere on it" {
+    let dark = chrome_of(.Dark, workspace.DEFAULT_SPACE_COLOR)
+    let light = chrome_of(.Light, workspace.DEFAULT_SPACE_COLOR)
+    assert dark.top == ui.Color.from_rgb(0x251C24, 1.0) && dark.bottom == ui.Color.from_rgb(0x15151B, 1.0)
+    assert light.top == ui.Color.from_rgb(0xEDE7E5, 1.0) && light.bottom == ui.Color.from_rgb(0xF7F5F4, 1.0)
+    assert dark.accent == ui.Color.from_rgb(0xFFD5AB, 1.0) && light.accent == ui.Color.from_rgb(0x803319, 1.0)
+    for a in [Appearance.Dark, Appearance.Light] {
+        // In the Spaces of every colour too.
+        for space in [workspace.DEFAULT_SPACE_COLOR, 0xF97316, 0x10B981, 0xEC4899, 0x0EA5E9, 0xEAB308] {
+            let c = chrome_of(a, space)
+            for part in [0.0f32, 0.5, 1.0] {
+                assert contrast(c.ink, c.at(part)) >= 7.0 && contrast(c.dim, c.at(part)) >= 4.5 && contrast(c.accent, c.at(part)) >= 4.5
+            }
+            assert contrast(c.primary_ink, c.primary) >= 7.0
+        }
+        let t = palette_of(a)
+        for on in [t.bg, t.surface] { assert contrast(t.text, on) >= 7.0 && contrast(t.muted, on) >= 4.5 && contrast(t.subtle, on) >= 4.5 && contrast(t.accent, on) >= 4.5 }
+    }
+}
+
+test "a Space tints the window a little, and the first one's usual colour doesn't" {
+    let plain = chrome_of(.Dark, workspace.DEFAULT_SPACE_COLOR)
+    let green = chrome_of(.Dark, 0x10B981)
+    assert green.top != plain.top && green.top.g > plain.top.g && green.ink == plain.ink
+    assert contrast(green.top, plain.top) < 1.5
+}
+
+test "the glass lets most of the desktop through at first, and words can be read on it from there on" {
+    assert Look {}.tint == 24.0
+    for a in [Appearance.Dark, Appearance.Light] {
+        let c = chrome_of(a, workspace.DEFAULT_SPACE_COLOR)
+        for tint in [0.24f32, 0.5, 0.75, 1.0] {
+            // Words can be read on it over what macOS 26 makes of a grey desktop, and of the worst there is: a white one on a dark system, and
+            // a black one on a light system. Read off a real window. macOS mixes the numbers of the colours.
+            let words = c.on_glass()
+            for (behind, ink, dim) in if a is .Dark { [(0x565656u32, 7.0f32, 4.5f32), (0x919191, 4.4, 2.9)] } else { [(0xFFFFFFu32, 7.0f32, 4.5f32), (0xD5D5D5, 7.0, 4.5)] } {
+                let on = ui.Color.mix_srgb(ui.Color.from_rgb(behind, 1.0), c.top, tint)
+                assert contrast(words.ink, on) >= ink && contrast(words.dim, on) >= dim
+            }
+        }
+    }
+}
+
+test "a sheet lets the blurred page through, as much as its words allow over any page" {
+    assert GLASS_DARK >= 0.52 && GLASS_DARK <= 0.62 && GLASS_LIGHT >= 0.62 && GLASS_LIGHT <= 0.72
+    let grey: fn(u32) -> ui.Color = { n => ui.Color.from_rgb(n * 0x010101, 1.0) }
+    for a in [Appearance.Dark, Appearance.Light] {
+        let c = chrome_of(a, workspace.DEFAULT_SPACE_COLOR).on_glass()
+        for page in [0u32, 0x1C, 0x40, 0x80, 0xC0, 0xFF] { for shaded in [false, true] {
+            let dense = std.f32.max(c.glass.a, c.needs(.Some(grey(page)), shaded))
+            // A blur of the page, half of which is the worst there is for the words, under what dims the window.
+            let blur = (light_of(grey(page)) + (if a is .Dark { 1.0 } else { 0.0 })) / 2.0
+            if shaded { blur = light_of(c.shade) * c.shade.a + blur * (1.0 - c.shade.a) }
+            let on = light_of(c.glass) * dense + blur * (1.0 - dense)
+            let reads: fn(f32, f32) -> f32 = { x, y => (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05) }
+            assert reads(light_of(c.ink), on) >= 7.0 && reads(light_of(c.dim), on) >= 4.5
+        } }
+        // Nobody knows what the page is like: all of it may be the worst.
+        assert c.needs(.None, false) >= c.needs(.Some(grey(if a is .Dark { 0xFF } else { 0 })), false) - 0.001
+    }
+    // Over a page of the window's own kind it is thin: a sixth of the light comes through, or nearly half of it.
+    let (dark, light) = (chrome_of(.Dark, workspace.DEFAULT_SPACE_COLOR).on_glass(), chrome_of(.Light, workspace.DEFAULT_SPACE_COLOR).on_glass())
+    assert std.f32.max(dark.glass.a, dark.needs(.Some(grey(0x1C)), false)) < 0.84 && std.f32.max(light.glass.a, light.needs(.Some(grey(0xFF)), false)) < 0.55
+}
+
+test "shortcuts are shown as keys" {
+    assert keycaps("Cmd+Shift+T") == ["⌘", "⇧", "T"] && keycaps("Cmd+0") == ["⌘", "0"] && keycaps("Esc") == ["esc"]
+    assert is_shortcut("Cmd+S") && !is_shortcut("PNG") && !is_shortcut("t0.test")
 }

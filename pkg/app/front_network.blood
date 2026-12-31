@@ -11,6 +11,7 @@ priv const MAX_PAUSED: u64 = 4096
 
 /// What clients have set for the requests of one window.
 priv struct NetState {
+    blocked: u64 = 0
     /// The options its pages started with: `CdpPageConfig.insecure`, `user_agent`.
     insecure: bool = false
     agent: str = ""
@@ -74,13 +75,20 @@ priv fn link_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.s
 }
 
 priv fn open_network(mut f: Front, c: u64) -> bool needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
-    let n = start_network("", f.port, f.env) catch {
+    let n = start_network("", f.port, f.env, f.names.on) catch {
         std.os.Errno { code } => { std.sys.Stdio.eprintln("blood-browser: a network process didn't start (error $code)"); return false }
     }
     f.serial += 1
     n.tag = TAG_NET | (f.serial & 0xFFFF_FFFF)
     n.key = hex_id()
     std.sys.Poll.register(mut f.poller, n.fd, std.sys.Token { raw: n.tag }, std.sys.Interest.of(.Readable)) ?? ()
+    if f.gui_shields {
+        let dir = shields_dir(f.cfg.user_data_dir, f.contexts[c].profile_key)
+        f.contexts[c].shields = load_shields(dir)
+        let rules = shield_file(dir, "blocklist.txt", 8_388_608)
+        if !rules.is_empty() { n.say(.ShieldRules(move rules)) }
+        n.say(shield_settings(f.contexts[c].shields))
+    }
     n.say(.ReplaceCookies(jar_of(f, c)))
     f.contexts[c].net = move n
     true
@@ -90,6 +98,7 @@ priv fn open_network(mut f: Front, c: u64) -> bool needs { std.sys.Host, std.os.
 priv fn close_network(mut f: Front, c: u64, gently: bool) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
     if f.contexts[c].net.fd < 0 { return }
     std.sys.Poll.deregister(mut f.poller, f.contexts[c].net.fd) ?? ()
+    f.names.leave(f.contexts[c].net.tag)
     let pid = f.contexts[c].net.end(gently)
     if pid > 0 { f.dead.push(pid) }
 }
@@ -99,6 +108,7 @@ priv fn drop_link(mut f: Front, t: u64) needs { Sys } {
     if f.targets[t].link >= 0 { let _ = Sys.close(f.targets[t].link) }
     f.targets[t].link = -1
     f.targets[t].link_id = 0
+    forget_shown(mut f.targets[t].shown)
 }
 
 priv fn network_event(mut f: Front, tag: u64) needs { std.sys.Stdio, std.sys.Poll, std.sys.ProcSys, Sys } {
@@ -115,7 +125,14 @@ priv fn hear_network(mut f: Front, c: u64) needs { std.sys.Stdio, std.sys.Poll, 
     f.contexts[c].net.hear()
     let news = false
     for s in std.mem.take(mut f.contexts[c].net.said) {
+        if s is .BlockedCount { link, count } {
+            for i in 0..f.targets.len() {
+                if f.targets[i].link_id == link && f.targets[i].ctx == f.contexts[c].id { f.targets[i].wire.blocked = count; break }
+            }
+        }
         if s is .Cookies(list) { f.contexts[c].cookies = cookies_json(list); news = true }
+        if s is .Document { link, origin, alone } { document_came(mut f, c, link, origin, alone) }
+        if s is .DnsAsk { id, host } { name_asked(mut f, c, id, host) }
     }
     if news {
         if c == 0 { f.unsaved = true }
@@ -185,7 +202,7 @@ priv fn order_driven(mut f: Front, t: u64) needs { Sys } {
 /// Commands to a page that `network_order` looks at.
 priv fn orders_network(op: str) -> bool {
     op is "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry" | "Network.setExtraHTTPHeaders" | "Network.setUserAgentOverride"
-        | "Emulation.setUserAgentOverride" | "Network.clearBrowserCache" | "Security.setIgnoreCertificateErrors"
+        | "Emulation.setUserAgentOverride" | "Network.clearBrowserCache" | "Network.preconnect" | "Security.setIgnoreCertificateErrors"
         | "Fetch.fulfillRequest" | "Fetch.continueResponse" | "Fetch.continueRequest" | "Fetch.failRequest" | "Fetch.continueWithAuth"
 }
 
@@ -229,6 +246,7 @@ priv fn network_order(mut f: Front, t: u64, op: str, p: std.json.Value) needs { 
             order_headers(mut f, t)
         }
         "Network.clearBrowserCache" => order(mut f, t, .ClearHttp(0))
+        "Network.preconnect" => order(mut f, t, .Preconnect { link: 0, url: j_str(p, "url") })
         "Security.setIgnoreCertificateErrors" => {
             f.targets[t].wire.ignore_tls = j_bool(p, "ignore", false)
             order_tls(mut f, t)

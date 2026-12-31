@@ -1,0 +1,118 @@
+/// The line over a page that loads: it is there at once, goes on ever slower while the page loads, jumps to the end when it has, and fades.
+///
+/// Nobody knows how much of a page is still to come, so the line only shows that something does. Each pane has its own. It has a timer
+/// while it moves by at least a pixel now and then, and none before, after, or once it is as far as it gets.
+namespace shell
+
+/// How high it is, and how far its light falls on the page.
+const LOAD_H: f32 = 2.5
+const LOAD_GLOW: f32 = 12.0
+/// How much of it is there at once, and what it comes near to while the page loads, as parts of the page's width.
+pub const LOAD_FROM: f32 = 0.12
+pub const LOAD_TO: f32 = 0.85
+/// After so many seconds it has done 63% of the way between them.
+priv const LOAD_PACE: f32 = 2.4
+pub const LOAD_FADE: u64 = 220_000_000
+priv const LOAD_FRAME: u64 = 8_000_000
+/// How long its bright end is, and the steps in which its light goes out ahead of that.
+priv const LOAD_TIP: f32 = 96.0
+priv const LOAD_STEPS: u64 = 8
+priv const LOAD_STEP: f32 = 2.0
+
+@derive(Copy, Eq)
+pub struct LoadBar {
+    /// The tab it is about: another one in this pane begins anew.
+    tab: u64 = 0
+    /// When the page began to load, 0 while there is no line, and when it was done, 0 before that.
+    began: u64 = 0
+    ended: u64 = 0
+    /// How far it is, and how much of it can be seen, in `[0, 1]`.
+    pub part: f32 = 0.0
+    pub ink: f32 = 0.0
+    /// When it moves next, 0 for never.
+    pub at: u64 = 0
+}
+
+/// Moves the line on to `now_ns`, for a pane of `wide` pixels with `tab` in it. With `calm` it stands still, and goes without a fade. True
+/// when it looks different.
+pub fn LoadBar.step(mut b: LoadBar, tab: u64, loads: bool, wide: f32, calm: bool, now_ns: u64) -> bool {
+    let was = (b.part, b.ink)
+    if tab != b.tab { b = LoadBar { tab } }
+    if loads && b.rests() {
+        b = LoadBar { tab, began: now_ns, part: LOAD_FROM, ink: 1.0 }
+    } else if !loads && b.began != 0 && b.ended == 0 {
+        b.ended = now_ns
+        b.at = 0
+    }
+    // As far as it gets before the page is done.
+    let stands = b.ended == 0 && b.at == 0 && b.part > LOAD_FROM
+    if b.began == 0 || stands || now_ns < b.at { return (b.part, b.ink) != was }
+    if b.ended != 0 {
+        let gone = now_ns - b.ended
+        if calm || gone >= LOAD_FADE { b = LoadBar { tab }; return (b.part, b.ink) != was }
+        let t = gone.to_f32() / LOAD_FADE.to_f32()
+        b.part = 1.0
+        b.ink = 1.0 - t * t * (3.0 - 2.0 * t)
+        b.at = std.num.min(now_ns + LOAD_FRAME, b.ended + LOAD_FADE)
+    } else if calm {
+        b.part = LOAD_TO
+        b.at = 0
+    } else {
+        let rest = std.f32.exp(0.0 - (now_ns - b.began).to_f32() / 1_000_000_000.0 / LOAD_PACE)
+        let left = (LOAD_TO - LOAD_FROM) * rest
+        b.part = LOAD_FROM + (LOAD_TO - LOAD_FROM) * (1.0 - rest)
+        // Not before it is a pixel further, and never when there is hardly more than that left.
+        let pixel = 1.0 / std.f32.max(1.0, wide)
+        b.at = if left <= pixel * 1.5 { 0 } else {
+            let secs = 0.0 - LOAD_PACE * std.f32.log1p(0.0 - pixel / left)
+            now_ns + std.num.max(LOAD_FRAME, (secs * 1_000_000_000.0).to_u64())
+        }
+    }
+    (b.part, b.ink) != was
+}
+
+priv fn LoadBar.rests(b: LoadBar) -> bool { b.began == 0 || b.ended != 0 }
+
+/// Whether a page loads that has no line yet, in either pane.
+fn Scene.load_begins(s: Scene) -> bool {
+    (s.browser.is_loading() && s.load.rests()) || (s.browser.beside is .Some(p) && loads(p.held.page, p.held.going) && p.show.load.rests())
+}
+
+/// Moves the line of each pane on. An empty tab has nothing to load. True when the window must redraw.
+fn Scene.turn_load(mut s: Scene, now_ns: u64) -> bool {
+    let changed = false
+    let calm = s.calm
+    s.each_pane({ mut s =>
+        let loads = s.browser.is_loading() && !s.browser.is_empty()
+        if s.load.step(s.browser.tab, loads, s.page_rect().w * s.scale, calm, now_ns) { changed = true }
+    })
+    changed
+}
+
+/// The line at the top of a pane, cut off by the corners of the page's card.
+fn draw_load(s: Scene, k: Sight, mut v: ui.View<Msg>) {
+    let b = k.show.load
+    if b.ink <= 0.0 { return }
+    let c = ruby_of(s.theme)
+    let high = s.on_pixel(LOAD_H)
+    let w = s.on_pixel(k.area.w * b.part)
+    let tip = std.f32.min(w, LOAD_TIP)
+    let blend: fn(ui.Color, ui.Color, bool, f32) -> ui.Style = { from, to, vertical, ink => ui.Style { gradient: .Some(ui.Gradient { from: from.scale_alpha(ink), to: to.scale_alpha(ink), vertical }) } }
+    v.col("load", ui.Box { w: .Fill, h: .Fixed(high + LOAD_GLOW) }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fixed(high) }) { mut v =>
+            v.rect("core", ui.Box { w: .Fixed(w - tip), h: .Fill, style: v.style(blend(c.from, c.to, false, b.ink)) })
+            v.rect("tip", ui.Box { w: .Fixed(tip), h: .Fill, style: v.style(blend(c.to, c.tip, false, b.ink)) })
+        }
+        // Light gets weaker fast at first and slowly then, and a gradient has two colours.
+        for (key, h, from, to) in [("near", LOAD_GLOW / 4.0, 1.0f32, 0.4f32), ("middle", LOAD_GLOW / 3.0, 0.4, 0.1), ("far", LOAD_GLOW * 5.0 / 12.0, 0.1, 0.0)] {
+            v.row(key, ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+                v.rect("under", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(blend(c.glow.scale_alpha(from), c.glow.scale_alpha(to), true, b.ink)) })
+                for i in 0..LOAD_STEPS {
+                    if w + (i + 1).to_f32() * LOAD_STEP > k.area.w { break }
+                    let left = 1.0 - (i.to_f32() + 0.5) / LOAD_STEPS.to_f32()
+                    v.rect("ahead$i", ui.Box { w: .Fixed(LOAD_STEP), h: .Fill, style: v.style(blend(c.glow.scale_alpha(from), c.glow.scale_alpha(to), true, b.ink * left * left)) })
+                }
+            }
+        }
+    }
+}

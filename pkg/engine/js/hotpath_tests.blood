@@ -1,0 +1,237 @@
+namespace js
+
+/// Run `src` as usual and once more with a collection at every chance.
+priv fn verify_twice(src: str, expected: str) fails { std.sys.IoError } {
+    for stress in [false, true] {
+        let rt = Runtime.new()?
+        defer rt.close()
+        rt.gc_stress = stress
+        rt.set_deadline(std.perf.now_ns() + 20_000_000_000)
+        let actual = try { let v = rt.eval_script(src, "test.js")?; rt.to_text(v)? } catch {
+            Throw { v } => rt.format_uncaught(v)
+        }
+        assert actual == expected
+    }
+}
+
+test "concat copies dense arrays in blocks and keeps holes" {
+    verify_twice("let a=[1,,3],r=a.concat([,5],6,[]);[r.length,1 in r,3 in r,r.join()].join('|')", "6|false|false|1,,3,,5,6")?
+    verify_twice("let r=[].concat([1,2],[3,,]);[r.length,3 in r,r.push(9),r.join()].join('|')", "4|false|5|1,2,3,,9")?
+    verify_twice("Array.prototype[1]=7;let r=[1,,3].concat([4,,]);[Object.hasOwn(r,1),Object.hasOwn(r,4),r.join()].join('|')", "true|true|1,7,3,4,7")?
+    verify_twice("let a=[1,,3];Object.defineProperty(a,1,{get(){a.push(8);return 7},enumerable:true,configurable:true});let r=a.concat(a);[r.length,r.join()].join('|')", "7|1,7,3,1,7,3,8")?
+    verify_twice("let r=Object.freeze([1,2]).concat(Object.freeze([3]));r.push(4);r[0]=9;r.join()", "9,2,3,4")?
+    verify_twice("let a=[1,2],r=a.concat(a,a);a[0]=5;r[1]=6;r.join()+'|'+a.join()", "1,6,1,2,1,2|5,2")?
+    verify_twice("let r=[1].concat('ab',new Uint8Array(2),{length:2,0:1},null,undefined,[[2]]);[r.length,typeof r[1],r[2].length,r[3].length,r[4],r[5],r[6].length].join('|')", "7|string|2|2|||1")?
+    verify_script("let r=[0].concat(...Array.from({length:3000},(_,i)=>[i,i]));[r.length,r[5999],r[6000]].join()", "6001,2999,2999")?
+}
+
+test "concat asks for spreadability, species and proxies as before" {
+    verify_twice("let a=[1,2];a[Symbol.isConcatSpreadable]=false;let r=[0].concat(a,[3]);[r.length,r[1]===a,r[2]].join()", "3,true,3")?
+    verify_twice("let o={length:3,0:'x',2:'z',[Symbol.isConcatSpreadable]:true},r=[0].concat(o);[r.length,2 in r,r.join()].join('|')", "4|false|0,x,,z")?
+    verify_twice("let b=[4,5,6],a=[1];Object.defineProperty(a,Symbol.isConcatSpreadable,{get(){b.length=1;b.push(7);b[3]=8;return undefined}});let r=a.concat(b);[r.length,3 in r,4 in r,r.join()].join('|')", "5|false|true|1,4,7,,8")?
+    verify_twice("let log=[],p=new Proxy([1,,3],{get(t,k){log.push(String(k));return t[k]},has(t,k){log.push('has '+String(k));return k in t}});let r=[0].concat(p);r.length+'|'+(2 in r)+'|'+log.join()", "4|false|Symbol(Symbol.isConcatSpreadable),length,has 0,0,has 1,has 2,2")?
+    verify_twice("class A extends Array{};let r=new A(1,2,3).concat([4]);[r instanceof A,r.length,r.join()].join('|')", "true|4|1,2,3,4")?
+    verify_twice("let out={},a=[1,2];a.constructor={[Symbol.species]:function(){return out}};let r=a.concat([3]);[r===out,out.length,out[2],Array.isArray(r)].join()", "true,3,3,false")?
+    verify_twice("let a=[1,2];a.constructor={[Symbol.species]:function(){return a}};let r=a.concat([3]);[r===a,a.join()].join('|')", "true|1,2,3")?
+}
+
+test "concat of huge and of sparse arrays" {
+    verify_script("let a=Array.from({length:300000},(_,i)=>i),r=a.concat(a,[7]);let s=0;for(let i=0;i<r.length;i++)s+=r[i];[r.length,s,r[300000],r[600000]].join()", "600001,89999700007,0,7")?
+    verify_script("let a=[1];a.length=5000;let r=a.concat(a,[2]);[r.length,0 in r,1 in r,r[5000],r[10000],Object.keys(r).length].join()", "10001,true,false,1,2,3")?
+    verify_script("let a=[];a[400000]=3;let r=[1].concat(a,[4]);[r.length,r[400001],r[400002],Object.keys(r).join()].join('|')", "400003|3|4|0,400001,400002")?
+}
+
+test "array callbacks see changes to the array and keep holes" {
+    verify_twice("let a=[1,2,3],s='';a.forEach((x,i,b)=>{let y=x;s+=y;if(i<2)b.push(x*10)});s+'|'+a.join()", "123|1,2,3,10,20")?
+    verify_twice("let a=[1,2,3,4],s='';a.forEach(x=>{let y=x;s+=y;a.length=2});s", "12")?
+    verify_twice("let a=[1,,3],n=0,r=a.map(x=>{let y=x*2;n++;return y});[n,r.length,1 in r,r.join()].join('|')", "2|3|false|2,,6")?
+    verify_twice("let a=[1,2,3,4],r=a.filter(x=>{let y=x%2;a[3]=5;return y});r.join()", "1,3,5")?
+    verify_twice("let a=[1,2,3],r=a.map((x,i)=>{let y=x;if(!i)Object.defineProperty(a,2,{get(){return 40}});return y});r.join()", "1,2,40")?
+    verify_twice("let a=[1,2,3],s=[];let r=a.reduceRight((p,x,i,b)=>{let q=p-x;s.push(i,b===a);return q});[r,s].join()", "0,1,true,0,true")?
+    verify_twice("let a=[5,1,4];[a.find(x=>{let y=x;return y<5}),a.findIndex(x=>{let y=x;return y>9}),a.findLast(x=>{let y=x;return y>1}),a.findLastIndex(x=>{let y=x;return y>4}),a.some(x=>{let y=x;return y===4}),a.every(x=>{let y=x;return y>1})].join()", "1,-1,4,0,true,false")?
+    verify_twice("let r=[];[1,,2].find(x=>{let y=x;r.push(String(y));return false});r.join()", "1,undefined,2")?
+}
+
+test "array callbacks get their receiver, arguments and kinds of functions" {
+    verify_twice("let t=[];[1].forEach(function(){t.push(this===globalThis)});[1].forEach(function(){'use strict';t.push(this)});[1,2].forEach(function(){t.push(typeof this,this==5)},5);[1].forEach(function(){'use strict';t.push(typeof this)},5);let o={};[1].forEach(function(){t.push(this===o)},o);t.map(String).join()", "true,undefined,object,true,object,true,number,true")?
+    verify_twice("let o={k:3,f(){return [1,2].map(x=>{let y=x;return y*this.k})}};o.f().join()", "3,6")?
+    verify_twice("let r=[];[7,8].forEach(function(a){r.push(arguments.length,arguments[1],arguments[2].length);a=0;r.push(arguments[0])});r.join()", "3,0,2,0,3,1,2,0")?
+    verify_twice("let r=[4,5].map(function(...a){return a.length+':'+a[0]});r.push(...[4,5].map(function(a,b=9,{length}){return a+b+length}));r.join()", "3:4,3:5,6,8")?
+    verify_twice("let r=[1,2].map(function*(x){yield x*2}).map(g=>{let v=g.next();return v.value});let p=[1].map(async x=>{let y=x;return y});[r,p[0] instanceof Promise].join()", "2,4,true")?
+    verify_twice("function f(x){let y=x;return this.k+y}[[1,2].map(f.bind({k:5})),['1','2'].map(Number),[1,2].map(new Proxy(x=>{let y=x;return y+1},{})),['a','b'].map(String.prototype.toUpperCase.call,String.prototype.toUpperCase)].join('|')", "6,7|1,2|2,3|A,B")?
+    verify_twice("try{[1].map(class{})}catch(e){e.name}", "TypeError")?
+    verify_twice("'use strict';function g(x){let y=x;return y+1}[1,2,3].map(function f(x){return g(x*2)}).join()", "3,5,7")?
+    verify_twice("let n=0;function count(x){return n+=x}[1,2,3].forEach(count);n", "6")?
+    verify_twice("let f=x=>{let y=x;return y?[y-1].map(f)[0]+1:0};f(20)", "20")?
+}
+
+test "exceptions leave array callbacks as they found the stack" {
+    verify_twice("let r=[];for(let k=0;k<3;k++){try{[1,2,3].map(x=>{let y=x;if(y===2)throw 'e'+k;return y})}catch(e){r.push(e)}}r.push([1,2].map(x=>{let y=x;return y+1}));r.join()", "e0,e1,e2,2,3")?
+    verify_twice("let r=[1,2,3].map(x=>{let y=x;try{if(y===2)throw 9}catch(e){return e}finally{y=0}return x});r.join()", "1,9,3")?
+    verify_twice("let r=[];try{[1,2].forEach(x=>{[3,4].forEach(z=>{let w=z;r.push(x+w);if(x+w===6)throw 'out'})})}catch(e){r.push(e)}r.join()", "4,5,5,6,out")?
+    verify_script("function f(x){let y=x;return [y].map(f)[0]}let r;try{f(1)}catch(e){r=e.name}r+[1,2].map(x=>{let y=x;return y*2})", "RangeError2,4")?
+    verify_twice("function f(){return [1].map(function g(x){let y=x;return new Error('m').stack.includes('g')})[0]}f()", "true")?
+}
+
+test "properties beyond the cell are cached for reads, writes and additions" {
+    verify_twice("function N(i){for(const k of 'abcdefghij')this[k]=k+i}function get(o){return o.j+o.a}function set(o,v){o.i=v}let a=new N(1),b=new N(2),r=[];for(let k=0;k<3;k++){set(a,k);set(b,k*2);r.push(get(a),get(b),a.i,b.i)}r.join()", "j1a1,j2a2,0,0,j1a1,j2a2,1,2,j1a1,j2a2,2,4")?
+    verify_twice("function M(i){this.a=1;this.b=2;this.c=3;this.d=4;this.e=5;this.f=i;this.g=7;this.h=i*2}let s=0;for(let i=0;i<50;i++){let o=new M(i);s+=o.f+o.h;o.f=o.h;o.x=1;o.y=2;s+=o.f+o.x+o.y}s", "6275")?
+    verify_twice("function get(o){return o.g}function mk(g){return {a:1,b:2,c:3,d:4,e:5,f:6,g}}let o=mk(7),r=[get(o),get(mk(8))];delete o.g;r.push(get(o));o.g=9;r.push(get(o));Object.defineProperty(o,'g',{get(){return 10}});r.push(get(o),get(mk(11)));r.join()", "7,8,,9,10,11")?
+    verify_twice("function set(o,v){'use strict';o.z=v}function T(){this.a=this.b=this.c=this.d=this.e=0;this.z=1}let o=new T,p=new T,r=[];set(o,2);set(p,3);Object.defineProperty(o,'z',{writable:false});try{set(o,4)}catch(e){r.push(e.name)}set(p,5);Object.freeze(p);try{set(p,6)}catch(e){r.push(e.name)}r.push(o.z,p.z);r.join()", "TypeError,TypeError,2,5")?
+    verify_twice("function T(){this.a=1;this.b=2;this.c=3;this.d=4;this.e=5;this.f=6}let r=[];for(let i=0;i<8;i++){if(i===6)Object.defineProperty(T.prototype,'f',{set(v){r.push('set'+v)},configurable:true});if(i===7)Object.defineProperty(T.prototype,'e',{value:0,writable:false});let o=new T;r.push(Object.keys(o).length)}r.join()", "6,6,6,6,6,6,set6,5,set6,4")?
+    verify_twice("function add(o){o.n5=5;o.n6=6;return o}function mk(){let o={};for(let i=0;i<5;i++)o['n'+i]=i;delete o.zz;return o}let r=[];for(let i=0;i<4;i++)r.push(Object.values(add(mk())).join(''));r.push(Object.keys(add(Object.preventExtensions(mk()))).length);r.join()", "0123456,0123456,0123456,0123456,5")?
+    verify_twice("let shapes=[{a:1,b:1,c:1,d:1,e:1,v:1},{b:1,a:1,c:1,d:1,e:1,v:2},{c:1,b:1,a:1,d:1,e:1,v:3},{v:4},{d:1,b:1,c:1,a:1,e:1,v:5},{e:1,v:6}].map(o=>Object.assign({},o)),s=0;for(let i=0;i<600;i++){const o=shapes[i%6];s+=o.v;o.v=o.v}s", "2100")?
+    verify_twice("class C{constructor(){this.a=this.b=this.c=this.d=this.e=0;this.n=1}get2(){return this.n}inc(){return this.n+1}bump(k){this.n+=k;return this.n}}let x=new C,y=new C,s='';for(let i=0;i<4;i++)s+=x.get2()+y.inc()+x.bump(i);s", "45813")?
+    verify_twice("let o={};for(let i=0;i<600;i++)o['k'+i]=i;function f(){return o.k599+o.k5}let r=[f(),f()];delete o.k5;o.k5=1;o.more=2;r.push(f(),Object.keys(o).length);for(let i=10;i<500;i++)delete o['k'+i];for(let i=0;i<90;i++)o['q'+i]=i;r.push(f(),o.q89,o.more);r.join()", "604,604,600,601,600,89,2")?
+}
+
+test "constructors learn how many slots their objects need" {
+    verify_twice("class P{constructor(){this.a=1;this.b=2;this.c=3}}class Q extends P{d=4;constructor(){super();this.e=5;this.f=6}}let r=[];for(let i=0;i<8;i++){let q=new Q,p=new P;r.push(Object.values(q).join('')+Object.keys(p).length+(q instanceof Q)+(p instanceof Q))}[...new Set(r)].join()", "1234563truefalse")?
+    verify_twice("function F(n){for(let i=0;i<n;i++)this['p'+i]=i}let r=[];for(let n of [1,3,9,40,2,12,0,33]){let o=new F(n);r.push(Object.keys(o).length,o['p'+(n-1)])}r.join()", "1,0,3,2,9,8,40,39,2,1,12,11,0,,33,32")?
+    verify_twice("function F(){this.a=1;this.b=2;this.c=3;this.d=4;this.e=5}let r=[];for(let i=0;i<9;i++){if(i===5)F.prototype={tag:'new'};let o=new F;r.push(o.tag||'old',o.e)}r.join()", "old,5,old,5,old,5,old,5,old,5,new,5,new,5,new,5,new,5")?
+    verify_twice("function F(){this.a=1;this.b=2;this.c=3;this.d=4;this.e=5}function G(){}let r=[];for(let i=0;i<6;i++){let o=Reflect.construct(F,[],i%2?G:F);r.push(o instanceof G,Object.keys(o).length)}r.join()", "false,5,true,5,false,5,true,5,false,5,true,5")?
+    verify_twice("function F(){this.a=this.b=this.c=this.d=this.e=this.f=1;return {other:1}}let r=[];for(let i=0;i<6;i++)r.push(Object.keys(new F).join());r.join()", "other,other,other,other,other,other")?
+}
+
+test "constants are cached for reads and still refuse writes" {
+    verify_twice("function name(f){return f.name}let r=[];for(let i=0;i<4;i++)r.push(name(Math.max),name(Object));Object.defineProperty(Math.max,'name',{value:'top'});r.push(name(Math.max));delete Math.max.name;r.push(name(Math.max)==='');r.join()", "max,Object,max,Object,max,Object,max,Object,top,true")?
+    verify_twice("function bump(o){o.n+=1;return o.n}let f=Object.freeze({n:1}),r=[];for(let i=0;i<4;i++)r.push(bump(f),bump({n:5}));r.push(f.n);r.join()", "1,6,1,6,1,6,1,6,1")?
+    verify_twice("function bump(o){'use strict';o.n++}let f=Object.freeze({n:1}),r=[];for(let i=0;i<3;i++){let o={n:2};bump(o);r.push(o.n);try{bump(f)}catch(e){r.push(e.name)}}r.push(f.n);r.join()", "3,TypeError,3,TypeError,3,TypeError,1")?
+    verify_twice("function get(o){return o.a}let o={a:1},r=[get(o)];Object.defineProperty(o,'a',{writable:false});r.push(get(o),get(o));Object.defineProperty(o,'a',{value:7});r.push(get(o));Object.defineProperty(o,'a',{get(){return 8}});r.push(get(o));delete o.a;r.push(get(o));r.join()", "1,1,1,7,8,")?
+    verify_twice("function put(o,v){o.a=v;return o.a}let o={a:1},r=[put(o,2)];Object.defineProperty(o,'a',{writable:false});r.push(put(o,3),put(o,4));Object.defineProperty(o,'a',{writable:true});r.push(put(o,5));r.join()", "2,2,2,5")?
+}
+
+test "one read site remembers several prototypes" {
+    verify_twice("class A{get(){return 'a'}}class B{get(){return 'b'}}function kind(o){return o.constructor.name}function tag(o){return o.tag}let l=[new A,[],{},new B,/x/,()=>1],r=[];for(let i=0;i<4;i++){for(let o of l)r.push(kind(o));if(i===1)A.prototype.constructor=B;if(i===2)Array.prototype.tag='t'}r.push(l.map(tag).join('-'));delete Array.prototype.tag;r.push(l.map(tag).join('-'));r.join()", "A,Array,Object,B,RegExp,Function,A,Array,Object,B,RegExp,Function,B,Array,Object,B,RegExp,Function,B,Array,Object,B,RegExp,Function,-t----,-----")?
+    verify_twice("function get(o){return o.x}let p={x:1},q={x:2},a=Object.create(p),b=Object.create(q),c={},r=[];for(let i=0;i<3;i++)r.push(get(a),get(b),get(c));p.x=3;r.push(get(a),get(b));a.x=4;r.push(get(a));delete q.x;r.push(get(b));Object.prototype.x=5;r.push(get(b),get(c));delete Object.prototype.x;r.push(get(c));r.join()", "1,2,,1,2,,1,2,,3,2,4,,5,5,")?
+    verify_twice("function inc(o){o.x+=1;return o.x}let p={x:1},r=[];for(let i=0;i<4;i++){let a=Object.create(p),b=Object.create({x:10});r.push(inc(a),inc(b),Object.hasOwn(a,'x'))}r.push(p.x);r.join()", "2,11,true,2,11,true,2,11,true,2,11,true,1")?
+}
+
+test "constants on the left of an operator keep their meaning" {
+    verify_twice("function f(x){return [3*x,6&x,8|x,5^x,1===x,1!==x,null==x,null!=x,0<x,0<=x,0>x,0>=x]}[f(1),f(-0),f(NaN),f('2'),f(undefined),f(null)].map(l=>l.map(v=>Object.is(v,-0)?'-0':String(v)).join()).join('|')", "3,0,9,4,true,false,false,true,true,true,false,false|-0,0,8,5,false,true,false,true,false,true,false,true|NaN,0,8,5,false,true,false,true,false,false,false,false|6,2,10,7,false,true,false,true,true,true,false,false|NaN,0,8,5,false,true,true,false,false,false,false,false|0,0,8,5,false,true,true,false,false,true,false,true")?
+    verify_twice("let s='',o={[Symbol.toPrimitive](h){s+=h+';';return 2}};let r=[3*o,1<o,1>=o,2==o,2===o,7&o];if(1<o)r.push('lt');if(!(2!=o))r.push('eq');r.join()+s", "6,true,false,true,false,2,lt,eqnumber;number;number;default;number;number;default;")?
+    verify_twice("let r=[];for(let f of [()=>2*Symbol(),()=>2*1n,()=>2n*3n,()=>2n<x,()=>'a'<'b',()=>'b'>s,()=>'5'*s2,()=>10>x,()=>'object'==typeof null,()=>1<NaN,()=>-0*z])try{var x=3,s='a',s2='4',z=0;let v=f();r.push(Object.is(v,-0)?'-0':String(v))}catch(e){r.push(e.name)}r.join()", "TypeError,TypeError,6,true,true,true,20,true,true,false,-0")?
+    verify_twice("let n=0;for(let i=0;5>i;i++)n+=i;for(let i=9;0<i;i-=2)n+=i;let k=3;while(0!==k)k--;n+':'+k", "35:0")?
+    verify_twice("let f=function(x){return 2*x},g=function(x){return 9-x},h=function(x){return 4>x};[[1,2,3].map(f),[1,2,3].map(g),[3,4,5].map(h)].join('|')", "2,4,6|8,7,6|true,false,false")?
+}
+
+test "bit operators take numbers past 32 bits" {
+    verify_twice("function f(a,b){return [a&b,a|b,a^b].join()}[f(4294967301,3),f(-4294967301,7),f(2**53,1),f(2**62+2**31*3,-1),f(2**63,5),f(2**64+4096,-1),f(-(2**63),9),f(1e300,6),f(NaN,6),f(Infinity,-6),f(-Infinity,1),f(1.9,-1.9),f(-0.5,3),f(2147483648,0),f(-2147483649.5,-1)].join('|')", "1,7,6|3,-1,-4|0,1,1|-2147483648,-1,2147483647|0,5,5|4096,-1,-4097|0,9,9|0,6,6|0,6,6|0,-6,-6|0,1,1|1,-1,-2|0,3,3|0,-2147483648,-2147483648|2147483647,-1,-2147483648")?
+    verify_twice("function h(e,t){for(var r=t.length;r;)e=33*e^t.charCodeAt(--r);return e}[h(5381,'color:red;padding:4px'),h(5381,''),h(1,String.fromCharCode(255,20013)+'z')].join()", "-1487738883,5381,587945")?
+}
+
+test "a hit on a property beyond the cell needs no generic lookup" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let o = rt.eval_script("function get(o){return o.g}function mk(g){return Object.assign({},{a:1,b:2,c:3,d:4,e:5,f:6,g})}let o=mk(1);get(o);get(mk(2));o", "test.js")?
+    let shape = rt.shape_of(o.ix())
+    assert rt.shapes[shape].inline_slots == 4
+    let key = rt.key("g")
+    let found = false
+    for s in rt.sites { if s.key == key && s.shapes[0] == shape && s.own_offset == (OVERFLOW_OFFSET | 3) { found = true } }
+    assert found
+    // The list the offset is relative to moves when it grows.
+    let list = rt.heap[o.ix() + 1] >> 32
+    assert rt.eval_script("for(let i=0;i<9;i++)o['x'+i]=i;delete o.none;get(o)", "test.js")? == Value.int(1)
+    assert rt.heap[o.ix() + 1] >> 32 != list
+}
+
+test "instances get cells for the properties their constructor sets, and others stay small" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let large = rt.eval_script("function N(){this.a=this.b=this.c=this.d=this.e=this.f=this.g=this.h=this.i=1}let n;for(let i=0;i<6;i++)n=new N;n", "test.js")?
+    assert rt.shapes[rt.shape_of(large.ix())].inline_slots >= 9 && rt.heap[large.ix() + 1] >> 32 == 0
+    let small = rt.eval_script("class P{constructor(){this.x=1;this.y=2}}let p;for(let i=0;i<6;i++)p=new P;p", "test.js")?
+    assert rt.shapes[rt.shape_of(small.ix())].inline_slots == 4
+    // One that makes a large object later on doesn't make all others larger, and a map stays a map.
+    let late = rt.eval_script("function L(n){for(let i=0;i<n;i++)this['p'+i]=i}for(let i=0;i<9;i++)new L(2);new L(30);new L(2)", "test.js")?
+    assert rt.shapes[rt.shape_of(late.ix())].inline_slots == 4
+    let huge = rt.eval_script("function H(){for(let i=0;i<200;i++)this['p'+i]=i}let h;for(let i=0;i<6;i++)h=new H;h", "test.js")?
+    assert rt.shapes[rt.shape_of(huge.ix())].inline_slots == 32
+}
+
+test "garbage of array callbacks goes while the array method runs" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("let a=Array.from({length:200000},(_,i)=>i),s=0", "setup")?
+    rt.collect()
+    rt.set_heap_limit(rt.live_bytes + 24_000_000)
+    let before = rt.gc_count
+    let v = rt.eval_script("a.forEach(x=>{let y=[x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x];s+=y.length});a.reduce((p,x)=>{let q=[p[0]+1,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x];return q},[0])[0]+s", "test.js")?
+    assert v == Value.int(3400000) && rt.gc_count > before && !rt.terminated
+}
+
+test "deadlines end loops over short and long arrays" {
+    for source in [
+        "for(;;)[1].forEach(x=>{let y=x;return y})", "let a=Array(100000).fill(1);for(;;)a.map(x=>{let y=x;return y})"
+        "for(;;)[1].concat([2]).slice().indexOf(3)", "let a=[];for(let i=0;i<60;i++)a=[a,a];a.flat(Infinity)"
+        "let a=[1];for(let i=0;i<60;i++)a=[a,a];a.join()"
+    ] {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let start = std.perf.now_ns()
+        rt.set_deadline(start + 30_000_000)
+        assert (try rt.eval_script(source, "loop")).is_err()
+        assert rt.terminated && std.perf.now_ns() - start < 5_000_000_000
+    }
+}
+
+test "copies of large arrays count against the heap limit" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("let a=Array.from({length:200000},(_,i)=>i)", "setup")?
+    rt.set_heap_limit(rt.live_bytes + rt.debt + 16_000_000)
+    let result = try rt.eval_script("a.concat(...Array(400).fill(a)).length", "test.js")
+    assert result.is_err() && rt.terminated
+}
+
+test "a small process is weighed rarely, for time or new memory" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.poll()?
+    assert rt.weigh_after_ns > 0 && rt.gc_size > 0
+    // `weigh` sets `gc_size` when it's 0.
+    rt.gc_size = 0
+    rt.weigh_after_ns = std.u64.MAX
+    rt.weighed = std.perf.heap_bytes()
+    for _ in 0..5000 { rt.poll()? }
+    assert rt.gc_size == 0
+    rt.weigh_after_ns = std.perf.now_ns()
+    for _ in 0..1025 { rt.poll()? }
+    assert rt.gc_size > 0
+    rt.gc_size = 0
+    rt.weigh_after_ns = std.u64.MAX
+    rt.unweighed = 1024
+    rt.weighed = std.perf.heap_bytes().wrapping_sub(WEIGH_STEP)
+    rt.poll()?
+    assert rt.gc_size > 0
+    rt.gc_size = 0
+    rt.weigh_after_ns = std.u64.MAX
+    rt.begin_read()
+    rt.poll()?
+    assert rt.gc_size > 0
+    rt.end_read()
+}
+
+test "the memory limit still ends scripts, and a large process is weighed often" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // The limits below have to be larger than what `claim_trim` keeps free.
+    let ballast: Vec<u8> = Vec.filled(100_000_000, 1)
+    rt.poll()?
+    let size = std.perf.rss_bytes() ?? 0
+    if size < ballast.len() { return }
+    rt.host.o.memory_limit = size + size / 2
+    rt.unweighed = 0
+    rt.poll()?
+    assert rt.weigh_after_ns == 0 && rt.unweighed < 64
+    // Just weighed, then over the limit without anything that `heap_bytes` shows.
+    rt.host.o.memory_limit = size / 2
+    rt.unweighed = 1024
+    rt.weigh_after_ns = std.perf.now_ns() + WEIGH_NS
+    rt.set_deadline(std.perf.now_ns() + 10_000_000_000)
+    let result = try rt.eval_script("for(;;)try{[1].forEach(x=>{let y=x;return Math.max(y,1)})}catch{}", "test.js")
+    assert rt.terminated
+    if result is .Err(e) { assert rt.describe(e.v).contains("Page memory limit exceeded") } else { assert false }
+    assert ballast[size % ballast.len()] == 1
+}

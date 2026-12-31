@@ -5,10 +5,13 @@
 namespace shell
 
 /// Lines in sight at once.
-pub const PALETTE_ROWS: u64 = 10
-priv const PALETTE_ROW: f32 = 32.0
-priv const PALETTE_W: f32 = 620.0
+pub const PALETTE_ROWS: u64 = 8
+priv const PALETTE_ROW: f32 = 41.0
+priv const PALETTE_W: f32 = 560.0
 priv const PALETTE_TOP: f32 = 72.0
+priv const PALETTE_HEAD: f32 = 60.0
+priv const PALETTE_FOOT: f32 = 50.0
+priv const PALETTE_PAD: f32 = 8.0
 /// How long a toast stays.
 pub const TOAST_NS: u64 = 3_000_000_000
 /// What is taken of a page without an article, in characters.
@@ -26,6 +29,10 @@ pub enum PaletteAct {
     /// The page's `prefers-color-scheme`: the system's, dark, light, and round again.
     Scheme
     DevTools
+    ShieldsSite
+    ShieldsGlobal
+    ShieldsStatus
+    DeviceMode
     Dock(DockSide)
     Reader
     Sidebar
@@ -36,6 +43,14 @@ pub enum PaletteAct {
     NewTab
     NewProfile
     NewSpace
+    NewFolder
+    DeleteSpace
+    Downloads
+    Restore
+    /// The location bar in the sidebar, or above the page.
+    PlaceBar { beside: bool }
+    SetDefaultBrowser
+    Settings
     Tab { id: u64 }
     Space { id: u64 }
     Profile { id: u64 }
@@ -49,6 +64,8 @@ pub struct PaletteItem {
     pub detail: str = ""
     /// Other words it is found by.
     pub also: str = ""
+    /// Matched UTF-8 byte offsets within `label` for the current query, sorted and deduplicated.
+    pub highlights: Vec<u64> = []
     pub act: PaletteAct
 }
 
@@ -70,68 +87,160 @@ priv fn is_word_byte(c: u8) -> bool { c >= 128 || (c >= 'a' && c <= 'z') || (c >
 
 priv fn starts_word(text: str, i: u64) -> bool { i == 0 || !is_word_byte(text.byte(i - 1)) }
 
-/// How well `word` fits `text`, 0 for not at all. Both are in small letters. Whole pieces go before letters that are only in order, and
-/// the start of the text and of a word go before the rest.
-priv fn word_score(word: str, text: str) -> u64 {
+/// Best contiguous match tier of `word` in `text` (both lowercased):
+/// 3 = start of text, 2 = start of a word, 1 = inside a word, 0 = absent.
+priv fn exact_band_in(text: str, word: str) -> u64 {
     if word == "" || word.len() > text.len() { return 0 }
-    let inside: u64 = 0
-    for i in 0..text.len() - word.len() + 1 {
-        if text.byte(i) != word.byte(0) || !std.bytes.eq(std.bytes.of_str(text)[i..i + word.len()], std.bytes.of_str(word)) { continue }
-        if i == 0 { return 400 }
-        if starts_word(text, i) { return 300 }
-        inside = 200
-    }
-    if inside != 0 { return inside }
-    // Letters in order, from the start of a word: "ssfp" for "Screenshot Full Page".
+    let tb = std.bytes.of_str(text)
+    let wb = std.bytes.of_str(word)
     let best: u64 = 0
-    for from in 0..text.len() {
-        if text.byte(from) != word.byte(0) || !starts_word(text, from) { continue }
-        let k: u64 = 1
-        let gaps: u64 = 0
-        let i = from + 1
-        while i < text.len() && k < word.len() {
-            if text.byte(i) == word.byte(k) { k += 1 } else if !starts_word(text, i) { gaps += 1 }
-            i += 1
-        }
-        if k == word.len() { best = std.num.max(best, 100 - std.num.min(gaps, 60)) }
+    for i in 0..text.len() - word.len() + 1 {
+        if tb[i] != wb[0] || !std.bytes.eq(tb[i..i + word.len()], wb) { continue }
+        if i == 0 { return 3 }
+        if starts_word(text, i) { return 2 }
+        best = 1
     }
     best
 }
 
+/// True when `word` appears as a full word in `text` (bounded on both sides by non-word bytes).
+priv fn whole_word_in(text: str, word: str) -> bool {
+    if word == "" || word.len() > text.len() { return false }
+    let tb = std.bytes.of_str(text)
+    let wb = std.bytes.of_str(word)
+    for i in 0..text.len() - word.len() + 1 {
+        if tb[i] != wb[0] || !std.bytes.eq(tb[i..i + word.len()], wb) { continue }
+        let left_ok = i == 0 || !is_word_byte(tb[i - 1])
+        let right_ok = i + word.len() == text.len() || !is_word_byte(tb[i + word.len()])
+        if left_ok && right_ok { return true }
+    }
+    false
+}
+
+/// Inserts `pos` into sorted, deduplicated byte offset list `out`.
+priv fn push_unique_pos(mut out: Vec<u64>, pos: u64) {
+    let at = out.len()
+    while at > 0 && out[at - 1] > pos { at -= 1 }
+    if at > 0 && out[at - 1] == pos { return }
+    let _ = try out.insert(at, pos)
+}
+
+/// Scores `item` against `query` with `pkg/fuzzy` (`Matcher` in `.Insensitive` mode) and
+/// writes matched byte positions within `item.label` into `highlights`.
+/// Every whitespace-separated term must match `label`, `detail`, `also`, or `kind`.
+/// Contiguous matches in `label` rank highest, whole-piece matches in `detail`/`also`/`kind`
+/// outrank any scattered fuzzy match, and `pkg/fuzzy` ranks scattered label matches + highlights.
+priv fn palette_eval(mut m: fuzzy.Matcher, query: str, item: PaletteItem, mut highlights: Vec<u64>) -> u64 {
+    highlights.clear()
+    let trimmed = query.trim()
+    if trimmed == "" { return 0 }
+    let q_lower = std.text.lower(trimmed)
+    let label_lower = std.text.lower(item.label)
+    let detail_lower = std.text.lower(item.detail)
+    let also_lower = std.text.lower(item.also)
+    let kind_lower = std.text.lower(item.kind)
+    let label_bytes = std.bytes.of_str(item.label)
+    let sum: u64 = 0
+    let matched_any = false
+    for word in trimmed.split(" ") {
+        if word == "" { continue }
+        matched_any = true
+        let w_lower = std.text.lower(word)
+        let wbytes = std.bytes.of_str(word)
+        let term_score: u64 = 0
+        let lband = exact_band_in(label_lower, w_lower)
+        if lband > 0 {
+            term_score = if lband == 3 { 4000 } else if lband == 2 { 3500 } else { 3000 }
+            if m.match_indices(wbytes, label_bytes) is .Some(hit) {
+                for pos in hit.positions { push_unique_pos(mut highlights, pos) }
+            }
+        } else if detail_lower != "" && detail_lower.contains(w_lower) {
+            term_score = if detail_lower == w_lower { 2600 } else if exact_band_in(detail_lower, w_lower) >= 2 { 2450 } else { 2300 }
+        } else if also_lower != "" && also_lower.contains(w_lower) {
+            term_score = if whole_word_in(also_lower, w_lower) { 2250 } else if exact_band_in(also_lower, w_lower) >= 2 { 2150 } else { 2000 }
+        } else if kind_lower != "" && kind_lower == w_lower {
+            term_score = 1800
+        } else if m.match_indices(wbytes, label_bytes) is .Some(hit) {
+            // Strictly below all exact/whole-piece bands (1800+) so scattered letters never beat an exact word.
+            let clamped = if hit.score < -400 { -400 } else if hit.score > 1000 { 1000 } else { hit.score }
+            term_score = (clamped + 500).to_u64()
+            for pos in hit.positions { push_unique_pos(mut highlights, pos) }
+        }
+        if term_score == 0 {
+            highlights.clear()
+            return 0
+        }
+        sum += term_score
+    }
+    if !matched_any { return 0 }
+    if label_lower == q_lower { sum + 1200 }
+    else if label_lower.starts_with(q_lower) { sum + 700 }
+    else if label_lower.contains(q_lower) { sum + 350 }
+    else { sum }
+}
+
 /// How well `item` fits what was typed, 0 for not at all. Each word has to be somewhere in it.
 pub fn palette_score(query: str, item: PaletteItem) -> u64 {
-    let q = std.text.lower(query.trim())
-    let label = std.text.lower(item.label)
-    let kind = std.text.lower(item.kind)
-    let rest = std.text.lower("${item.detail} ${item.also}")
-    let sum: u64 = 0
-    for word in q.split(" ") {
-        if word == "" { continue }
-        let s = word_score(word, label)
-        // What isn't its name counts less, and only as a whole piece.
-        if s == 0 && (word == kind || rest.contains(word)) { s = 50 }
-        if s == 0 { return 0 }
-        sum += s
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let hl: Vec<u64> = []
+    palette_eval(mut m, query, item, mut hl)
+}
+
+/// Matched UTF-8 byte offsets in `item.label` for `query` (empty when query is blank or unmatched).
+pub fn palette_match_indices(query: str, item: PaletteItem) -> Vec<u64> {
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let hl: Vec<u64> = []
+    let _ = palette_eval(mut m, query, item, mut hl)
+    hl
+}
+
+/// Splits `text` into contiguous `(matched, slice)` spans given sorted byte offsets `positions`.
+pub fn palette_highlight_runs(text: str, positions: [u64]) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    let n = text.len()
+    if n == 0 { return out }
+    if positions.is_empty() {
+        out.push((false, text.clone()))
+        return out
     }
-    // The words as they were typed, one after the other.
-    if label.starts_with(q) { sum + 500 } else if label.contains(q) { sum + 200 } else { sum }
+    let mark: Vec<bool> = Vec.filled<bool>(n, false)
+    for p in positions {
+        if p < n { mark[p] = true }
+    }
+    let i = 0u64
+    while i < n {
+        let on = mark[i]
+        let from = i
+        i += 1
+        while i < n && (mark[i] == on || (text.byte(i) & 0xC0) == 0x80) { i += 1 }
+        out.push((on, text[from..i].clone()))
+    }
+    out
 }
 
 /// The items that fit `query`, the best first and otherwise as they were. All of them for nothing.
 pub fn palette_find(move items: Vec<PaletteItem>, query: str) -> Vec<PaletteItem> {
     if query.trim() == "" { return move items }
+    let m = fuzzy.Matcher.new(.Insensitive)
     let scores: Vec<u64> = []
+    let hls: Vec<Vec<u64>> = []
     let order: Vec<u64> = []
     for i in 0..items.len() {
-        let s = palette_score(query, items[i])
+        let hl: Vec<u64> = []
+        let s = palette_eval(mut m, query, items[i], mut hl)
         scores.push(s)
+        hls.push(move hl)
         if s == 0 { continue }
         let to = order.len()
         while to > 0 && scores[order[to - 1]] < s { to -= 1 }
         let _ = try order.insert(to, i)
     }
     let out: Vec<PaletteItem> = []
-    for i in order { out.push(items[i].clone()) }
+    for i in order {
+        let it = items[i].clone()
+        it.highlights = hls[i].clone()
+        out.push(move it)
+    }
     out
 }
 
@@ -151,18 +260,33 @@ pub fn Scene.palette_items(s: Scene) -> Vec<PaletteItem> {
         action("Hard Reload", "Cmd+Opt+R", "bypass cache refresh", .HardReload)
         action("Clear Site Cookies & Storage", "", "delete localstorage data logout", .ClearSite)
         action("Toggle Dark / Light Emulation", "Now: $scheme", "color scheme theme prefers", .Scheme)
+        action("Toggle Shields for This Site", "", "ads trackers privacy", .ShieldsSite)
+        action("Toggle Shields Globally", "This Profile", "settings ads trackers privacy", .ShieldsGlobal)
+        action("Show Shields Status", "", "blocked count ads trackers privacy", .ShieldsStatus)
         action("Toggle DevTools", "Cmd+Opt+I", "inspect console network elements", .DevTools)
+        action("Toggle Mobile Device Mode", "Cmd+Shift+M", "device responsive mobile iphone ipad viewport emulator", .DeviceMode)
         action("Dock DevTools Bottom", "", "move drawer", .Dock(.Bottom))
         action("Dock DevTools Right", "", "move drawer", .Dock(.Right))
         action("Dock DevTools Left", "", "move drawer", .Dock(.Left))
         action("Dock DevTools Top", "", "move drawer", .Dock(.Top))
         action("Toggle Reader Mode", "Cmd+Shift+R", "article read", .Reader)
         action("Toggle Sidebar", "Cmd+S", "tabs hide show", .Sidebar)
+        action("Settings", "Cmd+,", "preferences options appearance spaces profiles", .Settings)
+        if s.look.bar_in_side {
+            action("Move Location Bar to the Top", "In the sidebar", "settings appearance address url placement", .PlaceBar { beside: false })
+        } else {
+            action("Move Location Bar to the Sidebar", "At the top", "settings appearance address url placement", .PlaceBar { beside: true })
+        }
         action("Reset Zoom", "Cmd+0", "100% actual size", .ZoomReset)
         action(if s.browser.beside.is_some() { "Close Split Pane" } else { "Split View: Open Right Pane" }, "Cmd+Shift+D", "split view side by side two pages", .Split)
         action("New Tab", "Cmd+T", "open", .NewTab)
         action("New Profile", "", "create add", .NewProfile)
         action("New Space", "", "create add", .NewSpace)
+        action("Set as Default Browser", "", "settings default browser http https url handler system", .SetDefaultBrowser)
+        action("Show Downloads", "", "files saved", .Downloads)
+        action("Restore From Archive…", "Cmd+Shift+T", "archived tabs reopen session bring back", .Restore)
+        action("New Folder", "", "create add pins", .NewFolder)
+        action("Delete Space…", "", "remove close", .DeleteSpace)
     ]
     if s.browser.beside.is_some() { out.push(action("Swap Split Panes", "", "split view side left right", .SwapPanes)) }
     for id in s.browser.order() {
@@ -186,18 +310,22 @@ pub fn Scene.palette_items(s: Scene) -> Vec<PaletteItem> {
 
 priv fn palette_id() -> ui.Id { ui.key("root").child("palette") }
 priv fn palette_panel_id() -> ui.Id { palette_id().child("at").child("panel") }
-priv fn palette_field_id() -> ui.Id { palette_panel_id().child("query") }
+priv fn palette_field_id() -> ui.Id { palette_panel_id().child("search").child("query") }
 
 fn Scene.open_palette(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    s.cancel_gestures()
     s.menu = .None
     s.leave_bar()
     s.finding = false
+    s.sheet = .None
+    s.settings = SettingsState {}
     s.palette = PaletteState { open: true, hits: s.palette_items() }
     cmds.focus(palette_field_id())
 }
 
 /// The keyboard goes back to where the person goes on.
 fn Scene.focus_page(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if s.browser.over is .Some(o) && o.pane.is_some() { cmds.focus(over_page_id()); return }
     if s.browser.is_empty() { locate(mut s, mut cmds) } else { cmds.focus(s.page_id()) }
 }
 
@@ -256,7 +384,14 @@ priv fn Scene.perform(mut s: Scene, act: PaletteAct, mut cmds: ui.Cmds<Msg>) {
         .HardReload => update_scene(mut s, .Reload { hard: true }, mut cmds)
         .ClearSite => s.browser.clear_site()
         .Scheme => s.browser.next_scheme()
+        .ShieldsSite | .ShieldsGlobal | .ShieldsStatus => {
+            let op = match act { .ShieldsSite => "site", .ShieldsGlobal => "global", _ => "status" }
+            let target = s.browser.page.target.clone()
+            if target == "" { s.browser.say("Open a tab to use Shields") }
+            else { s.browser.ask("", "Browser.shields", "{\"targetId\":${quoted(target)},\"action\":\"$op\"}", .Shields) }
+        }
         .DevTools => update_scene(mut s, .DevToolsToggle, mut cmds)
+        .DeviceMode => update_scene(mut s, .DeviceToggle, mut cmds)
         .Dock(side) => s.dock_drawer(side)
         .Reader => update_scene(mut s, .ReaderToggle, mut cmds)
         .Sidebar => update_scene(mut s, .Sidebar, mut cmds)
@@ -266,6 +401,13 @@ priv fn Scene.perform(mut s: Scene, act: PaletteAct, mut cmds: ui.Cmds<Msg>) {
         .NewTab => update_scene(mut s, .NewTab, mut cmds)
         .NewProfile => update_scene(mut s, .NewProfile, mut cmds)
         .NewSpace => update_scene(mut s, .NewSpace, mut cmds)
+        .NewFolder => update_scene(mut s, .NewFolder { parent: 0 }, mut cmds)
+        .DeleteSpace => update_scene(mut s, .AskDeleteSpace, mut cmds)
+        .Downloads => update_scene(mut s, .Sheet(.Downloads), mut cmds)
+        .Restore => update_scene(mut s, .Sheet(.Restore), mut cmds)
+        .PlaceBar { beside } => update_scene(mut s, .PlaceBar { beside }, mut cmds)
+        .SetDefaultBrowser => update_scene(mut s, .SetDefaultBrowser, mut cmds)
+        .Settings => update_scene(mut s, .Settings, mut cmds)
         .Tab { id } => update_scene(mut s, .PickTab { id }, mut cmds)
         .Space { id } => update_scene(mut s, .PickSpace { id }, mut cmds)
         .Profile { id } => update_scene(mut s, .PickProfile { id }, mut cmds)
@@ -399,6 +541,7 @@ pub fn article_markdown(a: Article, url: str) -> str {
         in_list = b.kind is .Item
         match b.kind {
             .Text => out.push(b.text)
+            .Picture => out.push("![${b.text}](${b.url})")
             .Heading => {
                 for _ in 0..std.num.clamp(b.level, 1, 6) { out.push("#") }
                 out.push(" ${b.text}")
@@ -468,6 +611,7 @@ fn Browser.clear_came(mut b: Browser, ask: Ask, failed: bool, body: std.json.Val
         if all.len() > 0 { return }
     }
     b.page.clearing = ""
+    b.forget_icon(site)
     b.say("Cleared the cookies and storage of $place")
 }
 
@@ -481,14 +625,54 @@ fn Browser.next_scheme(mut b: Browser) {
 
 // ---- Drawing
 
+/// The icon at the start of a line.
+fn palette_icon(act: PaletteAct) -> icons.Icon {
+    match act {
+        .ShootView | .ShootPage => .Camera
+        .CopyUrl | .CopyLink => .Link
+        .CopyPage => .Copy
+        .HardReload => .Reload
+        .ClearSite | .DeleteSpace => .Trash
+        .Scheme => .Contrast
+        .DevTools => .Terminal
+        .Dock(_) => .Drawer
+        .ShieldsSite | .ShieldsGlobal | .ShieldsStatus => .Shield
+        .DeviceMode => .Phone
+        .Reader => .Text
+        .Sidebar | .PlaceBar { .. } => .Sidebar
+        .ZoomReset => .Search
+        .Split | .SwapPanes => .Split
+        .NewTab | .NewSpace => .Plus
+        .NewProfile | .Profile { .. } => .Person
+        .NewFolder => .Folder
+        .Downloads => .Download
+        .Restore => .Undo
+        .SetDefaultBrowser | .Tab { .. } => .Globe
+        .Space { .. } => .Layers
+        .Settings => .Settings
+    }
+}
+
+/// Whether `detail` is a shortcut, which shows as keys.
+fn is_shortcut(detail: str) -> bool { detail.starts_with("Cmd+") || detail.starts_with("Ctrl+") }
+
+/// Where it is in the window: as high as its lines, with a hairline above and below them.
+fn Scene.palette_rect(s: Scene) -> ui.Rect {
+    let wide = s.window_size().0
+    let w = std.f32.min(PALETTE_W, std.f32.max(wide - 32.0, 200.0))
+    let rows = std.num.clamp(s.palette.hits.len().saturating_sub(s.palette.first), 1, PALETTE_ROWS)
+    ui.Rect { x: (wide - w) / 2.0, y: PALETTE_TOP, w, h: PALETTE_HEAD + PALETTE_FOOT + 2.0 + PALETTE_PAD * 2.0 + PALETTE_ROW * rows.to_f32() }
+}
+
 fn draw_palette(s: Scene, mut v: ui.View<Msg>) {
-    let t = palette_of(s.theme)
+    let c = s.sheet_chrome(s.browser.devtools.open || s.has_over(), true)
     let p = s.palette
-    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if s.theme is .Dark { 0.45 } else { 0.22 })) })
-    let wide = std.f32.min(PALETTE_W, std.f32.max((if s.wide > 0.0 { s.wide } else { START_W }) - 32.0, 200.0))
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(c.shade) })
+    let wide = s.palette_rect().w
     v.stack("palette", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
         // For when the keyboard isn't in the field.
         v.key(.Escape, NO_MODS, .PaletteClose)
+        draw_modal_keys(s, mut v)
         v.key(.Enter, NO_MODS, .PaletteRun)
         v.key(.Up, NO_MODS, .PaletteStep { down: false })
         v.key(.Down, NO_MODS, .PaletteStep { down: true })
@@ -497,62 +681,77 @@ fn draw_palette(s: Scene, mut v: ui.View<Msg>) {
         v.on_click(.PaletteClose)
         let at = v.style(ui.Style { pad: ui.Insets { top: PALETTE_TOP } })
         v.col("at", ui.Box { w: .Fill, h: .Fill, align: .Center, style: at }) { mut v =>
-            let panel = v.style(ui.Style {
-                overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 12.0, pad: ui.Insets.all(8.0)
-                shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.35
-            })
-            v.col("panel", ui.Box { w: .Fixed(wide), gap: 6.0, style: panel }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(wide), style: v.style(sheet_glass(c, s.look.round(.Dialog))) }) { mut v =>
                 v.describe_dialog()
-                let field = v.style(ui.Style {
-                    font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(t.text), bg: .Some(t.bg)
-                    radius: 8.0, border_w: 1.0, border: .Some(t.border), pressed_border: .Some(t.accent), pad: ui.Insets { left: 12.0, right: 12.0 }
-                })
-                v.text_field("query", "Search actions, tabs, Spaces and Profiles", p.field, ui.FieldSpec { h: .Fixed(38.0), style: field }, { move c => .PaletteEdit(c) })
-                v.on_key(.Enter, NO_MODS, .PaletteRun)
-                v.on_key(.Escape, NO_MODS, .PaletteClose)
-                v.on_key(.Up, NO_MODS, .PaletteStep { down: false })
-                v.on_key(.Down, NO_MODS, .PaletteStep { down: true })
-                // The keyboard stays in the field.
-                v.on_key(.Tab, NO_MODS, .PaletteStep { down: true })
-                v.on_key(.Tab, ui.Mods { shift: true }, .PaletteStep { down: false })
-                let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), clip_children: true })
-                let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted), clip_children: true })
-                let kind = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.subtle), text_align: .Some(.Right) })
-                let side = ui.Insets { left: 10.0, right: 10.0 }
-                let off = v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.border.with_alpha(0.5)), radius: 7.0, pad: side })
-                let on = v.style(ui.Style { bg: .Some(t.border), hover_bg: .Some(t.border), radius: 7.0, pad: side })
-                v.col("list", ui.Box { w: .Fill }) { mut v =>
-                    if p.hits.is_empty() {
-                        v.row("none", ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, style: off }) { mut v => v.text("words", "Nothing matches", quiet) }
-                    }
+                let line = v.style(ui.Style { bg: .Some(c.line) })
+                let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim), clip_children: true })
+                v.row("search", ui.Box { h: .Fixed(PALETTE_HEAD), align: .Center, gap: 10.0, pad: ui.Insets { left: 18.0, right: 16.0 } }) { mut v =>
+                    draw_symbol(mut v, "icon", .Search, 20.0, 20.0, c.dim)
+                    let field = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_REGULAR), color: .Some(if p.field.value == "" { c.dim } else { c.ink }), caret_ink: .Some(c.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, right: 2.0 } })
+                    v.text_field("query", "Search actions, tabs, Spaces and Profiles", p.field, ui.FieldSpec { h: .Fixed(38.0), style: field }, { move c => .PaletteEdit(c) })
+                    v.on_key(.Enter, NO_MODS, .PaletteRun)
+                    v.on_key(.Escape, NO_MODS, .PaletteClose)
+                    v.on_key(.Up, NO_MODS, .PaletteStep { down: false })
+                    v.on_key(.Down, NO_MODS, .PaletteStep { down: true })
+                    // The keyboard stays in the field.
+                    v.on_key(.Tab, NO_MODS, .PaletteStep { down: true })
+                    v.on_key(.Tab, ui.Mods { shift: true }, .PaletteStep { down: false })
+                    draw_keycaps(mut v, c, "Esc")
+                }
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+                let label = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c.ink), clip_children: true })
+                let label_hit = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c.accent), clip_children: true })
+                let side = ui.Insets { left: 11.0, right: 11.0 }
+                let off = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), radius: c.row, pad: side })
+                let on = v.style(ui.Style { bg: .Some(c.active), radius: c.row, pad: side })
+                v.col("list", ui.Box { pad: ui.Insets.all(PALETTE_PAD) }) { mut v =>
+                    if p.hits.is_empty() { v.row("none", ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, style: off }) { mut v => v.text("words", "Nothing found", quiet) } }
                     for i in p.first..std.num.min(p.hits.len(), p.first + PALETTE_ROWS) {
                         let x = p.hits[i]
-                        let name = one_line(x.label, mut v, 13.0, ui.FACE_REGULAR, wide - 270.0)
-                        let more = one_line(x.detail, mut v, 12.0, ui.FACE_REGULAR, 150.0)
-                        v.row_at("hit", i, ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, gap: 10.0, style: if i == p.at { on } else { off } }) { mut v =>
+                        v.row_at("hit", i - p.first, ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, gap: 12.0, style: if i == p.at { on } else { off } }) { mut v =>
                             v.on_click(.PalettePick { at: i })
-                            v.text_box("label", name, .Fill, .Fixed(18.0), label)
+                            draw_symbol(mut v, "icon", palette_icon(x.act), 18.0, ICON, c.dim)
+                            let keys = is_shortcut(x.detail)
+                            let more = if keys { "" } else { one_line(x.detail, mut v, 12.0, ui.FACE_REGULAR, 190.0) }
+                            let taken = if keys { keycaps(x.detail).len().to_f32() * 25.0 } else if more == "" { 0.0 } else { v.measure_text(more, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 12.0 }
+                            // Tabs, Spaces and Profiles say what they are. Everything else is something to do.
+                            let kind = if x.kind == "Action" { "" } else { x.kind.clone() }
+                            let room = std.f32.max(60.0, wide - 16.0 - 22.0 - 30.0 - taken - (if kind == "" { 0.0 } else { 56.0 }))
+                            let name = one_line(x.label, mut v, 14.0, ui.FACE_REGULAR, room)
+                            if x.highlights.is_empty() || name != x.label {
+                                v.text_box("label", name, .Fill, .Fixed(20.0), label)
+                            } else {
+                                let runs = palette_highlight_runs(name, x.highlights)
+                                v.row("label", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v =>
+                                    for r in 0..runs.len() { v.text("s$r", runs[r].1, if runs[r].0 { label_hit } else { label }) }
+                                }
+                            }
                             if more != "" { v.text("detail", more, quiet) }
-                            v.text_box("kind", x.kind, .Fixed(48.0), .Fixed(16.0), kind)
+                            if kind != "" { v.text("kind", kind, quiet) }
+                            if keys { draw_keycaps(mut v, c, x.detail) }
                         }
                     }
                 }
                 v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.PaletteWheel { dy }) } else { .Pass } }
+                v.rect("foot_line", ui.Box { h: .Fixed(1.0), style: line })
+                v.row("foot", ui.Box { h: .Fixed(PALETTE_FOOT), align: .Center, gap: 8.0, pad: ui.Insets { left: 19.0, right: 10.0 } }) { mut v =>
+                    v.text_box("space", if s.browser.space() is .Some(k) { k.name.clone() } else { "" }, .Fill, .Fixed(16.0), quiet)
+                    draw_push(mut v, c, "settings", "Settings", "⌘,", .Plain, .Settings)
+                    draw_push(mut v, c, "run", "Run", "↵", .Plain, .PaletteRun)
+                }
             }
         }
     }
 }
 
 /// What was just done, at the foot of the page.
-fn draw_toast(s: Scene, mut v: ui.View<Msg>) {
+/// `over` is what DevTools takes of the pane.
+fn draw_toast(s: Scene, over: ui.Insets, mut v: ui.View<Msg>) {
     if s.browser.toast == "" { return }
-    let t = palette_of(s.theme)
-    let box = v.style(ui.Style {
-        bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets { left: 14.0, right: 14.0 }
-        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.25
-    })
-    let words = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    v.col("toast_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: 20.0 } }) { mut v =>
-        v.row("toast", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, style: box }) { mut v => v.text("words", s.browser.toast, words) }
+    let c = s.sheet_chrome(false)
+    let words = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.ink) })
+    v.col("toast_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: over.bottom + TOAST_GAP, ..over } }) { mut v =>
+        let w = toast_width(mut v, s.browser.toast)
+        v.row("toast", ui.Box { w: .Fixed(w), h: .Fixed(TOAST_H), align: .Center, justify: .Center, style: v.style(toast_glass(c, s.look.round(.Toast))) }) { mut v => v.text("words", s.browser.toast, words) }
     }
 }

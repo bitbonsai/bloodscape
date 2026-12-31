@@ -1,0 +1,124 @@
+/// Unit tests for address-bar & link-hover speculative preconnect (`preconnect.blood`).
+namespace shell
+
+test "preconnect_origin allows only canonical http(s) origins and strips path, query, fragment" {
+    assert preconnect_origin("https://example.com/path?q=1#frag") == .Some("https://example.com/")
+    assert preconnect_origin("https://example.com:443/a") == .Some("https://example.com/")
+    assert preconnect_origin("http://example.com:80/a") == .Some("http://example.com/")
+    assert preconnect_origin("http://localhost:8080/api") == .Some("http://localhost:8080/")
+    assert preconnect_origin("file:///etc/hosts") == .None
+    assert preconnect_origin("javascript:alert(1)") == .None
+    assert preconnect_origin("data:text/html,hi") == .None
+    assert preconnect_origin("about:blank") == .None
+    assert preconnect_origin("ftp://example.com/") == .None
+    assert preconnect_origin("https://user:pass@example.com/") == .None
+    assert preconnect_origin("") == .None
+    assert preconnect_origin("not a url") == .None
+}
+
+test "address_preconnect_origin accepts bare domains and rejects non-web inputs" {
+    assert address_preconnect_origin("example.com/docs") == .Some("https://example.com/")
+    assert address_preconnect_origin("http://127.0.0.1:9000/test") == .Some("http://127.0.0.1:9000/")
+    assert address_preconnect_origin("hello world") == .None
+    assert address_preconnect_origin("about:blank") == .None
+    assert address_preconnect_origin("file:///tmp/a.html") == .None
+    assert address_preconnect_origin("javascript:void(0)") == .None
+}
+
+test "address-bar preconnect debounces 150 ms, resets on edits, and deduplicates" {
+    let p = PreconnectScheduler {}
+    let t0: u64 = 1_000_000_000
+    p.on_address_input("example.com", t0)
+    assert p.has_pending()
+    assert p.next_due_ns() == t0 + ADDRESS_DEBOUNCE_NS
+    // Too early.
+    assert p.poll_address(t0 + ADDRESS_DEBOUNCE_NS - 1) == .None
+    // Another keystroke pushes the deadline forward and updates the origin.
+    p.on_address_input("docs.example.com/guide", t0 + 100_000_000)
+    assert p.poll_address(t0 + ADDRESS_DEBOUNCE_NS) == .None
+    assert p.poll_address(t0 + 100_000_000 + ADDRESS_DEBOUNCE_NS) == .Some("https://docs.example.com/")
+    // Deduplicated within 10 s cooldown.
+    p.on_address_input("docs.example.com/other", t0 + 500_000_000)
+    assert p.poll_address(t0 + 500_000_000 + ADDRESS_DEBOUNCE_NS) == .None
+    // Allowed again after cooldown expires.
+    let later = t0 + 100_000_000 + ADDRESS_DEBOUNCE_NS + PRECONNECT_COOLDOWN_NS
+    p.on_address_input("docs.example.com/again", later)
+    assert p.poll_address(later + ADDRESS_DEBOUNCE_NS) == .Some("https://docs.example.com/")
+}
+
+test "link-hover preconnect debounces 80 ms, drops stale replies, and filters non-http(s)" {
+    let p = PreconnectScheduler {}
+    let t0: u64 = 2_000_000_000
+    p.on_pointer_move(10.0, 20.0, t0)
+    assert p.poll_hover(t0 + HOVER_DEBOUNCE_NS - 1) is .None
+    let .Some((x, y, gen1)) = p.poll_hover(t0 + HOVER_DEBOUNCE_NS) else { assert false; return }
+    assert x == 10.0 && y == 20.0
+    // Pointer moved again before reply arrived: gen1 is stale and ignored.
+    p.on_pointer_move(30.0, 40.0, t0 + HOVER_DEBOUNCE_NS + 1_000_000)
+    assert p.on_hover_link(gen1, "https://a.example/page", t0 + HOVER_DEBOUNCE_NS + 2_000_000) == .None
+    let .Some((_, _, gen2)) = p.poll_hover(t0 + 2 * HOVER_DEBOUNCE_NS + 1_000_000) else { assert false; return }
+    // Non-http(s) hrefs are rejected.
+    assert p.on_hover_link(gen2, "mailto:hi@example.com", t0 + 2 * HOVER_DEBOUNCE_NS + 2_000_000) == .None
+    assert p.on_hover_link(gen2, "javascript:void(0)", t0 + 2 * HOVER_DEBOUNCE_NS + 2_000_000) == .None
+    // Valid https href emits normalized origin only.
+    assert p.on_hover_link(gen2, "https://b.example/secret?token=1", t0 + 2 * HOVER_DEBOUNCE_NS + 2_000_000) == .Some("https://b.example/")
+}
+
+test "preconnect enforces concurrency cap, per-second rate limit, opt-out, and Profile reset" {
+    let p = PreconnectScheduler {}
+    let t: u64 = 5_000_000_000
+    // Concurrency cap: max 2 in flight.
+    assert p.try_acquire("https://one.example/", t)
+    p.record_inflight(101, t)
+    assert p.try_acquire("https://two.example/", t + 1)
+    p.record_inflight(102, t + 1)
+    assert !p.try_acquire("https://three.example/", t + 2)
+    // Completing one frees a slot.
+    p.finish_inflight(101)
+    assert p.try_acquire("https://three.example/", t + 3)
+    p.record_inflight(103, t + 3)
+    p.finish_inflight(102)
+    assert p.try_acquire("https://four.example/", t + 4)
+    p.finish_inflight(103)
+    // Rate limit: 4 per second reached.
+    assert !p.try_acquire("https://five.example/", t + 5)
+    // After 1 s window slides, rate limit opens again.
+    assert p.try_acquire("https://five.example/", t + PRECONNECT_RATE_WINDOW_NS + 10)
+    // Profile switch reset clears cooldowns and rate limits.
+    p.reset()
+    assert p.try_acquire("https://one.example/", t + PRECONNECT_RATE_WINDOW_NS + 20)
+    // Opt-out disables all preconnects.
+    p.enabled = false
+    p.on_address_input("six.example", t + PRECONNECT_RATE_WINDOW_NS + 30)
+    p.on_pointer_move(5.0, 5.0, t + PRECONNECT_RATE_WINDOW_NS + 30)
+    assert !p.has_pending()
+    assert !p.try_acquire("https://six.example/", t + PRECONNECT_RATE_WINDOW_NS + 30)
+}
+
+test "Browser emits Network.preconnect on debounced address edit and link hover, and resets on Profile switch" {
+    let s = ready()
+    commit(mut s, "https://start.example/")
+    let _ = sent(mut s)
+    let t0: u64 = 10_000_000_000
+    // 1. Address-bar debounce -> Network.preconnect with origin only.
+    s.browser.preconnect.on_address_input("example.com/private/path?x=1", t0)
+    s.browser.tick_preconnect(t0 + ADDRESS_DEBOUNCE_NS - 1)
+    assert !sent(mut s).contains("Network.preconnect")
+    s.browser.tick_preconnect(t0 + ADDRESS_DEBOUNCE_NS)
+    let out1 = sent(mut s)
+    assert out1.contains("\"method\":\"Network.preconnect\",\"params\":{\"url\":\"https://example.com/\"}")
+    assert !out1.contains("private/path")
+    // 2. Link-hover debounce -> Runtime.evaluate hit-test -> Network.preconnect.
+    s.browser.preconnect.on_pointer_move(42.0, 84.0, t0 + 200_000_000)
+    s.browser.tick_preconnect(t0 + 200_000_000 + HOVER_DEBOUNCE_NS)
+    let out2 = sent(mut s)
+    assert out2.contains("\"method\":\"Runtime.evaluate\"") && out2.contains("elementFromPoint")
+    let gen = s.browser.preconnect.hover_gen
+    s.browser.handle_hover_link(gen, "https://linked.example/article", t0 + 300_000_000)
+    let out3 = sent(mut s)
+    assert out3.contains("\"method\":\"Network.preconnect\",\"params\":{\"url\":\"https://linked.example/\"}")
+    // 3. Profile switch resets preconnect state so the new Profile starts clean.
+    let _ = s.browser.new_profile()
+    assert !s.browser.preconnect.has_pending()
+    assert s.browser.preconnect.try_acquire("https://example.com/", t0 + 400_000_000)
+}

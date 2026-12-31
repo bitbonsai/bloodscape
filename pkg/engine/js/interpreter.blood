@@ -76,7 +76,7 @@ priv fn link_unit(mut rt: Runtime, move tree: js.ast.Program, name0: str) -> u32
     }
     charge_syntax(mut rt, 384 + tree.nodes.len() * 24 + tree.source.len() + tree.extra.len()
         + tree.lists.len() * 4 + tree.refs.len() * 20 + tree.nums.len() * 8
-        + tree.strs.len() * (if tree.is_module { 16u64 } else { 8u64 }) + tree.funcs.len() * 116 + tree.bindings.len() * 20
+        + tree.strs.len() * (if tree.is_module { 16u64 } else { 8u64 }) + tree.funcs.len() * 124 + tree.bindings.len() * 20
         + tree.scopes.len() * 24 + tree.classes.len() * 44 + tree.members.len() * 16 + tree.spans.len() * 60)
     let row = rt.origin_row
     let column = rt.origin_column
@@ -187,7 +187,7 @@ priv fn push_frame(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u3
         if !info.ctor { fail rt.type_error("Not a constructor") }
         let p = rt.get(target, js.sym.PROTOTYPE)?
         if !p.is_object() { p = default_prototype(mut rt, target, P_OBJECT)? }
-        this = rt.new_object_with(p, CLASS_OBJECT, 0)
+        this = new_instance(mut rt, target, p)
     } else if kind is .Arrow {
         // Lexically resolved this uses the captured binding. The register
         // fallback in an arrow belongs to the enclosing script or module.
@@ -220,6 +220,33 @@ priv fn push_frame(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u3
         flags: if async { FRAME_RESUMED } else if target.is_object() { FRAME_CONSTRUCT } else { 0 }, realm: rt.realm, new_target: owner
     })
     if target.is_object() { rt.frames[rt.frames.len() - 1].caller_realm = caller_realm }
+}
+
+/// `this` of a constructor called for `target`, with prototype `proto` and as many slots in its cell as
+/// earlier instances came to need.
+priv fn new_instance(mut rt: Runtime, target: Value, proto: Value) -> Value {
+    if rt.class_of(target) != CLASS_FUNCTION { return rt.new_object_with(proto, CLASS_OBJECT, 0) }
+    let n = rt.heap[target.ix() + 2].to_u32()
+    // A shape stays, and keeps its prototype, for as long as the heap.
+    let shape = rt.funcs[n].instance
+    if shape == 0 || rt.shapes[shape].proto != proto.ix() {
+        shape = rt.root_shape(proto.ix(), CLASS_OBJECT, 0, std.num.max(4, rt.funcs[n].slots.to_u32()))
+        rt.funcs[n].instance = shape
+    }
+    Value.object(rt.new_cell(shape))
+}
+
+/// Look at the first few objects a constructor makes: what doesn't fit in the cell costs a list that
+/// grows several times. Only the first few, so that shapes settle and no rare large one makes all larger.
+priv fn learn_slots(mut rt: Runtime, target: Value, made: Value) {
+    if (rt.heap[target.ix()] >> 32).to_u8() != CLASS_FUNCTION { return }
+    let n = rt.heap[target.ix() + 2].to_u32()
+    if rt.funcs[n].instances >= 4 || rt.class_of(made) != CLASS_OBJECT { return }
+    rt.funcs[n].instances += 1
+    let count = std.num.min(rt.shapes[rt.shape_of(made.ix())].count, 32)
+    if count <= 4 || count <= rt.funcs[n].slots.to_u32() { return }
+    rt.funcs[n].slots = count.to_u8()
+    rt.funcs[n].instance = 0
 }
 
 priv fn execute(mut rt: Runtime, args: u32, argc: u32, target: Value) -> Value fails { Throw } {
@@ -355,6 +382,14 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     1 => Value.num(left - right)
                     2 => Value.num(left * right)
                     3 => Value.num(left / right)
+                    // Hashes multiply past 32 bits and cut that off again. Larger numbers and NaN go the long way.
+                    9 | 10 | 11 => {
+                        if left > -9.0e18 && left < 9.0e18 && right > -9.0e18 && right < 9.0e18 {
+                            let l = left.to_i64().to_i32()
+                            let r = right.to_i64().to_i32()
+                            Value.int(if k == 9 { l & r } else if k == 10 { l | r } else { l ^ r })
+                        } else { EMPTY }
+                    }
                     12 | 14 => Value.bool(left == right)
                     13 | 15 => Value.bool(left != right)
                     16 => Value.bool(left < right)
@@ -692,13 +727,15 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                 c += frame.first_site
                 let o = rt.stack[base + b]
                 // The primary own-property cache is the overwhelmingly common
-                // framework-object case. `fill_site` writes a nonzero inline
-                // offset only for a writable data property in the receiver,
-                // so it cannot be an accessor/sentinel address. Finish this
+                // framework-object case. `fill_site` writes a nonzero own
+                // offset only for a data property in the receiver, writable if
+                // the site writes, never an accessor/sentinel address. Finish this
                 // hit directly instead of routing through generic slot logic.
-                if o.is_object() && rt.sites[c].inline_offset != 0 &&
-                    rt.sites[c].shapes[0] == rt.heap[o.ix()].to_u32() {
-                    let at = o.ix() + rt.sites[c].inline_offset
+                // Written out, as the call to `own_address` would be a real one.
+                let own = rt.sites[c].own_offset
+                if own != 0 && o.is_object() && rt.sites[c].shapes[0] == rt.heap[o.ix()].to_u32() {
+                    let at = if own < OVERFLOW_OFFSET { o.ix() + own }
+                        else { (rt.heap[o.ix() + 1] >> 32).to_u32() + (own ^ OVERFLOW_OFFSET) }
                     if op == GET { rt.stack[dst] = Value { bits: rt.heap[at] } }
                     else { rt.heap[at] = rt.stack[dst].bits }
                     continue
@@ -706,6 +743,8 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                 let slot = if o.is_object() && rt.sites[c].holder != 0 &&
                     rt.sites[c].inherited == rt.heap[o.ix()].to_u32() && rt.sites[c].epoch == rt.epoch {
                     if rt.sites[c].slot >= ACCESS_SLOT { NIL } else if op == GET { rt.sites[c].holder } else { 0 }
+                } else if op == GET && rt.sites[c].inherited == OF_STRING && o.is_string() && rt.sites[c].epoch == rt.epoch {
+                    rt.sites[c].holder
                 } else { cached_slot(mut rt, c, o, op == GET) }
                 if slot == NIL {
                     if op == GET && rt.sites[c].key == js.sym.LENGTH {
@@ -916,6 +955,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                         if slot != 0 { v = rt.val(slot) }
                     }
                     if v.is_empty() { fail rt.reference_error("super() has not been called") }
+                    learn_slots(mut rt, frame.new_target, v)
                 }
                 if frame.flags & FRAME_RESUMED != 0 && rt.hidden(frame.new_target, G_ASYNC).is_undefined() {
                     let g = frame.new_target

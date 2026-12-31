@@ -1,0 +1,99 @@
+/// What lies behind the glass of the window's own overlays: the pages on show and the window around them, blurred once on the GPU. An overlay
+/// shows its part of the one picture, so it can slide without a new one.
+///
+/// It is made when the first overlay opens and closed with the last. In between it draws only when something behind the glass changes.
+namespace compositor
+
+/// How much stronger colours get behind a floating panel, as CSS `saturate()`.
+pub const VIVID: f32 = 1.45
+/// From this radius on half of the pixels are enough: the blur hides the rest.
+priv const COARSE_FROM: f32 = 4.0
+
+/// A page behind the glass, in points of the window.
+@derive(Copy, Eq, Show, Default)
+pub struct BehindPage {
+    /// Its pane, and the size of its picture, which begins at the pane's top left.
+    pub area: Box4 = Box4 {}
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// Which frame of the page it is. With another one there is something new to blur. 0 for a pane without a page.
+    pub turn: u64 = 0
+}
+
+/// All that decides how the picture looks.
+@derive(Copy, Eq, Show, Default)
+pub struct Behind {
+    /// The window, in points, and its scale.
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub scale: f32 = 1.0
+    /// The window's own colours, from top to bottom.
+    pub top: Ink = Ink {}
+    pub bottom: Ink = Ink {}
+    /// The card the pages are on, and its colour where there is none.
+    pub card: Round = Round {}
+    pub paper: Ink = Ink {}
+    pub pages: [BehindPage; 2] = [BehindPage {}; 2]
+    /// The radius in points, as CSS `blur()` has it.
+    pub blur: f32 = 0.0
+}
+
+/// Pixels of the picture for each point.
+pub fn Behind.density(b: Behind) -> f32 { if b.blur >= COARSE_FROM { b.scale / 2.0 } else { b.scale } }
+
+/// CSS `saturate(k)` as a `Layer.backdrop_matrix`.
+pub fn saturation(k: f32) -> [f32; 20] {
+    let m: [f32; 20] = [0.0; 20]
+    let part: [f32; 3] = [0.213, 0.715, 0.072]
+    for row in 0u64..3 { for col in 0u64..3 { m[row * 5 + col] = part[col] * (1.0 - k) + (if row == col { k } else { 0.0 }) } }
+    m[18] = 1.0
+    m
+}
+
+/// The window as layers, and the blur over all of it. `sizes` are those of the pages' textures, 1 and 2.
+pub fn behind_tree(b: Behind, sizes: [(u32, u32); 2]) -> Tree {
+    let all = Box4 { w: b.w, h: b.h }
+    let t = Tree { background: b.top }
+    t.layers.push(Layer { id: 1, bounds: all, content: .Linear { x0: 0.0, y0: 0.0, x1: 0.0, y1: b.h, stops: [Stop { at: 0.0, ink: b.top }, Stop { at: 1.0, ink: b.bottom }] } })
+    t.layers.push(Layer { id: 2, bounds: b.card.rect, clip: .Some(b.card), content: .Solid(b.paper) })
+    for i in 0u64..2 {
+        let p = b.pages[i]
+        let (w, h) = sizes[i]
+        if p.turn == 0 || w == 0 || h == 0 { continue }
+        let id = i.to_u32()
+        t.layers.push(Layer { id: 3 + id, parent: 2, clip: .Some(Round { rect: p.area }) })
+        t.layers.push(Layer { id: 5 + id, parent: 3 + id, bounds: Box4 { x: p.area.x, y: p.area.y, w: p.w, h: p.h }, content: .Texture { id: id + 1, part: Box4 { w: w.to_f32(), h: h.to_f32() } } })
+    }
+    t.layers.push(Layer { id: 7, bounds: all, backdrop: b.blur, backdrop_matrix: .Some(saturation(VIVID)) })
+    t
+}
+
+pub struct Backdrop {
+    pub screen: Screen
+    /// What the newest frame shows, and its turn.
+    pub asked: Behind = Behind {}
+    pub sent: u64 = 0
+}
+
+/// Beside the compositor of a page, whose GPU it shares. None where there is no GPU.
+pub fn Backdrop.open(page: Screen) -> Option<Backdrop> needs { Metal } {
+    let gpu = page.gpu.beside()
+    if !gpu.is_open() { return .None }
+    .Some(Backdrop { screen: Screen { state: Compositor.new(), gpu: move gpu } })
+}
+
+pub fn Backdrop.close(mut b: Backdrop) needs { Metal } { b.screen.close() }
+
+/// Lends it the newest frame of page `i`, for the next `draw`.
+pub fn Backdrop.lend(mut b: Backdrop, i: u64, page: Screen) -> (u32, u32) needs { Metal } { b.screen.gpu.borrow(i.to_u32() + 1, page.gpu) ?? (0, 0) }
+
+/// Draws `want`. The pages get their frames back when the GPU is through with them. `Busy` is for later, with the frames lent again.
+pub fn Backdrop.draw(mut b: Backdrop, want: Behind, sizes: [(u32, u32); 2], now: u64) -> Sent needs { Metal } {
+    for i in 0u64..2 { b.screen.state.textures[i + 1] = Texture { w: sizes[i].0, h: sizes[i].1, order: .Bgra } }
+    b.screen.state.commit(behind_tree(want, sizes))
+    let k = want.density()
+    let sent = b.screen.draw((want.w * k).round().to_u32(), (want.h * k).round().to_u32(), k, now) ?? .Failed
+    for i in 1u32..=2 { b.screen.gpu.free_texture(i) }
+    if sent is .Turn(t) { b.asked = want; b.sent = t }
+    sent
+}

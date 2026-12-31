@@ -1,7 +1,57 @@
-/// Controller for one page *process*. Only its threads and the private
-/// transport survive a turn. In particular neither side of a net.Handle
+/// Controller for one page *process*. Only its threads, the private transport and `PageKeep`
+/// survive a turn. In particular neither side of a net.Handle
 /// nor a poller is reused. Keep all authority outside the page loop.
 namespace app
+
+/// What a page leaves for the next one in its process: the index of the installed fonts, and the syntax of
+/// external scripts, found again by their exact text. No value, global, address or cookie is in it.
+priv struct PageKeep {
+    fonts: web.WorkerFonts
+    /// The browser context it is from.
+    ctx: str = ""
+}
+
+priv fn new_keep(scripts: bool, ctx: str) -> PageKeep {
+    let keep = PageKeep { fonts: web.WorkerFonts.new(true), ctx: ctx.clone() }
+    keep.fonts.allow_scripts = scripts
+    keep.fonts.scripts.enabled = scripts
+    keep
+}
+
+/// The front process already gives a process to one context only (`Spare.fits`). What is kept checks for itself.
+priv fn lend_keep(mut k: PageKeep, mut page: web.Page, ctx: str) {
+    if k.ctx != ctx { k = new_keep(k.fonts.allow_scripts, ctx) }
+    page.host.borrow_fonts(mut k.fonts)
+    std.mem.swap(mut page.host.script_cache, mut k.fonts.scripts)
+}
+
+/// Close a page that ended well, and keep what the next can use.
+priv fn take_keep(mut k: PageKeep, move page: web.Page) {
+    if drop_web_fonts(mut page.host) { page.host.return_fonts(mut k.fonts) }
+    let io = page.release_reusing(mut k.fonts.scripts)
+    io.close()
+}
+
+/// `return_fonts` takes no index that a page has added its own fonts to: make it one of the installed fonts alone.
+/// False when that didn't work, and there is nothing to keep.
+priv fn drop_web_fonts(mut h: web.Host) -> bool {
+    if h.font.wants.is_empty() || !(h.font.phase is .Ready) || h.font.reading != 0 { return true }
+    let files: Map<str, (u64, i64)> = Map.new()
+    for f in h.font.files { files.insert(f.path.clone(), (f.size, f.mtime)) }
+    let index = h.db.save_index()
+    // The old one goes first: a process that has grown too much isn't used again.
+    h.db = fonts.FontDb.new()
+    h.font.wants.clear()
+    h.db.load_index(index, files) == h.font.files.len()
+}
+
+/// What is kept must not cost the process its reuse (`at_baseline`). Scripts are the most of it and go first.
+priv fn trim_keep(mut k: PageKeep) {
+    if (std.perf.rss_bytes() ?? 0) <= MAX_IDLE_RSS { return }
+    k.fonts.scripts = js.ScriptCache.new()
+    k.fonts.scripts.enabled = k.fonts.allow_scripts
+    if (std.perf.rss_bytes() ?? 0) > MAX_IDLE_RSS { k = new_keep(k.fonts.allow_scripts, k.ctx) }
+}
 
 priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
     fn send(bytes: [u8]) -> bool { write_full(bytes) }
@@ -299,7 +349,7 @@ priv fn set_network(mut job: Job, config: CdpPageConfig) {
 
 /// Return the ticket only after the page, its popups, workers and heaps
 /// have been destroyed and both input threads have dropped their handles.
-priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut direct: bool) -> u64
+priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut keep: PageKeep, mut direct: bool) -> u64
     needs { std.sys.Env, std.sys.Poll, std.tasks.Tasks, Sys } {
     let head: [u8; 4] = [0; 4]
     if !read_full(mut head) { return 0 }
@@ -338,7 +388,7 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
     }
     let live = boot.waker.is_some()
     let io = net.Handle.make(move tx, move events, move boot)
-    let (ticket, relayed) = provide { Replies.Wire } { cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed) }
+    let (ticket, relayed) = provide { Replies.Wire } { cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed, mut keep) }
     direct = !relayed
     if !live || ticket == 0 { return 0 }
     if relayed && (q.read.recv() ?? 0) != ticket || !(q.stopped.recv() ?? false) { return 0 }
@@ -383,6 +433,7 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
     boots: std.sync.Channel<net.Boot>, stopped: std.sync.Channel<bool>)
     needs { std.sys.Host, std.tasks.Tasks, Sys } {
     let out = writes.sink()
+    let keep = new_keep(std.sys.Env.var("BLOOD_JS_CACHE") != .Some("0"), "")
     // Each page holds a sender and drops it. Without one of ours the channel would close behind the first
     // page, and the reader thread with it.
     let hold = sinks.sink()
@@ -392,7 +443,8 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
         let net_task = fork { network_thread(starts, boots, stopped) }
         for i in 0..PAGE_TURNS {
             let direct = false
-            let ticket = serve_assignment(q, out, mut line, mut seed, mut direct)
+            let ticket = serve_assignment(q, out, mut line, mut seed, mut keep, mut direct)
+            trim_keep(mut keep)
             if ticket == 0 || i + 1 == PAGE_TURNS || !at_baseline(q, baseline) { break }
             // Same FIFO as all replies, so READY cannot overtake the last
             // write. No producer of an old-page frame is still running.

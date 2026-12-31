@@ -1,0 +1,356 @@
+/// Peek and Drop: a page on a card of glass over the window, which goes again or becomes a tab. A Peek is in the middle, over a veil on
+/// the page below, and a Drop is small, in the corner at the bottom left. There is never more than one.
+///
+/// The page below keeps its size and goes on. The one on the card is a third pane: a `Beside` with a compositor and texture slots of its
+/// own, and a tab number that `workspace` knows nothing of, so that nothing of it is kept. It trades places with the page in focus for a
+/// moment when something is due there, as the second pane of Split View does. When it closes, its page process and its compositor go.
+/// "Open in tab" hands the living page to a new tab.
+namespace shell
+
+priv const OVER_PAD: f32 = 7.0
+priv const OVER_HEAD: f32 = 38.0
+/// The pane in `LAYER_SLOTS` and `PAGE_SLOTS` that is for it.
+const OVER_PANE: u64 = 2
+
+pub struct Over {
+    /// Its number among the tabs, 0 without a page.
+    pub tab: u64 = 0
+    /// Where it opens as a tab. Its page has the cookies of that Profile from the start.
+    pub profile: u64
+    pub space: u64
+    pub mode: RouteMode
+    pub url: str
+    /// The person did something in its page, which must not let the page below open a window.
+    gesture: bool = false
+    /// None for the preview of a route, which asks nobody for anything.
+    pub pane: Option<Beside> = .None
+}
+
+pub enum OverMsg {
+    Did(Act)
+    Keys(ClipboardAction)
+    Close
+    /// Opens it in a tab.
+    Keep
+}
+
+// ---- Where it is
+
+/// What a Peek puts its veil over: all that is right of the sidebar and below the location bar. It doesn't follow the sidebar on its way.
+priv fn Scene.over_ground(s: Scene) -> ui.Rect {
+    let x = s.left_edge(if s.sidebar { s.side_w() } else { 0.0 })
+    let y = s.bar_bottom()
+    let (wide, high) = s.window_size()
+    ui.Rect { x, y, w: std.f32.max(0.0, wide - x - FRAME), h: std.f32.max(0.0, high - y - FRAME) }
+}
+
+fn Scene.window_size(s: Scene) -> (f32, f32) { (if s.wide > 0.0 { s.wide } else { START_W }, if s.high > 0.0 { s.high } else { START_H }) }
+
+/// The part of that which a Peek is in the middle of: Settings, while they are open, leave less.
+fn Scene.over_area(s: Scene) -> ui.Rect {
+    let a = s.over_ground()
+    if !s.settings.open || s.settings.leaving() { return a }
+    let w = a.w + FRAME - s.settings_width() - SETTINGS_GAP * 2.0
+    // Too narrow for a page: then it lies partly under them.
+    if w < 320.0 { a } else { ui.Rect { w, ..a } }
+}
+
+/// Where the card is in the window.
+pub fn Scene.over_rect(s: Scene, mode: RouteMode) -> ui.Rect {
+    if mode is .Drop {
+        let (wide, high) = s.window_size()
+        let (w, h) = (std.f32.min(360.0, wide - 32.0), std.f32.min(240.0, high - 32.0))
+        return ui.Rect { x: 16.0, y: high - 16.0 - h, w, h }
+    }
+    let a = s.over_area()
+    let w = std.f32.min(std.f32.max(a.w * 0.68, 440.0), a.w - 24.0).floor()
+    // The preview of a route has only a few words.
+    let tried = s.browser.over is .Some(o) && o.pane.is_none()
+    let h = std.f32.min(if tried { 250.0 } else { std.f32.max(a.h * 0.74, 240.0) }, a.h - 16.0).floor()
+    ui.Rect { x: (a.x + (a.w - w) / 2.0).floor(), y: (a.y + (a.h - h) / 2.0).floor(), w, h }
+}
+
+/// What its page is told of that.
+fn Scene.over_view(s: Scene, mode: RouteMode) -> View {
+    let r = s.over_rect(mode)
+    view_of(r.w - OVER_PAD * 2.0, r.h - OVER_PAD, OVER_HEAD, s.scale)
+}
+
+// ---- Trading places
+
+/// Whether the page on the card has its turn in the place of the one in focus.
+fn Browser.in_over(b: Browser) -> bool { b.over is .Some(o) && o.tab != 0 && o.tab == b.tab }
+
+/// The tab that isn't in its usual place: the card's, or that of the page in focus while they have traded. 0 without a page.
+fn Browser.over_other(b: Browser) -> u64 { if b.over is .Some(o) && o.pane is .Some(p) { p.held.tab } else { 0 } }
+
+fn Browser.is_over(b: Browser, tab: u64) -> bool { tab != 0 && b.over_other() == tab }
+
+/// Whether what comes under `session` is of the page on the card.
+fn Browser.over_says(b: Browser, session: str) -> bool { session != "" && b.over is .Some(o) && o.pane is .Some(p) && p.held.page.session == session }
+
+fn Browser.trade_over(mut b: Browser) {
+    let .Some(o) = std.mem.replace(mut b.over, .None) else { return }
+    if std.mem.replace(mut o.pane, .None) is .Some(p) {
+        b.trade_with(mut p)
+        o.pane = .Some(move p)
+        std.mem.swap(mut b.gesture, mut o.gesture)
+    }
+    b.over = .Some(move o)
+}
+
+/// As `Browser.at_beside`, for the page on the card.
+fn Browser.at_over(mut b: Browser, run: (mut Browser) -> ()) {
+    if b.over_other() == 0 { return }
+    let tools = std.mem.replace(mut b.devtools, DevToolsState {})
+    let menu = std.mem.replace(mut b.pending_context_menu, .None)
+    let found = std.mem.replace(mut b.pending_find_result, .None)
+    b.trade_over()
+    run(mut b)
+    b.trade_over()
+    b.devtools = move tools
+    b.pending_context_menu = move menu
+    b.pending_find_result = found
+}
+
+fn Scene.trade_over(mut s: Scene) {
+    let .Some(o) = std.mem.replace(mut s.browser.over, .None) else { return }
+    if std.mem.replace(mut o.pane, .None) is .Some(p) {
+        s.trade_show_with(mut p.show)
+        o.pane = .Some(move p)
+    }
+    s.browser.over = .Some(move o)
+    s.browser.trade_over()
+}
+
+// ---- Opening, keeping, closing
+
+/// A page of its own for `url`, in the Profile of `r`.
+priv fn Browser.open_over(mut b: Browser, url: str, r: Route, view: View) {
+    b.drop_over()
+    let tab = b.workspace.next_id
+    b.workspace.next_id += 1
+    let held = empty_held()
+    held.tab = tab
+    let pane = Beside { held: move held, show: PaneShow { pane: OVER_PANE }, view, wants_screen: b.screen.is_some() || b.wants_screen }
+    b.over = .Some(Over { tab, profile: r.profile, space: r.space, mode: r.mode, url: url.clone(), pane: .Some(move pane) })
+    b.at_over({ mut b => b.new_target(tab); b.go(url) })
+}
+
+/// Its page process goes at once. What showed it waits for `Shown.free_panes`.
+fn Browser.drop_over(mut b: Browser) {
+    let .Some(o) = std.mem.replace(mut b.over, .None) else { return }
+    let .Some(p) = std.mem.replace(mut o.pane, .None) else { return }
+    b.forget_asked(o.tab)
+    b.end_call(p.held.page.session)
+    b.close_target(p.held.page.target)
+    b.retired.push(move p)
+}
+
+/// Makes the page on the card a warm tab of `space`, as it is. None when there is no room, and then it stays.
+priv fn Browser.keep_over(mut b: Browser, space: u64) -> Option<u64> {
+    b.at_over({ mut b => b.act(.Blur) })
+    let .Some(o) = std.mem.replace(mut b.over, .None) else { return .None }
+    let .Some(p) = std.mem.replace(mut o.pane, .None) else { return .None }
+    let url = if p.held.page.landed && p.held.page.url != "" { p.held.page.url.clone() } else { o.url.clone() }
+    let (made, _) = b.workspace.create_tab(space, url, p.held.page.title, false)
+    let .Some(tab) = made else { o.pane = .Some(move p); b.over = .Some(move o); return .None }
+    if b.workspace.tab_idx(tab) is .Some(i) { b.workspace.tabs[i].lifecycle = .Warm }
+    // What it has asked for is for the tab now.
+    for i in 0..b.waits.len() { if b.waits[i].tab == o.tab { b.waits[i].tab = tab } }
+    for i in 0..b.calls.len() { if b.calls[i].tab == o.tab { b.calls[i].tab = tab } }
+    let held = std.mem.replace(mut p.held, empty_held())
+    held.tab = tab
+    b.held.push(move held)
+    b.retired.push(move p)
+    .Some(tab)
+}
+
+/// The page of a Drop that has to make room becomes a sleeping tab of its Space: nobody may have looked at it yet.
+fn Browser.lay_over_aside(mut b: Browser) {
+    let .Some(o) = b.over else { return }
+    let .Some(p) = o.pane else { return }
+    if !(o.mode is .Drop) { return }
+    let (made, _) = b.workspace.create_tab(o.space, if p.held.page.landed && p.held.page.url != "" { p.held.page.url } else { o.url }, p.held.page.title, false)
+    if made.is_some() { b.say("The last Drop is among your tabs now.") }
+}
+
+/// Puts `url` on a card. `tried` only shows where it would open, without a page.
+fn Scene.open_over(mut s: Scene, url: str, r: Route, tried: bool, mut cmds: ui.Cmds<Msg>) {
+    if s.browser.gone != "" { return }
+    s.clear_covers()
+    s.browser.lay_over_aside()
+    if tried {
+        s.browser.drop_over()
+        s.browser.over = .Some(Over { profile: r.profile, space: r.space, mode: r.mode, url: url.clone() })
+        return
+    }
+    s.leave_bar()
+    if s.browser.context_of_profile(r.profile).is_none() && !s.card_seeds.contains(r.profile) { s.card_seeds.push(r.profile) }
+    s.browser.open_over(url, r, s.over_view(r.mode))
+    cmds.focus(over_page_id())
+}
+
+fn Scene.close_over(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    let .Some(o) = s.browser.over else { return }
+    let had_page = o.pane.is_some()
+    s.browser.drop_over()
+    if had_page { s.focus_page(mut cmds) }
+}
+
+/// "Open in tab".
+fn Scene.keep_over(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    let .Some(o) = s.browser.over else { return }
+    let (profile, space, url, tried) = (o.profile, o.space, o.url.clone(), o.pane.is_none())
+    let here = s.browser.workspace.active_space_id ?? 0
+    let to = if s.browser.workspace.profile_of_space(space) == .Some(profile) || s.browser.profile_index(profile).is_none() { space } else { s.browser.space_of_profile(profile) }
+    if tried || to == 0 {
+        s.browser.drop_over()
+        let r = if to == 0 { Route { profile: s.browser.active_profile_id(), space: here, mode: .Tab } } else { Route { profile, space: to, mode: .Tab } }
+        s.open_route(url, r, mut cmds)
+        return
+    }
+    let blank = if to == here && s.browser.only_blank() { s.browser.tab } else { 0 }
+    let .Some(tab) = s.browser.keep_over(to) else { s.browser.say("That Space is full. Close a tab there first."); return }
+    if to == here {
+        s.browser.pick_tab(tab)
+        if blank != 0 { let _ = s.browser.close_tab(blank) }
+        s.settled(mut cmds)
+    } else {
+        s.browser.put_first(to, tab)
+        s.go_to_space(to, mut cmds)
+    }
+    s.save_due = true
+}
+
+/// A Space of `profile`, for when the one that was meant is gone. 0 without one.
+priv fn Browser.space_of_profile(b: Browser, profile: u64) -> u64 {
+    if b.workspace.spaces.find_index({ x => x.profile_id == profile }) is .Some(i) { b.workspace.spaces[i].id } else { 0 }
+}
+
+fn Scene.over_did(mut s: Scene, move m: OverMsg, mut cmds: ui.Cmds<Msg>) {
+    match move m {
+        .Close => s.close_over(mut cmds)
+        .Keep => s.keep_over(mut cmds)
+        .Did(a) => s.browser.at_over({ mut b => b.act(a) })
+        .Keys(what) => match what {
+            .Copy => s.browser.at_over({ mut b => b.copy_selection() })
+            .Cut => s.browser.at_over({ mut b => b.cut_selection() })
+            .SelectAll => s.browser.at_over({ mut b => b.select_all() })
+            .Paste => { s.pending_paste = true; s.paste_over = true }
+        }
+    }
+}
+
+/// Whether a card is over the page that Escape closes.
+fn Scene.has_over(s: Scene) -> bool { s.browser.over.is_some() }
+
+/// What there is to read on the card, so that the window can tell whether it has changed.
+fn Scene.over_words(s: Scene) -> str {
+    let .Some(o) = s.browser.over else { return "" }
+    let .Some(p) = o.pane else { return o.url.clone() }
+    "${over_place(o)} ${trouble_of(s.browser.gone, p.held.page, p.held.failure)} ${waits_of(p.held.page, p.held.going)}"
+}
+
+/// Whose page is on it, or is on its way.
+priv fn over_place(o: Over) -> str {
+    let url = if o.pane is .Some(p) && p.held.page.landed && p.held.failure.is_none() { p.held.page.url.clone() } else if o.pane is .Some(p) && p.held.asked != "" { p.held.asked.clone() } else { o.url.clone() }
+    short_place(place_of(url))
+}
+
+// ---- Drawing
+
+priv fn over_card_id() -> ui.Id { ui.key("root").child("over").child("card") }
+fn over_page_id() -> ui.Id { over_card_id().child("body").child("page") }
+
+fn draw_over(s: Scene, mut v: ui.View<Msg>) {
+    let .Some(o) = s.browser.over else { return }
+    let c = s.sheet_chrome(s.browser.devtools.open, o.mode is .Peek)
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    if o.mode is .Peek {
+        let a = s.over_ground()
+        let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(c.shade), radius: s.look.round(.Page), clip_children: true })
+        v.col("over_veil", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.x, top: a.y } }) { mut v =>
+            v.stack("veil", ui.Box { w: .Fixed(a.w), h: .Fixed(a.h), style: veil }) { mut v =>
+                v.rect("away", ui.Box { w: .Fill, h: .Fill, style: clear })
+                v.on_click(.Over(.Close))
+            }
+        }
+    }
+    let r = s.over_rect(o.mode)
+    let round = s.look.round(.Dialog)
+    let glass = v.style(sheet_glass(c, round))
+    let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c.ink) })
+    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim), clip_children: true })
+    let label = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.ink) })
+    let push = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: c.button })
+    let paper = v.style(ui.Style { bg: .Some(palette_of(s.theme).bg), radius: round - OVER_PAD, clip_children: true })
+    v.col("over", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: glass }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, NO_MODS, .Over(.Close))
+            v.row("head", ui.Box { h: .Fixed(OVER_HEAD), align: .Center, gap: 8.0, pad: ui.Insets { left: OVER_PAD + 10.0, right: OVER_PAD } }) { mut v =>
+                v.text("kind", o.mode.label(), head)
+                let room = r.w - v.measure_text(o.mode.label(), ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) - 162.0
+                v.text_box("place", if o.pane.is_some() { end_of_place(over_place(o), mut v, 12.0, ui.FACE_REGULAR, std.f32.max(0.0, room)) } else { "" }, .Fill, .Fixed(16.0), quiet)
+                v.row("keep", ui.Box { w: .Fixed(82.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: push }) { mut v =>
+                    v.on_click(.Over(.Keep))
+                    v.text("label", "Open in tab", label)
+                }
+                v.describe_label("Open in tab")
+                draw_icon_button(mut v, "close", .Close, 28.0, 28.0, c.ink, push, "Close ${o.mode.label()}", .Over(.Close))
+            }
+            v.row("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: OVER_PAD, right: OVER_PAD, bottom: OVER_PAD } }) { mut v =>
+                if o.pane is .Some(p) { draw_over_page(s, p, paper, mut v) } else { draw_tried(s, o, paper, mut v) }
+            }
+        }
+    }
+}
+
+/// The living page. Its picture lies there at its own size.
+priv fn draw_over_page(s: Scene, p: Beside, paper: ui.StyleId, mut v: ui.View<Msg>) {
+    let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(palette_of(s.theme).muted) })
+    let trouble = trouble_of(s.browser.gone, p.held.page, p.held.failure)
+    let words = if trouble != "" { trouble } else if p.held.page.pdf is .Some(d) && d.words() != "" { d.words() } else { "" }
+    v.stack("page", ui.Box { w: .Fill, h: .Fill, style: paper }) { mut v =>
+        if words != "" {
+            v.col("trouble", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(18.0) }) { mut v => v.text("words", words, quiet) }
+        } else if p.show.picture() is .Some(x) {
+            if ui.ExternalSlot.new(x.slot) is .Some(slot) { v.image_styled("picture", ui.Size { w: x.w, h: x.h }, ui.ImageId.external(slot), ui.StyleId.none()) }
+        } else if waits_of(p.held.page, p.held.going) { v.text("wait", "Loading…", quiet) }
+    }
+    v.on_input { move e =>
+        if e.kind is .Key { key, .. } {
+            if key is .Escape { return .Send(.Over(.Close)) }
+            if shortcut_key(key, e.mods, false) is .Some(m) { return .Send(if m is .CloseThis { .Over(.Close) } else { move m }) }
+            if route_clipboard_key(key, e.mods, .Page) is .Some(what) { return .Send(.Over(.Keys(what))) }
+        }
+        if act_of(e) is .Some(a) { .Send(.Over(.Did(a))) } else { .Pass }
+    }
+}
+
+/// What the preview of a route shows in the place of a page.
+priv fn draw_tried(s: Scene, o: Over, paper: ui.StyleId, mut v: ui.View<Msg>) {
+    let t = palette_of(s.theme)
+    let small = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted), clip_children: true })
+    let line = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), clip_children: true })
+    let large = v.style(ui.Style { font: ui.Font.sized(28.0, READER_SERIF), color: .Some(t.text), clip_children: true })
+    let wide = s.over_rect(o.mode).w - OVER_PAD * 2.0 - 44.0
+    let path = if (try std.url.parse(o.url)).ok() is .Some(u) { u.text[u.origin().len()..].clone() } else { "" }
+    v.col("page", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 8.0, pad: ui.Insets { left: 22.0, right: 22.0 }, style: paper }) { mut v =>
+        v.text("where", one_line(s.place_name(o.profile, o.space), mut v, 11.0, ui.FACE_REGULAR, wide), small)
+        v.text("host", end_of_place(host_of(o.url), mut v, 28.0, READER_SERIF, wide), large)
+        v.text("path", one_line(path, mut v, 13.0, ui.FACE_REGULAR, wide), line)
+        v.spacer("gap", .Fill, .Fixed(8.0))
+        v.text("note", "Preview · No request sent", small)
+    }
+}
+
+/// Its timers.
+fn declare_over(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
+    let .Some(o) = s.browser.over else { return }
+    let .Some(p) = o.pane else { return }
+    if p.show.layer_at != 0 { sh.at("layers_over", p.show.layer_at, .Frame) }
+    if p.show.pdf_at != 0 { sh.at("pdf_over", p.show.pdf_at, .Frame) }
+    if p.show.audio_at != 0 { sh.at("audio_over", p.show.audio_at, .Frame) }
+}

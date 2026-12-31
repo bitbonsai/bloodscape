@@ -1,0 +1,241 @@
+namespace net
+
+priv fn page_meta(url: str) -> Metadata {
+    Metadata { url: net.own(url), reason: "OK", headers: [], vary: [], until: 99999, disk: false }
+}
+
+priv fn put_entry(mut c: Cache, url: str, size: u64) needs { std.sys.Fs } {
+    restore_entry(mut c, CacheKeep { meta: page_meta(url), bytes: Vec.filled(size, 7) })
+}
+
+priv fn has_entry(c: Cache, url: str) -> bool { c.entries.contains(cache_key(page_meta(url))) }
+
+/// As `cache_try` does for a hit.
+priv fn hit(mut c: Cache, url: str) -> bool { use_entry(mut c, cache_key(page_meta(url))).is_some() }
+
+/// What the entries cost when counted one by one.
+priv fn counted(c: Cache) -> u64 {
+    let n: u64 = 0
+    for key in recent_keys(c) { if c.entries.peek_view_at(key, 0) is .Some(k) { n += charge(k) } }
+    n
+}
+
+test "the cache never holds more bytes than its budget, and counts them right" {
+    provide { std.sys.MemFs } {
+        let c = Cache.new(100_000, "")
+        for i in 0..600 {
+            put_entry(mut c, "https://a.test/${i % 250}", 500 + i * 7919 % 30_000)
+            assert c.entries.weight() <= 100_000
+            assert c.entries.weight() == counted(c)
+            assert c.named <= c.entries.len() * 2 + 64
+            if i % 3 == 0 { let _ = hit(mut c, "https://a.test/${i % 50}") }
+        }
+        assert c.entries.len() > 2
+        assert recent_keys(c).len() == c.entries.len()
+        // Many small ones: the number of entries has a bound too.
+        let many = Cache.new(67_108_864, "")
+        for i in 0..3000 { put_entry(mut many, "https://b.test/$i", 10) }
+        assert many.entries.len() == MAX_CACHE_ENTRIES
+        assert many.named <= MAX_CACHE_ENTRIES * 2 + 64
+    }
+}
+
+test "a body doesn't keep the room that it grew into" {
+    provide { std.sys.MemFs } {
+        let c = Cache.new(4_000_000, "")
+        let body: Vec<u8> = Vec.with_capacity(300_000)
+        body.push_bytes(Vec.filled(100_000, 1u8))
+        restore_entry(mut c, CacheKeep { meta: page_meta("https://a.test/"), bytes: move body })
+        let .Some(k) = c.entries.peek_view_at(cache_key(page_meta("https://a.test/")), 0) else { assert false; return }
+        assert k.bytes.len() == 100_000 && k.bytes.cap() < 120_000
+    }
+}
+
+test "an answer over 4 MiB, or over the whole budget, is turned away and evicts nothing" {
+    provide { std.sys.MemFs } {
+        let c = Cache.new(8_388_608, "")
+        for i in 0..8 { put_entry(mut c, "https://a.test/hot$i", 1_000_000) }
+        let before = c.entries.weight()
+        assert c.entries.len() == 8
+        put_entry(mut c, "https://a.test/movie.mp4", MAX_CACHE_ENTRY_BYTES + 1)
+        assert !has_entry(c, "https://a.test/movie.mp4")
+        for i in 0..8 { assert has_entry(c, "https://a.test/hot$i") }
+        assert c.entries.weight() == before && c.entries.stats().evicted_capacity == 0
+
+        let small = Cache.new(50_000, "")
+        put_entry(mut small, "https://a.test/hot", 30_000)
+        put_entry(mut small, "https://a.test/big", 50_000)
+        assert has_entry(small, "https://a.test/hot") && small.entries.len() == 1
+
+        let none = Cache.new(0, "")
+        put_entry(mut none, "https://a.test/", 0)
+        assert none.entries.is_empty()
+    }
+}
+
+test "what is used again and again survives a scan of things asked for once" {
+    provide { std.sys.MemFs } {
+        let c = Cache.new(1_000_000, "")
+        for i in 0..10 { put_entry(mut c, "https://a.test/hot$i", 20_000) }
+        for _ in 0..3 { for i in 0..10 { assert hit(mut c, "https://a.test/hot$i") } }
+        // Twenty times the budget, none of it asked for twice. Least-recently-used would keep only this.
+        for i in 0..1000 { put_entry(mut c, "https://b.test/once$i", 20_000) }
+        for i in 0..10 { assert has_entry(c, "https://a.test/hot$i") }
+        assert c.entries.weight() <= 1_000_000
+        assert c.entries.stats().rejected_admission > 0
+        // The door isn't shut: what comes back gets in, in the place of something asked for once.
+        for _ in 0..2 { put_entry(mut c, "https://c.test/new", 20_000) }
+        assert has_entry(c, "https://c.test/new")
+        for i in 0..10 { assert has_entry(c, "https://a.test/hot$i") }
+    }
+}
+
+test "keys tell address, partition and variant apart" {
+    let m = page_meta("https://a.test/")
+    let key = cache_key(m)
+    assert key == cache_key(Metadata { until: 5, age: 3, ..page_meta("https://a.test/") })
+    assert key != cache_key(page_meta("https://a.test/x"))
+    assert key != cache_key(Metadata { partition: "https://b.test", ..page_meta("https://a.test/") })
+    let vary = cache_key(Metadata { vary: [Header { name: "cookie", value: "a" }], ..page_meta("https://a.test/") })
+    assert key != vary
+    assert vary != cache_key(Metadata { vary: [Header { name: "cookiea", value: "" }], ..page_meta("https://a.test/") })
+    assert vary != cache_key(Metadata { absent: ["cookie"], vary: [Header { name: "cookie", value: "a" }], ..page_meta("https://a.test/") })
+    assert cache_group("https://a.test/p?x=1") == cache_group("https://a.test/p")
+    assert cache_group("https://a.test/p") != cache_group("https://a.test/q")
+}
+
+priv fn new_job(mut io: Io, method: str, url: str, headers: Vec<Header>) -> u32 fails { std.Malformed } {
+    let u = std.url.parse(url)?
+    io.jobs.push(Job { req: Request { url: net.own(url), method: net.own(method), headers: headers.clone() }, url: move u, method: net.own(method) })
+    let j = io.jobs.len() - 1
+    io.jobs[j].sent = io.job_headers(j, false)
+    j.to_u32()
+}
+
+/// The answer to a request, as it comes from the network.
+priv fn answered(mut io: Io, method: str, url: str, asked: Vec<Header>, status: u16, headers: Vec<Header>, body: str) needs { std.sys.Fs } fails { std.Malformed } {
+    let j = new_job(mut io, method, url, asked)?.to_u64()
+    io.cache_begin(j, status, "OK", headers)
+    io.jobs[j].total = body.len()
+    io.cache_body(j, std.bytes.of_str(body))
+    io.cache_end(j)
+}
+
+test "HTTP semantics: variants, no-store, No-Vary-Search, revalidation, changes and clearing" {
+    provide { std.sys.Host } {
+        let ev = std.sync.Channel.new<net.Event>(256)
+        let boot = std.sync.Channel.new<net.Boot>(1)
+        let sink = ev.sink()
+        defer {
+            std.sync.Channel.close_drain(move boot, { move b => b.release() })
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move ev)
+        }
+        let io = io_open(net.Config { cache_bytes: 1_000_000 }, sink, boot)?
+        defer { io.close() }
+        let url = "https://a.test/item"
+        let en: Vec<Header> = [Header { name: "x-lang", value: "en" }]
+        let pt: Vec<Header> = [Header { name: "x-lang", value: "pt" }]
+        let fr: Vec<Header> = [Header { name: "x-lang", value: "fr" }]
+        let varied: Vec<Header> = [Header { name: "cache-control", value: "max-age=60" }, Header { name: "vary", value: "X-Lang" }]
+        let fresh: Vec<Header> = [Header { name: "cache-control", value: "max-age=60" }]
+
+        // Each variant answers only its own request, however often it is used.
+        answered(mut io, "GET", url, en, 200, varied, "hello")?
+        answered(mut io, "GET", url, pt, 200, varied, "ola")?
+        assert io.cache.entries.len() == 2
+        for _ in 0..3 {
+            for pair in [(en.clone(), "hello"), (pt.clone(), "ola")] {
+                assert io.cache_try(new_job(mut io, "GET", url, pair.0)?)
+                let body = ""
+                while move ev.try_recv().ok() is .Some(e) { if e is .Done { bytes, .. } { body = std.text.from_utf8(bytes)? } }
+                assert body == pair.1
+            }
+        }
+        assert !io.cache_try(new_job(mut io, "GET", url, fr)?)
+        assert !io.cache_try(new_job(mut io, "GET", url, [])?)
+        assert io.cache.entries.len() == 2
+
+        // A change drops all variants, and only of that address.
+        for method in ["PUT", "POST", "DELETE", "PATCH"] {
+            answered(mut io, "GET", url, en, 200, varied, "hello")?
+            answered(mut io, "GET", url, pt, 200, varied, "ola")?
+            answered(mut io, "GET", "https://a.test/other", [], 200, fresh, "other")?
+            assert io.cache.entries.len() == 3
+            answered(mut io, method, url, [], 500, [], "")?
+            assert io.cache.entries.len() == 3
+            answered(mut io, method, url, [], 204, [], "")?
+            assert io.cache.entries.len() == 1 && !io.cache_try(new_job(mut io, "GET", url, en)?)
+            assert io.cache_try(new_job(mut io, "GET", "https://a.test/other", [])?)
+        }
+
+        // no-store is not stored, and takes along what was.
+        answered(mut io, "GET", url, [], 200, fresh, "old")?
+        assert io.cache.entries.len() == 2
+        answered(mut io, "GET", url, [], 200, [Header { name: "cache-control", value: "no-store" }], "secret")?
+        assert io.cache.entries.len() == 1 && !io.cache_try(new_job(mut io, "GET", url, [])?)
+
+        // Another query joins only where the answer allows it.
+        let sorted: Vec<Header> = [Header { name: "cache-control", value: "max-age=60" }, Header { name: "no-vary-search", value: "params=(\"sort\")" }]
+        answered(mut io, "GET", "https://a.test/list?q=1&sort=up", [], 200, sorted, "list")?
+        assert io.cache_try(new_job(mut io, "GET", "https://a.test/list?q=1&sort=down", [])?)
+        assert !io.cache_try(new_job(mut io, "GET", "https://a.test/list?q=2&sort=up", [])?)
+
+        // A stale answer waits outside the cache for its 304, then is back with the new headers.
+        answered(mut io, "GET", url, [], 200, [Header { name: "cache-control", value: "max-age=0" }, Header { name: "etag", value: "\"v1\"" }], "body")?
+        let j = new_job(mut io, "GET", url, [])?
+        assert !io.cache_try(j)
+        assert header_all(io.jobs[j].extra, "if-none-match") == "\"v1\"" && io.jobs[j].keep.len() == 1
+        io.cache_revalidated(j, fresh)
+        assert io.cache_try(new_job(mut io, "GET", url, [])?)
+
+        // The page's site and its credentials are part of the key.
+        let other = new_job(mut io, "GET", url, [])?
+        io.jobs[other].req.top = "https://elsewhere.test/"
+        assert !io.cache_try(other)
+
+        // An answer that another origin may not read is dropped: the server gets asked next time.
+        let refused = new_job(mut io, "GET", url, [])?
+        io.jobs[refused].cors = true
+        assert io.cache_try(refused) && !io.cache_try(new_job(mut io, "GET", url, [])?)
+
+        assert !io.cache.entries.is_empty()
+        io.command(.ClearHttp)
+        assert io.cache.entries.is_empty() && io.cache.keys.is_empty()
+        assert !io.cache_try(new_job(mut io, "GET", url, [])?)
+    }
+}
+
+test "a profile's cache, in memory and on disk, answers and changes only for itself" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let ev = std.sync.Channel.new<net.Event>(256)
+        let boot = std.sync.Channel.new<net.Boot>(2)
+        let sink = ev.sink()
+        defer {
+            std.sync.Channel.close_drain(move boot, { move b => b.release() })
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move ev)
+        }
+        let one = dir.join("one")?
+        let two = dir.join("two")?
+        let a = io_open(net.Config { cache_bytes: 1_000_000, cache_dir: one.clone() }, sink, boot)?
+        defer { a.close() }
+        let b = io_open(net.Config { cache_bytes: 1_000_000, cache_dir: two.clone() }, sink, boot)?
+        defer { b.close() }
+        let url = "https://a.test/"
+        let fresh: Vec<Header> = [Header { name: "cache-control", value: "max-age=60" }]
+        answered(mut a, "GET", url, [], 200, fresh, "mine")?
+        assert cache_load(one, url, 1_000_000) is .Some(k) && k.bytes == std.bytes.of_str("mine")
+        assert cache_load(two, url, 1_000_000).is_none()
+        assert !b.cache_try(new_job(mut b, "GET", url, [])?)
+        answered(mut b, "POST", url, [], 204, [], "")?
+        // Clearing memory leaves the file, which answers again.
+        a.command(.ClearHttp)
+        assert a.cache.entries.is_empty() && a.cache_try(new_job(mut a, "GET", url, [])?)
+        assert a.cache.entries.len() == 1
+        answered(mut a, "DELETE", url, [], 204, [], "")?
+        assert cache_load(one, url, 1_000_000).is_none() && !a.cache_try(new_job(mut a, "GET", url, [])?)
+    }
+}

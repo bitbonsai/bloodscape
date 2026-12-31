@@ -40,8 +40,15 @@ pub struct Page {
     /// A frame for the previous size may be in flight during a resize.
     prior: Option<View> = .None
     told: Option<View> = .None
+    told_mobile: bool = false
     resizing: bool = false
+    /// When it was told a width on the sidebar's way, 0 for not, and how long it took to show itself at the last one. Before the first
+    /// it is what a page of a few screens takes.
+    follows_since: u64 = 0
+    follow_lag: u64 = 50_000_000
     emulated_scheme: Option<Appearance> = .None
+    emulated_ua: str = ""
+    emulated_platform: str = ""
     /// What the person has it see instead of the system's, for testing.
     pub scheme: Option<Appearance> = .None
     /// The origin whose cookies and storage are being cleared, "" for none.
@@ -66,8 +73,20 @@ pub struct Page {
     /// The article that shows over the document in Reader Mode, and the number of the one that was asked for, 0 for none.
     pub reader: Option<Article> = .None
     reader_ask: u64 = 0
+    /// The document its icon is for, the places still to try, and the one that was asked for: `favicon.blood`.
+    icon_doc: u64 = 0
+    icon_tries: Vec<str> = []
+    icon_url: str = ""
+    /// The picture of an article that was asked for, and the number of that: `reader_pictures.blood`.
+    picture_url: str = ""
+    picture_ask: u64 = 0
     /// Where a crashed page was, or was going to.
     lost: str = ""
+    /// The newest document whose calls are over, and the texture slots with pictures of a call.
+    calls_left: u64 = 0
+    /// Its page said too much, in the document with this number: `Browser.hear_call`.
+    calls_over: Option<u64> = .None
+    call_slots: Vec<u32> = []
 }
 
 /// Whether `url`, which the page gave, is a file that the person didn't open here.
@@ -106,6 +125,11 @@ priv enum Ask {
     ClipboardCopy
     /// Right-click DOM hit-test reply.
     ContextHit { css_x: f32, css_y: f32 }
+    /// Link-hover DOM hit-test reply for speculative preconnect.
+    HoverLink { gen: u64 }
+    Shields
+    /// Speculative `Network.preconnect` reply (releases its in-flight slot).
+    Preconnect { cmd_id: u64 }
     /// DevTools REPL `Runtime.evaluate` reply.
     DevToolsEval
     /// DevTools REPL `Runtime.callFunctionOn` reply for bounded object preview enrichment.
@@ -119,6 +143,11 @@ priv enum Ask {
     PdfPart { fetch: u64 }
     /// The article of the page.
     Reader { id: u64 }
+    /// The icons that document number `doc` names, and the fetch of one.
+    Icons { doc: u64 }
+    IconAsked { doc: u64 }
+    /// A picture of the article on show.
+    PictureAsked { ask: u64 }
     /// For the Command Palette: a screenshot, the page as text, and the steps of `clear_site`.
     Shot
     CopyArticle
@@ -126,6 +155,8 @@ priv enum Ask {
     ClearStorage
     ClearCookies
     Cleared
+    /// The link under press number `ask`.
+    LinkAt { ask: u64 }
 }
 
 /// An address the person asked for that didn't open.
@@ -146,6 +177,13 @@ pub struct Browser {
     pub beside: Option<Beside> = .None
     pub on_right: bool = false
     retired: Vec<Beside> = []
+    /// The Peek or Drop.
+    pub over: Option<Over> = .None
+    /// Where links open, the click that is being looked at, and a link that was clicked and is to be opened, with Shift or without.
+    pub routes: Routes = Routes {}
+    link: Option<LinkClick> = .None
+    link_asks: u64 = 0
+    pub pending_link: Option<(str, bool)> = .None
     /// Tabs in the background that have a page.
     pub held: Vec<Held> = []
     /// A page in the background has its turn: nothing may reach the screen.
@@ -199,6 +237,14 @@ pub struct Browser {
     pub players: Vec<Playback> = []
     /// What the page on show plays with Web Audio.
     pub audio: AudioDeck = AudioDeck {}
+    /// Whether pages can make calls, the calls of all pages, and who may use the camera and microphone.
+    pub webrtc: bool = false
+    /// The secret that the browser process puts on what it says about them, and the bytes that wait to go to it.
+    call_key: str = ""
+    pub unsent: u64 = 0
+    pub calls: Vec<Call> = []
+    pub grants: Grants = Grants {}
+    ask_serial: u64 = 0
     pub epoch: u32 = 1
     /// It has to forget everything before it hears the next message.
     pub layer_begin: bool = false
@@ -214,6 +260,9 @@ pub struct Browser {
     pub downloads_dir: str = ""
     /// Active and recent downloads observed via CDP events.
     pub downloads: Vec<DownloadItem> = []
+    pub icons: SiteIcons = SiteIcons {}
+    /// Speculative address-bar & link-hover preconnect scheduler (per active Profile).
+    pub preconnect: PreconnectScheduler = PreconnectScheduler {}
     /// Currently displayed download toast item, if any.
     pub active_download: Option<DownloadItem> = .None
     /// Completed download file paths awaiting macOS `com.apple.quarantine` xattr in `Shown.turn`.
@@ -233,6 +282,8 @@ pub struct Browser {
     pub pending_context_menu: Option<PageContextInfo> = .None
     /// Native in-window DevTools drawer state (Console, Network, Elements).
     pub devtools: DevToolsState = DevToolsState {}
+    /// DevTools Mobile & Responsive Device Mode state (applies to focused pane).
+    pub device: DeviceModeState = DeviceModeState {}
     trip: u64 = 0
     history_gen: u64 = 0
     history_move_gen: u64 = 0
@@ -240,6 +291,7 @@ pub struct Browser {
     /// Articles asked for so far.
     articles: u64 = 0
     pub reader_look: ReaderLook = ReaderLook {}
+    pub pictures: ReaderPictures = ReaderPictures {}
     view: View
     next_id: u64 = 1
     waits: Vec<Wait> = []
@@ -294,14 +346,75 @@ pub fn Browser.resize(mut b: Browser, view: View) {
     b.settle_view()
 }
 
+/// Whether Device Mode is active for the currently mounted `b.page` (scoped by `b.tab` so
+/// temporary page swaps like `trade_panes`, `at_beside`, and `at_tab` never leak device emulation).
+pub fn Browser.device_on(b: Browser) -> bool {
+    b.device.active && b.device.tab == b.tab && b.tab != 0
+}
+
+/// The effective CSS viewport and scale sent to the page: device preset when Device Mode is active,
+/// otherwise the zoomed window/pane viewport.
+pub fn Browser.effective_view(b: Browser) -> View {
+    if b.device_on() { b.device.view() } else { zoomed_view(b.view, b.page.zoom_pct) }
+}
+
 /// Tells the page its size, one change at a time: a drag of the window's edge makes many.
 fn Browser.settle_view(mut b: Browser) {
-    let v = zoomed_view(b.view, b.page.zoom_pct)
-    if !(b.page.state is .Live) || b.page.resizing || b.page.told == .Some(v) { return }
+    let on = b.device_on()
+    let v = b.effective_view()
+    let mobile = on && b.device.mobile
+    if !(b.page.state is .Live) || b.page.resizing || (b.page.told == .Some(v) && b.page.told_mobile == mobile) { return }
     b.page.prior = b.page.told
     b.page.told = .Some(v)
+    b.page.told_mobile = mobile
     b.page.resizing = true
-    b.tell("Emulation.setDeviceMetricsOverride", "{\"width\":${v.w},\"height\":${v.h},\"deviceScaleFactor\":${number(v.scale.to_f64())},\"mobile\":false}", .Resized)
+    let params = if on {
+        device_metrics_params(b.device)
+    } else {
+        "{\"width\":${v.w},\"height\":${v.h},\"deviceScaleFactor\":${number(v.scale.to_f64())},\"mobile\":false}"
+    }
+    b.tell("Emulation.setDeviceMetricsOverride", params, .Resized)
+}
+
+/// Syncs `Emulation.setUserAgentOverride` for Device Mode, restoring default desktop UA when inactive.
+fn Browser.settle_user_agent(mut b: Browser) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    let on = b.device_on()
+    let want_ua = if on { b.device.user_agent() } else { "" }
+    let want_plat = if on { b.device.platform() } else { "" }
+    if b.page.emulated_ua == want_ua && b.page.emulated_platform == want_plat { return }
+    b.page.emulated_ua = want_ua.clone()
+    b.page.emulated_platform = want_plat.clone()
+    b.tell("Emulation.setUserAgentOverride", device_ua_params(want_ua, want_plat), .Nothing)
+}
+
+/// Pushes current Device Mode viewport, DPR, mobile flag, and User-Agent to the active live page.
+pub fn Browser.device_sync(mut b: Browser) {
+    b.settle_view()
+    b.settle_user_agent()
+}
+
+/// Toggles Device Mode on/off for the focused pane, applying or cleanly restoring emulation overrides.
+pub fn Browser.device_toggle(mut b: Browser) {
+    if b.device_on() {
+        b.device_exit()
+    } else {
+        b.device.active = true
+        b.device.tab = b.tab
+        b.device.menu_open = false
+        b.device.saving = false
+        b.device_sync()
+    }
+}
+
+/// Cleanly exits Device Mode and restores the page's normal window viewport, DPR, and desktop UA.
+pub fn Browser.device_exit(mut b: Browser) {
+    if !b.device_on() { return }
+    b.device.active = false
+    b.device.tab = 0
+    b.device.menu_open = false
+    b.device.saving = false
+    b.device_sync()
 }
 
 /// Active tab's zoom percentage (`50..=300`).
@@ -362,13 +475,45 @@ pub fn Browser.select_all(mut b: Browser) {
     b.tell("Runtime.evaluate", eval_params(select_all_js()), .Nothing)
 }
 
-/// Runs a DOM hit-test at window-point coordinates `(x, y)` to populate the page context menu.
+/// Runs a DOM hit-test at window-point coordinates `(x, y)` (or CSS coordinates when Device Mode is active)
+/// to populate the page context menu.
 pub fn Browser.request_context_menu(mut b: Browser, x: f32, y: f32) {
     if b.gone != "" || !(b.page.state is .Live) { return }
-    let inv = 1.0 / zoom_factor(b.page.zoom_pct)
+    let inv = if b.device_on() { 1.0 } else { 1.0 / zoom_factor(b.page.zoom_pct) }
     let css_x = x * inv
     let css_y = y * inv
     b.tell("Runtime.evaluate", eval_params(context_hit_test_js(css_x, css_y)), .ContextHit { css_x, css_y })
+}
+
+/// Emits a speculative `Network.preconnect` for a normalized `http(s)` origin on the active live page.
+/// Never sends an HTTP request or cookies.
+pub fn Browser.send_preconnect(mut b: Browser, origin: str, now_ns: u64) {
+    if b.gone != "" || !(b.page.state is .Live) || !b.preconnect.enabled { return }
+    let cmd_id = b.next_id
+    b.preconnect.record_inflight(cmd_id, now_ns)
+    b.tell("Network.preconnect", "{\"url\":${quoted(origin)}}", .Preconnect { cmd_id })
+}
+
+/// Advances address-bar and link-hover preconnect debounce timers at monotonic timestamp `now_ns`.
+/// Emits `Network.preconnect` for due address-bar origins and `Runtime.evaluate` for due hover hits.
+pub fn Browser.tick_preconnect(mut b: Browser, now_ns: u64) {
+    if b.gone != "" || !b.preconnect.enabled { return }
+    if b.preconnect.poll_address(now_ns) is .Some(origin) {
+        b.send_preconnect(origin, now_ns)
+    }
+    if b.page.state is .Live && b.failure.is_none() && b.page.pdf.is_none() && b.page.url != "" && b.page.url != BLANK {
+        if b.preconnect.poll_hover(now_ns) is .Some((css_x, css_y, gen)) {
+            b.tell("Runtime.evaluate", eval_params(hover_link_hit_test_js(css_x, css_y)), .HoverLink { gen })
+        }
+    }
+}
+
+/// Handles a `HoverLink` hit-test reply at monotonic timestamp `now_ns` (separated for deterministic tests).
+pub fn Browser.handle_hover_link(mut b: Browser, gen: u64, href: str, now_ns: u64) {
+    if b.gone != "" || !(b.page.state is .Live) || b.aside { return }
+    if b.preconnect.on_hover_link(gen, href, now_ns) is .Some(origin) {
+        b.send_preconnect(origin, now_ns)
+    }
 }
 
 priv fn Browser.devtools_enable_domains(mut b: Browser) {
@@ -448,6 +593,7 @@ pub fn Browser.set_color_scheme(mut b: Browser, scheme: Appearance) {
     b.color_scheme = scheme
     b.settle_color_scheme()
     b.at_beside({ mut b => b.settle_color_scheme() })
+    b.at_over({ mut b => b.settle_color_scheme() })
 }
 
 fn Browser.settle_color_scheme(mut b: Browser) {
@@ -460,6 +606,8 @@ fn Browser.settle_color_scheme(mut b: Browser) {
 /// Opens an address that `read_address` let through. Before the page is there, it waits for it.
 pub fn Browser.go(mut b: Browser, url: str) {
     if b.gone != "" { return }
+    b.preconnect.cancel_address()
+    b.preconnect.cancel_hover()
     b.hint = ""
     b.failure = .None
     b.asked = url.clone()
@@ -655,8 +803,15 @@ priv fn Browser.scroll_back(mut b: Browser) {
     b.tell("Runtime.evaluate", "{\"expression\":\"window.scrollTo(0, ${number(y)})\"}", .Nothing)
 }
 
-/// The person did something in the page area.
+/// The person did something in the page area. A click on a link may be for the window.
 pub fn Browser.act(mut b: Browser, a: Act) {
+    if b.gone != "" || !(b.page.state is .Live) { return }
+    if b.holds_link(a) || b.begin_link(a) { return }
+    b.pass(a)
+}
+
+/// Tells the page what the person did.
+fn Browser.pass(mut b: Browser, a: Act) {
     if b.gone != "" || !(b.page.state is .Live) { return }
     if !(a is .Blur) && (b.failure.is_some() || b.page.url == "") { return }
     if b.page.pdf is .Some(_) && !(a is .Blur) {
@@ -665,7 +820,14 @@ pub fn Browser.act(mut b: Browser, a: Act) {
         if std.mem.replace(mut b.page.pdf, .None) is .Some(p) { p.act(a, high); b.page.pdf = .Some(move p) }
         return
     }
-    let scaled = scale_act_for_zoom(a.clone(), b.page.zoom_pct)
+    let scaled = if b.device_on() { a.clone() } else { scale_act_for_zoom(a.clone(), b.page.zoom_pct) }
+    match scaled {
+        .Move { x, y, .. } => if b.preconnect.enabled && b.page.url != BLANK {
+            b.preconnect.on_pointer_move(x, y, std.perf.now_ns())
+        }
+        .Press { .. } | .Leave | .Cancel | .Wheel { .. } | .Blur => b.preconnect.cancel_hover()
+        _ => {}
+    }
     if scaled is .Press { .. } | .Key { .. } | .Text { .. } { b.hint = ""; b.gesture = true }
     // The person has gone elsewhere on the page by now.
     if scaled is .Press { .. } | .Key { .. } | .Wheel { .. } { b.page.back_to = .None }
@@ -702,8 +864,11 @@ pub fn Browser.hear(mut b: Browser, move note: Note) {
     if b.gone != "" { return }
     // Pictures are for the pane whose page sent them. The rest finds its tab by itself.
     let there = match note { .Layers(n) => b.beside_says(n.session), .Picture { session, .. } => b.beside_says(session), _ => false }
+    let over = match note { .Layers(n) => b.over_says(n.session), .Picture { session, .. } => b.over_says(session), _ => false }
     if there { b.trade_panes() }
+    if over { b.trade_over() }
     b.heard(move note)
+    if over { b.trade_over() }
     if there { b.trade_panes() }
 }
 
@@ -715,6 +880,7 @@ priv fn Browser.heard(mut b: Browser, move note: Note) {
             b.picture = .None
             b.going = false
             b.hint = ""
+            b.end_calls()
             b.drop_layers()
         }
         .Layers(n) => b.hear_layers(move n)
@@ -742,12 +908,21 @@ priv fn Browser.heard(mut b: Browser, move note: Note) {
             let w = b.waits[at]
             let _ = try b.waits.remove(at)
             match w.ask {
+                .Shields => if w.tab == b.tab {
+                    if failed { b.say("Could not apply Shields settings") }
+                    else {
+                        let status = text_of(body, "status")
+                        let count = number_of(body, "blocked").to_u64()
+                        b.say("$status · $count blocked")
+                    }
+                }
                 .Create => b.target_came(w.tab, failed, body)
                 .Context { profile } => b.context_came(w.tab, profile, failed, body)
                 .SeedCookies { profile } => b.seed_replied(profile, failed)
                 .SeedStorage { profile } => b.seed_replied(profile, failed)
                 .SaveCookiesChunk { profile, seq } => b.chunk_came(profile, true, seq, failed, body)
                 .SaveStorageChunk { profile, seq } => b.chunk_came(profile, false, seq, failed, body)
+                .Preconnect { cmd_id } => b.preconnect.finish_inflight(cmd_id)
                 // What a closed tab asked for is nobody's any more.
                 _ => { let _ = b.at_tab(w.tab, { mut b => b.answered(w.ask, failed, body) }) }
             }
@@ -771,6 +946,7 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             b.flag_crash(false)
             b.settle_view()
             b.settle_color_scheme()
+            b.settle_user_agent()
             b.tell("Emulation.setScrollbarsHidden", "{\"hidden\":true}", .Nothing)
             b.tell("Page.enable", "{}", .Nothing)
             // Start any initial navigation before screencast so the child does not paint a transient about:blank.
@@ -860,6 +1036,15 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
                 b.pending_context_menu = .Some(info)
             }
         }
+        .HoverLink { gen } => {
+            if !b.aside && !failed {
+                if eval_string_value(body) is .Some(href) && href != "" {
+                    b.handle_hover_link(gen, href, std.perf.now_ns())
+                }
+            }
+        }
+        .Shields => {}
+        .Preconnect { cmd_id } => b.preconnect.finish_inflight(cmd_id)
         .DevToolsEval => {
             if !b.aside {
                 let entry_id = b.devtools.on_eval_reply(failed, body)
@@ -876,10 +1061,14 @@ priv fn Browser.answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
         .EditWorld { .. } | .EditSaid { .. } | .EditDiff { .. } | .EditSheet { .. } => if !b.aside { b.edit_answered(ask, failed, body) }
         .PdfPart { fetch } => b.pdf_part_came(fetch, failed, body)
         .Reader { id } => b.article_came(id, failed, body)
+        .Icons { doc } => b.icons_came(doc, failed, body)
+        .IconAsked { doc } => b.icon_refused(doc, failed)
+        .PictureAsked { ask } => b.picture_refused(ask, failed)
         .Shot => b.shot_came(failed, body)
         .CopyArticle => b.copy_came(true, failed, body)
         .CopyText => b.copy_came(false, failed, body)
         .ClearStorage | .ClearCookies | .Cleared => b.clear_came(ask, failed, body)
+        .LinkAt { ask } => b.link_came(ask, failed, body)
         .Nothing | .Create | .Context { .. } | .SeedCookies { .. } | .SeedStorage { .. } | .SaveCookiesChunk { .. } | .SaveStorageChunk { .. } => {}
     }
 }
@@ -972,6 +1161,8 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
         return
     }
     if method == "Page.bloodscapeAudio" { b.hear_audio(params); return }
+    if method == "Page.bloodscapeRtc" { b.hear_call(params); return }
+    if method == "Page.bloodscapeIcon" { if !b.picture_came(params) { b.icon_came(params) }; return }
     if method == "Page.navitaPorts" { b.hear_ports(params); return }
     if method == "Page.navitaPdf" { b.hear_pdf(params); return }
     if !b.aside && b.devtools.open {
@@ -988,6 +1179,9 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
                 if url == b.page.url && p.y > 0.0 { b.page.back_to = .Some(p.y) }
             }
             if !b.aside { b.audio.next_page() }
+            b.leave_call()
+            b.leave_icon()
+            b.page.calls_over = .None
             b.close_reader()
             b.arrived(url)
             // What was edited went with the document.
@@ -998,7 +1192,11 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
     // The browser names a page's main frame after the page.
     if text_of(params, "frameId") != b.page.target { return }
     match method {
-        "Page.navigatedWithinDocument" => b.arrived(frame_address(params))
+        "Page.navigatedWithinDocument" => {
+            let to = frame_address(params)
+            // No page can do that: its process isn't what it says any more, or never was. The bar keeps what it has.
+            if same_origin(b.page.url, to) { b.arrived(to) } else { b.leave_call(); b.close_reader() }
+        }
         "Page.frameStartedNavigating" => {
             let to = frame_address(params)
             b.page.bound = if b.page.claims_file(to) { "" } else { to }
@@ -1011,7 +1209,7 @@ priv fn Browser.page_said(mut b: Browser, method: str, params: std.json.Value) {
             // It ended without a document. The person's own addresses get their answer in `answered`.
             if b.page.bound != "" && !b.going { b.hint = "${short_place(place_of(b.page.bound))} didn't open" }
             b.page.bound = ""
-            if !b.going { b.scroll_back() }
+            if !b.going { b.scroll_back(); b.ask_icon() }
         }
         _ => {}
     }

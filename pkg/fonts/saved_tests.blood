@@ -58,3 +58,69 @@ test "the previous index upgrades without fetching unchanged font files" {
     let stale = FontDb.new()
     assert stale.load_index(bytes,stat(101)) == 0
 }
+
+test "v2 index upgrades cleanly to v3" {
+    let a = FontDb.new()
+    a.index_file("/fix.ttf", 100, 7, fix(FIX_SIMPLE))
+    let info = a.entries[0].info.clone()
+    let cov = std.mem.take(mut info.coverage)
+    let old: Vec<SavedFile> = [SavedFile { path: "/fix.ttf", size: 100, mtime: 7, faces: [SavedFace { info: move info, at: a.entries[0].base }] }]
+    let legacy: buf<u8> = std.buf.new()
+    for b in SAVED_MAGIC { legacy.push(b) }
+    legacy.push(2)
+    bind.Pack.pack(old, mut legacy)
+    let bytes = Vec { items: move legacy }
+    let ranges = std.bytes.Bytes.new()
+    ranges.push_u32_le(cov.len().to_u32())
+    for p in cov { ranges.push_u32_le(p) }
+    bytes.push_bytes(ranges.view_of())
+
+    assert old_index(bytes) && index_total_bytes(bytes).is_none()
+    let db = FontDb.new()
+    assert db.load_index(bytes, stat(100)) == 1
+    assert !old_index(db.save_index()) && db.save_index() == a.save_index()
+}
+
+test "v3 header stores total_bytes and catches truncated or corrupt indexes" {
+    let db = FontDb.new()
+    db.index_file("/fix.ttf", 100, 7, fix(FIX_SIMPLE))
+    let saved = db.save_index()
+
+    // 16-byte prefix is enough to read expected total length without unpacking entries.
+    assert index_total_bytes(saved.view_of()[0..16]) == .Some(saved.len())
+
+    // Truncated v3 index: header total_bytes mismatches file size and load_index rejects it.
+    let cut = saved.view_of()[0..saved.len() / 2]
+    assert index_total_bytes(cut) == .Some(saved.len())
+    let back = FontDb.new()
+    assert back.load_index(cut, stat(100)) == 0 && !back.has_file("/fix.ttf")
+
+    // Bad magic or short prefix returns None and is not treated as an older index.
+    assert index_total_bytes(b"notfont123456789").is_none()
+    assert !old_index(b"notfont123456789")
+    assert index_total_bytes(saved.view_of()[0..14]).is_none()
+}
+
+test "normalize_order sorts system files in place without losing loaded bytes or faces" {
+    let db = FontDb.new()
+    db.index_file("/z.ttf", 200, 9, fix(FIX_BOLD))
+    db.index_file("/a.ttf", 100, 7, fix(FIX_SIMPLE))
+    db.add_file("/a.ttf", fix(FIX_SIMPLE))
+    let f = db.select(Query { families: ["fix sans"] }, 'A')
+    assert db.path_of(f) == "/a.ttf"
+
+    db.normalize_order()
+    assert db.files[0].path == "/a.ttf" && db.files[1].path == "/z.ttf"
+    assert db.path_of(f) == "/a.ttf"
+    // Loaded bytes on /a.ttf were preserved (not dropped like a save+reload would).
+    assert db.missing().is_empty()
+    assert db.glyph(f, 'A') != 0
+
+    // Matches a fresh load_index(save_index()) in file and family order.
+    let now: Map<str, (u64, i64)> = Map.new()
+    now.insert("/a.ttf", (100, 7))
+    now.insert("/z.ttf", (200, 9))
+    let fresh = FontDb.new()
+    assert fresh.load_index(db.save_index(), now) == 2
+    assert fresh.save_index() == db.save_index()
+}

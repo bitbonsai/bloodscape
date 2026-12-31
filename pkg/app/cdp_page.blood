@@ -97,8 +97,13 @@ pub struct Cdp {
     downloads: Vec<Download> = []
     /// The navigation that is failing became a download.
     nav_file: bool = false
+    /// Texture slots that show a stream of a call, and its source: rtc_cast.blood.
+    views: Vec<(u32, u64)> = []
     /// The PDF this window's document stands for.
     pdf: Option<PdfFile> = .None
+    /// The site's icon on its way to the window, and requests for others that were given up: `cdp_icon.blood`.
+    icon: Option<IconFetch> = .None
+    icons_left: Vec<u64> = []
     /// Someone clicked or typed: `beforeunload` counts from then on.
     touched: bool = false
     /// `Page.close` was answered; the page goes after its handlers.
@@ -273,6 +278,7 @@ priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) needs { Replies }
         runtime_events(mut c, mut p)
         sync_info(mut c, mut p)
         flush_webauthn(mut c, mut p)
+        flush_rtc(mut c, mut p)
         let storage_notes = p.host.take_storage_notices()
         for note in storage_notes {
             if !note.session { c.tell_front(storage_change_frame(note.origin,note.key.clone(),note.old.clone(),note.value.clone(),note.url)) }
@@ -301,7 +307,7 @@ priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) needs { Replies }
 }
 
 priv fn page_options_of(c: CdpPageConfig) -> web.PageOptions {
-    web.PageOptions { memory_limit: c.memory_limit, native_depth: NATIVE_DEPTH, standalone:c.standalone, pdf_viewer: c.pdf_viewer, width: c.width.to_f32(), height: c.height.to_f32(), scripts: true, visuals: true, styles: true }
+    web.PageOptions { memory_limit: c.memory_limit, native_depth: NATIVE_DEPTH, standalone:c.standalone, pdf_viewer: c.pdf_viewer, webrtc: c.webrtc, width: c.width.to_f32(), height: c.height.to_f32(), scripts: true, visuals: true, styles: true }
 }
 
 /// Run a page for the front process at descriptor 0 until it goes away.
@@ -346,7 +352,7 @@ priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web
     let _ = page.pump(by)
 }
 
-priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed) -> (u64, bool) needs { std.tasks.Tasks, Replies } {
+priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed, mut keep: PageKeep) -> (u64, bool) needs { std.tasks.Tasks, Replies } {
     if j_str(open,"op") == "install" {
         let handle = move io
         let result = app_install(mut handle,open) ?? "{}"
@@ -361,6 +367,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
     let page = web.Page.open(move io, page_options_of(config))
     page.prepare_navigation(window)
     page.lend_sheet(mut window)
+    lend_keep(mut keep, mut page, j_str(open, "context"))
     page.host.tools.connect(out.share(), .Some(web.Relay.new(sinks.sink(), move events)))
     page.sync_hook = .Some(web.SyncHook { run: sync_network })
     page.host.platform.pause_workers = true
@@ -516,8 +523,10 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
     }
     let by_thread = relayed(page)
     drop_all_passes(mut held)
-    if ticket != 0 { page.return_sheet(mut window) }
-    page.close()
+    if ticket != 0 {
+        page.return_sheet(mut window)
+        take_keep(mut keep, move page)
+    } else { page.close() }
     (ticket, by_thread)
 }
 
@@ -527,6 +536,8 @@ priv fn other_requests(mut tabs: Vec<Cdp>) {
     let theirs: Vec<u64> = []
     for i in 1..tabs.len() {
         if tabs[i].nav is .Some(n) { theirs.push(n.req) }
+        if tabs[i].icon is .Some(f) { theirs.push(f.req) }
+        for raw in tabs[i].icons_left { theirs.push(raw) }
         for raw in tabs[i].net.reqs.keys_view() { theirs.push(raw) }
     }
     tabs[0].theirs = move theirs

@@ -129,6 +129,90 @@ test "bsqlite WAL profile DB keeps cross_site_ancestor variants distinct and pro
     }
 }
 
+priv fn icon_for(origin: str, used: i64) -> StoredFavicon {
+    StoredFavicon { origin: origin.clone(), icon_url: "$origin/favicon.ico", png: [1, 2, 3, used.to_u8()], width: 32, height: 16, updated_at: used, last_used: used }
+}
+
+/// As many icons as there may be, the first used longest ago.
+priv fn fill_icons(root: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_profile_db(root, 1)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+        for i in 0..MAX_FAVICONS {
+            let used = 1_000 + i.to_i64()
+            let _ = tx.exec_params("INSERT INTO favicons VALUES(?, 'u', ?, 16, 16, ?, ?)", [.Text(str_bytes("https://s$i.example")), .Blob([7]), .Int(used), .Int(used)])?
+        }
+        true
+    })?
+}
+
+/// Rows that nothing here would write.
+priv fn odd_icons(root: str) needs { std.sys.Fs } {
+    let db = open_profile_db(root, 1) catch { _ => { assert false; return } }
+    defer bsqlite.Database.close(move db)
+    for row in ["'https://text.example', 'u', 'not a blob', 16, 16", "'https://huge.example', 'u', x'01', 99999999999, 16", "'https://minus.example', 'u', x'01', -4, 16", "'https://word.example', 'u', x'01', 'wide', 16"] {
+        assert (try db.exec("INSERT INTO favicons VALUES($row, 1, 1)")).is_ok()
+    }
+}
+
+test "site icons are kept by origin, replaced, and cleared one by one or all at once, each Profile its own" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let a = "https://a.example"
+        let b = "https://b.example:8443"
+        // Asking makes no database.
+        assert load_profile_favicons_db("/icons", 1, [a.clone()], 5).is_empty() && clear_profile_favicons_db("/icons", 1, a)
+        assert !(std.sys.Fs.exists(profile_db_path("/icons", 1)) ?? true)
+        assert save_profile_favicon_db("/icons", 1, icon_for(a, 10)) && save_profile_favicon_db("/icons", 1, icon_for(b, 11))
+        assert load_profile_favicons_db("/icons", 1, [a.clone(), "https://none.example", b.clone()], 12) == [icon_for(a, 10), icon_for(b, 11)]
+        assert load_profile_favicons_db("/icons", 2, [a.clone(), b.clone()], 12).is_empty()
+        let newer = icon_for(a, 20)
+        newer.icon_url = "https://cdn.example/new.png"
+        assert save_profile_favicon_db("/icons", 1, newer) && load_profile_favicons_db("/icons", 1, [a.clone()], 21) == [newer.clone()]
+        // Used again after more than a day, which is written down.
+        let late: i64 = 20 + 86_401
+        assert load_profile_favicons_db("/icons", 1, [a.clone()], late)[0].last_used == late && load_profile_favicons_db("/icons", 1, [a.clone()], late + 5)[0].last_used == late
+        assert clear_profile_favicons_db("/icons", 1, a) && load_profile_favicons_db("/icons", 1, [a.clone(), b.clone()], 30) == [icon_for(b, 11)]
+        assert clear_profile_favicons_db("/icons", 1, "") && load_profile_favicons_db("/icons", 1, [a.clone(), b.clone()], 30).is_empty()
+        // The other tables are as they were.
+        assert set_profile_permission_db("/icons", 1, a, "camera", "granted", 1) && save_profile_favicon_db("/icons", 1, icon_for(a, 1))
+        assert clear_profile_favicons_db("/icons", 1, "") && load_profile_permissions_db("/icons", 1).len() == 1
+    }
+}
+
+test "the site icons used longest ago make room, and there are never more than the limit" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        fill_icons("/lru")?
+        // s0 is looked at, so s1 is now the one to go.
+        let _ = load_profile_favicons_db("/lru", 1, ["https://s0.example"], 200_000)
+        assert save_profile_favicon_db("/lru", 1, icon_for("https://new.example", 200_001))
+        let left = load_profile_favicons_db("/lru", 1, ["https://s0.example", "https://s1.example", "https://s2.example", "https://new.example"], 200_002)
+        let names: Vec<str> = []
+        for f in left { names.push(f.origin.clone()) }
+        assert names == ["https://s0.example", "https://s2.example", "https://new.example"]
+        let again = open_profile_db("/lru", 1)?
+        defer bsqlite.Database.close(move again)
+        assert again.query("SELECT COUNT(*) FROM favicons")?.rows[0].vals[0].as_i64() == .Some(MAX_FAVICONS.to_i64())
+    }
+}
+
+test "site icons over the limits aren't written, and rows that make no sense are dropped without harm to others" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let good = icon_for("https://good.example", 3)
+        let wide = good.clone(); wide.width = MAX_FAVICON_SIDE + 1
+        let flat = good.clone(); flat.height = 0
+        let heavy = good.clone(); heavy.png = Vec.filled(MAX_FAVICON_BYTES + 1, 1u8)
+        let empty = good.clone(); empty.png = []
+        let nameless = good.clone(); nameless.origin = ""
+        for f in [wide, flat, heavy, empty, nameless] { assert !save_profile_favicon_db("/odd", 1, f) }
+        assert save_profile_favicon_db("/odd", 1, good)
+        odd_icons("/odd")
+        assert load_profile_favicons_db("/odd", 1, ["https://text.example", "https://huge.example", "https://good.example", "https://minus.example", "https://word.example"], 4) == [good.clone()]
+        let again = open_profile_db("/odd", 1)?
+        defer bsqlite.Database.close(move again)
+        assert again.query("SELECT COUNT(*) FROM favicons")?.rows[0].vals[0].as_i64() == .Some(1)
+    }
+}
+
 test "Keychain errors propagate without overwriting keys and block destructive writeback" {
     provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
         let root = "/navita-key-err"
@@ -271,11 +355,10 @@ test "lazy SpacesIndex loads only active Profile on startup and keeps two Profil
 
         let store = ProfileDiskStore.new(root)
         assert store.save_all_loaded(w)
-        // Verify OAuth fragment & api_key were stripped before writing spaces.json!
-        let sp1_raw = std.sys.Fs.read_regular_bounded(spaces_json_path(root, p1), 65_536)?
-        assert !bytes_contain(sp1_raw.view_range(0, sp1_raw.len()), std.bytes.of_str("leak1"))
-        let sp2_raw = std.sys.Fs.read_regular_bounded(spaces_json_path(root, p2), 65_536)?
-        assert !bytes_contain(sp2_raw.view_range(0, sp2_raw.len()), std.bytes.of_str("leak2"))
+        // Verify OAuth fragment & api_key were stripped before anything was written!
+        assert db_files_contain(root, p1, "https://app.example/personal") && !db_files_contain(root, p1, "leak1")
+        assert db_files_contain(root, p2, "https://app.example/work?view=1") && !db_files_contain(root, p2, "leak2")
+        assert !(std.sys.Fs.exists(spaces_json_path(root, p1)) ?? true) && !(std.sys.Fs.exists(spaces_json_path(root, p2)) ?? true)
 
         assert store.save_cookies(p1, [
             StoredCookie { domain: "app.example", name: "acct", value: "alice-personal", expires: 1_900_000_000 },
@@ -298,7 +381,7 @@ test "lazy SpacesIndex loads only active Profile on startup and keeps two Profil
         let .Some(w2) = reopened.load_startup_workspace() else { assert false; return }
         assert reopened.is_profile_loaded(p1)
         assert !reopened.is_profile_loaded(p2)
-        assert !reopened.is_db_opened(p1)
+        assert reopened.is_db_opened(p1)
         assert !reopened.is_db_opened(p2)
 
         let .Ok(c1) = reopened.load_cookies(p1) else { assert false; return }
@@ -313,5 +396,372 @@ test "lazy SpacesIndex loads only active Profile on startup and keeps two Profil
         assert reopened.is_db_opened(p2)
         assert c2.len() == 1 && c2[0].value == "alice-work"
         assert st2.len() == 1 && st2[0].items_json == "{\"role\":\"work\"}"
+    }
+}
+
+/// Whether `text` is anywhere in `profile.sqlite` or its log.
+priv fn db_files_contain(root: str, profile_id: u64, text: str) -> bool needs { std.sys.Fs } {
+    let path = profile_db_path(root, profile_id)
+    for at in [path.clone(), "$path-wal"] {
+        let raw = std.sys.Fs.read_regular_bounded(at, 16_777_216) catch { _ => continue }
+        if bytes_contain(raw.view_range(0, raw.len()), std.bytes.of_str(text)) { return true }
+    }
+    false
+}
+
+/// All that is saved of a Profile, as the text its `spaces.json` would have had.
+priv fn saved_text(w: Workspace, profile_id: u64) -> str {
+    let .Some(snap) = w.profile_snapshot(profile_id) else { return "" }
+    encode_snapshot(snap).ok() ?? ""
+}
+
+/// The same after a restart, from disk only.
+priv fn text_on_disk(root: str, profile_id: u64) -> str needs { std.sys.Fs } {
+    let store = ProfileDiskStore.new(root)
+    let w = Workspace.empty()
+    if !(store.load_profile_into(mut w, profile_id) is .Loaded) { return "not loaded" }
+    // At startup this one comes from `profiles.json`.
+    w.open_secs = store.known[0].profile.open_secs
+    saved_text(w, profile_id)
+}
+
+priv fn rows_on_disk(root: str, profile_id: u64) -> ProfileRows needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_profile_db(root, profile_id)?
+    defer bsqlite.Database.close(move db)
+    read_rows(mut db, profile_id)? ?? fail bsqlite.Error.NotFound
+}
+
+priv fn run_sql(root: str, profile_id: u64, sql: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_profile_db(root, profile_id)?
+    defer bsqlite.Database.close(move db)
+    for s in sql { let _ = db.exec(s)? }
+}
+
+/// How many rows of tabs are new, gone or different.
+priv fn tab_rows_changed(a: ProfileRows, b: ProfileRows) -> u64 {
+    let n: u64 = 0
+    for t in b.tabs { if !a.tabs.any({ x => x == t }) { n += 1 } }
+    for t in a.tabs { if !b.tabs.any({ x => x.id == t.id }) { n += 1 } }
+    n
+}
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } {
+    assert write_text_atomic(path, text)
+}
+
+/// Two Spaces, nested Folders, and a tab of every kind, with something in every field that is saved.
+priv fn full_workspace() -> Workspace {
+    let w = Workspace.new()
+    let pid = w.profiles[0].id
+    let sid = w.spaces[0].id
+    let outer = w.create_folder(sid, "Daily \"news\"") ?? 0
+    let inner = w.create_folder(sid, "Größe 🍷") ?? 0
+    assert w.nest_folder(sid, inner, outer)
+    let _ = w.toggle_folder(sid, outer)
+    let ids: Vec<u64> = []
+    for i in 0..7 {
+        let (t, _) = w.create_tab(sid, "https://s$i.example/a?view=$i#part", "Tab $i", false)
+        ids.push(t ?? 0)
+    }
+    let _ = w.add_pin_to_folder(sid, inner, ids[0])
+    let _ = w.pin_tab(ids[1])
+    let _ = w.pin_tab(ids[2])
+    assert w.favorite_tab(ids[3])
+    let _ = w.select_tab(ids[4], 77)
+    assert w.update_tab_page(ids[1], "https://s1.example/elsewhere", "It's \n two lines", 312.25)
+    let second = w.create_space(pid, "Reading", "book", 0x10B981) ?? 0
+    let (r, _) = w.create_tab(second, "https://read.example/", "", true)
+    assert r.is_some()
+    w.archived.push(ArchivedTab { id: w.alloc_id() ?? 0, space_id: sid, url: "https://old.example/1", title: "Old", archived_at_open_secs: 12 })
+    w.archived.push(ArchivedTab { id: w.alloc_id() ?? 0, space_id: second, url: "https://old.example/2", title: "Older", archived_at_open_secs: 11 })
+    w.profiles[0].color = 0xABCDEF
+    w.active_space_id = .Some(second)
+    w.open_secs = 4_321
+    w
+}
+
+test "every saved field of spaces, folders, tabs and archived tabs comes back from profile.sqlite" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let w = full_workspace()
+        let pid = w.profiles[0].id
+        let store = ProfileDiskStore.new("/full")
+        assert store.save_all_loaded(w)
+        let want = saved_text(w, pid)
+        assert want.contains("\"parent\"") && want.contains("312.25") && want.contains("elsewhere") && want.contains("\"open\":false")
+        assert text_on_disk("/full", pid) == want
+        assert !(std.sys.Fs.exists(spaces_json_path("/full", pid)) ?? true)
+
+        // IDs and seconds over the largest i64, up to the counter that has run out.
+        let big = Workspace.new()
+        big.next_id = MAX_ENTITY_ID - 1
+        let sid = big.spaces[0].id
+        let (a, _) = big.create_tab(sid, "https://a.example/", "A", true)
+        let (b, _) = big.create_tab(sid, "https://b.example/", "B", false)
+        assert a == .Some(MAX_ENTITY_ID - 1) && b == .Some(MAX_ENTITY_ID)
+        big.open_secs = 0xFFFF_FFFF_FFFF_FFFF
+        let store2 = ProfileDiskStore.new("/big")
+        assert store2.save_all_loaded(big)
+        assert text_on_disk("/big", 1) == saved_text(big, 1)
+    }
+}
+
+test "a save writes only the rows that changed, and every list stays in order" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let root = "/steps"
+        let w = Workspace.new()
+        let pid = w.profiles[0].id
+        let sid = w.spaces[0].id
+        let ids: Vec<u64> = []
+        for i in 0..20 {
+            let (t, _) = w.create_tab(sid, "https://s$i.example/", "Tab $i", false)
+            ids.push(t ?? 0)
+        }
+        let store = ProfileDiskStore.new(root)
+        assert store.save_all_loaded(w)
+        let was = rows_on_disk(root, pid)?
+
+        // Nothing changed, nothing written.
+        assert store.save_all_loaded(w)
+        assert rows_on_disk(root, pid)?.rev == was.rev
+
+        // Rename, open, close, move to either end and to the middle: a row each, or two where a selection moves too.
+        for step in 0..7 {
+            if step == 0 { assert w.update_tab_page(ids[5], "https://s5.example/next", "Renamed", 40.5) }
+            if step == 1 { let _ = w.create_tab(sid, "https://new.example/", "New", false) }
+            if step == 2 { let _ = w.close_tab(ids[8]) }
+            if step == 3 { assert w.reorder_today_tab(sid, w.spaces[0].today[0], 19) }
+            if step == 4 { assert w.reorder_today_tab(sid, w.spaces[0].today[19], 0) }
+            if step == 5 { assert w.reorder_today_tab(sid, w.spaces[0].today[15], 4) }
+            if step == 6 { let _ = w.pin_tab(ids[2]) }
+            assert store.save_all_loaded(w)
+            let now = rows_on_disk(root, pid)?
+            let n = tab_rows_changed(was, now)
+            assert n >= 1 && n <= 2
+            assert now.rev == was.rev + 1
+            assert text_on_disk(root, pid) == saved_text(w, pid)
+            was = now
+        }
+
+        // Spaces and Folders: added, renamed, turned around and removed, without harm to the others.
+        let second = w.create_space(pid, "Second", "book", 1) ?? 0
+        let fid = w.create_folder(second, "Folder") ?? 0
+        let _ = w.move_tab_to_space(ids[10], second)
+        let _ = w.add_pin_to_folder(second, fid, ids[10])
+        assert store.save_all_loaded(w) && text_on_disk(root, pid) == saved_text(w, pid)
+        assert w.rename_space(sid, "First") && w.rename_folder(second, fid, "Renamed")
+        assert store.save_all_loaded(w) && text_on_disk(root, pid) == saved_text(w, pid)
+        w.profiles[0].spaces = [second, sid]
+        assert store.save_all_loaded(w)
+        let turned = Workspace.empty()
+        let fresh = ProfileDiskStore.new(root)
+        assert fresh.load_profile_into(mut turned, pid) is .Loaded
+        assert turned.profiles[0].spaces == [second, sid] && turned.tabs.len() == w.tabs.len()
+        // The tab goes back, and the Space it was in goes with its Folder, all in one save.
+        let _ = w.move_tab_to_space(ids[10], sid)
+        w.profiles[0].spaces = [sid]
+        w.spaces.retain({ s => s.id == sid })
+        w.active_space_id = .Some(sid)
+        assert store.save_all_loaded(w) && text_on_disk(root, pid) == saved_text(w, pid)
+        assert rows_on_disk(root, pid)?.folders.is_empty()
+    }
+}
+
+test "positions keep rising whatever is moved, and only what moved gets a new one" {
+    let old: Map<u64, i64> = Map.new()
+    for i in 1..6 { old.insert(i, i.to_i64() * 10) }
+    old.insert(9, std.i64.MAX)
+    assert place([1, 2, 3, 4, 5], old) == [10, 20, 30, 40, 50]
+    assert place([1, 3, 5], old) == [10, 30, 50]
+    assert place([2, 3, 4, 5, 1], old) == [20, 30, 40, 50, 50 + POS_STEP]
+    assert place([5, 1, 2, 3, 4], old) == [10 - POS_STEP, 10, 20, 30, 50 + POS_STEP]
+    assert place([1, 2, 7, 3, 4, 5], old) == [10, 20, 25, 30, 40, 50]
+    assert place([], old).is_empty()
+    for ids in [[9u64, 1, 2], [3u64, 2, 1], [7u64, 8, 6], [1u64, 9, 2]] {
+        let at = place(ids, old)
+        assert at[0] < at[1] && at[1] < at[2]
+    }
+}
+
+test "a save that fails half way leaves what was there, and one after the database was lost writes everything" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let root = "/half"
+        let w = full_workspace()
+        let pid = w.profiles[0].id
+        let store = ProfileDiskStore.new(root)
+        assert store.save_all_loaded(w)
+        let before = text_on_disk(root, pid)
+        run_sql(root, pid, ["CREATE TRIGGER stop BEFORE INSERT ON archived_tabs BEGIN SELECT RAISE(ABORT, 'stop'); END"])?
+        assert w.rename_space(w.spaces[0].id, "Changed")
+        w.archived.push(ArchivedTab { id: w.alloc_id() ?? 0, space_id: w.spaces[0].id, url: "https://x.example/", title: "X", archived_at_open_secs: 1 })
+        assert !store.save_all_loaded(w)
+        assert text_on_disk(root, pid) == before
+        run_sql(root, pid, ["DROP TRIGGER stop"])?
+        assert store.save_all_loaded(w) && text_on_disk(root, pid) == saved_text(w, pid)
+
+        // Someone else took the rows away: what this run remembers of them no longer counts.
+        run_sql(root, pid, ["DELETE FROM archived_tabs", "DELETE FROM tabs", "DELETE FROM folders", "DELETE FROM spaces", "DELETE FROM profile"])?
+        assert w.rename_space(w.spaces[0].id, "Again")
+        assert store.save_all_loaded(w) && text_on_disk(root, pid) == saved_text(w, pid)
+    }
+}
+
+test "a spaces.json of an older version moves into profile.sqlite once, next to the cookies already there" {
+    provide { std.sys.MemFs, std.sys.Random.Live, crypto.Unaudited, ProfileKeyHost.Memory } {
+        let root = "/legacy"
+        let w = full_workspace()
+        let pid = w.profiles[0].id
+        let store = ProfileDiskStore.new(root)
+        assert store.save_registry(w)
+        let text = saved_text(w, pid)
+        put_file(spaces_json_path(root, pid), text)
+        // The database of that version, which had no tables for spaces.
+        {
+            let old_db = bsqlite.Database.open_rw(profile_db_path(root, pid))?
+            defer bsqlite.Database.close(move old_db)
+            for sql in SCHEMA_SQL[0..8] { if !sql.contains("foreign_keys") { let _ = old_db.exec(sql)? } }
+            assert old_db.query("SELECT name FROM sqlite_master WHERE name = 'tabs'")?.rows.is_empty()
+            assert old_db.query("SELECT name FROM sqlite_master WHERE name = 'favicons'")?.rows.len() == 1
+        }
+        assert store.save_cookies(pid, [StoredCookie { domain: "app.example", name: "acct", value: "alice", expires: 1_900_000_000 }]).is_ok()
+        assert add_profile_history_db(root, pid, "https://app.example/", "App", 5) && save_profile_favicon_db(root, pid, icon_for("https://app.example", 5))
+
+        let .Opened(re) = ProfileDiskStore.open(root) else { assert false; return }
+        let .Some(w2) = re.load_startup_workspace() else { assert false; return }
+        assert saved_text(w2, pid) == text
+        assert !(std.sys.Fs.exists(spaces_json_path(root, pid)) ?? true)
+        assert text_on_disk(root, pid) == text
+        let .Ok(cookies) = re.load_cookies(pid) else { assert false; return }
+        assert cookies.len() == 1 && cookies[0].value == "alice"
+        assert load_profile_history_db(root, pid, 5).len() == 1 && load_profile_favicons_db(root, pid, ["https://app.example"], 6).len() == 1
+
+        {
+            let db = open_profile_db(root, pid)?
+            defer bsqlite.Database.close(move db)
+            assert db.query("PRAGMA foreign_keys")?.rows[0].vals[0].as_i64() == .Some(1)
+            assert db.query("PRAGMA journal_mode")?.rows[0].vals[0].as_str() == .Some("wal")
+        }
+
+        // A run that ended between the commit and the removal: the database counts, and the file goes.
+        assert w2.rename_space(w2.spaces[0].id, "Later") && re.save_all_loaded(w2)
+        put_file(spaces_json_path(root, pid), text)
+        assert text_on_disk(root, pid) == saved_text(w2, pid)
+        assert !(std.sys.Fs.exists(spaces_json_path(root, pid)) ?? true)
+    }
+}
+
+test "a spaces.json that is corrupt or can't be moved stays as it is" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let w = full_workspace()
+        let pid = w.profiles[0].id
+        let text = saved_text(w, pid)
+        for (root, body) in [("/bad", "{\"schema_version\":1,\"spa"), ("/newer", "{\"schema_version\":99}"), ("/other", text.clone())] {
+            // The last one is another Profile's.
+            let id = if root == "/other" { pid + 100 } else { pid }
+            put_file(spaces_json_path(root, id), body)
+            let store = ProfileDiskStore.new(root)
+            let into = Workspace.empty()
+            assert store.load_profile_into(mut into, id) is .Corrupt
+            assert into.profiles.is_empty() && !store.is_profile_loaded(id)
+            assert std.sys.Fs.read_text(spaces_json_path(root, id))? == body
+        }
+        // While writeback is blocked the tabs are there, and the file is left for a later run.
+        let blocked = ProfileDiskStore.new("/blocked")
+        put_file(spaces_json_path("/blocked", pid), text)
+        blocked.block_writeback(pid)
+        let there = Workspace.empty()
+        assert blocked.load_profile_into(mut there, pid) is .Loaded && there.tabs.len() == w.tabs.len()
+        assert std.sys.Fs.read_text(spaces_json_path("/blocked", pid))? == text
+        // A database that takes no spaces.
+        put_file(spaces_json_path("/stuck", pid), text)
+        run_sql("/stuck", pid, ["CREATE TRIGGER stop BEFORE INSERT ON tabs BEGIN SELECT RAISE(ABORT, 'stop'); END"])?
+        assert text_on_disk("/stuck", pid) == "not loaded"
+        assert std.sys.Fs.read_text(spaces_json_path("/stuck", pid))? == text
+        run_sql("/stuck", pid, ["DROP TRIGGER stop"])?
+        assert text_on_disk("/stuck", pid) == text
+    }
+}
+
+test "rows that make no sense are Corrupt, and neither the workspace nor the database changes" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let w = full_workspace()
+        let pid = w.profiles[0].id
+        let n: u64 = 0
+        for sql in [
+            "UPDATE tabs SET space_id = 999999"
+            "UPDATE tabs SET kind = 'odd'"
+            "UPDATE tabs SET url = x'ff' WHERE kind = 'today'"
+            "UPDATE tabs SET last_viewed_open_secs = 'late'"
+            "UPDATE tabs SET title = printf('%5000s', 'x')"
+            "UPDATE tabs SET folder_id = NULL, kind = 'favorite'; UPDATE spaces SET active_tab = 12345"
+            "UPDATE tabs SET id = -1 WHERE kind = 'favorite'"
+            "UPDATE spaces SET name = ''"
+            "UPDATE spaces SET color = 16777216"
+            "UPDATE spaces SET active_tab = 0"
+            "UPDATE folders SET open = 7"
+            "UPDATE folders SET space_id = 999999"
+            "UPDATE archived_tabs SET space_id = 999999"
+            "UPDATE profile SET id = 77"
+            "UPDATE profile SET next_id = 0"
+            "UPDATE profile SET active_space_id = 999999"
+            "DELETE FROM profile"
+            "DELETE FROM spaces"
+        ] {
+            n += 1
+            let root = "/odd$n"
+            let writer = ProfileDiskStore.new(root)
+            assert writer.save_all_loaded(w)
+            let steps: Vec<str> = ["PRAGMA foreign_keys=OFF"]
+            for part in sql.split("; ") { steps.push(part.clone()) }
+            run_sql(root, pid, steps)?
+            let into = Workspace.empty()
+            let store = ProfileDiskStore.new(root)
+            assert store.load_profile_into(mut into, pid) is .Corrupt
+            assert into.profiles.is_empty() && into.tabs.is_empty() && !store.is_profile_loaded(pid)
+        }
+        // A circle of Folders is no reason to lose the tabs in them.
+        let writer = ProfileDiskStore.new("/circle")
+        assert writer.save_all_loaded(w)
+        run_sql("/circle", pid, ["UPDATE folders SET parent = id"])?
+        let into = Workspace.empty()
+        let reader = ProfileDiskStore.new("/circle")
+        assert reader.load_profile_into(mut into, pid) is .Loaded
+        assert into.tabs.len() == w.tabs.len() && !into.spaces[0].folders.any({ f => f.parent != 0 })
+        // A file that is no database at all.
+        put_file(profile_db_path("/junk", pid), "this is no database, whatever its name says it is")
+        assert text_on_disk("/junk", pid) == "not loaded"
+    }
+}
+
+test "startup never opens another Profile's database, saving one leaves the other's alone, and private Profiles aren't written" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let root = "/apart"
+        let w = Workspace.new()
+        let p1 = w.profiles[0].id
+        let p2 = w.create_profile("Work", "briefcase", 0xF97316, false) ?? 0
+        assert w.create_space(p2, "Work Space", "briefcase", 1).is_some()
+        let hidden = w.create_profile("Private", "eye-off", 0, true) ?? 0
+        let hidden_space = w.create_space(hidden, "Secret", "eye-off", 0) ?? 0
+        let (t, _) = w.create_tab(hidden_space, "https://secret.example/", "Secret", false)
+        assert t.is_some()
+        let store = ProfileDiskStore.new(root)
+        assert store.save_all_loaded(w)
+        assert !store.save_profile_spaces(w, hidden)
+        assert !(std.sys.Fs.exists(profile_dir(root, hidden)) ?? true) && !store.is_db_opened(hidden)
+        assert !db_files_contain(root, p1, "secret.example") && !db_files_contain(root, p2, "secret.example")
+
+        // Were the other database read at startup or while the first is saved, this would show.
+        let work = std.sys.Fs.read(profile_db_path(root, p2))?
+        std.sys.Fs.write(profile_db_path(root, p2), b"not a database")?
+        let .Opened(re) = ProfileDiskStore.open(root) else { assert false; return }
+        let .Some(w2) = re.load_startup_workspace() else { assert false; return }
+        assert w2.profiles.len() == 1 && re.is_db_opened(p1) && !re.is_db_opened(p2)
+        assert w2.rename_space(w2.spaces[0].id, "Changed") && re.save_all_loaded(w2) && !re.is_db_opened(p2)
+        assert std.sys.Fs.read(profile_db_path(root, p2))? == b"not a database"
+        std.sys.Fs.write(profile_db_path(root, p2), work)?
+        assert re.load_profile_into(mut w2, p2) is .Loaded && re.is_db_opened(p2)
+        assert saved_text(w2, p2).contains("Work Space")
+
+        // Asking for a Profile that isn't there makes no database.
+        assert re.load_profile_into(mut w2, 999) is .Missing && !(std.sys.Fs.exists(profile_dir(root, 999)) ?? true)
     }
 }

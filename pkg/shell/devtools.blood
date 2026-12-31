@@ -87,18 +87,18 @@ pub struct DevToolsState {
 @derive(Copy, Eq)
 pub enum DockSide { Bottom, Right, Left, Top }
 
-/// Whether the drawer stands beside the page, not above or below it.
+/// Whether the drawer is at the left or right, not at the top or bottom.
 pub fn DockSide.beside(d: DockSide) -> bool { d == .Left || d == .Right }
 
-/// Splits `body` in the page's part and the drawer's, which takes `size` points at its edge.
-pub fn dock_split(body: ui.Rect, dock: DockSide, size: f32) -> (ui.Rect, ui.Rect) {
+/// The part of `body` that a drawer with `size` points in sight lies over.
+pub fn dock_rect(body: ui.Rect, dock: DockSide, size: f32) -> ui.Rect {
     let ui.Rect { x, y, w, h } = body
     let n = std.f32.max(0.0, std.f32.min(size, if dock.beside() { w } else { h }))
     match dock {
-        .Bottom => (ui.Rect { x, y, w, h: h - n }, ui.Rect { x, y: y + h - n, w, h: n })
-        .Top => (ui.Rect { x, y: y + n, w, h: h - n }, ui.Rect { x, y, w, h: n })
-        .Right => (ui.Rect { x, y, w: w - n, h }, ui.Rect { x: x + w - n, y, w: n, h })
-        .Left => (ui.Rect { x: x + n, y, w: w - n, h }, ui.Rect { x, y, w: n, h })
+        .Bottom => ui.Rect { x, y: y + h - n, w, h: n }
+        .Top => ui.Rect { x, y, w, h: n }
+        .Right => ui.Rect { x: x + w - n, y, w: n, h }
+        .Left => ui.Rect { x, y, w: n, h }
     }
 }
 
@@ -120,7 +120,7 @@ pub enum DockGoal {
     Side(DockSide)
 }
 
-/// The slide of the drawer in or out at its edge. The sidebar goes by it too, and so does the crossfade that comes with it.
+/// The slide of the drawer in or out at its edge. The sidebar goes by it too.
 @derive(Copy)
 pub struct DockSlide {
     pub active: bool = false
@@ -167,6 +167,12 @@ pub fn DockSlide.step(mut d: DockSlide, now_ns: u64) -> bool {
     }
     d.finish()
     true
+}
+
+/// How much will be in sight at `now_ns`, unless it turns around before.
+fn DockSlide.part_at(d: DockSlide, now_ns: u64) -> f32 {
+    if !d.active || d.start_ns == 0 || now_ns <= d.start_ns { return d.part }
+    std.f32.max(0.0, std.f32.min(1.0, motion.pose(d.seg, (now_ns - d.start_ns).to_f32() / 1_000_000_000.0).x))
 }
 
 /// Whether the drawer is on its way out for good.
@@ -724,7 +730,14 @@ priv fn console_badge(level: ConsoleLevel) -> str {
     }
 }
 
-fn drawer_id() -> ui.Id { body_id().child("devtools").child("drawer") }
+fn drawer_id() -> ui.Id { body_id().child("dock").child("devtools").child("drawer") }
+
+/// How solid the drawer's own colour is over the page. Light adds up in the blend, so a white page needs more of a dark one to stay
+/// behind the text. The Mac blurs what is under it, elsewhere it has to stay readable without.
+priv fn glass(theme: Appearance) -> f32 {
+    if !(std.os.target() is .MacOs) { return 0.97 }
+    if theme is .Dark { 0.95 } else { 0.76 }
+}
 
 /// A row or a column under one key, so that what is in it keeps its scroll position and the keyboard when that changes.
 fn draw_flow(mut v: ui.View<Msg>, across: bool, key: str, b: ui.Box, body: |mut ui.View<Msg>| -> ()) {
@@ -744,20 +757,22 @@ priv fn draw_dock_buttons(dt: DevToolsState, mut v: ui.View<Msg>, t: ui.Theme) {
     }
 }
 
-/// Draws the DevTools drawer (header tabs + active panel) at its edge. It has its full size at all times: while it slides,
-/// the edge of the window cuts it off.
+/// Draws the DevTools drawer (header tabs + active panel) at its edge, over the page. It has its full size at all times: while it slides,
+/// the edge of the window cuts it off. What is under it stays as it is, and gets no pointer there.
 pub fn draw_devtools(s: Scene, mut v: ui.View<Msg>) {
     let dock = s.browser.devtools.dock
     let body = s.body()
     let full = devtools_drawer_size(dock, body.w, body.h)
     if !(full > 1.0) { return }
-    let clip = v.style(ui.Style { clip_children: true })
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, clip_children: true })
+    let across = dock.beside()
     let shown = ui.Sizing.Fixed(s.drawer_shown())
-    let justify = if dock == .Left || dock == .Top { ui.Justify.End } else { ui.Justify.Start }
-    if dock.beside() {
-        v.row("devtools", ui.Box { w: shown, h: .Fill, justify, style: clip }) { mut v => draw_drawer(s, mut v, .Fixed(full), .Fill, full, body.h) }
-    } else {
-        v.col("devtools", ui.Box { w: .Fill, h: shown, justify, style: clip }) { mut v => draw_drawer(s, mut v, .Fill, .Fixed(full), body.w, full) }
+    let first = dock == .Left || dock == .Top
+    draw_flow(mut v, across, "dock", ui.Box { w: .Fill, h: .Fill, justify: if first { .Start } else { .End } }) { mut v =>
+        let part = ui.Box { w: if across { shown } else { .Fill }, h: if across { .Fill } else { shown }, justify: if first { .End } else { .Start }, style: over }
+        draw_flow(mut v, across, "devtools", part) { mut v =>
+            if across { draw_drawer(s, mut v, .Fixed(full), .Fill, full, body.h) } else { draw_drawer(s, mut v, .Fill, .Fixed(full), body.w, full) }
+        }
     }
 }
 
@@ -772,9 +787,10 @@ priv fn draw_tab_tools(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, action: ui.St
 priv fn draw_drawer(s: Scene, mut v: ui.View<Msg>, w: ui.Sizing, h: ui.Sizing, wide: f32, high: f32) {
     let t = palette_of(s.theme)
     let dt = s.browser.devtools
-    let shell_bg = v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), clip_children: true })
+    // Frosted glass: a blur of the page on the GPU, from its bed or `pkg/ui`, and the theme's colour over it.
+    let shell_bg = v.style(ui.Style { overlay: true, blocks_input: false, frost: s.own_frost(), bg: .Some(t.bg.with_alpha(glass(s.theme))), border_w: 1.0, border: .Some(t.border), clip_children: true })
     let header_bg = v.style(ui.Style {
-        bg: .Some(t.surface)
+        bg: .Some(t.surface.with_alpha(0.5))
         border_w: 1.0
         border: .Some(t.border)
         pad: ui.Insets { left: 8.0, right: 8.0 }
@@ -823,6 +839,8 @@ priv fn draw_drawer(s: Scene, mut v: ui.View<Msg>, w: ui.Sizing, h: ui.Sizing, w
         // stay in sight in any width.
         v.row("dt_header", ui.Box { h: .Fixed(DEVTOOLS_HEADER), align: .Center, gap: 6.0, style: header_bg }) { mut v =>
             v.row("dt_tabs", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 6.0, style: clip }) { mut v =>
+                v.button_box("dt_device", "📱", .Fixed(26.0), .Fixed(22.0), if s.browser.device_on() { tab_on } else { action_btn }, .DeviceToggle)
+                v.describe_label("Toggle Mobile Device Mode")
                 if one_row && dt.tab is .Elements { draw_edit_pick(s, mut v, tab_on, action_btn) }
                 v.button_box("tab_console", "Console", .Fixed(72.0), .Fixed(22.0), if dt.tab is .Console { tab_on } else { tab_off }, .DevToolsTab(.Console))
                 v.button_box("tab_network", "Network", .Fixed(72.0), .Fixed(22.0), if dt.tab is .Network { tab_on } else { tab_off }, .DevToolsTab(.Network))
@@ -849,9 +867,16 @@ priv fn draw_drawer(s: Scene, mut v: ui.View<Msg>, w: ui.Sizing, h: ui.Sizing, w
 
 priv fn draw_devtools_console(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
     let dt = s.browser.devtools
+    let ink = edit_inks(s.theme)
     let text_log = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.text), clip_children: true })
     let text_muted = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted), clip_children: true })
     let text_input = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.accent), clip_children: true })
+    let js_plain = v.style(ui.Style { font: mono(12.0), color: .Some(t.text) })
+    let js_kw = v.style(ui.Style { font: mono(12.0), color: .Some(ink.attr) })
+    let js_str = v.style(ui.Style { font: mono(12.0), color: .Some(ink.value) })
+    let js_num = v.style(ui.Style { font: mono(12.0), color: .Some(ink.amber) })
+    let js_fn = v.style(ui.Style { font: mono(12.0), color: .Some(ink.tag) })
+    let js_quiet = v.style(ui.Style { font: mono(12.0), color: .Some(ink.quiet) })
     let badge_log = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.muted) })
     let badge_info = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(ui.Color.from_rgb(0x3B82F6, 1.0)) })
     let badge_warn = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(ui.Color.from_rgb(0xD97706, 1.0)) })
@@ -905,7 +930,24 @@ priv fn draw_devtools_console(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
                 }
                 v.row_at("clog", entry.id, ui.Box { h: .Fixed(22.0), align: .Center, gap: 6.0, style: row_st }) { mut v =>
                     v.text_box("lvl", console_badge(entry.level), .Fixed(30.0), .Fixed(18.0), b_st)
-                    v.text_box("txt", entry.text, .Fill, .Fixed(18.0), msg_st)
+                    if entry.level is .Input {
+                        let spans = highlight_syntax_line("js", entry.text)
+                        v.row("txt", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center }) { mut v =>
+                            for k in 0..spans.len() {
+                                let st = match spans[k].0 {
+                                    .Keyword => js_kw
+                                    .StringLit => js_str
+                                    .Number | .Constant => js_num
+                                    .Type | .Function => js_fn
+                                    .Comment | .Operator | .Punctuation => js_quiet
+                                    _ => js_plain
+                                }
+                                v.text("j$k", spans[k].1, st)
+                            }
+                        }
+                    } else {
+                        v.text_box("txt", entry.text, .Fill, .Fixed(18.0), msg_st)
+                    }
                     if entry.source != "" {
                         v.text_box("src", entry.source, .Fixed(140.0), .Fixed(18.0), text_muted)
                     }

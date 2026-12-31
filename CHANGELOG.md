@@ -6,6 +6,8 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Changed
 
+- Pages load faster on macOS: certificates are read once and ahead of time, and pages of one profile pass on
+  idle connections and DNS answers. Requests of a public page use the connection its document opened.
 - Reduced script memory use by allocating property-key and top-level name
   caches only when needed. Module key tables remain available during linking.
 - Made reading and iterating `classList` faster by reusing the element's class tokens.
@@ -24,6 +26,8 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Added
 
+- WebRTC in the macOS window: `RTCPeerConnection`, data channels, and `getUserMedia` with a question for each site
+  and a mark while the camera or microphone is on. Opus and H.264 only.
 - WebGL canvases in the macOS window are drawn by its GPU, with smooth edges, at up to 120 frames a second.
   That includes cube, 3D, array, float, integer and depth textures, triangle fans and line loops.
 - `--gpu` for page commands on macOS draws the WebGL canvases of screenshots and PDFs on the GPU.

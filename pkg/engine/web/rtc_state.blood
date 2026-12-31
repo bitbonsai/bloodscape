@@ -1,0 +1,444 @@
+/// What the pages of this process ask of the window for their calls, and where its answers go: pkg/webrtc/WIRE.md.
+/// Nothing here opens a socket or a device. Without `PageOptions.webrtc` none of it is reached.
+namespace web
+
+/// What a number on the wire stands for. A home is the document that has it.
+priv const RTC_PEER: u32 = 0
+priv const RTC_CHANNEL: u32 = 1
+priv const RTC_LINE: u32 = 2
+priv const RTC_ASK: u32 = 3
+/// A source of sound or pictures: a device this page may use, or a track of the other side.
+priv const RTC_SOURCE: u32 = 4
+/// Numbers of lines and channels from here up are the window's.
+priv const RTC_THEIRS: u32 = 1_048_576
+/// As many as the window takes from a page.
+priv const MAX_PEERS: u64 = 16
+priv const MAX_LINES: u64 = 64
+priv const MAX_CHANNELS: u64 = 256
+/// Bytes of a message or a description.
+priv const RTC_LARGEST: u64 = 262_144
+/// Bytes of one op as it is written, and what `take_rtc` gives at a time: that much, and at most one op more.
+priv const RTC_LONGEST_OP: u64 = 524_288
+priv const RTC_TEXT: u64 = 1_048_576
+/// What waits in this process because nobody takes it yet. Past either, whatever can be refused is.
+priv const RTC_WAITING_OPS: u64 = 16_384
+priv const RTC_WAITING_BYTES: u64 = 16_777_216
+/// Messages of all channels of a page that haven't left: their bytes, and how many the window hasn't answered for.
+priv const RTC_UNSENT: u64 = 8_388_608
+priv const RTC_IN_FLIGHT: u64 = 16_384
+
+/// An op on its way to the window. `key` names what it sets, for one that only sets something.
+priv struct RtcOp { doc: u32, text: str, key: str = "" }
+
+/// For all documents of a page process.
+pub struct RtcBoard {
+    priv out: Vec<RtcOp> = []
+    priv waiting: u64 = 0
+    /// Channel, bytes that haven't left, and messages the window hasn't answered for.
+    priv unsent: Vec<(u32, u64, u64)> = []
+    priv last: u32 = 0
+    priv asked: u32 = 0
+    priv homes: Map<(u32, u64), u32> = Map.new()
+    /// Window, the document it showed when it last said something, and the number that got.
+    priv tops: Vec<(u32, u32, u32)> = []
+    priv pages: u32 = 0
+    /// Window, source and how loud its media elements play it.
+    priv heard: Vec<(u32, u64, f64)> = []
+}
+
+/// Of one realm.
+priv struct RtcRealm {
+    priv peers: Map<u32, js.Root> = Map.new()
+    priv channels: Map<u32, js.Root> = Map.new()
+    priv asks: Vec<RtcAsk> = []
+    /// Tracks of devices stay while the device is on, whether or not a script still holds them.
+    priv live: Vec<(u64, js.Root)> = []
+    priv off: Vec<u64> = []
+    /// What the person has allowed since this document came.
+    priv mic: bool = false
+    priv cam: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum RtcWant { Offer, Answer, Local, Remote, Candidate, Stats, Media, Devices }
+
+/// A promise the window has to settle.
+priv struct RtcAsk {
+    id: u32
+    want: RtcWant
+    promise: js.Root
+    /// The connection it is about, 0 for none.
+    peer: u32 = 0
+    /// The callbacks of the older forms.
+    done: Option<js.Root> = .None
+    failed: Option<js.Root> = .None
+    kind: RTCSdpType = .Offer
+    /// Of `getUserMedia`: the microphone and the camera that nothing else may stand in for.
+    mic: str = ""
+    cam: str = ""
+}
+
+/// The documents went: what they had is over, and the next one counts as another page.
+fn RtcBoard.reset(mut b: RtcBoard) {
+    b.out.clear()
+    b.waiting = 0
+    b.unsent.clear()
+    b.homes = Map.new()
+    b.heard.clear()
+    for t in mut b.tops { t.1 = NO_SLOT }
+}
+
+/// Whether any document has a call or a device.
+fn RtcBoard.busy(b: RtcBoard) -> bool { !b.homes.is_empty() || !b.out.is_empty() }
+
+fn RtcBoard.count(b: RtcBoard, kind: u32) -> u64 {
+    let n: u64 = 0
+    b.homes.for_each { key, _ => if key.0 == kind { n += 1 } }
+    n
+}
+
+fn RtcBoard.put(mut b: RtcBoard, move x: RtcOp) {
+    b.waiting += x.text.len()
+    b.out.push(move x)
+}
+
+/// Whether nothing that can be refused may join what waits.
+fn RtcBoard.full(b: RtcBoard) -> bool { b.out.len() >= RTC_WAITING_OPS || b.waiting >= RTC_WAITING_BYTES }
+
+/// Ask the window for something, in the name of the document that runs. `body` is the inside of the object.
+/// What comes here without a look at `full` ends something, so there is only so much of it.
+priv fn rtc_say(mut h: Host, body: str) {
+    let doc = h.at
+    h.platform.rtc.put(RtcOp { doc, text: "{$body}" })
+}
+
+/// The same for an op that sets one thing, `key`: only the last word on it counts, so a script that changes its mind
+/// all the time leaves one op. The order towards everything else stays.
+priv fn rtc_set(mut h: Host, key: str, body: str) {
+    let doc = h.at
+    let text = "{$body}"
+    let i = h.platform.rtc.out.len()
+    while i > 0 && h.platform.rtc.out[i - 1].key != "" {
+        i -= 1
+        if h.platform.rtc.out[i].key != key || h.platform.rtc.out[i].doc != doc { continue }
+        h.platform.rtc.waiting = h.platform.rtc.waiting - h.platform.rtc.out[i].text.len() + text.len()
+        h.platform.rtc.out[i].text = move text
+        return
+    }
+    h.platform.rtc.put(RtcOp { doc, text, key: base.own(key) })
+}
+
+/// For a script that asks faster than anybody answers.
+priv fn rtc_room(mut rt: js.Runtime) fails { js.Throw } {
+    if rt.host.platform.rtc.full() { fail dom_error(mut rt, "OperationError", "Too much is waiting to be done for this page's calls") }
+}
+
+priv fn rtc_number(mut h: Host, kind: u32) -> u32 {
+    h.platform.rtc.last += 1
+    let n = h.platform.rtc.last
+    let doc = h.at
+    h.platform.rtc.homes.insert((kind, n.to_u64()), doc)
+    n
+}
+
+priv fn rtc_home(mut h: Host, kind: u32, n: u64) {
+    let doc = h.at
+    h.platform.rtc.homes.insert((kind, n), doc)
+}
+
+priv fn rtc_gone(mut h: Host, kind: u32, n: u64) { let _ = h.platform.rtc.homes.remove((kind, n)) }
+
+/// What the channels of the page around document `doc` have not got rid of: bytes and messages.
+priv fn rtc_unsent(mut h: Host, doc: u32) -> (u64, u64) {
+    let sum: (u64, u64) = (0, 0)
+    let kept: Vec<(u32, u64, u64)> = []
+    let top = frame_top(h, doc)
+    for x in std.mem.take(mut h.platform.rtc.unsent) {
+        let home = h.platform.rtc.homes.lookup((RTC_CHANNEL, x.0.to_u64())) ?? continue
+        if home >= h.documents() { continue }
+        kept.push(x)
+        if frame_top(h, home) == top { sum = (sum.0 + x.1, sum.1 + x.2) }
+    }
+    h.platform.rtc.unsent = move kept
+    sum
+}
+priv fn rtc_note_unsent(mut h: Host, dc: u32, bytes: u64, messages: u64) {
+    h.platform.rtc.unsent.retain { x => x.0 != dc }
+    if bytes != 0 || messages != 0 { h.platform.rtc.unsent.push((dc, bytes, messages)) }
+}
+
+/// A promise for the answer to an op. `body` lacks the number of the request.
+priv fn rtc_ask(mut rt: js.Runtime, want: RtcWant, peer: u32, done: js.Value, failed: js.Value, body: str, kind: RTCSdpType = .Offer) -> js.Value fails { js.Throw } {
+    rtc_room(mut rt)?
+    if body.len() > RTC_LONGEST_OP { fail rt.type_error("The text is too long") }
+    rt.host.platform.rtc.asked += 1
+    let id = rt.host.platform.rtc.asked
+    rtc_home(mut rt.host, RTC_ASK, id.to_u64())
+    let promise = rt.new_promise()
+    let root = rt.root(promise)
+    let yes: Option<js.Root> = if rt.is_callable(done) { .Some(rt.root(done)) } else { .None }
+    let no: Option<js.Root> = if rt.is_callable(failed) { .Some(rt.root(failed)) } else { .None }
+    rt.host.platform.realm.rtc.asks.push(RtcAsk { id, want, promise: root, peer, done: yes, failed: no, kind })
+    rtc_say(mut rt.host, "$body,\"req\":$id")
+    promise
+}
+
+priv fn rtc_settle(mut rt: js.Runtime, a: RtcAsk, ok: bool, v: js.Value) {
+    let promise = rt.rooted(a.promise)
+    rt.unroot(a.promise)
+    // With callbacks the promise is there too, and says nothing.
+    let f = if ok { a.done } else { a.failed }
+    let call = if f is .Some(r) { rt.rooted(r) } else { js.UNDEFINED }
+    let old = a.done.is_some() || a.failed.is_some()
+    if a.done is .Some(r) { rt.unroot(r) }
+    if a.failed is .Some(r) { rt.unroot(r) }
+    if old {
+        if rt.is_callable(call) { win_job(mut rt, 5, [call, v], 0) }
+        rt.resolve(promise, js.UNDEFINED)
+    } else if ok { rt.resolve(promise, v) } else { rt.reject(promise, v) }
+}
+
+/// The connection closed: as in the standard, what it was asked is never answered.
+priv fn rtc_forget_asks(mut rt: js.Runtime, peer: u32) {
+    let asks = std.mem.take(mut rt.host.platform.realm.rtc.asks)
+    let kept: Vec<RtcAsk> = []
+    for a in asks {
+        if a.peer != peer || a.want is .Stats { kept.push(a.clone()); continue }
+        rtc_gone(mut rt.host, RTC_ASK, a.id.to_u64())
+        rt.unroot(a.promise)
+        if a.done is .Some(r) { rt.unroot(r) }
+        if a.failed is .Some(r) { rt.unroot(r) }
+    }
+    rt.host.platform.realm.rtc.asks = move kept
+}
+
+/// A name for a stream or a track. Realms without randomness, in tests, count.
+priv fn rtc_name(mut rt: js.Runtime) -> str {
+    if (try Crypto_random_uuid(mut rt)) is .Ok(s) { return s }
+    rt.host.platform.rtc.last += 1
+    "name-${rt.host.platform.rtc.last}"
+}
+
+// -- To the window ---------------------------------------------------------------------------------
+
+/// What document `doc` had when its frame went away.
+priv fn rtc_sweep(mut h: Host, top: u32) {
+    if h.platform.rtc.homes.is_empty() { return }
+    let lost: Vec<(u32, u64)> = []
+    h.platform.rtc.homes.for_each { key, doc => if doc >= h.documents() || frame_view(h, doc).retired { lost.push((key.0, key.1)) } }
+    for x in lost {
+        let doc = h.platform.rtc.homes.remove(x) ?? continue
+        if doc < h.documents() && frame_top(h, doc) != top { continue }
+        match x.0 {
+            RTC_PEER => h.platform.rtc.put(RtcOp { doc: top, text: "{\"op\":\"close\",\"pc\":${x.1}}" })
+            RTC_SOURCE => h.platform.rtc.put(RtcOp { doc: top, text: "{\"op\":\"stop\",\"src\":${x.1}}" })
+            _ => {}
+        }
+    }
+}
+
+/// How loud the media elements of a window play each source, where that changed.
+priv fn rtc_sound(mut h: Host, window: u32, top: u32) {
+    let want: Vec<(u64, f64)> = []
+    for i in 0..h.html_api.media.len() {
+        let m: view HtmlMedia = h.html_api.media[i]
+        if !m.stream || m.sounds.is_empty() || m.doc >= h.documents() || frame_view(h, m.doc).retired || frame_top(h, m.doc) != top { continue }
+        let loud = if m.paused || m.muted { 0.0 } else { m.volume }
+        for src in m.sounds {
+            if want.find_index({ w => w.0 == src }) is .Some(k) { want[k].1 = std.f64.max(want[k].1, loud) } else { want.push((src, loud)) }
+        }
+    }
+    let had: Vec<(u64, f64)> = []
+    for x in h.platform.rtc.heard { if x.0 == window { had.push((x.1, x.2)) } }
+    if had.is_empty() && want.is_empty() { return }
+    for x in had { if !want.any({ w => w.0 == x.0 }) { want.push((x.0, 0.0)) } }
+    for w in want {
+        let before = if had.find_index({ x => x.0 == w.0 }) is .Some(k) { had[k].1 } else { -1.0 }
+        // Nobody hears a source before it is asked for.
+        if before == w.1 || before < 0.0 && w.1 == 0.0 { continue }
+        h.platform.rtc.put(RtcOp { doc: top, text: "{\"op\":\"hear\",\"src\":${w.0},\"volume\":${w.1}}" })
+    }
+    h.platform.rtc.heard.retain { x => x.0 != window }
+    for w in want { if w.1 > 0.0 { h.platform.rtc.heard.push((window, w.0, w.1)) } }
+}
+
+/// What the documents of `window` have asked since the last time: `{"page":N,"ops":[...]}`. None for nothing.
+/// A text ends with the op that takes it to `RTC_TEXT` or past it, and the rest waits for the next call.
+pub fn Host.take_rtc(mut h: Host, window: u32) -> Option<str> {
+    if !h.o.webrtc { return .None }
+    let top = h.window_doc(window)
+    if top == NO_SLOT { return .None }
+    let at = h.platform.rtc.tops.find_index { t => t.0 == window }
+    let fresh = if at is .Some(i) { h.platform.rtc.tops[i].1 != top } else { true }
+    if fresh && at.is_none() && !h.platform.rtc.busy() { return .None }
+    if fresh {
+        // The window lets go of all that the document before had, so here it is only forgotten.
+        let old = if at is .Some(i) { h.platform.rtc.tops[i].1 } else { NO_SLOT }
+        if old != NO_SLOT {
+            let gone: Vec<(u32, u64)> = []
+            h.platform.rtc.homes.for_each { key, doc => if doc >= h.documents() || frame_top(h, doc) == old { gone.push((key.0, key.1)) } }
+            for x in gone { let _ = h.platform.rtc.homes.remove(x) }
+            h.platform.rtc.heard.retain { x => x.0 != window }
+        }
+    }
+    rtc_sweep(mut h, top)
+    rtc_sound(mut h, window, top)
+    let ops = "["
+    let all = std.mem.take(mut h.platform.rtc.out)
+    h.platform.rtc.waiting = 0
+    for x in move all {
+        if x.doc >= h.documents() { continue }
+        let its = frame_top(h, x.doc)
+        if its == top && ops.len() < RTC_TEXT {
+            if ops.len() > 1 { ops.push(",") }
+            ops.push(x.text)
+        } else if its == top || h.window_doc(h.window_of(x.doc)) == its { h.platform.rtc.put(move x) }
+    }
+    ops.push("]")
+    if ops.len() == 2 && (!fresh || at.is_none()) { return .None }
+    let page = if fresh {
+        h.platform.rtc.pages += 1
+        let n = h.platform.rtc.pages
+        if at is .Some(i) { h.platform.rtc.tops[i] = (window, top, n) } else { h.platform.rtc.tops.push((window, top, n)) }
+        n
+    } else { h.platform.rtc.tops[at ?? 0].2 }
+    .Some("{\"page\":$page,\"ops\":$ops}")
+}
+
+/// Show the pictures of `src` in a texture slot of the window that shows the current document.
+pub fn Host.show_source(mut h: Host, slot: u32, src: u64) {
+    if h.o.webrtc { rtc_set(mut h, "view $slot", "\"op\":\"view\",\"slot\":$slot,\"src\":$src") }
+}
+
+// -- From the window -------------------------------------------------------------------------------
+
+priv fn said_text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { base.own(x.as_str() ?? "") } else { "" } }
+priv fn said_true(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(x) && (x.as_bool() ?? false) }
+/// A whole number of at most 53 bits, 0 for anything else.
+priv fn said_number(v: std.json.Value, key: str) -> u64 {
+    let x = if v.get_view(key) is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+    if x >= 0.0 && x <= 9007199254740991.0 && x.round() == x { x.to_u64() } else { 0 }
+}
+priv fn said_small(v: std.json.Value, key: str) -> u32 { std.num.min(said_number(v, key), 4294967295).to_u32() }
+
+/// Which document an event is for.
+priv fn rtc_reader(b: RtcBoard, ev: str, v: std.json.Value) -> Option<u32> {
+    let key: (u32, u64) = match ev {
+        "done" => (RTC_ASK, said_number(v, "req"))
+        "cand" | "state" | "need" | "track" | "dc" => (RTC_PEER, said_number(v, "pc"))
+        "mid" | "stopped" => (RTC_LINE, said_number(v, "tr"))
+        "dcopen" | "dcmsg" | "dcsent" | "dcclosed" | "dcerror" => (RTC_CHANNEL, said_number(v, "dc"))
+        "ended" | "size" => (RTC_SOURCE, said_number(v, "src"))
+        _ => return .None
+    }
+    b.homes.lookup(key)
+}
+
+/// `Page.bloodscapeRtc` from the window that shows `window`: `{"page":N,"events":[...]}`.
+pub fn Page.deliver_rtc(mut p: Page, window: u32, v: std.json.Value) {
+    if !p.host.o.webrtc { return }
+    let page = said_small(v, "page")
+    let top = p.host.window_doc(window)
+    if top == NO_SLOT || !p.host.platform.rtc.tops.any({ t => t.0 == window && t.1 == top && t.2 == page }) { return }
+    let events = v.get_view("events") ?? return
+    for i in 0..events.len() {
+        let .Some(e) = events.at_view(i) else { continue }
+        let ev = said_text(e, "ev")
+        // A handler of the last event can have ended the document.
+        if p.host.window_doc(window) != top { return }
+        let doc = rtc_reader(p.host.platform.rtc, ev, e)
+        let here = if doc is .Some(d) { d < p.host.documents() && !frame_view(p.host, d).retired && frame_top(p.host, d) == top } else { false }
+        if !here {
+            // Nobody is left to use the camera that was allowed just now.
+            if ev == "done" { rtc_refuse_tracks(mut p.host, top, e) }
+            continue
+        }
+        let .Some(h) = p.open_heap(doc ?? 0) else { continue }
+        rtc_event(mut p.runtimes[h.ix], ev, e)
+        p.close_heap(h)
+    }
+}
+
+priv fn rtc_refuse_tracks(mut h: Host, top: u32, v: std.json.Value) {
+    let tracks = v.get_view("tracks") ?? return
+    for i in 0..tracks.len() {
+        let .Some(t) = tracks.at_view(i) else { continue }
+        let src = said_number(t, "src")
+        if src != 0 { h.platform.rtc.put(RtcOp { doc: top, text: "{\"op\":\"stop\",\"src\":$src}" }) }
+    }
+}
+
+priv fn rtc_event(mut rt: js.Runtime, ev: str, v: std.json.Value) {
+    match ev {
+        "done" => rtc_done(mut rt, v)
+        "cand" => peer_candidate(mut rt, v)
+        "state" => peer_state(mut rt, v)
+        "need" => peer_needs(mut rt, v)
+        "track" => peer_track(mut rt, v)
+        "mid" => line_mid(mut rt, v)
+        "stopped" => line_refused(mut rt, v)
+        "dc" => peer_channel(mut rt, v)
+        "dcopen" | "dcmsg" | "dcsent" | "dcclosed" | "dcerror" => channel_event(mut rt, ev, v)
+        "ended" => source_ended(mut rt, said_number(v, "src"))
+        "size" => source_size(mut rt, said_number(v, "src"), said_small(v, "w"), said_small(v, "h"))
+        _ => {}
+    }
+}
+
+/// Error names a page may see. Anything else the window says becomes an `OperationError`.
+priv fn rtc_error(mut rt: js.Runtime, v: std.json.Value) -> js.Value {
+    let said = said_text(v, "error")
+    let message = said_text(v, "message")
+    if said == "TypeError" { return rt.type_error(message).v }
+    let known = said is "NotAllowedError" | "NotFoundError" | "NotReadableError" | "OverconstrainedError" | "AbortError" | "SecurityError"
+        | "InvalidStateError" | "InvalidAccessError" | "InvalidModificationError" | "OperationError" | "NotSupportedError" | "SyntaxError" | "UnknownError"
+    let name: str = if known { said } else { "OperationError" }
+    win_error(mut rt, name, message).v
+}
+
+priv fn rtc_done(mut rt: js.Runtime, v: std.json.Value) {
+    let id = said_small(v, "req")
+    let i = rt.host.platform.realm.rtc.asks.find_index({ a => a.id == id }) ?? return
+    let a = rt.host.platform.realm.rtc.asks.remove(i) ?? return
+    rtc_gone(mut rt.host, RTC_ASK, id.to_u64())
+    if !said_true(v, "ok") {
+        let e = rtc_error(mut rt, v)
+        rtc_settle(mut rt, a, false, e)
+        return
+    }
+    let made = try rtc_answer(mut rt, a, v)
+    if made.is_err() { let top = frame_top(rt.host, rt.host.at); rtc_refuse_tracks(mut rt.host, top, v) }
+    match made {
+        .Ok(x) => rtc_settle(mut rt, a, true, x)
+        .Err(e) => rtc_settle(mut rt, a, false, e.v)
+    }
+}
+
+priv fn rtc_answer(mut rt: js.Runtime, a: RtcAsk, v: std.json.Value) -> js.Value fails { js.Throw } {
+    match a.want {
+        .Offer | .Answer => description_value(mut rt, if a.want is .Offer { .Offer } else { .Answer }, said_text(v, "sdp"))
+        .Local | .Remote => {
+            let kind = RTCSdpType.parse(said_text(v, "type")) ?? a.kind
+            peer_described(mut rt, a.peer, a.want is .Local, kind, said_text(v, "sdp"))
+            js.UNDEFINED
+        }
+        .Candidate => js.UNDEFINED
+        .Stats => {
+            let list = if v.get_view("stats") is .Some(x) { x.encode() } else { "[]" }
+            stats_report(mut rt, list)?
+        }
+        .Media => captured_stream(mut rt, a.mic, a.cam, v)?
+        .Devices => {
+            let list: Vec<js.Value> = []
+            if v.get_view("devices") is .Some(all) {
+                for i in 0..std.num.min(all.len(), 64) {
+                    let .Some(d) = all.at_view(i) else { continue }
+                    let kind = said_text(d, "kind")
+                    if !(kind is "audioinput" | "videoinput" | "audiooutput") { continue }
+                    list.push(device_info(mut rt, said_text(d, "device"), kind, said_text(d, "label"), said_text(d, "group")))
+                }
+            }
+            rt.new_array(list)
+        }
+    }
+}

@@ -127,7 +127,7 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   avoids freezing unrelated windows without an independent clock.
 - **Screenshots** in WebP are lossless; a `quality` below 100 only coarsens colours.
 - **Refused with an error**: vision deficiencies, automatic dark mode, sensors, idle state, page scales other than 1, pausing in the debugger.
-- **Missing**: targets for cross-site frames (they stay in the page's target), prerendering, DevTools windows, installed web apps, WebMCP, WebRTC, WebTransport.
+- **Missing**: targets for cross-site frames (they stay in the page's target), prerendering, DevTools windows, installed web apps, WebMCP, WebTransport. WebRTC is there only for the macOS window, which passes `--webrtc` and answers `Page.bloodscapeRtc`.
 - `Browser.getVersion` says `Chrome/151` because both libraries read a version there. The `User-Agent` stays the engine's own.
 
 ## Blocking requests at startup

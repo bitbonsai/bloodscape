@@ -1,0 +1,321 @@
+namespace net
+
+test "reverse_domain_key reverses labels with trailing dot and normalizes case" {
+    assert reverse_domain_key("doubleclick.com") == .Some(std.bytes.of_str("com.doubleclick."))
+    assert reverse_domain_key("STATS.DoubleClick.COM.") == .Some(std.bytes.of_str("com.doubleclick.stats."))
+    assert reverse_domain_key("  a.b.c.example.org  ") == .Some(std.bytes.of_str("org.example.c.b.a."))
+    assert reverse_domain_key("").is_none()
+    assert reverse_domain_key("127.0.0.1").is_none()
+    assert reverse_domain_key("[::1]").is_none()
+    assert reverse_domain_key("bad..example.com").is_none()
+    assert reverse_domain_key("bad/host.com").is_none()
+}
+
+test "blocklist defaults to disabled and matches exact host, subdomains, and rejects non-matching suffix when enabled" {
+    let b = Blocklist.empty()
+    assert !b.is_enabled()
+    assert b.add_domain("doubleclick.com")
+    assert b.add_domain("google-analytics.com")
+    assert b.len() == 2
+
+    // Disabled by default: nothing matches until explicitly enabled
+    assert !b.matches_host("doubleclick.com")
+    assert !b.should_block("stats.doubleclick.com", "example.com", .Script)
+
+    b.set_enabled(true)
+    assert b.is_enabled()
+
+    // Exact match (case-insensitive and trailing root dot)
+    assert b.matches_host("doubleclick.com")
+    assert b.matches_host("DOUBLECLICK.COM.")
+    assert b.matches_host("google-analytics.com")
+
+    // Subdomains at any depth
+    assert b.matches_host("stats.doubleclick.com")
+    assert b.matches_host("a.b.c.stats.doubleclick.com")
+    assert b.matches_host("ssl.google-analytics.com")
+
+    // Non-matching suffix (must NOT match partial labels)
+    assert !b.matches_host("notdoubleclick.com")
+    assert !b.matches_host("mydoubleclick.com")
+    assert !b.matches_host("doubleclick.com.evil.org")
+    assert !b.matches_host("example.com")
+    assert !b.matches_host("127.0.0.1")
+    assert !b.matches_host("")
+}
+
+test "same-site first-party subresources on listed domains are allowed while cross-site requests are blocked" {
+    let b = Blocklist.builtin()
+    b.set_enabled(true)
+
+    // Listed companies' own sites load their own scripts/APIs/CDNs cleanly (PSL same-site)
+    assert !b.should_block("cdn.mixpanel.com", "mixpanel.com", .Script)
+    assert !b.should_block("api.mixpanel.com", "app.mixpanel.com", .Fetch)
+    assert !b.should_block("www.newrelic.com", "www.newrelic.com", .Script)
+    assert !b.should_block("one.newrelic.com", "newrelic.com", .Style)
+    assert !b.should_block("app.segment.com", "app.segment.com", .Fetch)
+    assert !b.should_block("app.hotjar.com", "hotjar.com", .Script)
+    assert !b.should_block("www.criteo.com", "criteo.com", .Image)
+    assert !b.should_block("app.amplitude.com", "amplitude.com", .Xhr)
+
+    // The exact same tracker hosts ARE blocked when embedded cross-site
+    assert b.should_block("cdn.mixpanel.com", "news.example.com", .Script)
+    assert b.should_block("api.mixpanel.com", "shop.example.org", .Fetch)
+    assert b.should_block("www.newrelic.com", "news.example.com", .Script)
+    assert b.should_block("app.segment.com", "news.example.com", .Fetch)
+    assert b.should_block("app.hotjar.com", "news.example.com", .Script)
+    assert b.should_block("www.criteo.com", "news.example.com", .Image)
+    assert b.should_block("app.amplitude.com", "news.example.com", .Xhr)
+
+    // Cross-site between two different listed companies is still blocked
+    assert b.should_block("cdn.mixpanel.com", "hotjar.com", .Script)
+}
+
+test "per-site allowlist bypass (shields_off) and main document exemption" {
+    let b = Blocklist.builtin()
+    b.set_enabled(true)
+
+    // Subresource blocked by default when enabled
+    assert b.should_block("stats.doubleclick.net", "news.example.com", .Script)
+    assert b.should_block("www.google-analytics.com", "news.example.com", .Fetch)
+    // Main document navigation never blocked
+    assert !b.should_block("doubleclick.net", "", .Document)
+    assert !b.should_block("doubleclick.net", "news.example.com", .Document)
+
+    // Disable shields for example.com (covers subdomains too)
+    assert b.disable_for_site("example.com")
+    assert b.is_site_allowed("example.com")
+    assert b.is_site_allowed("news.example.com")
+    assert !b.is_site_allowed("notexample.com")
+
+    assert !b.should_block("stats.doubleclick.net", "example.com", .Script)
+    assert !b.should_block("stats.doubleclick.net", "news.example.com", .Script)
+    // Other sites still protected
+    assert b.should_block("stats.doubleclick.net", "other.org", .Script)
+
+    // Re-enable shields
+    assert b.enable_for_site("example.com")
+    assert !b.is_site_allowed("news.example.com")
+    assert b.should_block("stats.doubleclick.net", "news.example.com", .Script)
+
+    // Global toggle
+    b.set_enabled(false)
+    assert !b.should_block("stats.doubleclick.net", "other.org", .Script)
+    b.set_enabled(true)
+    assert b.should_block("stats.doubleclick.net", "other.org", .Script)
+}
+
+test "per-page blocked counter increments and resets cleanly" {
+    let b = Blocklist.builtin()
+    assert b.page_blocked_count() == 0
+    b.record_blocked()
+    b.record_blocked()
+    assert b.page_blocked_count() == 2
+    b.reset_page_count()
+    assert b.page_blocked_count() == 0
+}
+
+test "hosts file and EasyList parsing enforces option allowlist and honors @@ exceptions" {
+    // Accepted rules
+    assert parse_filter_rule("0.0.0.0 ads.example.com") == .Some(.Block(["ads.example.com"]))
+    assert parse_filter_rule("0.0.0.0 one.example two.example") == .Some(.Block(["one.example", "two.example"]))
+    assert parse_filter_rule("127.0.0.1\ttracker.example.org # inline comment") == .Some(.Block(["tracker.example.org"]))
+    assert parse_filter_rule(":: telemetry.example.net") == .Some(.Block(["telemetry.example.net"]))
+    assert parse_filter_rule("||pixel.example.io^") == .Some(.Block(["pixel.example.io"]))
+    assert parse_filter_rule("||metrics.example.dev^$$third-party") == .Some(.Block(["metrics.example.dev"]))
+    assert parse_filter_rule("||metrics2.example.dev^$$3p") == .Some(.Block(["metrics2.example.dev"]))
+    assert parse_filter_rule("bare-tracker.example.com") == .Some(.Block(["bare-tracker.example.com"]))
+    assert parse_filter_rule("@@||good.example.com^") == .Some(.Allow("good.example.com"))
+    assert parse_filter_rule("@@||good2.example.com^$$third-party") == .Some(.Allow("good2.example.com"))
+
+    // Rejected: rules with domain=, popup, resource types, or unknown options must NEVER widen to global blocks
+    for ignored in [
+        ""
+        "   "
+        "# comment line"
+        "! EasyList comment"
+        "[Adblock Plus 2.0]"
+        "||cloudfront.net^$$third-party,domain=bad.example"
+        "||github.com^$$popup"
+        "||metrics.example.dev^$$third-party,script"
+        "||cdn.example.net^$$image"
+        "||cdn.example.net^$$unknownopt"
+        "||cdn.example.net^$$"
+        "@@||example.com^$$domain=other.example"
+        "@@||example.com/path"
+        "example.com##.ad-banner"
+        "example.com#@#.ad-banner"
+        "example.com#?#.ad-banner"
+        "||example.com/ads/banner.js"
+        "||*.example.com^"
+        "/^https?:\\/\\/ads\\./"
+        "0.0.0.0 localhost"
+        "127.0.0.1 localhost.localdomain"
+        "0.0.0.0 192.168.1.1"
+        "notadomain"
+    ] {
+        assert parse_filter_rule(ignored).is_none()
+    }
+
+    // from_lines + add_rules: honors @@||host^ exceptions (both before and after block rule)
+    let b = Blocklist.from_lines([
+        "! Title: Custom"
+        "0.0.0.0 custom-ad.test multi-ad.test"
+        "127.0.0.1 localhost"
+        "||tracker.custom.test^$$third-party"
+        "||cloudfront.net^$$third-party,domain=bad.example"
+        "||github.com^$$popup"
+        "||good.example^"
+        "@@||good.example^"
+        "@@||sub.custom-ad.test^"
+        "custom.test##.banner"
+    ])
+    b.set_enabled(true)
+    assert b.matches_host("custom-ad.test")
+    assert b.matches_host("multi-ad.test")
+    assert b.matches_host("tracker.custom.test")
+    // @@||good.example^ cancels ||good.example^; @@||sub.custom-ad.test^ exempts subdomain
+    assert !b.matches_host("good.example")
+    assert !b.matches_host("a.good.example")
+    assert !b.matches_host("sub.custom-ad.test")
+    // Rejected option rules never entered the trie
+    assert !b.matches_host("cloudfront.net")
+    assert !b.matches_host("d1234.cloudfront.net")
+    assert !b.matches_host("github.com")
+    assert !b.matches_host("localhost")
+
+    // add_rules appends onto an existing blocklist
+    let more = b.add_rules("||extra.example^\n0.0.0.0 custom-ad.test\n")
+    assert more == 1
+    assert b.matches_host("extra.example")
+}
+
+test "builtin blocklist has zero false positives on core web origins, CDNs, fonts, video SDKs, and auth" {
+    let b = Blocklist.builtin()
+    b.set_enabled(true)
+    assert b.len() >= 75
+
+    // Major trackers ARE blocked
+    for blocked in [
+        "doubleclick.net"
+        "pagead2.googlesyndication.com"
+        "www.google-analytics.com"
+        "www.googletagmanager.com"
+        "pixel.facebook.com"
+        "static.hotjar.com"
+        "cdn.taboola.com"
+        "widgets.outbrain.com"
+        "sb.scorecardresearch.com"
+        "api.segment.io"
+        "api2.amplitude.com"
+    ] {
+        assert b.matches_host(blocked)
+    }
+
+    // Core web origins, CDNs, fonts, video players, and auth/login flows must NEVER be blocked
+    for safe in [
+        "github.com"
+        "api.github.com"
+        "avatars.githubusercontent.com"
+        "raw.githubusercontent.com"
+        "github.githubassets.com"
+        "google.com"
+        "www.google.com"
+        "accounts.google.com"
+        "oauth2.googleapis.com"
+        "www.googleapis.com"
+        "imasdk.googleapis.com"
+        "fonts.googleapis.com"
+        "fonts.gstatic.com"
+        "ssl.gstatic.com"
+        "apple.com"
+        "appleid.apple.com"
+        "idmsa.apple.com"
+        "icloud.com"
+        "cloudflare.com"
+        "cdnjs.cloudflare.com"
+        "challenges.cloudflare.com"
+        "cdn.jsdelivr.net"
+        "unpkg.com"
+        "fastly.net"
+        "akamaihd.net"
+        "cloudfront.net"
+        "d1234.cloudfront.net"
+        "s3.amazonaws.com"
+        "stripe.com"
+        "js.stripe.com"
+        "auth0.com"
+        "login.microsoftonline.com"
+        "facebook.com"
+        "www.facebook.com"
+        "connect.facebook.net"
+        "twitter.com"
+        "x.com"
+        "linkedin.com"
+        "reddit.com"
+        "wikipedia.org"
+        "en.wikipedia.org"
+        "mozilla.org"
+        "developer.mozilla.org"
+        "localhost"
+        "127.0.0.1"
+    ] {
+        assert !b.matches_host(safe)
+    }
+}
+
+test "Io gate respects enabled flag, shields_off, same-site, and increments blocked_count" {
+    provide { std.sys.Host } {
+        let events = std.sync.Channel.unbounded<Event>()
+        let to = events.sink()
+        let boot = std.sync.Channel.unbounded<Boot>()
+        defer {
+            to.release()
+            events.release()
+            std.sync.Channel.close_drain(move boot, { move b => b.release() })
+        }
+        let io = io_open(Config {}, to, boot)?
+        defer io.close()
+
+        // Disabled by default: tracker is NOT blocked and count stays 0
+        assert !io.is_blocklist_enabled()
+        assert !io.blocks_ad_tracker("stats.doubleclick.net", "https://example.com/p", "", .Script)
+        assert io.blocked_count() == 0
+
+        // Enable blocking: cross-site tracker is blocked and count increments
+        io.set_blocklist_enabled(true)
+        assert io.blocks_ad_tracker("stats.doubleclick.net", "https://example.com/p", "", .Script)
+        assert io.blocked_count() == 1
+
+        // Same-site on a listed company is allowed and does not increment count
+        assert !io.blocks_ad_tracker("cdn.mixpanel.com", "https://app.mixpanel.com/dash", "", .Script)
+        assert io.blocked_count() == 1
+
+        // Per-site shields_off bypasses blocking for that site, shields_on restores it
+        assert io.shields_off("example.com")
+        assert !io.blocks_ad_tracker("stats.doubleclick.net", "https://sub.example.com/p", "", .Script)
+        assert io.blocked_count() == 1
+        assert io.shields_on("example.com")
+        assert io.blocks_ad_tracker("stats.doubleclick.net", "https://sub.example.com/p", "", .WebSocket)
+        assert io.blocked_count() == 2
+
+        let id = ReqId { raw: 42 }
+        let tracker = "https://stats.doubleclick.net/ad"
+        let top = "https://example.com/"
+        io.job_start(id, Request { url: tracker.clone(), top: top.clone(), dest: .Script })
+        assert events.try_recv() is .Ok(.Failed { kind: .Blocked, .. })
+        let j = io.job_place(Job { id, req: Request { url: top.clone(), top: top.clone(), dest: .Image },
+            url: std.url.parse(top)?, method: "GET", phase: .Waiting, end_ns: std.u64.MAX })
+        assert !io.job_head(j, 302, "Found", [Header { name: "location", value: tracker }], "http/1.1")
+        assert events.try_recv() is .Ok(.Failed { kind: .Blocked, .. })
+        io.command(.WsOpen { id, inspect: false, url: "wss://stats.doubleclick.net/", protocols: [], origin: "https://doubleclick.net", top })
+        assert events.try_recv() is .Ok(.Failed { kind: .Blocked, .. })
+        assert io.blocked_count() == 5 && io.open == 0 && io.lookups.is_empty_linear() && io.sockets.is_empty()
+
+        assert io.shields_off("example.com")
+        io.command(.BeginPage { id, previous: 0, config: Config {} })
+        assert io.blocked_count() == 0 && !io.is_blocklist_enabled()
+        io.set_blocklist_enabled(true)
+        assert io.blocks_ad_tracker("stats.doubleclick.net", "https://example.com/", "", .Script)
+    }
+}

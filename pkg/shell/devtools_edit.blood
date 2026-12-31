@@ -677,11 +677,127 @@ pub enum HtmlInk { Text, Tag, Attr, Value, Mark, Comment }
 @derive(Copy, Eq, Show)
 pub enum HtmlMode { Text, Tag, Comment }
 
-/// Colours one line of markup.
+/// Maximum line byte length to syntax-highlight. Longer lines (e.g. minified bundles) fall back
+/// to a single plain span so rendering stays 120 fps.
+pub const SYNTAX_MAX_LINE_BYTES: u64 = 1024
+
+/// Maximum number of spans emitted per highlighted line.
+pub const SYNTAX_MAX_SPANS: u64 = 48
+
+/// Canonicalises a `syntax.Tone` to the colour bucket drawn by DevTools so neighbouring spans
+/// sharing the same colour merge into one text node.
+priv fn canonical_syntax_tone(tone: syntax.Tone) -> syntax.Tone {
+    match tone {
+        .Keyword => .Keyword
+        .StringLit => .StringLit
+        .Number | .Constant => .Number
+        .Type | .Function => .Function
+        .Comment | .Operator | .Punctuation => .Comment
+        _ => .Plain
+    }
+}
+
+/// Merges neighbouring same-colour spans and, if more than `max_spans` remain, collapses the
+/// remainder into one trailing `.Plain` span so no text is ever dropped.
+priv fn compact_syntax_spans(spans: Vec<(syntax.Tone, str)>, max_spans: u64) -> Vec<(syntax.Tone, str)> {
+    let merged: Vec<(syntax.Tone, str)> = []
+    for (tone, txt) in spans {
+        if txt == "" { continue }
+        let canon = canonical_syntax_tone(tone)
+        if !merged.is_empty() && merged[merged.len() - 1].0 == canon {
+            let last = merged.len() - 1
+            merged[last].1.push(txt)
+        } else {
+            merged.push((canon, txt.clone()))
+        }
+    }
+    if max_spans == 0 || merged.len() <= max_spans { return merged }
+    let out: Vec<(syntax.Tone, str)> = []
+    let keep = max_spans - 1
+    for i in 0..keep { out.push((merged[i].0, merged[i].1.clone())) }
+    let rest = ""
+    for i in keep..merged.len() { rest.push(merged[i].1) }
+    out.push((.Plain, move rest))
+    out
+}
+
+priv fn highlight_syntax_line_raw(language: str, line: str) -> Vec<(syntax.Tone, str)> {
+    let out: Vec<(syntax.Tone, str)> = []
+    if line == "" { return out }
+    if line.len() > SYNTAX_MAX_LINE_BYTES {
+        out.push((.Plain, line.clone()))
+        return out
+    }
+    let lx = syntax.start(language)
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lx, line, mut spans)
+    for sp in spans {
+        if sp.start < sp.end && sp.end <= line.len() {
+            out.push((sp.tone, line[sp.start..sp.end].clone()))
+        }
+    }
+    if out.is_empty() { out.push((.Plain, line.clone())) }
+    out
+}
+
+/// Tokenizes a single line with `pkg/syntax` (`language`: `"js"`, `"generic"`, `"json"`, etc.)
+/// into colour-merged `(syntax.Tone, str)` spans bounded to `SYNTAX_MAX_SPANS` without dropping
+/// text. Lines longer than `SYNTAX_MAX_LINE_BYTES` fall back to one `.Plain` span.
+pub fn highlight_syntax_line(language: str, line: str) -> Vec<(syntax.Tone, str)> {
+    compact_syntax_spans(highlight_syntax_line_raw(language, line), SYNTAX_MAX_SPANS)
+}
+
+priv fn highlight_css_value_raw(line: str) -> Vec<(syntax.Tone, str)> {
+    if line == "" { return [] }
+    if line.len() > SYNTAX_MAX_LINE_BYTES { return [(.Plain, line.clone())] }
+    let raw = highlight_syntax_line_raw("generic", line)
+    let out: Vec<(syntax.Tone, str)> = []
+    for i in 0..raw.len() {
+        let (tone, text) = raw[i]
+        if tone == .Comment && text.starts_with("#") {
+            // `generic` treats `#...` to EOL as a comment; split the `#hex` token so trailing
+            // tokens like `!important` still lex cleanly.
+            let end = 1u64
+            while end < text.len() && !is_space(text.byte(end)) && text.byte(end) != 44 && text.byte(end) != 41 { end += 1 }
+            out.push((.Constant, text[0..end].clone()))
+            if end < text.len() {
+                let tail: str = text[end..].clone()
+                for (st, sx) in highlight_css_value_raw(tail) { out.push((st, sx.clone())) }
+            }
+            continue
+        }
+        let refined: syntax.Tone = if text.starts_with("!") || (i > 0 && raw[i - 1].1 == "!" && text == "important") {
+            .Keyword
+        } else if tone == .Plain && i + 1 < raw.len() && raw[i + 1].1.starts_with("(") {
+            .Function
+        } else {
+            tone
+        }
+        out.push((refined, text.clone()))
+    }
+    out
+}
+
+/// Highlights a CSS value or selector snippet using `pkg/syntax` (`"generic"` lexer) with
+/// CSS-aware refinements (`#hex`, numbers+units, functions, strings, `!important`), colour
+/// merging, and both `SYNTAX_MAX_LINE_BYTES` and `SYNTAX_MAX_SPANS` tail-preserving guards.
+pub fn highlight_css_value(line: str) -> Vec<(syntax.Tone, str)> {
+    compact_syntax_spans(highlight_css_value_raw(line), SYNTAX_MAX_SPANS)
+}
+
+/// Colours one line of markup. Oversized lines (> `SYNTAX_MAX_LINE_BYTES`) fall back to a single
+/// plain/comment span so huge minified HTML lines never stall rendering.
 pub fn highlight_html(line: str, mut mode: HtmlMode) -> Vec<(HtmlInk, str)> {
     let out: Vec<(HtmlInk, str)> = []
-    let i = 0u64
     let n = line.len()
+    if n == 0 { return out }
+    if n > SYNTAX_MAX_LINE_BYTES {
+        let ink: HtmlInk = if mode == .Comment { .Comment } else { .Text }
+        if mode == .Comment && (try line.find_from("-->", 0)) is .Ok(_) { mode = .Text }
+        out.push((ink, line.clone()))
+        return out
+    }
+    let i = 0u64
     while i < n {
         let from = i
         let c = line.byte(i)
@@ -1818,8 +1934,14 @@ priv fn draw_edit_styles(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, push: ui.St
     let quiet = v.style(ui.Style { font: mono(11.0), color: .Some(ink.quiet) })
     let brace = v.style(ui.Style { font: mono(12.0), color: .Some(t.muted) })
     let name = v.style(ui.Style { font: mono(12.0), color: .Some(ink.tag), hover_bg: .Some(t.border.with_alpha(0.5)), radius: 3.0, pad: ui.Insets { left: 4.0, right: 4.0 }, clip_children: true })
-    let value = v.style(ui.Style { font: mono(12.0), color: .Some(t.text), hover_bg: .Some(t.border.with_alpha(0.5)), radius: 3.0, pad: ui.Insets { left: 4.0, right: 4.0 }, clip_children: true })
+    let value_row = v.style(ui.Style { hover_bg: .Some(t.border.with_alpha(0.5)), radius: 3.0, pad: ui.Insets { left: 4.0, right: 4.0 }, clip_children: true })
     let dead = v.style(ui.Style { font: mono(12.0), color: .Some(t.subtle.with_alpha(0.55)), hover_bg: .Some(t.border.with_alpha(0.5)), radius: 3.0, pad: ui.Insets { left: 4.0, right: 4.0 }, clip_children: true })
+    let css_plain = v.style(ui.Style { font: mono(12.0), color: .Some(t.text) })
+    let css_kw = v.style(ui.Style { font: mono(12.0), color: .Some(ink.attr) })
+    let css_str = v.style(ui.Style { font: mono(12.0), color: .Some(ink.value) })
+    let css_num = v.style(ui.Style { font: mono(12.0), color: .Some(ink.amber) })
+    let css_fn = v.style(ui.Style { font: mono(12.0), color: .Some(ink.tag) })
+    let css_quiet = v.style(ui.Style { font: mono(12.0), color: .Some(ink.quiet) })
     let field = v.style(ui.Style { font: mono(12.0), color: .Some(t.text), bg: .Some(t.surface), radius: 3.0, border_w: 1.0, border: .Some(t.accent), pressed_border: .Some(t.accent), pad: ui.Insets { left: 3.0, right: 3.0 } })
     let box_on = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_BOLD), text_align: .Some(.Center), color: .Some(t.muted), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 3.0, border_w: 1.0, border: .Some(t.border), pad: ui.Insets.zero() })
     let dot = v.style(ui.Style { bg: .Some(ink.amber), radius: 3.0 })
@@ -1865,7 +1987,25 @@ priv fn draw_edit_styles(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, push: ui.St
                             v.describe_click_label("Pick a color")
                         }
                         if at == .Some(CellSide.Value) { draw_edit_cell(e, mut v, "value_in", "value", .Fill, field) }
-                        else { v.button_box("value", sanitize_devtools_text(d.value, 300), .Fill, .Fixed(18.0), if d.on { value } else { dead }, .DevToolsEdit(.Cell(Cell { block: b.id, ix: i, side: .Value }))) }
+                        else if !d.on { v.button_box("value", sanitize_devtools_text(d.value, 300), .Fill, .Fixed(18.0), dead, .DevToolsEdit(.Cell(Cell { block: b.id, ix: i, side: .Value }))) }
+                        else {
+                            let clean_val = sanitize_devtools_text(d.value, 300)
+                            let spans = highlight_css_value(clean_val)
+                            v.row("value", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, style: value_row }) { mut v =>
+                                v.on_click(.DevToolsEdit(.Cell(Cell { block: b.id, ix: i, side: .Value })))
+                                for k in 0..spans.len() {
+                                    let st = match spans[k].0 {
+                                        .Keyword => css_kw
+                                        .StringLit => css_str
+                                        .Number | .Constant => css_num
+                                        .Type | .Function => css_fn
+                                        .Comment | .Operator | .Punctuation => css_quiet
+                                        _ => css_plain
+                                    }
+                                    v.text("v$k", spans[k].1, st)
+                                }
+                            }
+                        }
                     }
                     if at == .Some(CellSide.Name) && !hints.is_empty() {
                         v.row("hints", ui.Box { h: .Fixed(22.0), align: .Center, gap: 4.0 }) { mut v =>

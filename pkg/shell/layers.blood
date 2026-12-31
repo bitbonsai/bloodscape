@@ -7,8 +7,8 @@
 namespace shell
 
 /// The texture slots of the compositor's frames, two for each pane: one for the page on show, one for the outgoing page of a Profile or
-/// Space switch.
-const LAYER_SLOTS: [u32; 4] = [14, 15, 16, 17]
+/// Space switch. The last two are for a Peek or a Drop.
+const LAYER_SLOTS: [u32; 6] = [14, 15, 16, 17, 18, 19]
 /// A frame of a 120 Hz screen.
 const LAYER_FRAME: u64 = 8_333_333
 /// Uploads come before the tree that uses them. The window waits for that this long before it draws anyway.
@@ -82,6 +82,7 @@ fn Browser.drop_layers(mut b: Browser) {
 
 fn Browser.crash_page(mut b: Browser) {
     if b.page.state is .Crashed { return }
+    b.end_call(b.page.session)
     let going = b.bound_for()
     // Reload opens this again. Where it was going may be the page's own word, as its history is.
     b.page.lost = if going != "" && !b.page.claims_file(going) { going } else { b.page.url.clone() }
@@ -107,7 +108,7 @@ fn Browser.hear_layers(mut b: Browser, move n: LayerNote) {
     if b.screen.is_none() { return }
     if n.bad {
         // Nobody else is there to blame when it doesn't say who it is.
-        let tab = if n.session == "" && b.held.is_empty() && b.beside.is_none() { b.tab } else { b.tab_of_session(n.session) }
+        let tab = if n.session == "" && b.held.is_empty() && b.beside.is_none() && b.over.is_none() { b.tab } else { b.tab_of_session(n.session) }
         let _ = b.at_tab(tab, { mut b => if b.page.state is .Live { b.crash_page() } })
         return
     }
@@ -170,6 +171,7 @@ pub struct LayerClock {
     /// Frames up to this one are of another page.
     floor: u64 = 0
     sent_at: u64 = 0
+    trim_at: u64 = 0
     /// Where the page was scrolled to in it.
     sent_y: f64 = 0.0
     /// Since when the textures are ahead of the tree, 0 when they fit it.
@@ -180,49 +182,17 @@ pub struct LayerClock {
     pub frames: u64 = 0
     /// The sizes of the last frames sent, by their number. One may come when the next already has another.
     sizes: [FrameSize; 4] = [FrameSize {}; 4]
-    /// Since when the page owes what `Scene.below_view` asks for, 0 when it is there.
-    short: u64 = 0
 }
 
 @derive(Copy)
-priv struct FrameSize { w: f32 = 0.0, h: f32 = 0.0, below: f32 = 0.0 }
-
-/// A page that takes longer than this for its new size is shown at that size as it is.
-const REFLOW_WAIT: u64 = 1_000_000_000
-/// Quicker than the slide, so that what has moved in the new layout isn't seen twice for long.
-priv const REFLOW_FADE: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
-
-/// The page on its way to another size while the sidebar or DevTools slides. Its picture stays at the old size, live, until the page
-/// has laid itself out anew. Then that picture stays in its slot, the other slot takes the new ones, and one fades into the other.
-/// Both keep to the middle and the top of the page area, where most pages have their text, so it stands still in the fade. A slide
-/// can need more height than either size has: `Scene.below_view`.
-@derive(Copy)
-pub struct Reflow {
-    /// The size the picture on show is drawn at until the page has its new layout, none when it has.
-    pub was: Option<View> = .None
-    /// When to stop waiting for that, 0 before the first step.
-    pub due: u64 = 0
-    /// The picture of the other size.
-    pub held: Option<HeldPage> = .None
-    /// It covers the newer one and fades out. Otherwise it lies beneath, and the newer one fades in over it. The wider one is
-    /// beneath, where it fills the page area on both sides of the other.
-    pub on_top: bool = false
-    /// The newer one is beneath and has just come, so it takes the first moments of the fade to be solid.
-    pub fills: bool = false
-    /// How much of the newer picture shows.
-    pub fade: DockSlide = DockSlide {}
-    /// The slots have changed, so frames sent before that are for the wrong one.
-    fence: bool = false
-}
-
-fn HeldPage.fits(p: HeldPage, v: View) -> bool { (p.w - v.w.to_f32()).abs() < 1.5 && (p.h - v.h.to_f32()).abs() < 1.5 }
+priv struct FrameSize { w: f32 = 0.0, h: f32 = 0.0 }
 
 /// The picture of the page on show, wherever it came from.
 fn Scene.picture(s: Scene) -> Option<HeldPage> { s.show_of().picture() }
 
 fn PaneShow.picture(p: PaneShow) -> Option<HeldPage> {
     let (w, h) = p.shown?
-    if p.layers_live { return .Some(HeldPage { slot: LAYER_SLOTS[p.pane * 2 + p.face], w, h, below: p.below }) }
+    if p.layers_live { return .Some(HeldPage { slot: LAYER_SLOTS[p.pane * 2 + p.face], w, h }) }
     if p.page_slot_live { .Some(HeldPage { slot: PAGE_SLOTS[p.pane * 2 + p.face], w, h }) } else { .None }
 }
 
@@ -232,165 +202,27 @@ fn Scene.page_slot(s: Scene) -> u32 { PAGE_SLOTS[s.pane * 2 + s.face] }
 
 /// Whether a layout of `w` by `h` CSS pixels is the page's for `v`.
 fn Scene.laid_out_for(s: Scene, w: f32, h: f32, v: View) -> bool {
-    let z = zoomed_view(v, s.browser.zoom_pct())
+    let z = if s.browser.device_on() { s.browser.device.view() } else { zoomed_view(v, s.browser.zoom_pct()) }
     (w - z.w.to_f32()).abs() < 1.0 && (h - z.h.to_f32()).abs() < 1.0
 }
 
-/// How solid the newer picture is.
-fn Reflow.opacity(r: Reflow) -> f32 {
-    if r.held.is_none() { 1.0 } else if !r.on_top { r.fade.part } else if r.fills { std.f32.min(1.0, r.fade.part * 4.0) } else { 1.0 }
-}
-
-/// The page has just been told another size than `was`.
-fn Scene.begin_reflow(mut s: Scene, was: View) {
-    let to = s.browser.view
-    // The slots are taken during a Profile or Space switch, and then nobody looks at the size.
-    if s.transition.active || was == to { return }
-    let live = s.picture()
-    if live.is_none() && s.reflow.held.is_none() { return }
-    if s.reflow.was.is_none() { s.reflow.was = .Some(was) }
-    s.reflow.due = 0
-    // Back to a size that still has its picture: the fade turns around with the slide. On to a third one it ends first.
-    if s.reflow.held is .Some(h) {
-        if h.fits(to) { s.reflow.fade.begin(.Closed) } else if live.is_some() { s.reflow.fade.begin(.Open) }
+/// Whether the page has shown itself at the size it was told last.
+fn Scene.has_landed(s: Scene) -> bool {
+    if s.browser.page.resizing { return false }
+    if s.browser.layer_cast && s.browser.screen is .Some(x) {
+        let .Some(i) = x.state.tree.scrolls.find_index({ p => p.id == 1 }) else { return false }
+        let port = x.state.tree.scrolls[i]
+        return s.laid_out_for(port.view_w, port.view_h, s.browser.view)
     }
+    let z = zoom_factor(s.browser.zoom_pct())
+    s.shown is .Some((w, h)) && s.laid_out_for(w / z, h / z, s.browser.view)
 }
 
-/// Whether the picture of a third size has to wait: two still fade, and there is no slot for another.
-fn Scene.fade_first(s: Scene) -> bool {
-    let to = s.browser.view
-    s.reflow.was.is_some() && s.reflow.fade.active && s.reflow.held is .Some(h) && !h.fits(to) && s.picture() is .Some(l) && !l.fits(to)
-}
-
-/// The next picture is the first of the new layout. The one on show stays where it is, and the next gets the other slot.
-fn Scene.turn_over(mut s: Scene) {
-    let to = s.browser.view
-    let live = s.picture()
-    let held = s.reflow.held
-    s.reflow.was = .None
-    s.reflow.due = 0
-    if live is .Some(l) && l.fits(to) { return }
-    let back = if held is .Some(h) { h.fits(to) } else { false }
-    if live.is_none() && !back {
-        // A size in between that never came to show. What is still on its way of it isn't for this one.
-        s.reflow.fence = true
-        if held is .Some(h) { s.reflow.on_top = h.w < to.w.to_f32(); s.reflow.fills = s.reflow.on_top }
-        return
-    }
-    s.face = 1 - s.face
-    s.reflow.fence = true
-    s.reflow.held = live
-    // A fade that ended just now has left its slot to this one.
-    s.spare_slot = false
-    if back && held is .Some(h) {
-        // The other slot has this size already. The two change places in the fade, not on the screen.
-        s.layers_live = h.slot == s.layer_slot()
-        s.page_slot_live = !s.layers_live
-        s.shown = .Some((h.w, h.h))
-        s.below = h.below
-        s.reflow.on_top = !s.reflow.on_top
-        s.reflow.fills = false
-        s.reflow.fade.part = 1.0 - s.reflow.fade.part
-        s.reflow.fade.speed = 0.0 - s.reflow.fade.speed
-        s.reflow.fade.begin(.Open)
-        // Nothing of the other one shows any more.
-        if live.is_none() || s.reflow.fade.part > 0.99 { s.drop_held() }
-        return
-    }
-    s.layers_live = false
-    s.page_slot_live = false
-    s.shown = .None
-    s.reflow.on_top = if live is .Some(l) { l.w < to.w.to_f32() } else { false }
-    s.reflow.fills = s.reflow.on_top
-    s.reflow.fade = DockSlide { part: 0.0, spring: REFLOW_FADE }
-}
-
-/// Begins the fade once the new layout has a picture.
-fn Scene.fade_in(mut s: Scene) {
-    let r = s.reflow
-    if r.held.is_some() && r.was.is_none() && !r.fade.active && s.picture().is_some() { s.reflow.fade.begin(.Open) }
-}
-
-fn Scene.step_reflow(mut s: Scene, now: u64) {
-    if s.reflow.was.is_some() {
-        if s.reflow.due == 0 { s.reflow.due = now + REFLOW_WAIT }
-        if now >= s.reflow.due { s.turn_over() }
-    }
-    if s.reflow.fade.step(now) && s.reflow.fade.goal is .Open { s.drop_held() }
-}
-
-/// The picture of the other size is out of sight, and its slot free.
-priv fn Scene.drop_held(mut s: Scene) {
-    if s.reflow.held.is_some() || s.reflow.fence { s.spare_slot = true }
-    s.reflow.held = .None
-    s.reflow.on_top = false
-    s.reflow.fills = false
-    s.reflow.fade = DockSlide {}
-}
-
-/// Another page, or another window size: what is held is of no use any more.
-fn Scene.end_reflow(mut s: Scene) {
-    s.drop_held()
-    s.reflow.was = .None
-    s.reflow.due = 0
-}
-
-/// The size of the compositor's next frame, for a page laid out at `w` by `h`. None while that is neither the old size nor
-/// the new one: the page was asked for more than one, and another layout is on its way.
-fn Scene.frame_view(mut s: Scene, w: f32, h: f32) -> Option<View> {
-    let to = s.browser.view
-    let .Some(was) = s.reflow.was else { return .Some(to) }
-    if s.laid_out_for(w, h, to) && !s.browser.page.resizing {
-        if s.fade_first() { return .None }
-        s.turn_over()
-        return .Some(to)
-    }
-    if s.laid_out_for(w, h, was) { .Some(was) } else { .None }
-}
-
-/// How much of the page a frame shows below a viewport of `v`, in whole points. From one edge to another the drawer leaves the page
-/// area taller than the page is before or after. The page keeps what is next to its viewport painted, and where it ends its
-/// background goes on. Enough for the whole slide, so that frames don't change their size on the way.
-fn Scene.below_view(s: Scene, v: View) -> f32 {
-    let room = if s.browser.devtools.slide.active { s.body().h } else { s.page_rect().h }
-    std.f32.max(0.0, room.floor() - v.h.to_f32())
-}
-
-/// Whether the page's tiles go down to `down` CSS pixels under the top of its viewport, or to its end. After a new layout those in the
-/// viewport come first, and the ones below moments later.
-fn reaches(c: compositor.Compositor, down: f32) -> bool {
-    let .Some(i) = c.tree.scrolls.find_index({ s => s.id == 1 }) else { return true }
-    let r = c.tree.scrolls[i]
-    let y = if c.offset(1) is .Some(o) { o.y.to_f32() } else { 0.0 }
-    let end = std.f32.min(y + down, r.max_y + r.view_h) - 1.0
-    let any = false
-    for l in c.tree.layers {
-        if l.scroll != 1 || !(l.content is .Texture { .. }) { continue }
-        if l.bounds.y + l.bounds.h >= end { return true }
-        any = true
-    }
-    !any
-}
-
-/// Whether a frame can wait for that. Not for long: the page may have no room for them.
-fn LayerClock.waits_below(mut k: LayerClock, there: bool, now: u64) -> bool {
-    if there { k.short = 0; return false }
-    if k.short == 0 { k.short = now }
-    now < k.short + LAYER_BATCH
-}
-
-/// Whether the page area and the pictures of the page may differ in size, as something slides or fades.
-fn Scene.reflows(s: Scene) -> bool { s.moves(s.reflow) }
-fn Scene.moves(s: Scene, r: Reflow) -> bool { s.side.active || s.browser.devtools.slide.active || r.was.is_some() || r.held.is_some() }
-
-/// How far right of the page area's left edge a picture `w` wide begins: in the middle while the page changes its size.
-fn Scene.picture_x(s: Scene, w: f32) -> f32 { s.middle(s.page_rect().w, s.reflow, w) }
-fn Scene.middle(s: Scene, area_w: f32, r: Reflow, w: f32) -> f32 { if s.moves(r) { s.on_pixel((area_w - w) / 2.0) } else { 0.0 } }
-
-/// The same for the picture the person points at in a pane.
-fn Scene.pointer_x(s: Scene, k: Sight) -> f32 {
-    let r = k.show.reflow
-    if k.show.picture() is .Some(p) { s.middle(k.area.w, r, p.w) } else if r.held is .Some(h) { s.middle(k.area.w, r, h.w) } else { 0.0 }
+/// The size of the compositor's next frame. While the sidebar slides it is the widest the page gets on the way, and the window cuts
+/// it off: the frames keep one size, and beside a page that is still narrower is its own background.
+/// When Device Mode is active, renders at the emulated device dimensions and DPR.
+fn Scene.frame_view(s: Scene) -> View {
+    if s.browser.device_on() { s.browser.device.view() } else if s.side.active && !s.browser.in_over() { s.view_beside(0.0) } else { s.browser.view }
 }
 
 /// The time a frame drawn at `now` counts for. Timers wake a little late, so one that follows the last counts from
@@ -476,6 +308,7 @@ fn draw_layers(mut s: compositor.Screen, mut k: LayerClock, w: u32, h: u32, scal
             k.sent = t
             k.waits = true
             k.sent_at = frame_slot(k.sent_at, now)
+            k.trim_at = now + 2_000_000_000
             k.sent_y = if s.state.offset(1) is .Some(o) { o.y } else { 0.0 }
             false
         }
@@ -501,7 +334,7 @@ fn rest_layers(mut s: compositor.Screen, mut k: LayerClock, again: bool, now: u6
 }
 
 /// Feeds the compositor, draws what is due and shows what the GPU has finished. True when the window must redraw.
-fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compositor.Metal, media.AV, ui.WindowHost, ui.MacUnsafeHost } {
+fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compositor.Metal, media.AV, Calls, ui.WindowHost, ui.MacUnsafeHost } {
     let .Some(s) = std.mem.replace(mut w.scene.browser.screen, .None) else { return false }
     let changed = false
     let k = w.scene.layer_clock
@@ -510,23 +343,19 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
     let reset = begin.is_some() || w.scene.browser.layer_notes.any({ n => n.clears })
     let fed = feed_layers(mut s, mut k, begin, std.mem.take(mut w.scene.browser.layer_notes), now)
     let wake: u64 = 0
-    if reset || fed.broken || w.scene.browser.gone != "" { w.scene.browser.stop_media(); w.scene.end_reflow() }
-    if !fed.broken && w.scene.browser.gone == "" { wake = w.scene.browser.tick_media(mut s, now) }
-    let port = s.state.tree.scrolls.find_index({ x => x.id == 1 })
-    let (tw, th): (f32, f32) = if port is .Some(i) { (s.state.tree.scrolls[i].view_w, s.state.tree.scrolls[i].view_h) } else { (0.0, 0.0) }
-    let next = w.scene.frame_view(tw, th)
-    // A frame of the old size that comes late must not land among the new ones.
-    if std.mem.replace(mut w.scene.reflow.fence, false) { k.fence() }
-    let v = next ?? w.scene.browser.view
-    let z = zoom_factor(w.scene.browser.zoom_pct())
+    if reset || fed.broken || w.scene.browser.gone != "" { w.scene.browser.stop_media() }
+    if !fed.broken && w.scene.browser.gone == "" {
+        wake = w.scene.browser.tick_media(mut s, now)
+        let next = w.scene.browser.draw_calls(mut s, now)
+        if next != 0 && (wake == 0 || next < wake) { wake = next }
+    }
+    let v = w.scene.frame_view()
+    let z = if w.scene.browser.device_on() { 1.0 } else { zoom_factor(w.scene.browser.zoom_pct()) }
     let pw = (v.w.to_f32() * v.scale).round().to_u32()
-    let below = w.scene.below_view(v)
-    // Each frame of the slide asks again, so this needs no timer of its own.
-    if next.is_some() && k.waits_below(below == 0.0 || reaches(s.state, (v.h.to_f32() + below) / z), now) && w.scene.browser.devtools.slide.active { next = .None }
-    let ph = ((v.h.to_f32() + below) * v.scale).round().to_u32()
+    let ph = (v.h.to_f32() * v.scale).round().to_u32()
     let sent = k.sent
-    let again = !fed.broken && next.is_some() && draw_layers(mut s, mut k, pw, ph, v.scale * z, now)
-    if k.sent != sent { k.sizes[k.sent % 4] = FrameSize { w: v.w.to_f32(), h: v.h.to_f32(), below } }
+    let again = !fed.broken && draw_layers(mut s, mut k, pw, ph, v.scale * z, now)
+    if k.sent != sent { k.sizes[k.sent % 4] = FrameSize { w: v.w.to_f32(), h: v.h.to_f32() } }
     let layer_slot = w.scene.layer_slot()
     if s.gpu.surface() is .Some(f) && k.takes(f.turn) {
         let ok = false
@@ -536,7 +365,6 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
             w.scene.layers_live = true
             let size = k.sizes[f.turn % 4]
             w.scene.shown = .Some((size.w, size.h))
-            w.scene.below = size.below
             w.scene.scroll_y = k.sent_y
             w.scene.browser.page.scroll_y = k.sent_y
             took = .Some(k.sent_y)
@@ -546,7 +374,6 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
     // Nothing new took its place.
     if fed.unbind || k.expired(now) {
         k.stale = 0
-        w.scene.end_reflow()
         if w.scene.layers_live {
             let _ = w.runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(layer_slot) is .Some(slot) { sh.clear_external(slot) } })
             w.scene.layers_live = false
@@ -557,9 +384,11 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
     // The page has a clock of its own for the ends of its animations.
     s.state.finished.clear()
     w.scene.layer_at = rest_layers(mut s, mut k, again, now)
-    // Nothing is drawn until the page sends its next layout, and that wakes the window.
-    if next.is_none() && !k.waits && !s.owes() { w.scene.layer_at = k.stale }
     if wake != 0 && (w.scene.layer_at == 0 || wake < w.scene.layer_at) { w.scene.layer_at = wake }
+    if w.scene.layer_at == 0 && k.trim_at != 0 && now >= k.trim_at {
+        s.gpu.trim()
+        k.trim_at = 0
+    }
     w.scene.layer_clock = k
     w.scene.browser.screen = .Some(move s)
     for a in fed.acks { w.scene.browser.shown(a) }

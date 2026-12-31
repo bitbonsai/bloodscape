@@ -1,0 +1,210 @@
+/// What shows through the glass of Settings, the palette, sheets, toasts, DevTools, Peek and Drop: the page behind it, blurred by the
+/// compositor with the radius the person chose. Each piece of glass lies on a bed, which is its part of one blurred picture of the window.
+///
+/// The picture is there while an overlay is open and is drawn again only when something behind it changes. Without an overlay there is no
+/// picture, no surface and no timer.
+///
+/// Only pages that come as layers can be in it. Over a PDF or an article the glass has the blur of `pkg/ui`, which has one fixed width.
+namespace shell
+
+/// The texture slot of the picture, after those of `LAYER_SLOTS`.
+const GLASS_SLOT: u32 = 20
+/// Below this radius the page is sharp enough to be read through the glass, so that gets denser.
+priv const SOFT_FROM: f32 = 6.0
+/// The surfaces of the picture that aren't needed go back when nothing has changed for this long.
+priv const GLASS_REST: u64 = 500_000_000
+
+/// What the window keeps of it.
+pub struct GlassBed {
+    back: Option<compositor.Backdrop> = .None
+    /// The picture is in its slot, so beds can be drawn.
+    pub live: bool = false
+    /// When there is something to do again, 0 for when something comes.
+    pub at: u64 = 0
+    /// The turn in the slot, and when the window must show it at the latest, 0 when it does.
+    bound: u64 = 0
+    due: u64 = 0
+    trim_at: u64 = 0
+    /// The GPU wouldn't. It isn't asked again before all overlays have closed.
+    off: bool = false
+    /// Where the sheet was laid out: only the layout knows its height.
+    pub sheet: Option<ui.Rect> = .None
+}
+
+/// Whether there is glass over the page now.
+pub fn Scene.has_glass(s: Scene) -> bool {
+    s.palette.open || s.sheet.is_some() || s.settings.open || s.has_over() || s.browser.devtools.open || s.browser.toast != "" || s.browser.active_download.is_some()
+}
+
+/// How much sharper than a real blur the page behind the glass is, from 0 to 1.
+pub fn sharpness(blur: f32) -> f32 { 1.0 - std.f32.clamp(blur / SOFT_FROM, 0.0, 1.0) }
+
+priv fn ink_of(c: ui.Color) -> compositor.Ink {
+    compositor.Ink.rgba(ui.linear_to_srgb_u8(c.r), ui.linear_to_srgb_u8(c.g), ui.linear_to_srgb_u8(c.b), 255)
+}
+
+priv fn box_of(r: ui.Rect) -> compositor.Box4 { compositor.Box4 { x: r.x, y: r.y, w: r.w, h: r.h } }
+
+/// A pane as it is behind the glass, none for one whose page the compositor doesn't have.
+priv fn page_behind(p: PaneShow, page: Page, trouble: str, area: ui.Rect) -> Option<compositor.BehindPage> {
+    if trouble != "" || page.pdf.is_some() || page.reader.is_some() { return .None }
+    let none = compositor.BehindPage { area: box_of(area) }
+    let .Some(x) = p.picture() else { return .Some(none) }
+    if !p.layers_live { return .None }
+    .Some(compositor.BehindPage { w: x.w, h: x.h, turn: p.layer_clock.bound, ..none })
+}
+
+/// The panes behind the glass, none without glass, without a blur, or when one has something that only `pkg/ui` can blur.
+priv fn Scene.pages_behind(s: Scene) -> Option<[compositor.BehindPage; 2]> {
+    if !s.has_glass() || !(s.look.blur > 0.0) || !(s.wide > 0.0) || s.glass.off || s.browser.screen.is_none() || s.browser.gone != "" || s.browser.device_on() { return .None }
+    let out: [compositor.BehindPage; 2] = [compositor.BehindPage {}; 2]
+    out[0] = page_behind(s.show_of(), s.browser.page, s.trouble(), s.page_rect())?
+    if s.browser.beside is .Some(p) {
+        let (left, right) = pane_split(s.body())
+        out[1] = page_behind(p.show, p.held.page, trouble_of(s.browser.gone, p.held.page, p.held.failure), if s.browser.on_right { left } else { right })?
+    }
+    .Some(out)
+}
+
+/// What the glass has to show, none when the compositor has nothing to do for it.
+pub fn Scene.behind_glass(s: Scene) -> Option<compositor.Behind> {
+    let pages = s.pages_behind()?
+    let c = s.chrome()
+    .Some(compositor.Behind {
+        w: s.wide, h: s.high, scale: if s.scale > 0.0 { s.scale } else { 1.0 }, top: ink_of(c.top), bottom: ink_of(c.bottom), blur: s.look.blur, pages
+        card: compositor.Round { rect: box_of(s.body()), radii: compositor.Corners.all(s.look.round(.Page)) }, paper: ink_of(palette_of(s.theme).bg)
+    })
+}
+
+/// Whether the picture is on its way. It takes a frame, in which the glass hides what is still sharp.
+fn Scene.awaits_glass(s: Scene) -> bool { !s.glass.live && s.pages_behind().is_some() }
+
+/// How much of `pkg/ui`'s own blur the glass needs: all where there can't be a picture.
+fn Scene.own_frost(s: Scene) -> f32 { if s.glass.live || !(s.look.blur > 0.0) || s.awaits_glass() { 0.0 } else { 1.0 } }
+
+/// Keeps the blurred picture up with what is behind the glass, and lets go of all of it without any. True when the window must redraw.
+fn Scene.turn_glass(mut s: Scene, mut runner: ui.app.Runner<WindowId, Msg>, now: u64) -> bool needs { compositor.Metal, ui.WindowHost, ui.MacUnsafeHost } {
+    let want = s.behind_glass()
+    if !s.has_glass() { s.glass.off = false }
+    let .Some(b) = want else { return s.drop_glass(mut runner) }
+    let g = std.mem.replace(mut s.glass.back, .None)
+    if g.is_none() && s.browser.screen is .Some(x) { g = compositor.Backdrop.open(x) }
+    let .Some(k) = move g else { s.glass.off = true; return false }
+    let wait: u64 = 0
+    if b != k.asked {
+        let sizes: [(u32, u32); 2] = [(0, 0); 2]
+        if b.pages[0].turn != 0 && s.browser.screen is .Some(x) { sizes[0] = k.lend(0, x) }
+        if b.pages[1].turn != 0 && s.browser.beside is .Some(p) && p.screen is .Some(x) { sizes[1] = k.lend(1, x) }
+        match k.draw(b, sizes, now) {
+            .Turn(_) => s.glass.trim_at = now + GLASS_REST
+            .Busy => wait = now + 1_000_000
+            .Failed => { s.glass.back = .Some(move k); let was = s.drop_glass(mut runner); s.glass.off = true; return was }
+        }
+    }
+    let changed = false
+    if k.screen.gpu.surface() is .Some(f) && f.turn > s.glass.bound {
+        let ok = false
+        let _ = runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(GLASS_SLOT) is .Some(slot) { ok = sh.bind_external(slot, .Surface, f.object, true) } })
+        if ok {
+            s.glass.bound = f.turn
+            // The first one is waited for. A page that moves brings a redraw of its own soon, which takes the picture along.
+            if s.glass.live { s.glass.due = now + LAYER_FRAME } else { s.glass.live = true; changed = true }
+        }
+    }
+    if s.glass.due != 0 && now >= s.glass.due { changed = true }
+    if s.glass.bound < k.sent { wait = now + 1_000_000 } else if s.glass.trim_at != 0 && now >= s.glass.trim_at { k.screen.gpu.trim(); s.glass.trim_at = 0 }
+    s.glass.at = if wait != 0 { wait } else if s.glass.due != 0 && !changed { s.glass.due } else { s.glass.trim_at }
+    s.glass.back = .Some(move k)
+    changed
+}
+
+/// The window is drawn again, so it shows the newest picture.
+fn Scene.glass_shown(mut s: Scene) { s.glass.due = 0 }
+
+/// Frees the picture. True when it showed.
+fn Scene.drop_glass(mut s: Scene, mut runner: ui.app.Runner<WindowId, Msg>) -> bool needs { compositor.Metal, ui.WindowHost } {
+    let .Some(k) = std.mem.replace(mut s.glass.back, .None) else { return false }
+    let was = s.glass.live
+    let _ = runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(GLASS_SLOT) is .Some(slot) { sh.clear_external(slot) } })
+    k.close()
+    s.glass = GlassBed { sheet: s.glass.sheet }
+    was
+}
+
+// ---- Beds
+
+/// Where Settings are in the window now.
+fn Scene.settings_rect(s: Scene) -> ui.Rect {
+    let (wide, high) = s.window_size()
+    ui.Rect { x: wide - s.settings_shown(), y: SETTINGS_GAP, w: s.settings_width(), h: std.f32.max(0.0, high - SETTINGS_GAP * 2.0) }
+}
+
+/// A line of `w` by `TOAST_H` at the foot of the page, `up` above what DevTools takes of it.
+priv fn Scene.toast_rect(s: Scene, w: f32, up: f32) -> ui.Rect {
+    let area = s.page_rect()
+    let over = s.drawer_over(area)
+    ui.Rect { x: area.x + over.left + (area.w - over.left - over.right - w) / 2.0, y: area.y + area.h - over.bottom - TOAST_GAP - up - TOAST_H, w, h: TOAST_H }
+}
+
+/// The part of the blurred picture that is behind `r`, in its shape, with the glass's own colour on it. The glass is drawn right after.
+fn draw_bed(s: Scene, mut v: ui.View<Msg>, key: str, r: ui.Rect, radii: ui.CornerRadii, tint: Option<Chrome>) {
+    if !s.glass.live || !(r.w > 0.0) || !(r.h > 0.0) { return }
+    let .Some(slot) = ui.ExternalSlot.new(GLASS_SLOT) else { return }
+    let (wide, high) = s.window_size()
+    // Something larger in the middle of something small is as far out on both sides. Room on one side moves it to where the window begins.
+    let (across, down) = (2.0 * r.x + r.w - wide, 2.0 * r.y + r.h - high)
+    let room: fn(f32) -> f32 = { x => std.f32.max(0.0, x) }
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: room(r.x), top: room(r.y) } }) { mut v =>
+        v.decorative()
+        v.stack("bed", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { overlay: true, blocks_input: false, radii: .Some(radii), clip_children: true }) }) { mut v =>
+            v.col("down", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                v.spacer("above", .Fill, .Fixed(room(0.0 - down)))
+                v.row("across", ui.Box { w: .Fill, h: .Fixed(high), justify: .Center }) { mut v =>
+                    v.spacer("before", .Fixed(room(0.0 - across)), .Fill)
+                    v.image_styled("page", ui.Size { w: wide, h: high }, ui.ImageId.external(slot), ui.StyleId.none())
+                    v.spacer("after", .Fixed(room(across)), .Fill)
+                }
+                v.spacer("below", .Fill, .Fixed(room(down)))
+            }
+            if tint is .Some(c) { v.rect("tint", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: c.glass, to: c.glass_low, vertical: true }) }) }) }
+        }
+    }
+}
+
+priv fn round(r: f32) -> ui.CornerRadii { ui.CornerRadii { tl: r, tr: r, br: r, bl: r } }
+
+/// For what lies in the page's card: DevTools, and the toasts.
+fn draw_page_beds(s: Scene, mut v: ui.View<Msg>) {
+    if !s.glass.live { return }
+    let dock = s.browser.devtools.dock
+    if s.browser.devtools.open {
+        // Round where the card is.
+        let r = s.look.round(.Page)
+        let (top, bottom, left, right) = (!(dock is .Bottom), !(dock is .Top), !(dock is .Right), !(dock is .Left))
+        let at: fn(bool, bool, f32) -> f32 = { a, b, r => if a && b { r } else { 0.0 } }
+        draw_bed(s, mut v, "bed_devtools", dock_rect(s.body(), dock, s.drawer_shown()), ui.CornerRadii { tl: at(top, left, r), tr: at(top, right, r), br: at(bottom, right, r), bl: at(bottom, left, r) }, .None)
+    }
+    let c = s.sheet_chrome(false)
+    if s.browser.toast != "" {
+        let w = toast_width(mut v, s.browser.toast)
+        draw_bed(s, mut v, "bed_toast", s.toast_rect(w, 0.0), round(s.look.round(.Toast)), .Some(c.clone()))
+    }
+    if s.browser.active_download is .Some(d) {
+        let w = toast_width(mut v, format_download_status(d)) + TOAST_CLOSE
+        draw_bed(s, mut v, "bed_download", s.toast_rect(w, if s.browser.toast != "" { TOAST_H + 8.0 } else { 0.0 }), round(s.look.round(.Toast)), .Some(c))
+    }
+}
+
+fn draw_over_bed(s: Scene, mut v: ui.View<Msg>) {
+    if s.browser.over is .Some(o) { draw_bed(s, mut v, "bed_over", s.over_rect(o.mode), round(s.look.round(.Dialog)), .Some(s.sheet_chrome(s.browser.devtools.open, o.mode is .Peek))) }
+}
+
+/// For the palette or the sheet, whichever is open.
+fn draw_sheet_bed(s: Scene, mut v: ui.View<Msg>) {
+    let at = if s.palette.open { Option.Some(s.palette_rect()) } else { s.glass.sheet }
+    if at is .Some(r) { draw_bed(s, mut v, "bed_sheet", r, round(s.look.round(.Dialog)), .Some(s.sheet_chrome(s.browser.devtools.open || s.has_over(), true))) }
+}
+
+fn draw_settings_bed(s: Scene, mut v: ui.View<Msg>) {
+    draw_bed(s, mut v, "bed_settings", s.settings_rect(), round(s.look.round(.Drawer)), .Some(s.sheet_chrome(s.browser.devtools.open)))
+}

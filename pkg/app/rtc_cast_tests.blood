@@ -1,0 +1,116 @@
+namespace app
+
+priv fn call_cdp(webrtc: bool) -> Cdp {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig { webrtc }, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://call.test/" })
+    c.sess.push(PageSess { ix: 1, sid: "", page: true })
+    move c
+}
+
+priv fn rtc_sent(mut c: Cdp) -> str { std.text.join(rtc_texts(mut c), "\n") }
+
+/// The texts for the window among all that was written. Nothing goes there past the browser process.
+priv fn rtc_texts(mut c: Cdp) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = std.slice.to_vec(c.tx.view_of())
+    c.tx.clear()
+    let at: u64 = 0
+    while at + FRAME_HEAD <= all.len() {
+        let end = at + 4 + std.bytes.load_u32_le(all, at).to_u64()
+        let body = std.text.from_utf8_lossy(all[at + FRAME_HEAD..end])
+        assert !body.contains("Page.bloodscapeRtc")
+        if all[at + 4] == FRAME_CTL {
+            let v = std.json.Value.parse(body) ?? .Null
+            if j_str(v, "op") == "rtc" { assert body.len() < 4_194_304; out.push(j_str(v, "text")) }
+        }
+        at = end
+    }
+    out
+}
+
+test "calls are for a local client that says so, and only on macOS" {
+    let mac = std.os.target() is .MacOs
+    assert cdp_config(["--remote-debugging-pipe", "--webrtc"], "")?.page.webrtc == mac
+    assert !cdp_config(["--remote-debugging-pipe"], "")?.page.webrtc
+    assert (try cdp_config(["serve", "--cdp", "--webrtc"], "")).is_err()
+    assert page_options_of(CdpPageConfig { webrtc: true }).webrtc && !page_options_of(CdpPageConfig {}).webrtc
+}
+
+test "what a page wants of a call goes out without a screencast, and its pictures get a slot with one" {
+    let c = call_cdp(true)
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false, webrtc: true })
+    defer p.close()
+    let _ = p.set_content("<video id=v autoplay></video>", "https://call.test/")
+    flush_rtc(mut c, mut p)
+    assert rtc_sent(mut c) == ""
+    let _ = p.evaluate("navigator.mediaDevices.getUserMedia({video: true}).then(s => v.srcObject = s), 0")?
+    flush_rtc(mut c, mut p)
+    let asked = rtc_sent(mut c)
+    assert asked.contains("\"page\":1") && asked.contains("\"op\":\"media\"")
+    let said = std.json.Value.parse("""
+        {"page":1,"events":[{"ev":"done","req":1,"ok":true,"tracks":[{"src":5,"kind":"video","label":"Cam","device":"d"}]},{"ev":"size","src":5,"w":320,"h":240}]}
+    """) ?? .Null
+    rtc_said(mut c, mut p, said)?
+    p.host.enter(0)
+    p.host.sync_media()
+    c.casts.push(Cast { session: 1, jpeg: false, quality: 80, most: 3, layers: LayerCast { enabled: true, epoch: 1 } })
+    stream_cast(mut c, mut p)
+    let slot = compositor.MAX_TEXTURES
+    assert c.casts[0].layers.media.len() == 1 && c.casts[0].layers.media[0].w == 320 && c.casts[0].layers.replan
+    assert rtc_sent(mut c).contains("\"op\":\"view\",\"slot\":$slot,\"src\":5")
+    // A file's player beside it leaves the slot alone.
+    media_cast(mut c, p.host)
+    stream_cast(mut c, mut p)
+    assert c.casts[0].layers.media.len() == 1 && rtc_sent(mut c) == ""
+    // In the background nobody looks, and the call goes on.
+    c.casts.clear()
+    flush_rtc(mut c, mut p)
+    let hidden = rtc_sent(mut c)
+    assert hidden.contains("\"op\":\"view\",\"slot\":$slot,\"src\":0") && !hidden.contains("\"op\":\"stop\"")
+    let _ = p.evaluate("v.srcObject.getTracks()[0].stop(), 0")?
+    flush_rtc(mut c, mut p)
+    assert rtc_sent(mut c).contains("\"op\":\"stop\",\"src\":5")
+}
+
+test "a lot at once goes out in texts of about a megabyte, in order, and waits for the client" {
+    let c = call_cdp(true)
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false, webrtc: true })
+    defer p.close()
+    let _ = p.set_content("<p>x", "https://call.test/")
+    c.sess[0].page = false
+    let _ = p.evaluate("var a = new RTCPeerConnection(), sdp = String.fromCharCode(34).repeat(200000); for (let i = 0; i < 12; i++) a.setRemoteDescription({type: 'offer', sdp: sdp + i}).catch(() => 0); 0")?
+    flush_rtc(mut c, mut p)
+    assert c.tx.is_empty()
+    c.sess[0].page = true
+    flush_rtc(mut c, mut p)
+    let texts = rtc_texts(mut c)
+    assert texts.len() == 4
+    let next: u64 = 0
+    for t in texts {
+        assert t.len() < 1_048_576 + 524_288 && t.starts_with("{\"page\":1,\"ops\":[")
+        let ops = j_at(std.json.Value.parse(t) ?? .Null, "ops")
+        for i in 0..ops.len() {
+            let .Some(op) = ops.at_view(i) else { continue }
+            if j_str(op, "op") != "remote" { continue }
+            assert j_str(op, "sdp").ends_with("\"$next")
+            next += 1
+        }
+    }
+    assert next == 12
+    flush_rtc(mut c, mut p)
+    assert c.tx.is_empty()
+}
+
+test "without calls the command is unknown and nothing is said" {
+    let c = call_cdp(false)
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>x", "https://call.test/")
+    assert (try rtc_said(mut c, mut p, .Null)).is_err()
+    flush_rtc(mut c, mut p)
+    assert c.tx.is_empty() && c.views.is_empty()
+}

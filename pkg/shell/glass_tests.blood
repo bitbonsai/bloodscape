@@ -1,0 +1,152 @@
+namespace shell
+
+/// A page of one colour that the compositor has drawn, as the page on show of `s`.
+priv fn with_page(mut s: Scene) needs { compositor.Metal } {
+    let x = compositor.Screen.open()
+    let all = compositor.Box4 { w: 916.0, h: 805.0 }
+    x.state.commit(compositor.Tree { layers: [compositor.Layer { id: 1, bounds: all, content: .Solid(compositor.Ink.rgba(200, 40, 40, 255)) }] })
+    assert x.draw(916, 805, 1.0, 1) is .Some(.Turn(_)) && x.gpu.wait() > 0
+    s.browser.screen = .Some(move x)
+    s.shown = .Some((916.0, 805.0))
+    s.layers_live = true
+    s.layer_clock.bound = 1
+}
+
+priv fn close_page(mut s: Scene) needs { compositor.Metal } { if std.mem.replace(mut s.browser.screen, .None) is .Some(x) { x.close() } }
+
+test "the blur is a radius from 0 to 36, 9 at first, and what is behind the glass has just that" {
+    let r = Dial.Blur.range()
+    assert r.min == 0.0 && r.max == 36.0 && Look {}.blur == 9.0
+    assert sharpness(0.0) == 1.0 && sharpness(3.0) == 0.5 && sharpness(6.0) == 0.0 && sharpness(36.0) == 0.0
+    if !(std.os.target() is .MacOs) { return }
+    provide { compositor.Metal } {
+        let s = windowed()
+        with_page(mut s)
+        does(mut s, .Settings)
+        for px in [1.0f32, 9.0, 24.0, 36.0] {
+            does(mut s, .Turn { dial: .Blur, to: px, keep: false })
+            assert s.behind_glass() is .Some(b) && b.blur == px && b.w == s.wide && b.pages[0].turn == 1
+        }
+        // Sharp: nothing to draw, and none of `pkg/ui`'s blur either.
+        does(mut s, .Turn { dial: .Blur, to: 0.0, keep: false })
+        assert s.behind_glass().is_none() && s.own_frost() == 0.0
+        // As dense as with the page's own words behind it, and no denser from where they are gone.
+        let dense: Vec<f32> = []
+        for px in [0.0f32, 3.0, 6.0, 36.0] { does(mut s, .Turn { dial: .Blur, to: px, keep: false }); s.glass.live = true; dense.push(s.sheet_chrome(false).glass.a) }
+        assert dense[0] > dense[1] && dense[1] > dense[2] && dense[2] == dense[3]
+        s.glass.live = false
+        close_page(mut s)
+    }
+}
+
+test "only what the compositor has can be behind the glass, and pkg/ui blurs the rest" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { compositor.Metal } {
+        let s = windowed()
+        does(mut s, .Settings)
+        assert s.behind_glass().is_none() && s.own_frost() == 1.0
+        with_page(mut s)
+        // On its way there is neither, so the glass hides what is sharp.
+        assert s.behind_glass().is_some() && s.own_frost() == 0.0 && s.sheet_chrome(false).glass.a >= GLASS_SHARP
+        // A picture from before the compositor.
+        s.layers_live = false
+        s.page_slot_live = true
+        assert s.behind_glass().is_none() && s.own_frost() == 1.0
+        s.page_slot_live = false
+        // An empty pane is the card alone.
+        assert s.behind_glass() is .Some(b) && b.pages[0].turn == 0
+        close_page(mut s)
+    }
+}
+
+test "without glass over the page there is no picture, no surface and nothing to wake up for" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { compositor.Metal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host } {
+        let s = windowed()
+        with_page(mut s)
+        let runner = ui.app.Runner.open_headless<WindowId, Msg>()
+        defer runner.close()
+        runner.set_idle_wait_ms(1)
+        let _ = runner.next(mut s, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
+        for _ in 0u64..3 { assert !s.turn_glass(mut runner, std.perf.now_ns()) && s.glass.back.is_none() && s.glass.at == 0 && !s.glass.live }
+        for open in [Msg.Settings, .PaletteToggle, .Sheet(.Downloads)] {
+            does(mut s, open.clone())
+            assert s.has_glass()
+            let turns: u64 = 0
+            while !s.glass.live && turns < 500 {
+                if s.turn_glass(mut runner, std.perf.now_ns()) { s.glass_shown() }
+                std.sys.Clock.sleep(std.time.millis(1))
+                turns += 1
+            }
+            assert s.glass.live && s.glass.back is .Some(b) && b.sent == 1
+            // It draws nothing more while nothing changes, and then rests without a timer.
+            let now = std.perf.now_ns()
+            for i in 0u64..4 { let _ = s.turn_glass(mut runner, now + i * 400_000_000); s.glass_shown() }
+            assert s.glass.at == 0 && s.glass.back is .Some(b) && b.sent == 1
+            // A new frame of the page is something to blur.
+            s.layer_clock.bound += 1
+            let _ = s.turn_glass(mut runner, now + 2_000_000_000)
+            assert s.glass.at != 0 && s.glass.back is .Some(b) && b.sent == 2
+            if s.settings.open { s.settings = SettingsState {} } else if s.palette.open { does(mut s, .PaletteClose) } else { does(mut s, .SheetGone) }
+            assert !s.has_glass() && s.turn_glass(mut runner, now + 3_000_000_000)
+            assert s.glass.back.is_none() && s.glass.at == 0 && !s.glass.live && !s.turn_glass(mut runner, now + 3_000_000_000)
+        }
+        close_page(mut s)
+    }
+}
+
+priv fn as_one(a: ui.Rect, b: ui.Rect) -> bool { (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0 && (a.w - b.w).abs() < 1.0 && (a.h - b.h).abs() < 1.0 }
+
+/// Bed `key` is under `glass`, and the picture on it begins where the window does.
+priv fn lies(mut w: ui.Scene<Msg>, s: Scene, key: str, glass: ui.Id) {
+    step(mut w, s)
+    let bed = ui.key("root").child(key).child("bed")
+    let (.Some(b), .Some(g), .Some(page)) = (w.rect_of(bed), w.rect_of(glass), w.rect_of(bed.child("down").child("across").child("page"))) else { assert false; return }
+    let _ = dbg("$key bed ${b.x} ${b.y} ${b.w} ${b.h}, glass ${g.x} ${g.y} ${g.w} ${g.h}, page ${page.x} ${page.y} ${page.w} ${page.h}")
+    assert as_one(b, g) && as_one(page, ui.Rect { x: 0.0, y: 0.0, w: s.wide, h: s.high })
+}
+
+test "a bed takes nothing that is meant for the glass on it" {
+    let s = with_settings(.Appearance)
+    s.glass.live = true
+    let w = ui.Scene.open<Msg>(6_144, s.wide, s.high)
+    defer w.close()
+    let slider = settings_id().child("appearance").child("all").child("blur").child("grip")
+    assert tap(mut w, mut s, slider) && s.look.blur == 18.0
+    assert tap(mut w, mut s, settings_id().child("foot").child("done")) && s.settings.leaving()
+}
+
+test "each bed lies where its glass does, and shows the part of the window that is there" {
+    let s = windowed()
+    let w = ui.Scene.open<Msg>(6_144, s.wide, s.high)
+    defer w.close()
+    s.glass.live = true
+    does(mut s, .PaletteToggle)
+    let panel = ui.key("root").child("palette").child("at").child("panel")
+    lies(mut w, s, "bed_sheet", panel)
+    for query in ["z", "zoom", "qqqq"] {
+        does(mut s, .PaletteEdit(typed(s.palette.field, query)))
+        lies(mut w, s, "bed_sheet", panel)
+    }
+    does(mut s, .PaletteClose)
+    does(mut s, .Sheet(.Downloads))
+    step(mut w, s)
+    s.glass.sheet = w.rect_of(sheet_id())
+    lies(mut w, s, "bed_sheet", sheet_id())
+    does(mut s, .SheetGone)
+    does(mut s, .Settings)
+    // On its way in, too.
+    for part in [0.3f32, 1.0] { s.settings.slide.part = part; lies(mut w, s, "bed_settings", settings_id()) }
+    let _ = settle_settings(mut s)
+    s.settings = SettingsState {}
+    s.browser.say("Copied the address")
+    lies(mut w, s, "bed_toast", s.page_id().child("toast_overlay").child("toast"))
+    does(mut s, .DevToolsToggle)
+    let _ = settle_drawer(mut s)
+    lies(mut w, s, "bed_devtools", drawer_id())
+    lies(mut w, s, "bed_toast", s.page_id().child("toast_overlay").child("toast"))
+    // Without a picture there are none.
+    s.glass.live = false
+    step(mut w, s)
+    assert w.rect_of(ui.key("root").child("bed_toast")).is_none()
+}

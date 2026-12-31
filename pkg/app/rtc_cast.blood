@@ -1,0 +1,72 @@
+/// Calls of a page, for a client that makes them (`--webrtc`, which the macOS window passes). The page process has no
+/// socket for them, no camera and no microphone. What it wants it tells the browser process, which passes it to the client
+/// as `Page.bloodscapeRtc` with the origin that it knows itself. The client answers with the command of the same name.
+/// pkg/webrtc/WIRE.md has both.
+///
+/// It goes on without a screencast, so a call doesn't end when its tab goes to the background.
+namespace app
+
+/// Send what the scripts of this window asked for since the last time, in texts of about a megabyte.
+priv fn flush_rtc(mut c: Cdp, mut p: web.Page) {
+    // A popup's scripts can run before the client has turned the domain on. What they asked for waits until then.
+    if !c.config.webrtc || !c.wanted(.Page) { return }
+    // Nobody looks at the page: no pictures have to be decoded for it.
+    if !c.views.is_empty() && !(c.casts.len() == 1 && c.casts[0].layers.enabled) { show_streams(mut c, mut p.host, []) }
+    // Where the page is goes first: the browser process judges by it who asks.
+    sync_info(mut c, mut p)
+    while p.host.take_rtc(c.window) is .Some(text) { c.tell_front("{\"op\":\"rtc\",\"text\":${q(text)}}") }
+}
+
+/// `Page.bloodscapeRtc` from the client: `{"page":N,"events":[...]}`.
+priv fn rtc_said(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { CdpError } {
+    if !c.config.webrtc { fail unknown("Page.bloodscapeRtc") }
+    p.deliver_rtc(c.window, v)
+}
+
+/// A texture slot for each `<video>` that shows a stream, out of those that files don't use. The window puts the
+/// pictures there itself, so nothing but the slot's number crosses the pipe.
+priv fn stream_cast(mut c: Cdp, mut p: web.Page) {
+    if !c.config.webrtc { return }
+    let players = std.mem.take(mut c.casts[0].layers.media)
+    let changed = false
+    let k: u64 = 0
+    while k < players.len() {
+        let i = players[k].ix.to_u64()
+        let keep = players[k].src == 0 || i < p.host.html_api.media.len() && p.host.html_api.media[i].stream && p.host.html_api.media[i].doc == p.host.at
+            && p.host.html_api.media[i].active && p.host.html_api.media[i].generation == players[k].generation && p.host.html_api.media[i].live != 0
+        if keep { k += 1; continue }
+        let _ = try players.swap_remove(k)
+        changed = true
+    }
+    for i in 0u32..p.host.html_api.media.len().to_u32() {
+        let m: view web.HtmlMedia = p.host.html_api.media[i]
+        if !m.stream || m.doc != p.host.at || !m.active || m.live == 0 { continue }
+        let at = players.find_index { x => x.ix == i }
+        if at.is_none() {
+            let id = compositor.MAX_TEXTURES
+            while id >= compositor.FIRST_VIDEO && players.any({ x => x.id == id }) { id -= 1 }
+            if id < compositor.FIRST_VIDEO { continue }
+            players.push(MediaCast { ix: i, node: m.node.ix, id, generation: m.generation, src: m.live })
+            at = .Some(players.len() - 1)
+            changed = true
+        }
+        let j = at ?? continue
+        if players[j].src != m.live { players[j].src = m.live; changed = true }
+        if players[j].w != m.width || players[j].h != m.height { players[j].w = m.width; players[j].h = m.height; changed = true }
+    }
+    let shown: Vec<(u32, u64)> = []
+    for x in players { if x.src != 0 { shown.push((x.id, x.src)) } }
+    c.casts[0].layers.media = move players
+    if changed { c.casts[0].layers.replan = true }
+    show_streams(mut c, mut p.host, shown)
+    flush_rtc(mut c, mut p)
+}
+
+/// Tell the window which slot shows which source, where that changed.
+priv fn show_streams(mut c: Cdp, mut h: web.Host, shown: [(u32, u64)]) {
+    let before = std.mem.replace(mut c.views, shown.to_vec())
+    let changes: Vec<(u32, u64)> = []
+    for x in before { if !shown.any({ s => s.0 == x.0 }) { changes.push((x.0, 0)) } }
+    for s in shown { if !before.contains(s) { changes.push(s) } }
+    for x in changes { h.show_source(x.0, x.1) }
+}

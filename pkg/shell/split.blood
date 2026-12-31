@@ -23,13 +23,12 @@ pub struct PaneShow {
     pub page_slot_live: bool = false
     scroll_y: f64 = 0.0
     pub layers_live: bool = false
-    below: f32 = 0.0
     pub layer_at: u64 = 0
     pub layer_clock: LayerClock = LayerClock {}
     pub pdf_at: u64 = 0
     pub audio_at: u64 = 0
+    pub load: LoadBar = LoadBar {}
     face: u64 = 0
-    pub reflow: Reflow = Reflow {}
     spare_slot: bool = false
 }
 
@@ -89,24 +88,34 @@ fn Scene.trade_panes(mut s: Scene) {
 
 priv fn Scene.trade_show(mut s: Scene) {
     let .Some(p) = std.mem.replace(mut s.browser.beside, .None) else { return }
-    std.mem.swap(mut s.pane, mut p.show.pane)
-    std.mem.swap(mut s.shown, mut p.show.shown)
-    std.mem.swap(mut s.page_slot_live, mut p.show.page_slot_live)
-    std.mem.swap(mut s.scroll_y, mut p.show.scroll_y)
-    std.mem.swap(mut s.layers_live, mut p.show.layers_live)
-    std.mem.swap(mut s.below, mut p.show.below)
-    std.mem.swap(mut s.layer_at, mut p.show.layer_at)
-    std.mem.swap(mut s.layer_clock, mut p.show.layer_clock)
-    std.mem.swap(mut s.pdf_at, mut p.show.pdf_at)
-    std.mem.swap(mut s.audio_at, mut p.show.audio_at)
-    std.mem.swap(mut s.face, mut p.show.face)
-    std.mem.swap(mut s.reflow, mut p.show.reflow)
-    std.mem.swap(mut s.spare_slot, mut p.show.spare_slot)
+    s.trade_show_with(mut p.show)
     s.browser.beside = .Some(move p)
+}
+
+fn Scene.trade_show_with(mut s: Scene, mut p: PaneShow) {
+    std.mem.swap(mut s.pane, mut p.pane)
+    std.mem.swap(mut s.shown, mut p.shown)
+    std.mem.swap(mut s.page_slot_live, mut p.page_slot_live)
+    std.mem.swap(mut s.scroll_y, mut p.scroll_y)
+    std.mem.swap(mut s.layers_live, mut p.layers_live)
+    std.mem.swap(mut s.layer_at, mut p.layer_at)
+    std.mem.swap(mut s.layer_clock, mut p.layer_clock)
+    std.mem.swap(mut s.pdf_at, mut p.pdf_at)
+    std.mem.swap(mut s.audio_at, mut p.audio_at)
+    std.mem.swap(mut s.load, mut p.load)
+    std.mem.swap(mut s.face, mut p.face)
+    std.mem.swap(mut s.spare_slot, mut p.spare_slot)
 }
 
 fn Browser.trade_panes(mut b: Browser) {
     let .Some(p) = std.mem.replace(mut b.beside, .None) else { return }
+    b.trade_with(mut p)
+    b.on_right = !b.on_right
+    b.beside = .Some(move p)
+}
+
+/// Swaps the page in focus, and all that `Browser` has once for it, with that of `p`.
+fn Browser.trade_with(mut b: Browser, mut p: Beside) {
     b.trade(mut p.held)
     std.mem.swap(mut b.view, mut p.view)
     std.mem.swap(mut b.screen, mut p.screen)
@@ -121,8 +130,6 @@ fn Browser.trade_panes(mut b: Browser) {
     std.mem.swap(mut b.layer_begin, mut p.layer_begin)
     std.mem.swap(mut b.layer_ports, mut p.layer_ports)
     std.mem.swap(mut b.stale, mut p.stale)
-    b.on_right = !b.on_right
-    b.beside = .Some(move p)
 }
 
 /// Does `run` for the page beside. DevTools, the menu and Find are about the page in focus, so it finds none of them.
@@ -151,6 +158,7 @@ fn Browser.beside_says(b: Browser, session: str) -> bool { session != "" && b.be
 
 /// The page in focus stays on the screen, but the keyboard and DevTools leave it.
 priv fn Browser.leave_pane(mut b: Browser) {
+    b.device_exit()
     b.devtools_disable_domains()
     b.devtools.reset_tab_data()
     b.act(.Blur)
@@ -216,8 +224,8 @@ fn Browser.keep_beside_awake(mut b: Browser, secs: u64) {
 /// Opens the second pane, with the address bar ready for it.
 fn Scene.open_split(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     if s.browser.gone != "" || s.browser.beside.is_some() { return }
+    s.cancel_gestures()
     s.leave_find()
-    s.end_reflow()
     if s.transition.active {
         s.transition = ProfileTransition {}
         s.held = .None
@@ -248,6 +256,7 @@ fn Scene.close_split(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
 
 fn Scene.swap_panes(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     if s.browser.beside.is_none() { return }
+    s.cancel_gestures()
     s.browser.on_right = !s.browser.on_right
     // One may be a point wider than the other.
     s.fit_pages()
@@ -269,6 +278,7 @@ fn Scene.turn_to(mut s: Scene, right: bool) {
 /// Shows `tab`: in its pane when it has one, in the whole page area otherwise.
 fn Scene.show_tab(mut s: Scene, tab: u64, mut cmds: ui.Cmds<Msg>) {
     if s.browser.is_beside(tab) {
+        s.cancel_gestures()
         s.turn_to(!s.browser.on_right)
         s.focus_page(mut cmds)
         return
@@ -311,24 +321,30 @@ struct Sight {
     show: PaneShow
     trouble: str
     waits: bool
+    /// The page's own background, if the window knows it: what a pane has where the page's picture is still too small for it.
+    ground: Option<ui.Color> = .None
 }
 
 fn Scene.show_of(s: Scene) -> PaneShow {
     PaneShow {
-        pane: s.pane, shown: s.shown, page_slot_live: s.page_slot_live, scroll_y: s.scroll_y, layers_live: s.layers_live, below: s.below
-        layer_at: s.layer_at, layer_clock: s.layer_clock, pdf_at: s.pdf_at, audio_at: s.audio_at, face: s.face, reflow: s.reflow, spare_slot: s.spare_slot
+        pane: s.pane, shown: s.shown, page_slot_live: s.page_slot_live, scroll_y: s.scroll_y, layers_live: s.layers_live
+        layer_at: s.layer_at, layer_clock: s.layer_clock, pdf_at: s.pdf_at, audio_at: s.audio_at, load: s.load, face: s.face, spare_slot: s.spare_slot
     }
 }
 
 fn Scene.sight(s: Scene) -> Sight {
-    Sight { right: s.browser.on_right, area: s.page_rect(), show: s.show_of(), trouble: s.trouble(), waits: s.waits_for_page() }
+    Sight {
+        right: s.browser.on_right, area: s.page_rect(), show: s.show_of(), trouble: s.trouble(), waits: s.waits_for_page()
+        ground: ground_of(s.show_of(), s.browser.page, s.browser.screen, palette_of(s.theme).bg)
+    }
 }
 
 fn Scene.sight_beside(s: Scene, p: Beside) -> Sight {
-    let (left, right) = pane_split(s.page_area())
+    let (left, right) = pane_split(s.body())
     Sight {
         right: !s.browser.on_right, focus: false, area: if s.browser.on_right { left } else { right }, show: p.show
         trouble: trouble_of(s.browser.gone, p.held.page, p.held.failure), waits: waits_of(p.held.page, p.held.going)
+        ground: ground_of(p.show, p.held.page, p.screen, palette_of(s.theme).bg)
     }
 }
 
@@ -373,7 +389,7 @@ fn declare_beside(p: PaneShow, mut sh: ui.app.Shell<WindowId, Msg>) {
     if p.layer_at != 0 { sh.at("layers_beside", p.layer_at, .Frame) }
     if p.pdf_at != 0 { sh.at("pdf_beside", p.pdf_at, .Frame) }
     if p.audio_at != 0 { sh.at("audio_beside", p.audio_at, .Frame) }
-    if p.reflow.due != 0 { sh.at("reflow_beside", p.reflow.due, .Frame) }
+    if p.load.at != 0 { sh.at("load_beside", p.load.at, .Frame) }
 }
 
 // ---- What needs the window and the GPU
@@ -381,6 +397,8 @@ fn declare_beside(p: PaneShow, mut sh: ui.app.Shell<WindowId, Msg>) {
 /// Frees all that showed a pane which is gone, and opens a compositor for one that has just come.
 fn Shown.free_panes(mut w: Shown) needs { compositor.Metal, media.AV, Speakers, pdf.Native, ui.WindowHost } {
     for p in move std.mem.take(mut w.scene.browser.retired) {
+        // What it took goes back to the system once the window is at rest. The pane that stays may draw nothing that would bring that about.
+        w.scene.layer_clock.trim_at = std.perf.now_ns() + 2_000_000_000
         let pane = p.show.pane
         p.audio.close()
         for x in mut p.players { x.player.close() }
@@ -396,10 +414,16 @@ fn Shown.free_panes(mut w: Shown) needs { compositor.Metal, media.AV, Speakers, 
         if std.mem.replace(mut p.screen, .None) is .Some(s) { s.close() }
     }
     w.open_screen()
-    if w.scene.browser.beside.is_none() { return }
-    w.scene.trade_panes()
-    w.open_screen()
-    w.scene.trade_panes()
+    if w.scene.browser.beside.is_some() {
+        w.scene.trade_panes()
+        w.open_screen()
+        w.scene.trade_panes()
+    }
+    if w.scene.has_over() {
+        w.scene.trade_over()
+        w.open_screen()
+        w.scene.trade_over()
+    }
 }
 
 priv fn Shown.open_screen(mut w: Shown) needs { compositor.Metal } {
@@ -408,9 +432,10 @@ priv fn Shown.open_screen(mut w: Shown) needs { compositor.Metal } {
     if s.gpu.is_open() { w.scene.browser.screen = .Some(move s); w.scene.browser.layer_begin = true } else { s.close() }
 }
 
-/// Has the PDF of `pane` in `Shown.reader`, and that of the other out of the way.
+/// Has the PDF of `pane` in `Shown.reader`, and those of the others out of the way.
 fn Shown.reader_of(mut w: Shown, pane: u64) {
     if w.reader_pane == pane { return }
-    std.mem.swap(mut w.reader, mut w.other_reader)
+    std.mem.swap(mut w.reader, mut w.other_readers[w.reader_pane])
+    std.mem.swap(mut w.reader, mut w.other_readers[pane])
     w.reader_pane = pane
 }

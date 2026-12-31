@@ -1,0 +1,158 @@
+/// The pictures of an article in Reader Mode. The page's own process fetches them again, one at a time, with `Page.bloodscapeIcon` as for the site's
+/// icon: with the network, the Shields and the cookies of the tab's Profile, and mostly from its cache. What comes back is a stranger's: it is bounded
+/// before and after it is decoded, and made no larger than the text is wide. Nothing of it is kept once the article is gone.
+namespace shell
+
+/// The most pixels a picture may have before it is made small, and its sides after that.
+priv const MAX_PICTURE_PIXELS: u64 = 4_194_304
+const PICTURE_W: u32 = 1_280
+priv const PICTURE_H: u32 = 1_600
+/// Smaller ones are icons, avatars and lines.
+priv const LEAST_W: u32 = 120
+priv const LEAST_H: u32 = 60
+/// Pictures of one article, and the bytes of all that are in memory.
+const MAX_PICTURES: u64 = 40
+const MAX_PICTURE_BYTES: u64 = 50_331_648
+
+@derive(Copy, Eq, Show)
+pub enum PictureState { Waiting, Asked, Here, Missing }
+
+pub struct ReaderPicture {
+    pub article: u64
+    /// The block it stands for.
+    pub block: u64
+    pub url: str
+    pub state: PictureState = .Waiting
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// Its pixels, until the window has them.
+    rgba: Vec<u8> = []
+    pub image: ui.ImageId = ui.ImageId.none()
+}
+
+pub struct ReaderPictures {
+    pub all: Vec<ReaderPicture> = []
+    /// Changes with each picture that comes or doesn't.
+    pub serial: u64 = 0
+    asks: u64 = 0
+    gone: Vec<ui.ImageId> = []
+}
+
+fn ReaderPictures.bytes(p: ReaderPictures) -> u64 {
+    let n: u64 = 0
+    for x in p.all { n += x.w.to_u64() * x.h.to_u64() * 4 }
+    n
+}
+
+fn ReaderPictures.find(p: ReaderPictures, article: u64, block: u64) -> Option<u64> { p.all.find_index({ x => x.article == article && x.block == block }) }
+
+/// `url` if a picture of an article may come from there: a website, or a bounded one in the address itself.
+fn picture_address(url: str) -> Option<str> { if url.starts_with("data:") { icon_address(url) } else { validate_external_url(url) } }
+
+/// The picture in `bytes`, no larger than it is drawn. None for anything else, and for what is too small to be one of an article.
+pub fn decode_picture(bytes: [u8]) -> Option<image.Image> {
+    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES { return .None }
+    let caps = image.Caps { max_pixels: MAX_PICTURE_PIXELS }
+    let head = image.probe(bytes, caps)?
+    if !(head.format is .Png | .Jpeg | .Webp | .Gif) || head.w < LEAST_W || head.h < LEAST_H || head.w.to_u64() * head.h.to_u64() > MAX_PICTURE_PIXELS { return .None }
+    let out = image.decode(bytes, caps) catch { _ => return .None }
+    if out.w < LEAST_W || out.h < LEAST_H || out.pixels.len() != out.w.to_u64() * out.h.to_u64() * 4 { return .None }
+    let part = std.f32.min(1.0, std.f32.min(PICTURE_W.to_f32() / out.w.to_f32(), PICTURE_H.to_f32() / out.h.to_f32()))
+    if part >= 1.0 { return .Some(move out) }
+    (try image.resize(out, std.num.max((out.w.to_f32() * part).to_u32(), 1), std.num.max((out.h.to_f32() * part).to_u32(), 1))).ok()
+}
+
+/// The article `a` shows: its pictures are wanted.
+fn Browser.want_pictures(mut b: Browser, a: Article) {
+    for i in 0..a.blocks.len() {
+        if a.blocks[i].kind is .Picture { b.pictures.all.push(ReaderPicture { article: a.id, block: i, url: a.blocks[i].url.clone() }) }
+    }
+}
+
+/// Asks for the next picture of the article on show. The site's icon comes first: the page's process fetches one thing at a time.
+fn Browser.next_picture(mut b: Browser) {
+    let article = b.reading()
+    if article == 0 || b.pictures.all.is_empty() || b.page.picture_url != "" || b.page.icon_url != "" || !(b.page.state is .Live) || b.gone != "" { return }
+    let .Some(i) = b.pictures.all.find_index({ x => x.article == article && x.state is .Waiting }) else { return }
+    if b.pictures.bytes() >= MAX_PICTURE_BYTES { b.put_picture(i, .None); return }
+    let url = b.pictures.all[i].url.clone()
+    if url.starts_with("data:") { b.put_picture(i, if data_icon(url) is .Some(raw) { decode_picture(raw) } else { .None }); return }
+    b.pictures.all[i].state = .Asked
+    b.pictures.asks += 1
+    b.page.picture_url = url.clone()
+    b.page.picture_ask = b.pictures.asks
+    b.tell("Page.bloodscapeIcon", "{\"url\":${quoted(url)}}", .PictureAsked { ask: b.pictures.asks })
+}
+
+priv fn Browser.put_picture(mut b: Browser, i: u64, move p: Option<image.Image>) {
+    b.pictures.serial += 1
+    let .Some(x) = move p else { b.pictures.all[i].state = .Missing; return }
+    b.pictures.all[i].state = .Here
+    b.pictures.all[i].w = x.w
+    b.pictures.all[i].h = x.h
+    b.pictures.all[i].rgba = move x.pixels
+}
+
+/// A `Page.bloodscapeIcon` event for the picture that was asked for. False when it is about something else.
+fn Browser.picture_came(mut b: Browser, params: std.json.Value) -> bool {
+    let url = text_of(params, "url")
+    if url == "" || url != b.page.picture_url { return false }
+    b.page.picture_url = ""
+    let article = b.reading()
+    let .Some(i) = b.pictures.all.find_index({ x => x.article == article && x.state is .Asked && x.url == url }) else { return true }
+    let data = text_of(params, "data")
+    let raw = if data == "" || data.len() > MAX_ICON_BYTES * 4 / 3 + 4 { Option<Vec<u8>>.None } else { (try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)).ok() }
+    b.put_picture(i, if raw is .Some(x) { decode_picture(x) } else { .None })
+    true
+}
+
+/// The child couldn't even ask.
+fn Browser.picture_refused(mut b: Browser, ask: u64, failed: bool) {
+    if !failed || ask != b.page.picture_ask || b.page.picture_url == "" { return }
+    let url = std.mem.take(mut b.page.picture_url)
+    if b.pictures.all.find_index({ x => x.state is .Asked && x.url == url }) is .Some(i) { b.put_picture(i, .None) }
+}
+
+/// The page's process is to fetch something else now, which ends the picture that is on its way. It waits for its turn again.
+fn Browser.yield_picture(mut b: Browser) {
+    let url = std.mem.take(mut b.page.picture_url)
+    if url == "" { return }
+    for x in mut b.pictures.all { if x.state is .Asked && x.url == url { x.state = .Waiting } }
+}
+
+/// Lets go of the pictures of articles that don't show any more.
+fn Browser.trim_pictures(mut b: Browser) {
+    if b.pictures.all.is_empty() { return }
+    let here = b.reading()
+    let there: u64 = if b.beside is .Some(p) && p.held.page.reader is .Some(a) { a.id } else { 0 }
+    let i = b.pictures.all.len()
+    while i > 0 {
+        i -= 1
+        let article = b.pictures.all[i].article
+        if article == here || article == there { continue }
+        if !b.pictures.all[i].image.is_none() { b.pictures.gone.push(b.pictures.all[i].image) }
+        let _ = try b.pictures.all.remove(i)
+    }
+    if b.pictures.all.is_empty() { b.pictures.all = [] }
+}
+
+/// Asks for pictures, hands those that came to the window, and takes back those that are gone. True when it must redraw.
+fn Shown.turn_pictures(mut w: Shown) -> bool needs { ui.WindowHost } {
+    w.scene.browser.trim_pictures()
+    let was = w.scene.browser.pictures.serial
+    w.scene.browser.next_picture()
+    let p: view ReaderPictures = w.scene.browser.pictures
+    let changed = p.serial != was
+    if p.gone.is_empty() && !p.all.any({ x => !x.rgba.is_empty() }) { return changed }
+    let _ = w.runner.with_window(.Main, { mut sh =>
+        for id in std.mem.take(mut w.scene.browser.pictures.gone) { sh.release_image(id) }
+        for x in mut w.scene.browser.pictures.all {
+            if x.rgba.is_empty() { continue }
+            let rgba = std.mem.take(mut x.rgba)
+            x.image = sh.upload_image(rgba, x.w.to_u64(), x.h.to_u64())
+            if x.image.is_none() { x.state = .Missing }
+        }
+    })
+    w.scene.browser.pictures.serial += 1
+    true
+}
