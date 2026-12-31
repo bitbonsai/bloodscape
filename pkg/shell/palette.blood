@@ -1,5 +1,6 @@
-/// The Command Palette (`Cmd+K`): one field over the window that finds things to do with the page and the browser, and the open
-/// tabs, Spaces and Profiles to go to. Also what only it can do: screenshots, copies of the page, and clearing a site's data.
+/// The Command Bar (`Cmd+T`): one field over the window that opens an address or a search in a new tab, and finds the open tabs, Spaces
+/// and Profiles to go to and things to do with the page and the browser. Actions (`Cmd+Shift+P`, Tab or `/`) lists only the last. Also
+/// what only it can do: screenshots, copies of the page, and clearing a site's data.
 ///
 /// The list is made when it opens and when the person types. Closed, it holds nothing and draws nothing.
 namespace shell
@@ -14,11 +15,16 @@ priv const PALETTE_FOOT: f32 = 50.0
 priv const PALETTE_PAD: f32 = 8.0
 /// How long a toast stays.
 pub const TOAST_NS: u64 = 3_000_000_000
+/// Where words go that aren't an address, as in the UI Lab.
+priv const SEARCH_URL: str = "https://www.google.com/search?q="
 /// What is taken of a page without an article, in characters.
 priv const MAX_PAGE_TEXT: u64 = 2_000_000
 
 @derive(Copy, Eq)
 pub enum PaletteAct {
+    /// Opens the typed address in a new tab, or looks for the typed words there.
+    Visit
+    Search
     ShootView
     ShootPage
     CopyUrl
@@ -73,6 +79,8 @@ pub struct PaletteItem {
 
 pub struct PaletteState {
     pub open: bool = false
+    /// Only things to do.
+    pub actions: bool = false
     pub field: ui.TextField = ui.TextField {}
     /// What matches, the best first.
     pub hits: Vec<PaletteItem> = []
@@ -265,7 +273,7 @@ pub fn Scene.palette_items(s: Scene) -> Vec<PaletteItem> {
         action("Toggle Shields for This Site", "", "ads trackers privacy", .ShieldsSite)
         action("Toggle Shields Globally", "This Profile", "settings ads trackers privacy", .ShieldsGlobal)
         action("Show Shields Status", "", "blocked count ads trackers privacy", .ShieldsStatus)
-        action("Toggle DevTools", "Cmd+Opt+I", "inspect console network elements", .DevTools)
+        action("Toggle DevTools", "Cmd+K", "inspect console network elements", .DevTools)
         action("Toggle Mobile Device Mode", "Cmd+Shift+M", "device responsive mobile iphone ipad viewport emulator", .DeviceMode)
         action("Dock DevTools Bottom", "", "move drawer", .Dock(.Bottom))
         action("Dock DevTools Right", "", "move drawer", .Dock(.Right))
@@ -281,7 +289,7 @@ pub fn Scene.palette_items(s: Scene) -> Vec<PaletteItem> {
         }
         action("Reset Zoom", "Cmd+0", "100% actual size", .ZoomReset)
         action(if s.browser.beside.is_some() { "Close Split Pane" } else { "Split View: Open Right Pane" }, "Cmd+Shift+D", "split view side by side two pages", .Split)
-        action("New Tab", "Cmd+T", "open", .NewTab)
+        action("New Tab", "", "open empty blank", .NewTab)
         action("New Profile", "", "create add", .NewProfile)
         action("New Space", "", "create add", .NewSpace)
         action("Set as Default Browser", "", "settings default browser http https url handler system", .SetDefaultBrowser)
@@ -309,6 +317,48 @@ pub fn Scene.palette_items(s: Scene) -> Vec<PaletteItem> {
     out
 }
 
+/// Where the typed text leads, none for nowhere. An address the browser refuses isn't sent to the search: it may have a password in it.
+priv fn palette_goal(text: str) -> Option<(PaletteAct, str)> {
+    if read_address(text) is .Go { url } { return .Some((.Visit, url)) }
+    let words = text.trim()
+    if words == "" || words.len() > MAX_ADDRESS || typed_scheme(words.ascii_lower_str()) is "http" | "https" | "file" | "javascript" | "data" { return .None }
+    let url = SEARCH_URL.clone()
+    std.url.encode_component(mut url, words)
+    .Some((.Search, url))
+}
+
+/// Whether each typed word begins a word of `item`. Otherwise it was only found by letters here and there.
+priv fn fits_words(query: str, item: PaletteItem) -> bool {
+    let all = std.text.lower("${item.label} ${item.detail} ${item.also} ${item.kind}")
+    !std.text.lower(query.trim()).split(" ").any({ w => w != "" && exact_band_in(all, w) < 2 })
+}
+
+/// The lines for what is typed. An address goes first, after a tab that shows just that. A search goes after what has the words in it, and
+/// before what only has their letters, so that Enter doesn't do something nobody asked for.
+priv fn Scene.palette_hits(s: Scene) -> Vec<PaletteItem> {
+    let text = s.palette.field.value.clone()
+    let all = s.palette_items()
+    let actions = s.palette.actions
+    if actions || text.trim() == "" {
+        all.retain { x => (x.kind == "Action") == actions }
+        return palette_find(move all, text)
+    }
+    let .Some((act, url)) = palette_goal(text) else { return palette_find(move all, text) }
+    let line = action(text.trim(), if act == .Visit { "Open in new tab" } else { "Search Google" }, "", act)
+    if act == .Search {
+        let hits = palette_find(move all, text)
+        let at = hits.find_index({ x => !fits_words(text, x) }) ?? hits.len()
+        let _ = try hits.insert(at, move line)
+        return hits
+    }
+    let out: Vec<PaletteItem> = []
+    for x in all { if x.act is .Tab { id } && s.browser.tab_item(id) is .Some(t) && t.url == url { out.push(x.clone()); break } }
+    let there: Option<PaletteAct> = if out.is_empty() { .None } else { .Some(out[0].act) }
+    out.push(move line)
+    for x in palette_find(move all, text) { if there != .Some(x.act) { out.push(x.clone()) } }
+    out
+}
+
 // ---- What the person does with it
 
 priv fn palette_id() -> ui.Id { ui.key("root").child("palette") }
@@ -322,8 +372,25 @@ fn Scene.open_palette(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     s.finding = false
     s.sheet = .None
     s.settings = SettingsState {}
-    s.palette = PaletteState { open: true, hits: s.palette_items() }
+    s.start_palette(false, mut cmds)
+}
+
+/// The Command Bar with nothing typed, with only its Actions for `actions`.
+fn Scene.start_palette(mut s: Scene, actions: bool, mut cmds: ui.Cmds<Msg>) {
+    s.palette = PaletteState { open: true, actions }
+    s.palette.hits = s.palette_hits()
     cmds.focus(palette_field_id())
+}
+
+fn Scene.palette_actions(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if !s.palette.open { s.open_palette(mut cmds) }
+    if !s.palette.actions { s.start_palette(true, mut cmds) }
+}
+
+/// Tab goes to the Actions from an empty field, and back from them. With something typed it is one line on.
+fn Scene.palette_tab(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if !s.palette.open { return }
+    if s.palette.actions || s.palette.field.value == "" { s.start_palette(!s.palette.actions, mut cmds) } else { s.palette.step(true) }
 }
 
 /// The keyboard goes back to where the person goes on.
@@ -343,7 +410,15 @@ fn Scene.edit_palette(mut s: Scene, move change: ui.FieldChange) {
     let was = s.palette.field.value.clone()
     let _ = s.palette.field.apply_change(change)
     if s.palette.field.value == was { return }
-    s.palette.hits = palette_find(s.palette_items(), s.palette.field.value)
+    let text = s.palette.field.value.trim().clone()
+    if !s.palette.actions && text.starts_with("/") {
+        let rest = text[1..].trim().clone()
+        let end = rest.len()
+        s.palette.actions = true
+        s.palette.field.set(rest)
+        s.palette.field.select(end, end)
+    }
+    s.palette.hits = s.palette_hits()
     s.palette.at = 0
     s.palette.first = 0
     s.palette.wheel = 0.0
@@ -370,15 +445,29 @@ pub fn PaletteState.roll(mut p: PaletteState, dy: f32) {
 fn Scene.run_palette(mut s: Scene, at: u64, mut cmds: ui.Cmds<Msg>) {
     if !s.palette.open || at >= s.palette.hits.len() { return }
     let act = s.palette.hits[at].act
+    let url = if palette_goal(s.palette.field.value) is .Some((_, to)) { to } else { "" }
     s.palette = PaletteState {}
     let asked = cmds.len()
-    s.perform(act, mut cmds)
+    if act is .Visit | .Search { s.visit(url, mut cmds) } else { s.perform(act, mut cmds) }
     // Most of them send the keyboard somewhere themselves.
     if cmds.len() == asked { s.focus_page(mut cmds) }
 }
 
+/// Opens `url` in a new tab. The lone empty tab of a fresh window is one already.
+priv fn Scene.visit(mut s: Scene, url: str, mut cmds: ui.Cmds<Msg>) {
+    if url == "" { return }
+    if s.browser.only_blank() {
+        s.browser.go(url)
+        s.leave_bar()
+        s.save_due = true
+        cmds.focus(s.page_id())
+    } else if s.browser.open_tab(url) { s.settled(mut cmds) }
+}
+
 priv fn Scene.perform(mut s: Scene, act: PaletteAct, mut cmds: ui.Cmds<Msg>) {
     match act {
+        // `run_palette` has the address.
+        .Visit | .Search => {}
         .ShootView => s.browser.shoot(false)
         .ShootPage => s.browser.shoot(true)
         .CopyUrl => s.browser.copy_url()
@@ -644,14 +733,14 @@ fn palette_icon(act: PaletteAct) -> icons.Icon {
         .DeviceMode => .Phone
         .Reader => .Text
         .Sidebar | .PlaceBar { .. } => .Sidebar
-        .ZoomReset => .Search
+        .ZoomReset | .Search => .Search
         .Split | .SwapPanes => .Split
         .NewTab | .NewSpace => .Plus
         .NewProfile | .Profile { .. } => .Person
         .NewFolder => .Folder
         .Downloads => .Download
         .Restore => .Undo
-        .SetDefaultBrowser | .Tab { .. } => .Globe
+        .SetDefaultBrowser | .Visit | .Tab { .. } => .Globe
         .Space { .. } => .Layers
         .Settings => .Settings
     }
@@ -691,15 +780,24 @@ fn draw_palette(s: Scene, mut v: ui.View<Msg>) {
                 let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim), clip_children: true })
                 v.row("search", ui.Box { h: .Fixed(PALETTE_HEAD), align: .Center, gap: 10.0, pad: ui.Insets { left: 18.0, right: 16.0 } }) { mut v =>
                     draw_symbol(mut v, "icon", .Search, 20.0, 20.0, c.dim)
+                    if p.actions {
+                        let chip = v.style(ui.Style { bg: .Some(c.active), radius: c.button, pad: ui.Insets { left: 9.0, right: 9.0 } })
+                        v.row("scope", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: chip }) { mut v =>
+                            v.on_click(.PaletteTab)
+                            v.text("words", "Actions", v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.ink) }))
+                        }
+                    }
                     let field = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_REGULAR), color: .Some(if p.field.value == "" { c.dim } else { c.ink }), caret_ink: .Some(c.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, right: 2.0 } })
-                    v.text_field("query", "Search actions, tabs, Spaces and Profiles", p.field, ui.FieldSpec { h: .Fixed(38.0), style: field }, { move c => .PaletteEdit(c) })
+                    v.text_field("query", if p.actions { "Search actions" } else { "Search or enter an address" }, p.field, ui.FieldSpec { h: .Fixed(38.0), style: field }, { move c => .PaletteEdit(c) })
                     v.on_key(.Enter, NO_MODS, .PaletteRun)
                     v.on_key(.Escape, NO_MODS, .PaletteClose)
                     v.on_key(.Up, NO_MODS, .PaletteStep { down: false })
                     v.on_key(.Down, NO_MODS, .PaletteStep { down: true })
                     // The keyboard stays in the field.
-                    v.on_key(.Tab, NO_MODS, .PaletteStep { down: true })
+                    v.on_key(.Tab, NO_MODS, .PaletteTab)
+                    if p.actions && p.field.value == "" { v.on_key(.Backspace, NO_MODS, .PaletteBack) }
                     v.on_key(.Tab, ui.Mods { shift: true }, .PaletteStep { down: false })
+                    if !p.actions && p.field.value == "" { v.text("hint", "Tab for Actions", quiet) }
                     draw_keycaps(mut v, c, "Esc")
                 }
                 v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
