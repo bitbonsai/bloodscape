@@ -23,12 +23,13 @@ priv fn serve_test_site(listener: std.os.Fd, port: u16) needs { std.sys.Net } {
         if path == "/secret" { more = "Set-Cookie: other=server-4712; Path=/other; HttpOnly\r\n" }
         if path == "/secret-hop" { status = "302 Found"; more = "Location: /a\r\nSet-Cookie: other=server-4712; Path=/other; HttpOnly\r\n" }
         if path == "/cut" { std.sys.Net.close_quiet(move c); continue }
+        let store = if path == "/kept" { "max-age=600" } else { "no-store" }
         if path == "/file" { more = "Content-Disposition: attachment\r\n" }
         if path == "/locked" { status = "401 Unauthorized" }
         if path == "/cookies" || path == "/locked" || path == "/proxy-locked" { body = cookie }
         // The proxy asks once.
         if path == "/proxy-locked" && !locked { locked = true; status = "407 Proxy Authentication Required"; more = "Proxy-Authenticate: Basic realm=x\r\n" }
-        let _ = try std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$more\r\n$body"))
+        let _ = try std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nCache-Control: $store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$more\r\n$body"))
         std.sys.Net.close_quiet(move c)
         if path == "/stop" { return }
     }
@@ -415,12 +416,22 @@ test "a public server can't send a navigation home, and a download leaves a loca
     }
 }
 
+/// The next thing that the browser process hears, apart from where documents came from.
+priv fn next_but_documents(mut b: TestBrowser) -> Option<HostSay> needs { std.sys.Net } {
+    while true {
+        let s = b.hear()
+        if s is .Some(.Document { .. }) { continue }
+        return move s
+    }
+    .None
+}
+
 test "cookies belong to the browser: it hears of changes, sets them, and pages can't" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut b, port =>
             let url = "http://127.0.0.1:$port/"
             let set = fetched(mut h, document("${url}set")) == "body of /set"
-            let heard = b.hear() is .Some(.Cookies(list)) && list.len() == 1 && list[0].name == "from"
+            let heard = next_but_documents(mut b) is .Some(.Cookies(list)) && list.len() == 1 && list[0].name == "from"
             // None of these leaves the page process.
             h.send(.ClearCookies)
             h.send(.PutCookies([(url.clone(), "forged=1")]))
@@ -432,7 +443,7 @@ test "cookies belong to the browser: it hears of changes, sets them, and pages c
             let id = h.fresh_id()
             h.send(.Cookie { id, url: url.clone(), set: "script=1", top: url.clone() })
             let hidden = h.next(5_000_000_000) is .Some(.Cookies { text, .. }) && text == "script=1"
-            let told = b.hear() is .Some(.Cookies(list)) && list.len() == 2
+            let told = next_but_documents(mut b) is .Some(.Cookies(list)) && list.len() == 2
             let all = h.fresh_id()
             h.send(.AllCookies(all))
             let none = h.next(5_000_000_000) is .Some(.CookieList { cookies, .. }) && cookies.is_empty()
@@ -715,6 +726,65 @@ test "a worker's page process takes one job after the other, and lets go of each
             let (next, again, last, ok2) = job_of(mut h, mut b, port, 9, 8, "/cookies", [])
             let _ = seen.send("$ok0 $ok1 $ok2, $quick $took $again ms, [$body] [$next]")
             ok0 && ok1 && ok2 && none == "" && quick < 500 && took < 500 && again < 500 && body == "mine=1" && left.len() == 1 && next == "" && last.is_empty()
+        }, true)
+        std.test.assert_msg(ok, seen.recv() ?? "the network didn't start")
+        seen.release()
+    }
+}
+
+/// The next documents that the browser process hears of, as "origin alone".
+priv fn heard_documents(mut b: TestBrowser, count: u64) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    while out.len() < count && b.hear() is .Some(s) { if s is .Document { link, origin, alone } { out.push("$link $origin $alone") } }
+    out
+}
+
+test "the browser process hears where each document of a window came from, and of nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen = std.sync.Channel.unbounded<str>()
+        let ok = with_network({ mut h, mut b, port =>
+            let home = "http://127.0.0.1:$port"
+            let ok = fetched(mut h, document("$home/to?/b")) == "body of /b"
+            // A frame, what a script fetches, a download and a request that a page dresses up aren't documents of a window.
+            let _ = fetched(mut h, sent_to(home, "http://public.test/x", .Frame))
+            let _ = fetched(mut h, fetch_from(home, "http://public.test/y"))
+            let _ = fetched(mut h, document("http://public.test/file"))
+            let _ = fetched(mut h, Request { url: "http://public.test/to?/z", dest: .Document, mode: .Navigate, redirect: .Manual })
+            let first = heard_documents(mut b, 1)
+            let _ = fetched(mut h, document("http://public.test/c"))
+            // From the internet to another place there: only where it ended counts.
+            let _ = fetched(mut h, document("http://public.test/to?http://other.test/d"))
+            let rest = heard_documents(mut b, 2)
+            let _ = seen.send("$first $rest")
+            ok && first == ["1 $home true"] && rest == ["1 http://public.test false", "1 http://other.test false"]
+        })
+        std.test.assert_msg(ok, seen.recv() ?? "the network didn't start")
+        seen.release()
+    }
+}
+
+test "a document from the cache counts, and what a page process had counts for its whole life" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen = std.sync.Channel.unbounded<str>()
+        let ok = with_network({ mut h, mut b, port =>
+            let config = Config {}
+            let got: Vec<str> = []
+            // The third job goes on after everything else about the page was forgotten.
+            for job in [(1u64, "http://127.0.0.1:$port/kept"), (2u64, "http://127.0.0.1:$port/kept"), (3u64, "http://localhost:$port/a"), (4u64, "http://localhost:$port/a")] {
+                b.say(.Begin { link: 1, previous: job.0 - 1, config: config.clone(), cookies: [], lines: [], http: "" })
+                let _ = next_page(mut h, config, job.0 - 1)
+                let _ = fetched(mut h, document(job.1))
+                if job.0 == 1 { let _ = fetched(mut h, document(job.1)) }
+                h.send(.ParkPage(job.0))
+                wait_parked(mut h)
+                b.say(.Finish { link: 1, ticket: job.0, snapshot: false })
+                while b.hear() is .Some(s) {
+                    if s is .Document { origin, alone, .. } { got.push("${origin.starts_with("http://localhost")} $alone") }
+                    if s is .Snapshot { .. } { break }
+                }
+            }
+            let _ = seen.send("$got")
+            got == ["false true", "false true", "false true", "true false", "true false"]
         }, true)
         std.test.assert_msg(ok, seen.recv() ?? "the network didn't start")
         seen.release()

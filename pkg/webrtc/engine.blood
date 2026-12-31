@@ -1,0 +1,962 @@
+namespace webrtc
+
+/// Limits for one page. WIRE.md names them.
+priv const MAX_PEERS: u64 = 16
+priv const MAX_LINKS: u64 = 64
+priv const MAX_PIPES: u64 = 256
+priv const MAX_LOCALS: u64 = 16
+priv const MAX_TEXT: u64 = 262_144
+priv const MAX_SERVERS: u64 = 32
+/// Room for one event of the library: a message, or a description.
+priv const ROOM: u64 = 300_000
+/// What one `poll` takes of all that happened. The rest waits for the next one, so that the window goes on.
+priv const MAX_TURN_EVENTS: u64 = 512
+priv const MAX_TURN_BYTES: u64 = 1_048_576
+/// With this much to tell and nobody asking, nothing is taken on that would add to it.
+priv const MAX_OUT: u64 = 1_048_576
+/// Bytes and messages that may wait in the queues of a page's connections, all together. Pages keep to half of the bytes by
+/// themselves. The library would take any amount, and an empty message costs it as much as a short one.
+priv const MAX_QUEUED_BYTES: u64 = 16_777_216
+priv const MAX_QUEUED_MESSAGES: u64 = 65_536
+/// What the window numbers itself starts here.
+priv const OURS: u32 = 1_048_576
+
+priv struct Peer {
+    page: u32
+    native: i32
+    /// All that descriptions have named so far. A number is never used for something else later.
+    mids: Vec<str> = []
+    stable: bool = true
+    /// It has data channels, and an m-line for them.
+    data: bool = false
+    app: bool = false
+    told: bool = false
+    /// Transceivers that have ended, by `mid`, and whether the other side has yet to hear of one.
+    retired: Vec<str> = []
+    ended: bool = false
+}
+
+/// A transceiver. The library knows it once it has a `mid`.
+priv struct Link {
+    page: u32
+    pc: u32
+    kind: str
+    native: i32 = 0
+    mid: str = ""
+    mid_told: bool = false
+    wants: str
+    /// What the other side said, and what we wanted when we last said so.
+    theirs: str = "sendrecv"
+    said: str = ""
+    payload: u32 = 0
+    fmtp: str = ""
+    ssrc: u32
+    stream: str
+    id: str
+    feed: i32 = 0
+    remote: i32 = 0
+    announced: bool = false
+    /// What the library was told last.
+    sdp: str = ""
+}
+
+/// A native track of a description that was rejected. The library can't make another for the same `mid`.
+priv struct Spare { pc: u32, mid: str, kind: str, native: i32, remote: i32 }
+
+priv struct Pipe { page: u32, pc: u32, native: i32 }
+priv struct Local { src: i32, video: bool }
+
+/// All calls and devices of one page. It costs nothing until the first op.
+pub struct Engine {
+    lib: str
+    context: u64 = 0
+    broken: bool = false
+    peers: Vec<Peer> = []
+    links: Vec<Link> = []
+    spares: Vec<Spare> = []
+    pipes: Vec<Pipe> = []
+    locals: Vec<Local> = []
+    heard: Vec<Heard> = []
+    shown: Vec<(u32, u64)> = []
+    out: Vec<str> = []
+    out_bytes: u64 = 0
+    most_bytes: u64 = MAX_QUEUED_BYTES
+    most_messages: u64 = MAX_QUEUED_MESSAGES
+    room: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Requests for devices that macOS hasn't answered.
+    asking: Vec<u64> = []
+    /// Devices that went away before the window knew them.
+    lost: Vec<i32> = []
+    /// The last `poll` left something.
+    more: bool = false
+    /// Why the last step failed, when it wasn't the library that said no.
+    trouble: str = ""
+    /// The page has had a device, so it may know the machine's addresses, as in other browsers.
+    trusted: bool = false
+    next: u32 = OURS
+    /// Tests only: connections stay on the loopback interface, where no firewall or VPN is in the way.
+    near: bool = false
+    speakers: Speakers = Speakers {}
+}
+
+pub fn Engine.new(lib: str) -> Engine { Engine { lib: lib.clone() } }
+
+priv fn text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn flag(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+/// A whole number from `low` to `high`, or none.
+priv fn whole(v: std.json.Value, key: str, low: f64, high: f64) -> Option<i64> {
+    let x = v.get_view(key)?.as_f64()?
+    if x >= low && x <= high && x.round() == x { .Some(x.to_i64()) } else { .None }
+}
+priv fn id_of(v: std.json.Value, key: str) -> u32 { (whole(v, key, 1.0, 4294967295.0) ?? 0).to_u32() }
+priv fn req_of(v: std.json.Value) -> u64 { (whole(v, "req", 0.0, 9007199254740991.0) ?? 0).to_u64() }
+priv fn q(s: str) -> str { std.json.encode(s.clone()) }
+priv fn decimal(x: f64) -> str { if x.is_finite() { std.json.Value.encode(std.json.Value.from_f64(x)) } else { "0" } }
+
+/// Opens the library for the first op. False when this machine can't make calls.
+priv fn Engine.ready(mut e: Engine) -> bool needs { Native } {
+    if !(std.os.target() is .MacOs) || e.broken { return false }
+    if e.context != 0 { return true }
+    if e.lib == "" || Native.load(c_text(e.lib)) == 0 { e.broken = true; return false }
+    e.context = Native.open()
+    e.room = std.bytes.Bytes.zeroed(ROOM)
+    e.context != 0
+}
+
+priv fn Engine.said(mut e: Engine, len: i32) -> str {
+    if len <= 0 { return "" }
+    std.text.from_utf8_slice(e.room.view_range(0, std.num.min(len.to_u64(), ROOM))) ?? ""
+}
+
+priv fn Engine.why(mut e: Engine) -> str needs { Native } {
+    let own = std.mem.take(mut e.trouble)
+    if own != "" { return own }
+    let n = Native.error(mut e.room.slice_mut(0, 1024))
+    let s = e.said(n)
+    if s == "" { "The operation failed" } else { s }
+}
+
+priv fn Engine.say(mut e: Engine, event: str) {
+    e.out_bytes += event.len()
+    e.out.push(event.clone())
+}
+priv fn Engine.done(mut e: Engine, req: u64, more: str) { e.say("{\"ev\":\"done\",\"req\":$req,\"ok\":true$more}") }
+priv fn Engine.no(mut e: Engine, req: u64, error: str, message: str) {
+    e.say("{\"ev\":\"done\",\"req\":$req,\"ok\":false,\"error\":${q(error)},\"message\":${q(message)}}")
+}
+pub fn Engine.refuse(mut e: Engine, op: std.json.Value, error: str, message: str) { e.no(req_of(op), error, message) }
+
+fn Engine.peer(e: Engine, page: u32) -> Option<u64> { e.peers.find_index({ p => p.page == page }) }
+priv fn Engine.pipe(e: Engine, page: u32) -> Option<u64> { e.pipes.find_index({ p => p.page == page }) }
+fn Engine.link(e: Engine, page: u32) -> Option<u64> { e.links.find_index({ l => l.page == page }) }
+/// Pages name sources by number. Only their own count.
+priv fn Engine.owns(e: Engine, src: i32) -> bool { src > 0 && (e.locals.any({ l => l.src == src }) || e.links.any({ l => l.remote == src })) }
+
+/// Whether `op` only ends something. That is done whatever else has to wait, and doing it again does no harm.
+pub fn shuts(op: std.json.Value) -> bool {
+    match text(op, "op") { "close" | "dcclose" | "end" | "stop" => true, "enable" => !flag(op, "on"), _ => false }
+}
+
+/// It has as much to tell as it keeps: `apply` takes only what `shuts` until `poll` was called.
+pub fn Engine.full(e: Engine) -> bool { e.out_bytes >= MAX_OUT }
+
+/// Every op of WIRE.md but `media` and `devices`, which the person has a say in. False when it wasn't taken because of
+/// `full`, and has to come again.
+pub fn Engine.apply(mut e: Engine, op: std.json.Value) -> bool needs { Native, audio.Native } {
+    if e.full() && !shuts(op) { return false }
+    e.obey(op)
+    true
+}
+
+priv fn Engine.obey(mut e: Engine, op: std.json.Value) needs { Native, audio.Native } {
+    let what = text(op, "op")
+    if !e.ready() {
+        if what == "pc" { e.say("{\"ev\":\"state\",\"pc\":${id_of(op, "pc")},\"what\":\"connection\",\"value\":\"failed\"}") }
+        else if op.get_view("req").is_some() { e.no(req_of(op), "OperationError", "Calls don't work on this machine") }
+        return
+    }
+    let page = id_of(op, "pc")
+    match what {
+        "pc" => e.open_peer(op, page)
+        "offer" | "answer" | "local" | "remote" | "cand" | "stats" => {
+            let req = req_of(op)
+            let .Some(p) = e.peer(page) else { e.no(req, "InvalidStateError", "The connection is closed"); return }
+            match what {
+                "offer" => e.propose(p, req, true)
+                "answer" => e.propose(p, req, false)
+                "local" => e.set_local(p, req, text(op, "type"), text(op, "sdp"))
+                "remote" => e.set_remote(p, req, text(op, "type"), text(op, "sdp"))
+                "cand" => e.add_candidate(p, req, text(op, "cand"), text(op, "mid"))
+                _ => e.stats(p, req)
+            }
+        }
+        "close" => e.close_peer(page)
+        "dc" => e.open_pipe(op, page)
+        "send" => e.send(op)
+        "dcclose" => if e.pipe(id_of(op, "dc")) is .Some(i) { Native.channel_close(e.pipes[i].native, 0) }
+        "track" => e.add_link(op, page)
+        "feed" => if e.link(id_of(op, "tr")) is .Some(i) {
+            let src = (whole(op, "src", 0.0, 2147483647.0) ?? 0).to_i32()
+            if src != 0 && !e.owns(src) { return }
+            e.links[i].feed = src
+            // A line of the other side that the page now sends on: the stream it names goes into the next description.
+            if text(op, "stream") != "" { e.links[i].stream = token(text(op, "stream"), "-") }
+            if text(op, "id") != "" { e.links[i].id = token(text(op, "id"), e.links[i].id) }
+            if e.links[i].native != 0 { Native.track_feed(e.links[i].native, src) }
+        }
+        "dir" => if e.link(id_of(op, "tr")) is .Some(i) {
+            let d = text(op, "dir")
+            if d is "sendrecv" | "sendonly" | "recvonly" | "inactive" { e.links[i].wants = d }
+        }
+        "end" => e.end_link(id_of(op, "tr"))
+        "enable" => { let src = id_of(op, "src").to_i32(); if e.owns(src) { Native.enable(src, if flag(op, "on") { 1 } else { 0 }) } }
+        "stop" => e.stop_local(id_of(op, "src").to_i32())
+        "view" => {
+            let slot = id_of(op, "slot")
+            let src = (whole(op, "src", 0.0, 2147483647.0) ?? 0).to_i32()
+            e.shown.retain { s => s.0 != slot }
+            if slot != 0 && e.owns(src) && e.shown.len() < MAX_LINKS { e.shown.push((slot, src.to_u64())) }
+        }
+        "hear" => {
+            let src = id_of(op, "src").to_i32()
+            let volume = if op.get_view("volume") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+            e.heard.retain { h => h.src != src }
+            if volume > 0.0 && e.owns(src) { e.heard.push(Heard { src, volume: std.f64.min(volume, 1.0) }) }
+        }
+        _ => {}
+    }
+}
+
+/// The addresses of helpers, a line for each: only the kinds that the library can reach.
+priv fn servers(op: std.json.Value) -> str {
+    let out = ""
+    let n: u64 = 0
+    let .Some(list) = op.get_view("ice") else { return out }
+    for i in 0..std.num.min(list.len(), MAX_SERVERS) {
+        let .Some(s) = list.at_view(i) else { continue }
+        let user = text(s, "username")
+        let password = text(s, "credential")
+        let .Some(urls) = s.get_view("urls") else { continue }
+        for k in 0..std.num.min(urls.len(), MAX_SERVERS) {
+            let url = if urls.at_view(k) is .Some(u) { u.as_str() ?? "" } else { "" }
+            if !(url.starts_with("stun:") || url.starts_with("turn:")) || n >= MAX_SERVERS { continue }
+            let line = "$url\t$user\t$password"
+            if line.len() > 2048 || std.bytes.of_str("$url$user$password").any({ c => c < 32 }) { continue }
+            n += 1
+            out.push("$line\n")
+        }
+    }
+    out
+}
+
+priv fn Engine.open_peer(mut e: Engine, op: std.json.Value, page: u32) needs { Native } {
+    if page == 0 || e.peer(page).is_some() { return }
+    let native = if e.peers.len() < MAX_PEERS { Native.peer(e.context, std.bytes.of_str(servers(op)), (if flag(op, "relay") { 1u32 } else { 0u32 }) | (if e.near { 2u32 } else { 0u32 })) } else { -1 }
+    if native <= 0 {
+        e.say("{\"ev\":\"state\",\"pc\":$page,\"what\":\"connection\",\"value\":\"failed\"}")
+        return
+    }
+    e.peers.push(Peer { page, native })
+}
+
+/// Too much of something. Only this connection ends for it.
+priv fn Engine.fail_peer(mut e: Engine, p: u64) needs { Native } {
+    let page = e.peers[p].page
+    let gone: Vec<u32> = []
+    for d in e.pipes { if d.pc == page { gone.push(d.page) } }
+    for dc in gone { e.say("{\"ev\":\"dcclosed\",\"dc\":$dc}") }
+    e.say(state(page, "connection", "failed"))
+    e.close_peer(page)
+}
+
+priv fn Engine.close_peer(mut e: Engine, page: u32) needs { Native } {
+    let .Some(p) = e.peer(page) else { return }
+    Native.peer_close(e.peers[p].native)
+    let _ = try e.peers.swap_remove(p)
+    e.links.retain { l => l.pc != page }
+    e.spares.retain { s => s.pc != page }
+    e.pipes.retain { d => d.pc != page }
+    e.forget_sources()
+}
+
+/// What nobody owns any more isn't heard or shown either.
+priv fn Engine.forget_sources(mut e: Engine) {
+    let live: Vec<i32> = []
+    for l in e.locals { live.push(l.src) }
+    for l in e.links { live.push(l.remote) }
+    e.heard.retain { h => live.contains(h.src) }
+    e.shown.retain { s => live.contains(s.1.to_i32()) }
+}
+
+// -- Transceivers ------------------------------------------------------------------------------------
+
+priv fn Engine.add_link(mut e: Engine, op: std.json.Value, pc: u32) needs { Native } {
+    let page = id_of(op, "tr")
+    let kind = text(op, "kind")
+    let wants = text(op, "dir")
+    if page == 0 || page >= OURS || e.link(page).is_some() || e.peer(pc).is_none() || e.links.len() >= MAX_LINKS { return }
+    if !(kind is "audio" | "video") || !(wants is "sendrecv" | "sendonly" | "recvonly" | "inactive") { return }
+    let feed = (whole(op, "src", 0.0, 2147483647.0) ?? 0).to_i32()
+    e.links.push(Link {
+        page, pc, kind, wants, feed: if e.owns(feed) { feed } else { 0 }, ssrc: Native.random() | 1
+        stream: token(text(op, "stream"), "-"), id: token(text(op, "id"), "track$page")
+    })
+}
+
+/// The transceiver stopped. What it sends ends now, not with the next offer, and its codecs go. The devices stay on:
+/// the page may show the same picture elsewhere.
+priv fn Engine.end_link(mut e: Engine, page: u32) needs { Native } {
+    let .Some(i) = e.link(page) else { return }
+    if e.links[i].native != 0 {
+        Native.track_feed(e.links[i].native, 0)
+        Native.track_close(e.links[i].native)
+    }
+    if e.links[i].mid != "" && e.peer(e.links[i].pc) is .Some(p) {
+        e.peers[p].retired.push(e.links[i].mid.clone())
+        e.peers[p].ended = true
+        e.peers[p].told = false
+    }
+    let _ = try e.links.remove(i)
+    e.forget_sources()
+}
+
+/// The other side gave up the m-line of transceiver `page`, and so ends the transceiver.
+priv fn Engine.lose_link(mut e: Engine, page: u32) needs { Native } {
+    let .Some(i) = e.link(page) else { return }
+    let p = e.peer(e.links[i].pc)
+    e.end_link(page)
+    // It knows already.
+    if p is .Some(k) { e.peers[k].ended = false }
+    e.say("{\"ev\":\"stopped\",\"tr\":$page}")
+}
+
+/// A number for a new m-line that no other m-line of the connection has or had.
+priv fn Engine.new_mid(mut e: Engine, p: u64) -> str {
+    let n: u64 = 0
+    while e.peers[p].mids.contains("$n") { n += 1 }
+    e.peers[p].mids.push("$n")
+    "$n"
+}
+
+/// Gives the codec of a transceiver its payload type. There are 32 for a connection to choose from, and the other side may
+/// have given all of them to something else.
+priv fn Engine.number_codec(mut e: Engine, i: u64) -> bool {
+    if e.links[i].payload != 0 { return true }
+    let video = e.links[i].kind == "video"
+    let pc = e.links[i].pc
+    let kind = e.links[i].kind.clone()
+    let first: u32 = if video { 102 } else { 111 }
+    for k in 0u32..32 {
+        let n = 96 + (first - 96 + k) % 32
+        if e.links.any({ l => l.pc == pc && l.payload == n && l.kind != kind }) { continue }
+        e.links[i].payload = n
+        e.links[i].fmtp = if video { H264_FMTP } else { OPUS_FMTP }
+        return true
+    }
+    e.trouble = "The connection has no payload type left for another codec"
+    false
+}
+
+/// Takes back what a description that was rejected did to the transceivers, which were `before`.
+fn Engine.undo(mut e: Engine, before: Vec<Link>) needs { Native } {
+    for l in e.links {
+        if l.native == 0 { continue }
+        let old = before.find_index({ b => b.page == l.page && b.native == l.native })
+        if old is .Some(i) {
+            if before[i].payload != l.payload { let _ = Native.track_codec(l.native, l.ssrc, before[i].payload, c_text("bloodscape")) }
+            if before[i].sdp != l.sdp { let _ = Native.track_describe(l.native, std.bytes.of_str(before[i].sdp)) }
+            continue
+        }
+        Native.track_feed(l.native, 0)
+        e.spares.push(Spare { pc: l.pc, mid: l.mid.clone(), kind: l.kind.clone(), native: l.native, remote: l.remote })
+    }
+    e.links = before.clone()
+    e.forget_sources()
+}
+
+/// Tells the library about a transceiver, or what changed of it.
+fn Engine.place(mut e: Engine, i: u64, direction: str) -> bool needs { Native } {
+    let .Some(p) = e.peer(e.links[i].pc) else { return false }
+    if !e.number_codec(i) { return false }
+    let l = e.links[i].clone()
+    let sdp = Offer {
+        kind: l.kind.clone(), mid: l.mid.clone(), direction: direction.clone(), payload: l.payload, fmtp: l.fmtp.clone()
+        ssrc: l.ssrc, cname: "bloodscape", stream: l.stream.clone(), track: l.id.clone()
+    }.sdp()
+    let bytes = std.bytes.of_str(sdp)
+    if l.native != 0 {
+        if Native.track_describe(l.native, bytes) < 0 { return false }
+        e.links[i].sdp = sdp
+        return true
+    }
+    let native: i32 = 0
+    if e.spares.find_index({ s => s.pc == l.pc && s.mid == l.mid }) is .Some(k) {
+        if e.spares[k].kind != l.kind { e.trouble = "An m-line can't change its kind"; return false }
+        native = e.spares[k].native
+        let _ = try e.spares.swap_remove(k)
+    } else {
+        native = Native.track(e.peers[p].native, bytes, if l.kind == "video" { 1 } else { 0 })
+        if native <= 0 { return false }
+    }
+    // From here on `undo` finds it.
+    e.links[i].native = native
+    e.links[i].remote = Native.track_source(native)
+    e.links[i].sdp = sdp
+    if Native.track_describe(native, bytes) < 0 || Native.track_codec(native, l.ssrc, l.payload, c_text("bloodscape")) < 0 { return false }
+    if l.feed != 0 { Native.track_feed(native, l.feed) }
+    true
+}
+
+/// Before a description of ours: everything the page asked for so far, with `fresh` also what has no m-line yet.
+priv fn Engine.prepare(mut e: Engine, p: u64, offer: bool, fresh: bool) -> bool needs { Native } {
+    let page = e.peers[p].page
+    // All numbers first: when they run out the library has heard of nothing.
+    for i in 0..e.links.len() {
+        if e.links[i].pc == page && (e.links[i].mid != "" || offer && fresh) && !e.number_codec(i) { return false }
+    }
+    for i in 0..e.links.len() {
+        if e.links[i].pc != page { continue }
+        if e.links[i].mid == "" {
+            if !offer || !fresh { continue }
+            e.links[i].mid = e.new_mid(p)
+        }
+        let direction = if offer { e.links[i].wants.clone() } else { agreed(e.links[i].wants, e.links[i].theirs) }
+        if !e.place(i, direction) { return false }
+    }
+    true
+}
+
+// -- Descriptions ------------------------------------------------------------------------------------
+
+/// A name for an address of this machine, the same each time.
+priv fn hidden(address: str) -> str needs { Native } {
+    let into = std.bytes.Bytes.zeroed(64)
+    let n = Native.alias(std.bytes.of_str(address), 0, mut into.slice_mut(0, 64))
+    if n <= 0 { return "0.0.0.0" }
+    std.text.from_utf8_slice(into.view_range(0, n.to_u64())) ?? "0.0.0.0"
+}
+/// The address behind a name of ours. Names of other browsers are for the library to look up.
+priv fn shown(name: str) -> str needs { Native } {
+    let into = std.bytes.Bytes.zeroed(64)
+    let n = Native.alias(std.bytes.of_str(name), 1, mut into.slice_mut(0, 64))
+    if n <= 0 { return name.clone() }
+    std.text.from_utf8_slice(into.view_range(0, n.to_u64())) ?? name.clone()
+}
+
+/// 0 a new offer, 1 a new answer, 2 the local description, for the page's eyes.
+priv fn Engine.describe(mut e: Engine, p: u64, what: u32) -> str needs { Native } {
+    let native = e.peers[p].native
+    let n = Native.describe(native, what, mut e.room.slice_mut(0, ROOM))
+    let sdp = e.said(n)
+    if sdp == "" || e.trusted { return sdp }
+    hide_sdp(sdp, { a => hidden(a) })
+}
+
+/// Which m-lines there are now.
+priv fn Engine.learn(mut e: Engine, p: u64, parts: [Section]) {
+    for s in parts {
+        if s.mid != "" && !e.peers[p].mids.contains(s.mid) { e.peers[p].mids.push(s.mid.clone()) }
+        if s.kind == "application" && !s.gone { e.peers[p].app = true }
+    }
+}
+
+priv fn Engine.propose(mut e: Engine, p: u64, req: u64, offer: bool) needs { Native } {
+    let before = e.links.clone()
+    if !e.prepare(p, offer, true) {
+        let why = e.why()
+        e.undo(before)
+        e.no(req, "OperationError", why)
+        return
+    }
+    let sdp = e.describe(p, if offer { 0 } else { 1 })
+    if sdp == "" { e.no(req, if offer { "OperationError" } else { "InvalidStateError" }, e.why()); return }
+    e.done(req, ",\"type\":\"${if offer { "offer" } else { "answer" }}\",\"sdp\":${q(sdp)}")
+}
+
+/// `given` is what the page passed, "" when it left that to us. The library writes its own description, so one that a script
+/// has changed can't come into force, and saying that it did would be a lie.
+priv fn Engine.set_local(mut e: Engine, p: u64, req: u64, kind: str, given: str) needs { Native } {
+    if !(kind is "offer" | "answer" | "pranswer" | "rollback") { e.no(req, "OperationError", "Unknown type of description"); return }
+    let before = e.links.clone()
+    if kind != "rollback" {
+        let offer = kind == "offer"
+        if !e.prepare(p, offer, given == "") {
+            let why = e.why()
+            e.undo(before)
+            e.no(req, "OperationError", why)
+            return
+        }
+        if given != "" {
+            let ours = e.describe(p, if offer { 0 } else { 1 })
+            if ours == "" || plain_sdp(ours) != plain_sdp(given) {
+                let why = if ours == "" { e.why() } else { "The description isn't the one that was made last, or was changed. Changed descriptions aren't supported" }
+                e.undo(before)
+                e.no(req, if ours == "" { "InvalidStateError" } else { "InvalidModificationError" }, why)
+                return
+            }
+        }
+    }
+    if Native.local(e.peers[p].native, c_text(kind)) < 0 {
+        let why = e.why()
+        e.undo(before)
+        e.no(req, "InvalidStateError", why)
+        return
+    }
+    e.peers[p].stable = kind != "offer"
+    e.peers[p].told = false
+    if kind != "rollback" { e.peers[p].ended = false }
+    let sdp = if kind == "rollback" { "" } else { e.describe(p, 2) }
+    if read_sdp(sdp) is .Some(parts) { e.learn(p, parts) }
+    let page = e.peers[p].page
+    for i in 0..e.links.len() {
+        if e.links[i].pc != page || e.links[i].mid == "" || kind == "rollback" { continue }
+        e.links[i].said = e.links[i].wants.clone()
+        e.tell_mid(i)
+    }
+    e.done(req, ",\"type\":${q(kind)},\"sdp\":${q(sdp)}")
+}
+
+priv fn Engine.tell_mid(mut e: Engine, i: u64) {
+    if e.links[i].mid_told { return }
+    e.links[i].mid_told = true
+    e.say("{\"ev\":\"mid\",\"tr\":${e.links[i].page},\"mid\":${q(e.links[i].mid)}}")
+}
+
+priv fn Engine.set_remote(mut e: Engine, p: u64, req: u64, kind: str, sdp: str) needs { Native } {
+    if !(kind is "offer" | "answer" | "pranswer" | "rollback") { e.no(req, "OperationError", "Unknown type of description"); return }
+    if sdp.len() > MAX_TEXT { e.no(req, "OperationError", "The description is too long"); return }
+    let parts: Vec<Section> = []
+    let given = ""
+    if kind != "rollback" {
+        let .Some(read) = read_sdp(sdp) else { e.no(req, "OperationError", "Failed to parse SessionDescription"); return }
+        parts = move read
+        for raw in sdp.lines() {
+            let line = raw.trim()
+            if line == "" { continue }
+            given.push(if line.starts_with("a=candidate:") { show_candidate(line, { n => shown(n) }) } else { line.clone() })
+            given.push("\r\n")
+        }
+    }
+    let page = e.peers[p].page
+    let before = e.links.clone()
+    if kind != "rollback" && Native.check(e.peers[p].native, std.bytes.of_str(given), c_text(kind)) < 0 { e.no(req, "OperationError", e.why()); return }
+    if kind == "offer" {
+        for s in parts {
+            if e.peers[p].retired.contains(s.mid) { continue }
+            if s.gone || s.mid == "" || !(s.kind is "audio" | "video") { continue }
+            // An m-line without a codec of ours is refused: rtc_mac.m closes the library's own track for it.
+            let .Some(codec) = s.codec() else { continue }
+            let at = e.links.find_index({ l => l.pc == page && l.mid == s.mid })
+            if at.is_none() { at = e.links.find_index({ l => l.pc == page && l.mid == "" && l.kind == s.kind }) }
+            if at.is_none() {
+                if e.links.len() >= MAX_LINKS { continue }
+                e.links.push(Link { page: e.next, pc: page, kind: s.kind.clone(), wants: "recvonly", ssrc: Native.random() | 1, stream: "-", id: "track${e.next}" })
+                e.next += 1
+                at = .Some(e.links.len() - 1)
+            }
+            let .Some(i) = at else { continue }
+            let again = e.links[i].native != 0 && e.links[i].payload != codec.0
+            e.links[i].mid = s.mid.clone()
+            e.links[i].theirs = s.direction.clone()
+            e.links[i].payload = codec.0
+            e.links[i].fmtp = codec.1.clone()
+            if again { let _ = Native.track_codec(e.links[i].native, e.links[i].ssrc, codec.0, c_text("bloodscape")) }
+            if !e.place(i, agreed(e.links[i].wants, s.direction)) {
+                let why = e.why()
+                e.undo(before)
+                e.no(req, "OperationError", why)
+                return
+            }
+        }
+    }
+    if Native.remote(e.peers[p].native, std.bytes.of_str(given), c_text(kind)) < 0 {
+        let why = e.why()
+        e.undo(before)
+        e.no(req, "OperationError", why)
+        return
+    }
+    e.peers[p].stable = kind != "offer"
+    e.peers[p].told = false
+    e.learn(p, parts)
+    for s in parts {
+        let .Some(i) = e.links.find_index({ l => l.pc == page && l.mid == s.mid && s.mid != "" }) else { continue }
+        if s.gone { e.lose_link(e.links[i].page); continue }
+        e.links[i].theirs = s.direction.clone()
+        e.tell_mid(i)
+        let comes = sends(e.links[i].theirs) && receives(e.links[i].wants)
+        if comes && !e.links[i].announced {
+            let (streams, id) = s.msid()
+            let l = e.links[i].clone()
+            e.say("{\"ev\":\"track\",\"pc\":$page,\"tr\":${l.page},\"mid\":${q(l.mid)},\"kind\":\"${l.kind}\",\"src\":${l.remote},\"dir\":\"${agreed(l.wants, l.theirs)}\",\"streams\":${std.json.encode(streams)},\"id\":${q(id)}}")
+        }
+        e.links[i].announced = comes
+    }
+    e.done(req, ",\"type\":${q(kind)},\"sdp\":${q(sdp)}")
+}
+
+priv fn Engine.add_candidate(mut e: Engine, p: u64, req: u64, line: str, mid: str) needs { Native } {
+    let bare = if line.starts_with("a=") { line[2..].clone() } else { line.clone() }
+    if bare == "" { e.done(req, ""); return }
+    if bare.len() > 1024 || !bare.starts_with("candidate:") { e.no(req, "OperationError", "Error processing ICE candidate"); return }
+    // The library reaches others over UDP only. To take the rest without a word is what a browser without TCP does.
+    let words = bare.split(" ")
+    if words.len() > 2 && std.text.ascii_lower_str(words[2]) != "udp" { e.done(req, ""); return }
+    if Native.candidate(e.peers[p].native, c_text(show_candidate(bare, { n => shown(n) })), c_text(mid)) < 0 {
+        e.no(req, "OperationError", e.why())
+        return
+    }
+    e.done(req, "")
+}
+
+// -- Data channels -----------------------------------------------------------------------------------
+
+/// What waits in the queues of all connections of the page. Read from them, so what has left doesn't count any more, whatever
+/// it was, and what a closed channel left behind does.
+fn Engine.queued(e: Engine) -> Queued needs { Native } {
+    let all = Queued {}
+    for x in e.peers {
+        let one = Queued {}
+        Native.queued(x.native, mut one)
+        all.messages += one.messages
+        all.bytes += one.bytes
+    }
+    all
+}
+
+/// Whether one more message of `size` bytes may go into a queue. Nobody waits for room. Only what adds something asks: closing
+/// a channel or a connection never does.
+priv fn Engine.has_room(e: Engine, size: u64) -> bool needs { Native } {
+    let q = e.queued()
+    q.messages < e.most_messages && q.bytes + size <= e.most_bytes
+}
+
+priv fn Engine.open_pipe(mut e: Engine, op: std.json.Value, pc: u32) needs { Native } {
+    let page = id_of(op, "dc")
+    let .Some(p) = e.peer(pc) else { return }
+    if page == 0 || page >= OURS || e.pipe(page).is_some() { return }
+    let label = text(op, "label")
+    let protocol = text(op, "protocol")
+    // The library sends both to the other side, through the same queue.
+    if !e.has_room(label.len() + protocol.len()) { e.fail_peer(p); return }
+    let native = if e.pipes.len() >= MAX_PIPES || label.len() > 65535 || protocol.len() > 65535 { -1 } else {
+        Native.channel(e.peers[p].native, std.bytes.of_str(label), std.bytes.of_str(protocol), if flag(op, "ordered") { 1 } else { 0 }, if flag(op, "negotiated") { 1 } else { 0 },
+            (whole(op, "life", 0.0, 65535.0) ?? -1).to_i32(), (whole(op, "retx", 0.0, 65535.0) ?? -1).to_i32(), (whole(op, "id", 0.0, 65534.0) ?? -1).to_i32())
+    }
+    if native <= 0 {
+        e.say("{\"ev\":\"dcerror\",\"dc\":$page,\"message\":${q(e.why())}}")
+        e.say("{\"ev\":\"dcclosed\",\"dc\":$page}")
+        return
+    }
+    e.peers[p].data = true
+    e.pipes.push(Pipe { page, pc, native })
+}
+
+priv fn Engine.send(mut e: Engine, op: std.json.Value) needs { Native } {
+    let page = id_of(op, "dc")
+    let .Some(i) = e.pipe(page) else { return }
+    let data = text(op, "data")
+    if data.len() > MAX_TEXT / 3 * 4 + 8 { return }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? return
+    if bytes.len() > MAX_TEXT { return }
+    let .Some(p) = e.peer(e.pipes[i].pc) else { return }
+    if !e.has_room(bytes.len()) { e.fail_peer(p); return }
+    let left = Native.channel_send(e.pipes[i].native, bytes, if flag(op, "bin") { 1 } else { 0 })
+    if left < 0 {
+        e.say("{\"ev\":\"dcerror\",\"dc\":$page,\"message\":${q(e.why())}}")
+        return
+    }
+    e.say("{\"ev\":\"dcsent\",\"dc\":$page,\"buffered\":$left}")
+}
+
+// -- Devices -----------------------------------------------------------------------------------------
+
+priv fn size(op: std.json.Value, key: str) -> u32 { (whole(op, key, 0.0, 8192.0) ?? 0).to_u32() }
+
+/// Opens what the person allowed. `audio` and `video` say what that is, whatever the op asks for.
+pub fn Engine.media(mut e: Engine, op: std.json.Value, audio: bool, video: bool) needs { Native } {
+    let req = req_of(op)
+    if !e.ready() || !audio && !video { e.no(req, "NotFoundError", "Requested device not found"); return }
+    if e.locals.len() + e.asking.len() >= MAX_LOCALS || e.asking.contains(req) { e.no(req, "NotReadableError", "Too many devices are open"); return }
+    e.asking.push(req)
+    Native.capture(e.context, req, (if audio { 1u32 } else { 0u32 }) | (if video { 2u32 } else { 0u32 }), size(op, "w"), size(op, "h"),
+        size(op, "fps"), std.bytes.of_str(text(op, "mic")), std.bytes.of_str(text(op, "cam")))
+}
+
+/// `mic` and `camera` say whose names the page may know. Of the others it learns only that there are some, as before the
+/// person has allowed anything.
+pub fn Engine.devices(mut e: Engine, op: std.json.Value, mic: bool, camera: bool) needs { Native } {
+    let req = req_of(op)
+    let list = "[]"
+    if e.ready() {
+        let n = Native.devices(e.context, mut e.room.slice_mut(0, ROOM))
+        list = e.said(n)
+    }
+    let out: Vec<str> = []
+    let kinds: Vec<str> = []
+    if (try std.json.Value.parse(list)).ok() is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(d) = all.at_view(i) else { continue }
+            let kind = text(d, "kind")
+            if if kind == "audioinput" { mic } else { camera } { out.push("{\"kind\":${q(kind)},\"device\":${q(text(d, "device"))},\"label\":${q(text(d, "label"))},\"group\":${q(text(d, "group"))}}") }
+            else if !kinds.contains(kind) { out.push("{\"kind\":${q(kind)},\"device\":\"\",\"label\":\"\",\"group\":\"\"}"); kinds.push(kind) }
+        }
+    }
+    e.done(req, ",\"devices\":[${std.text.join(out, ",")}]")
+}
+
+priv fn Engine.stop_local(mut e: Engine, src: i32) needs { Native } {
+    let .Some(i) = e.locals.find_index({ l => l.src == src }) else { return }
+    Native.stop(src)
+    let _ = try e.locals.swap_remove(i)
+    e.forget_sources()
+}
+
+/// Requests that wait for a device are over, and what has opened for them closes. Devices the page has stay.
+pub fn Engine.cancel(mut e: Engine) needs { Native } { e.cancel_all(0) }
+
+priv fn Engine.cancel_all(mut e: Engine, all: u32) needs { Native } {
+    // Done there and now. The `CAPTURED` of what had just opened may lie in the queue for as long as nobody calls `poll`.
+    if std.os.target() is .MacOs && e.context != 0 { Native.cancel(e.context, all) }
+    for req in std.mem.take(mut e.asking) { e.no(req, "NotAllowedError", "Permission denied") }
+}
+
+/// The person took it back: all devices go off now, whether the window has heard of them or not, and the page hears that
+/// its tracks ended.
+pub fn Engine.revoke(mut e: Engine) needs { Native } {
+    e.cancel_all(1)
+    let gone: Vec<i32> = []
+    for l in e.locals { gone.push(l.src) }
+    for src in gone {
+        e.stop_local(src)
+        e.say("{\"ev\":\"ended\",\"src\":$src}")
+    }
+}
+
+/// Whether a microphone and a camera are open. True from before one starts until it is really off, whatever the page knows.
+pub fn Engine.using(e: Engine) -> (bool, bool) needs { Native } {
+    let on: u32 = if std.os.target() is .MacOs && e.context != 0 { Native.using(e.context) } else { 0 }
+    (on & 1 != 0, on & 2 != 0)
+}
+
+/// Which source each texture slot shows.
+pub fn Engine.views(e: Engine) -> Vec<(u32, u64)> { e.shown.clone() }
+
+pub fn Engine.frame(mut e: Engine, src: u64) -> Frame needs { Native } {
+    let f = Frame {}
+    if std.os.target() is .MacOs && e.context != 0 && src <= 2147483647 && e.owns(src.to_i32()) { Native.frame(src.to_i32(), mut f) }
+    f
+}
+
+// -- What happens ------------------------------------------------------------------------------------
+
+/// Something is open or has to be told, so `poll` must go on being called.
+pub fn Engine.busy(e: Engine) -> bool { !e.out.is_empty() || !e.peers.is_empty() || !e.locals.is_empty() || !e.asking.is_empty() }
+
+/// `poll` stopped at its limit: call it again without waiting for time to pass.
+pub fn Engine.behind(e: Engine) -> bool { e.more }
+
+/// The events since the last call, each a JSON object, and the next piece of sound for the speakers. It takes a bounded
+/// amount, however fast the other side sends.
+pub fn Engine.poll(mut e: Engine) -> Vec<str> needs { Native, audio.Native } {
+    if std.os.target() is .MacOs && e.context != 0 {
+        e.more = !e.pump()
+        for p in 0..e.peers.len() { if !e.peers[p].told && e.peers[p].stable && e.lacks(p) {
+            e.peers[p].told = true
+            e.say("{\"ev\":\"need\",\"pc\":${e.peers[p].page}}")
+        } }
+        e.speakers.turn(e.heard, Native.now())
+    }
+    e.out_bytes = 0
+    std.mem.take(mut e.out)
+}
+
+/// The other side doesn't know all that the page set up.
+priv fn Engine.lacks(e: Engine, p: u64) -> bool {
+    let page = e.peers[p].page
+    e.peers[p].ended || e.peers[p].data && !e.peers[p].app || e.links.any({ l => l.pc == page && (l.mid == "" || l.said != l.wants && l.said != "") })
+}
+
+priv const STATES: [str; 6] = ["new", "connecting", "connected", "disconnected", "failed", "closed"]
+priv const ICE_STATES: [str; 7] = ["new", "checking", "connected", "completed", "failed", "disconnected", "closed"]
+priv const GATHERING_STATES: [str; 3] = ["new", "gathering", "complete"]
+priv const SIGNALING_STATES: [str; 5] = ["stable", "have-local-offer", "have-remote-offer", "have-local-pranswer", "have-remote-pranswer"]
+
+/// Takes what the library's and the devices' threads have told, up to the limit of a turn. False when there may be more.
+priv fn Engine.pump(mut e: Engine) -> bool needs { Native } {
+    let x = Event {}
+    let context = e.context
+    let bytes: u64 = 0
+    for _ in 0..MAX_TURN_EVENTS {
+        // An event can be far longer than what it was made from: with each candidate goes the whole description.
+        if e.out_bytes >= MAX_OUT * 2 { return false }
+        if Native.next(context, mut x, mut e.room.slice_mut(0, ROOM)) == 0 { return true }
+        bytes += x.len.to_u64()
+        e.happened(x)
+        if bytes >= MAX_TURN_BYTES { return false }
+    }
+    false
+}
+
+priv fn state(page: u32, what: str, value: str) -> str { "{\"ev\":\"state\",\"pc\":$page,\"what\":\"$what\",\"value\":\"$value\"}" }
+
+priv fn Engine.happened(mut e: Engine, x: Event) needs { Native } {
+    let a = std.num.max(x.a, 0).to_u64()
+    if x.kind == CAPTURED { e.captured(a, x.number == 1, e.said(x.len.to_i32())); return }
+    if x.kind == ENDED {
+        if e.locals.any({ l => l.src == x.number }) {
+            e.stop_local(x.number)
+            e.say("{\"ev\":\"ended\",\"src\":${x.number}}")
+        } else if e.lost.len() < 64 { e.lost.push(x.number) }
+        return
+    }
+    if x.kind == SIZE { e.say("{\"ev\":\"size\",\"src\":${x.number},\"w\":${a >> 32},\"h\":${a & 0xffffffff}}"); return }
+    let .Some(p) = e.peers.find_index({ y => y.native == x.pc }) else { return }
+    let page = e.peers[p].page
+    if x.kind == FLOODED {
+        // The other side sends faster than the page hears.
+        e.fail_peer(p)
+        return
+    }
+    if x.kind == STATE { if a < 6 { e.say(state(page, "connection", STATES[a])) } }
+    else if x.kind == ICE { if a < 7 { e.say(state(page, "ice", ICE_STATES[a])) } }
+    else if x.kind == GATHERING {
+        if a < 3 { e.say(state(page, "gathering", GATHERING_STATES[a])) }
+        if a == 2 {
+            let sdp = e.describe(p, 2)
+            e.say("{\"ev\":\"cand\",\"pc\":$page,\"cand\":\"\",\"mid\":\"\",\"sdp\":${q(sdp)}}")
+        }
+    }
+    else if x.kind == SIGNALING { if a < 5 { e.say(state(page, "signaling", SIGNALING_STATES[a])) } }
+    else if x.kind == CANDIDATE {
+        let s = e.said(x.len.to_i32())
+        let at = s.find("\n") ?? return
+        let line = s[at + 1..].clone()
+        if line.starts_with("a=") { line = line[2..].clone() }
+        if !e.trusted { line = hide_candidate(line, { n => hidden(n) }) }
+        let sdp = e.describe(p, 2)
+        e.say("{\"ev\":\"cand\",\"pc\":$page,\"cand\":${q(line)},\"mid\":${q(s[..at].clone())},\"sdp\":${q(sdp)}}")
+    }
+    else if x.kind == CHANNEL {
+        let s = e.said(x.len.to_i32())
+        let at = std.num.min(a >> 32, s.len())
+        // Each has an answer that waits here too, when the other side opens channels and reads nothing.
+        if !e.has_room(0) { e.fail_peer(p); return }
+        if e.pipes.len() >= MAX_PIPES || !s.is_char_boundary(at) { Native.channel_close(x.number, 1); return }
+        let dc = e.next
+        e.next += 1
+        e.peers[p].data = true
+        e.peers[p].app = true
+        e.pipes.push(Pipe { page: dc, pc: page, native: x.number })
+        let protocol = if at + 1 <= s.len() { s[at + 1..].clone() } else { "" }
+        e.say("{\"ev\":\"dc\",\"pc\":$page,\"dc\":$dc,\"label\":${q(s[..at].clone())},\"protocol\":${q(protocol)},\"id\":${a & 65535},\"ordered\":${a >> 16 & 1 == 1}}")
+    }
+    else {
+        let .Some(i) = e.pipes.find_index({ d => d.native == x.number }) else { return }
+        let dc = e.pipes[i].page
+        if x.kind == OPEN { e.say("{\"ev\":\"dcopen\",\"dc\":$dc,\"id\":${std.num.max(Native.channel_stream(x.number), 0)}}") }
+        else if x.kind == MESSAGE {
+            let data = std.enc.base64_str(e.room.view_range(0, x.len.to_u64()), .Standard)
+            e.say("{\"ev\":\"dcmsg\",\"dc\":$dc,\"bin\":${a == 1},\"data\":\"$data\"}")
+        }
+        else if x.kind == SENT { e.say("{\"ev\":\"dcsent\",\"dc\":$dc,\"buffered\":$a,\"low\":true}") }
+        else if x.kind == FAILED { e.say("{\"ev\":\"dcerror\",\"dc\":$dc,\"message\":${q(e.said(x.len.to_i32()))}}") }
+        else if x.kind == CLOSED {
+            Native.channel_close(x.number, 1)
+            let _ = try e.pipes.swap_remove(i)
+            e.say("{\"ev\":\"dcclosed\",\"dc\":$dc}")
+        }
+    }
+}
+
+priv fn Engine.captured(mut e: Engine, req: u64, ok: bool, said: str) needs { Native } {
+    let wanted = e.asking.contains(req)
+    e.asking.retain { r => r != req }
+    if !ok {
+        if !wanted { return }
+        let at = said.find("\n") ?? { e.no(req, "NotReadableError", said); return }
+        e.no(req, said[..at].clone(), said[at + 1..].clone())
+        return
+    }
+    let .Some(all) = (try std.json.Value.parse(said)).ok() else { return }
+    for i in 0..all.len() {
+        let .Some(t) = all.at_view(i) else { continue }
+        let src = id_of(t, "src").to_i32()
+        // Taken back while the device opened.
+        if !wanted { Native.stop(src); continue }
+        Native.claim(src)
+        e.locals.push(Local { src, video: text(t, "kind") == "video" })
+    }
+    if !wanted { return }
+    e.trusted = true
+    e.done(req, ",\"tracks\":$said")
+    for src in std.mem.take(mut e.lost) {
+        if !e.locals.any({ l => l.src == src }) { continue }
+        e.stop_local(src)
+        e.say("{\"ev\":\"ended\",\"src\":$src}")
+    }
+}
+
+// -- Statistics --------------------------------------------------------------------------------------
+
+priv fn at(w: [str], i: u64) -> str { if i < w.len() { w[i].clone() } else { "" } }
+priv fn candidate_stat(id: str, kind: str, line: str) -> str {
+    let w = line.split(" ")
+    "{\"id\":\"$id\",\"type\":\"$kind\",\"protocol\":${q(std.text.ascii_lower_str(at(w, 2)))},\"address\":${q(at(w, 4))},\"port\":${std.num.parse_u64(at(w, 5)) ?? 0},\"candidateType\":${q(at(w, 7))}}"
+}
+
+priv fn Engine.stats(mut e: Engine, p: u64, req: u64) needs { Native } {
+    let native = e.peers[p].native
+    let page = e.peers[p].page
+    let all: Vec<str> = []
+    let s = Stats {}
+    Native.stats(native, mut s)
+    let sent = s.sent
+    let received = s.received
+    for l in e.links {
+        if l.pc != page || l.native == 0 { continue }
+        let t = Stats {}
+        Native.track_stats(l.native, mut t)
+        sent += t.bytes_out
+        received += t.bytes_in
+        let about = "\"kind\":\"${l.kind}\",\"mid\":${q(l.mid)}"
+        if t.frames_out > 0.0 { all.push("{\"id\":\"O${l.page}\",\"type\":\"outbound-rtp\",$about,\"ssrc\":${l.ssrc},\"bytesSent\":${decimal(t.bytes_out)},\"framesEncoded\":${decimal(t.frames_out)},\"framesSent\":${decimal(t.frames_out)}}") }
+        if t.frames_in > 0.0 { all.push("{\"id\":\"I${l.page}\",\"type\":\"inbound-rtp\",$about,\"bytesReceived\":${decimal(t.bytes_in)},\"framesReceived\":${decimal(t.frames_in)},\"framesDecoded\":${decimal(t.frames_in)}}") }
+    }
+    let n = Native.pair(native, mut e.room.slice_mut(0, 4096))
+    let pair = e.said(n)
+    let chosen = ""
+    let cut = pair.find("\n") ?? 0
+    if cut > 0 {
+        let ours = pair[..cut].clone()
+        if !e.trusted { ours = hide_candidate(ours, { a => hidden(a) }) }
+        all.push(candidate_stat("L", "local-candidate", ours))
+        all.push(candidate_stat("R", "remote-candidate", pair[cut + 1..].clone()))
+        let trip = if s.rtt >= 0.0 { ",\"currentRoundTripTime\":${decimal(s.rtt / 1000.0)}" } else { "" }
+        all.push("{\"id\":\"P\",\"type\":\"candidate-pair\",\"transportId\":\"T\",\"localCandidateId\":\"L\",\"remoteCandidateId\":\"R\",\"state\":\"succeeded\",\"nominated\":true,\"bytesSent\":${decimal(sent)},\"bytesReceived\":${decimal(received)}$trip}")
+        chosen = ",\"selectedCandidatePairId\":\"P\""
+    }
+    all.push("{\"id\":\"T\",\"type\":\"transport\",\"bytesSent\":${decimal(sent)},\"bytesReceived\":${decimal(received)}$chosen}")
+    e.done(req, ",\"stats\":[${std.text.join(all, ",")}]")
+}
+
+/// Devices, sockets, codecs and speakers end before this returns. It can be called twice.
+pub fn Engine.close(mut e: Engine) needs { Native, audio.Native } {
+    if std.os.target() is .MacOs && e.context != 0 { Native.close(e.context) }
+    e.speakers.close()
+    e.context = 0
+    // What a page still sends after its end finds nothing.
+    e.broken = true
+    e.peers.clear()
+    e.links.clear()
+    e.spares.clear()
+    e.pipes.clear()
+    e.locals.clear()
+    e.heard.clear()
+    e.shown.clear()
+    e.asking.clear()
+    e.lost.clear()
+    e.more = false
+    e.out.clear()
+    e.out_bytes = 0
+    e.room = std.bytes.Bytes.new()
+}

@@ -4,6 +4,7 @@ set -euo pipefail
 
 SHELL_BIN="out/navita"
 BROWSER_BIN="out/blood-browser"
+RTC_LIB="out/libdatachannel.dylib"
 OUT_APP="out/Bloodscape.app"
 BUNDLE_ID="org.bloodscape.Bloodscape"
 BUNDLE_NAME="Bloodscape"
@@ -12,10 +13,11 @@ SIGN_ID="${BLOODSCAPE_SIGN_ID:-}"
 
 usage() {
     cat <<EOF
-usage: $0 [--shell PATH | --navita PATH] [--browser PATH] [--out PATH] [--version VER] [--sign IDENTITY]
+usage: $0 [--shell PATH | --navita PATH] [--browser PATH] [--rtc-lib PATH] [--out PATH] [--version VER] [--sign IDENTITY]
 
 Packages the native shell (default: out/navita) and browser engine (default: out/blood-browser)
-into a signed macOS application bundle (default: out/Bloodscape.app).
+into a signed macOS application bundle (default: out/Bloodscape.app). With the WebRTC library that
+pkg/webrtc/build_lib.py makes (default: out/libdatachannel.dylib) pages can make calls; without it they can't.
 
 Signing identity resolution:
   1. --sign IDENTITY
@@ -29,6 +31,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --shell|--navita) SHELL_BIN="$2"; shift 2 ;;
         --browser) BROWSER_BIN="$2"; shift 2 ;;
+        --rtc-lib) RTC_LIB="$2"; shift 2 ;;
         --out) OUT_APP="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
         --sign) SIGN_ID="$2"; shift 2 ;;
@@ -49,11 +52,20 @@ fi
 CONTENTS="$OUT_APP/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
+FRAMEWORKS_DIR="$CONTENTS/Frameworks"
 
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 install -m 0755 "$SHELL_BIN" "$MACOS_DIR/$BUNDLE_NAME"
 install -m 0755 "$BROWSER_BIN" "$MACOS_DIR/blood-browser"
+if [ -f "$RTC_LIB" ]; then
+    mkdir -p "$FRAMEWORKS_DIR"
+    install -m 0755 "$RTC_LIB" "$FRAMEWORKS_DIR/libdatachannel.dylib"
+    RTC_TEXTS="$(dirname "$RTC_LIB")/libdatachannel-licenses.txt"
+    if [ -f "$RTC_TEXTS" ]; then install -m 0644 "$RTC_TEXTS" "$RESOURCES_DIR/libdatachannel-licenses.txt"; fi
+else
+    echo "bundle_macos.sh: note: no $RTC_LIB; this app has no WebRTC" >&2
+fi
 
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -96,8 +108,12 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <string>${VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Sites that you allow can use the camera, for example in a video call.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Sites that you allow can use the microphone, for example in a call.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>
@@ -160,12 +176,29 @@ if [ -z "$SIGN_ID" ]; then
     fi
 fi
 
+# With the hardened runtime macOS gives the devices only to a program that is signed for them. The browser process
+# isn't: only the window opens them. An ad-hoc signature has no team, so there the library needs an exception too.
+ENTITLEMENTS="$(mktemp -t bloodscape-entitlements)"
+{
+    echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    echo '<plist version="1.0"><dict>'
+    echo '<key>com.apple.security.device.camera</key><true/>'
+    echo '<key>com.apple.security.device.audio-input</key><true/>'
+    if [ "$SIGN_ID" = "-" ]; then echo '<key>com.apple.security.cs.disable-library-validation</key><true/>'; fi
+    echo '</dict></plist>'
+} > "$ENTITLEMENTS"
+
 sign_item() {
     local target="$1"
     local ident="$2"
+    local entitlements="${3:-}"
     local -a opts=(--force --options runtime --sign "$SIGN_ID")
     if [ -n "$ident" ]; then
         opts+=(--identifier "$ident")
+    fi
+    if [ -n "$entitlements" ]; then
+        opts+=(--entitlements "$entitlements")
     fi
     if [ "$SIGN_ID" != "-" ]; then
         if ! codesign "${opts[@]}" --timestamp "$target" 2>/dev/null; then
@@ -177,9 +210,12 @@ sign_item() {
     fi
 }
 
+if [ -f "$FRAMEWORKS_DIR/libdatachannel.dylib" ]; then
+    sign_item "$FRAMEWORKS_DIR/libdatachannel.dylib" "${BUNDLE_ID}.libdatachannel"
+fi
 sign_item "$MACOS_DIR/blood-browser" "${BUNDLE_ID}.browser"
-sign_item "$MACOS_DIR/$BUNDLE_NAME" "${BUNDLE_ID}"
-sign_item "$OUT_APP" "${BUNDLE_ID}"
+sign_item "$MACOS_DIR/$BUNDLE_NAME" "${BUNDLE_ID}" "$ENTITLEMENTS"
+sign_item "$OUT_APP" "${BUNDLE_ID}" "$ENTITLEMENTS"
 
 codesign --verify --deep --strict "$OUT_APP"
 

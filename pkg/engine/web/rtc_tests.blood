@@ -1,0 +1,674 @@
+namespace web
+
+/// Stands in for the window. Its connections 1 and 2 are the two ends of one call.
+priv struct FakeWindow {
+    page: u32 = 0
+    said: Vec<str> = []
+    allow: bool = true
+    /// Answer nothing until this is off.
+    slow: bool = false
+    held: Vec<str> = []
+    src: u64 = 0
+    theirs: u32 = 1_048_575
+    /// Number, connection, kind, direction, stream, track.
+    lines: Vec<(u32, u32, str, str, str, str)> = []
+    channels: Vec<(u32, u32)> = []
+}
+
+priv fn fake_other(pc: u64) -> u32 { if pc % 2 == 1 { pc.to_u32() + 1 } else { pc.to_u32() - 1 } }
+
+priv fn FakeWindow.sdp(f: FakeWindow, pc: u32) -> str {
+    let s = "v=0\r\na=ice-ufrag:uf$pc\r\na=ice-options:ice2,trickle\r\n"
+    let n: u64 = 0
+    for l in f.lines {
+        if l.1 != pc { continue }
+        if l.3 == "ended" { s.push("m=${l.2} 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:$n\r\n") }
+        else { s.push("m=${l.2} 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:$n\r\na=${l.3}\r\na=msid:${l.4} ${l.5}\r\n") }
+        n += 1
+    }
+    s.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:$n\r\n")
+    s
+}
+
+priv fn done(req: u64, more: str) -> str { "{\"ev\":\"done\",\"req\":$req,\"ok\":true$more}" }
+
+priv fn FakeWindow.answer(mut f: FakeWindow, op: std.json.Value, mut out: Vec<str>) {
+    let req = said_number(op, "req")
+    let pc = said_number(op, "pc")
+    match said_text(op, "op") {
+        "track" => f.lines.push((said_small(op, "tr"), pc.to_u32(), said_text(op, "kind"), said_text(op, "dir"), said_text(op, "stream"), said_text(op, "id")))
+        "offer" | "answer" => out.push(done(req, ",\"type\":\"${said_text(op, "op")}\",\"sdp\":${quoted(f.sdp(pc.to_u32()))}"))
+        "end" => for l in mut f.lines { if l.0 == said_small(op, "tr") { l.3 = "ended"; out.push("{\"ev\":\"need\",\"pc\":${l.1}}") } }
+        "local" => {
+            let sdp = f.sdp(pc.to_u32())
+            let given = said_text(op, "sdp")
+            if given != "" && given != sdp {
+                out.push("{\"ev\":\"done\",\"req\":$req,\"ok\":false,\"error\":\"InvalidModificationError\",\"message\":\"changed\"}")
+                return
+            }
+            let n: u64 = 0
+            for l in f.lines { if l.1.to_u64() == pc { out.push("{\"ev\":\"mid\",\"tr\":${l.0},\"mid\":\"$n\"}"); n += 1 } }
+            out.push(done(req, ",\"type\":\"${said_text(op, "type")}\",\"sdp\":${quoted(sdp)}"))
+            out.push("{\"ev\":\"state\",\"pc\":$pc,\"what\":\"gathering\",\"value\":\"gathering\"}")
+            out.push("{\"ev\":\"cand\",\"pc\":$pc,\"cand\":\"candidate:1 1 UDP 2122 192.0.2.$pc 500$pc typ srflx raddr 0.0.0.0 rport 9\",\"mid\":\"0\",\"sdp\":${quoted("${sdp}a=candidate:1\r\n")}}")
+            out.push("{\"ev\":\"state\",\"pc\":$pc,\"what\":\"gathering\",\"value\":\"complete\"}")
+            out.push("{\"ev\":\"cand\",\"pc\":$pc,\"cand\":\"\",\"mid\":\"\",\"sdp\":\"\"}")
+        }
+        "remote" => {
+            let kind = said_text(op, "type")
+            if kind == "offer" {
+                let mine: Vec<(u32, u32, str, str, str, str)> = []
+                let n: u64 = 0
+                for l in f.lines {
+                    if l.1 != fake_other(pc) { continue }
+                    f.theirs += 1
+                    f.src += 1
+                    out.push("{\"ev\":\"track\",\"pc\":$pc,\"tr\":${f.theirs},\"mid\":\"$n\",\"kind\":\"${l.2}\",\"src\":${f.src},\"dir\":\"recvonly\",\"streams\":[${quoted(l.4)}],\"id\":${quoted(l.5)}}")
+                    mine.push((f.theirs, pc.to_u32(), l.2.clone(), "recvonly", "-", "x"))
+                    n += 1
+                }
+                f.lines.append_move(mine)
+            }
+            out.push(done(req, ",\"type\":\"$kind\",\"sdp\":${quoted(said_text(op, "sdp"))}"))
+            if kind == "answer" {
+                for end in [pc, fake_other(pc).to_u64()] { out.push("{\"ev\":\"state\",\"pc\":$end,\"what\":\"connection\",\"value\":\"connected\"}") }
+                for i in 0..f.channels.len() {
+                    let c = f.channels[i]
+                    f.theirs += 1
+                    let there = fake_other(c.1.to_u64())
+                    f.channels.push((f.theirs, there))
+                    out.push("{\"ev\":\"dc\",\"pc\":$there,\"dc\":${f.theirs},\"label\":\"chat\",\"protocol\":\"\",\"id\":0,\"ordered\":true}")
+                    for d in [f.theirs, c.0] { out.push("{\"ev\":\"dcopen\",\"dc\":$d,\"id\":0}") }
+                }
+            }
+        }
+        "cand" => out.push(done(req, ""))
+        "dc" => f.channels.push((said_small(op, "dc"), pc.to_u32()))
+        "send" => {
+            let from = said_small(op, "dc")
+            for c in f.channels { if c.0 != from { out.push("{\"ev\":\"dcmsg\",\"dc\":${c.0},\"bin\":${said_true(op, "bin")},\"data\":\"${said_text(op, "data")}\"}") } }
+            out.push("{\"ev\":\"dcsent\",\"dc\":$from,\"buffered\":0}")
+        }
+        "dcclose" => for c in f.channels { out.push("{\"ev\":\"dcclosed\",\"dc\":${c.0}}") }
+        "stats" => out.push(done(req, ",\"stats\":[{\"id\":\"T1\",\"type\":\"transport\",\"bytesSent\":7}]"))
+        "devices" => out.push(done(req, ",\"devices\":[{\"kind\":\"audioinput\",\"device\":\"m1\",\"label\":\"Mic\",\"group\":\"g\"},{\"kind\":\"toaster\",\"device\":\"x\"}]"))
+        "media" => {
+            if !f.allow { out.push("{\"ev\":\"done\",\"req\":$req,\"ok\":false,\"error\":\"NotAllowedError\",\"message\":\"Permission denied\"}"); return }
+            let tracks: Vec<str> = []
+            for kind in ["audio", "video"] { if said_true(op, kind) { f.src += 1; tracks.push("{\"src\":${f.src},\"kind\":\"$kind\",\"label\":\"My $kind\",\"device\":\"d-$kind\"}") } }
+            out.push(done(req, ",\"tracks\":[${std.text.join(tracks, ",")}]"))
+        }
+        _ => {}
+    }
+}
+
+/// Answer all that the page asks for, until it asks for nothing more.
+priv fn FakeWindow.turn(mut f: FakeWindow, mut p: Page) {
+    for _ in 0..40 {
+        let text = p.host.take_rtc(0) ?? return
+        let v = std.json.Value.parse(text) ?? .Null
+        f.page = said_small(v, "page")
+        let out: Vec<str> = []
+        if v.get_view("ops") is .Some(ops) {
+            for i in 0..ops.len() {
+                let .Some(op) = ops.at_view(i) else { continue }
+                f.said.push(op.encode())
+                f.answer(op, mut out)
+            }
+        }
+        if f.slow { f.held.append_move(out); continue }
+        f.tell(mut p, out)
+    }
+}
+
+priv fn FakeWindow.tell(f: FakeWindow, mut p: Page, events: Vec<str>) {
+    let v = std.json.Value.parse("{\"page\":${f.page},\"events\":[${std.text.join(events, ",")}]}") ?? .Null
+    p.deliver_rtc(0, v)
+}
+
+priv fn FakeWindow.heard(f: FakeWindow, op: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in f.said { if s.contains("\"op\":\"$op\"") { out.push(s.clone()) } }
+    out
+}
+
+priv fn call_page(content: str, webrtc: bool = true) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true, width: 800.0, height: 640.0, webrtc })
+    let _ = p.set_content("<script>var log=[], put=(...a)=>log.push(a.join(' ')), bad=e=>put(e.name)</script>$content", "https://call.test/")
+    move p
+}
+
+priv fn says(mut p: Page, code: str, want: str) -> bool fails { ScriptError } {
+    let got = p.evaluate("String($code)")?
+    if got != quoted(want) { let _ = dbg(got.clone()) }
+    got == quoted(want)
+}
+
+test "calls: a page without a window for them has none of it" {
+    let p = call_page("", false)?
+    defer p.close()
+    assert says(mut p, "[typeof RTCPeerConnection, typeof webkitRTCPeerConnection, 'MediaStream' in window, 'RTCDataChannel' in window]", "undefined,undefined,false,false")?
+    let _ = p.evaluate("navigator.mediaDevices.getUserMedia({audio:true}).catch(bad), 0")?
+    assert says(mut p, "log", "NotFoundError")?
+    assert p.host.take_rtc(0).is_none()
+}
+
+test "calls: a prepared window has the interfaces too" {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true, webrtc: true })
+    defer p.close()
+    p.prepare_navigation(source)
+    assert !p.seed.ready.is_empty_linear()
+    let _ = p.set_content("<p>x", "https://call.test/")
+    assert says(mut p, "[typeof RTCPeerConnection, webkitRTCPeerConnection === RTCPeerConnection, typeof MediaStream, Object.keys(window).includes('RTCPeerConnection')]", "function,true,function,false")?
+}
+
+priv const TWO_ENDS: str = """
+    var a = new RTCPeerConnection({iceServers:[{urls:'stun:stun.test:3478'}]}), b = new RTCPeerConnection();
+    a.onicecandidate = e => { put('a', e.candidate ? e.candidate.type + e.candidate.port + e.candidate.sdpMLineIndex : 'end'); if (e.candidate) b.addIceCandidate(e.candidate) };
+    b.onicecandidate = e => { if (e.candidate) a.addIceCandidate(e.candidate.toJSON()) };
+    a.onsignalingstatechange = () => put('a', a.signalingState);
+    a.onconnectionstatechange = () => put('a', a.connectionState);
+    async function connect() {
+        await a.setLocalDescription(await a.createOffer());
+        await b.setRemoteDescription(a.localDescription);
+        await b.setLocalDescription();
+        await a.setRemoteDescription(b.localDescription);
+        put('done', b.signalingState, a.currentLocalDescription.type, a.pendingLocalDescription, a.remoteDescription.type);
+    }
+    0
+"""
+
+test "calls: offer, answer, trickled candidates and messages both ways" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate(TWO_ENDS)?
+    let _ = p.evaluate("""
+        var one = a.createDataChannel('chat'), two;
+        one.onopen = () => { put('one open'); one.send('héllo'); one.send(new Uint8Array([1, 2, 3])); put(one.bufferedAmount) };
+        one.onmessage = e => put('one got', e.data);
+        one.onclose = () => put('one closed');
+        b.ondatachannel = e => { two = e.channel; put('b has', two.label, two.readyState); two.onmessage = m => { put('two got', typeof m.data == 'string' ? m.data : m.data.byteLength); if (m.data === 'héllo') two.send('back') } };
+        connect(); 0
+    """)?
+    w.turn(mut p)
+    assert says(mut p, "log.join('|')", "a have-local-offer|a srflx50010|a end|a stable|done stable offer  answer|a connected|b has chat connecting|one open|9|two got héllo|two got 3|one got back")?
+    assert w.heard("cand").len() == 2
+    assert w.heard("pc")[0].contains("stun:stun.test:3478")
+    assert says(mut p, "[one.bufferedAmount, one.id, one.readyState, a.iceGatheringState, a.localDescription.sdp.includes('a=candidate:1')]", "0,0,open,complete,true")?
+    let _ = p.evaluate("log = []; one.close(); put(one.readyState); try { one.send('x') } catch (e) { bad(e) } 0")?
+    w.turn(mut p)
+    assert says(mut p, "log.join('|') + two.readyState", "closing|InvalidStateError|one closedclosed")?
+    let _ = p.evaluate("log = []; a.getStats().then(r => put(r.size, r.get('T1').bytesSent, [...r.keys()], r.has('x'))); 0")?
+    w.turn(mut p)
+    assert says(mut p, "log", "1 7 T1 false")?
+}
+
+test "calls: tracks go out, arrive with their stream, and stop" {
+    let p = call_page("<video id=v autoplay muted></video>")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate(TWO_ENDS)?
+    let _ = p.evaluate("""
+        var mine, far;
+        b.ontrack = e => { far = e.streams[0]; put('b', e.track.kind, e.streams.length, far.id === mine.id, e.transceiver.direction, e.transceiver.mid) };
+        navigator.mediaDevices.getUserMedia({audio: true, video: {width: 640, deviceId: 'cam7'}}).then(s => { mine = s; for (const t of s.getTracks()) a.addTrack(t, s); return connect() });
+        0
+    """)?
+    w.turn(mut p)
+    assert w.heard("media")[0].contains("\"w\":640") && w.heard("media")[0].contains("\"cam\":\"cam7\"")
+    assert says(mut p, "log.filter(x => x[0] == 'b').join('|')", "b audio 1 true recvonly 0|b video 1 true recvonly 1")?
+    assert says(mut p, "[mine.active, mine.getVideoTracks()[0].label, far.getTracks().length, a.getSenders().length, b.getReceivers()[1].track.kind, a.getTransceivers()[0].mid, a.getTransceivers()[0].currentDirection]", "true,My video,2,2,video,0,sendonly")?
+    let _ = p.evaluate("navigator.permissions.query({name:'camera'}).then(s => { log = [s.state] }), 0")?
+    assert says(mut p, "log", "granted")?
+
+    // What the video element shows, and that a muted preview makes no sound.
+    let _ = p.evaluate("log = []; for (const k of ['loadedmetadata', 'playing', 'resize']) v.addEventListener(k, () => put(k, v.videoWidth)); v.srcObject = mine; put(v.readyState); 0")?
+    w.tell(mut p, ["{\"ev\":\"size\",\"src\":2,\"w\":640,\"h\":480}"])
+    let _ = p.wait(.Function("log.length > 2"), 500)?
+    w.turn(mut p)
+    assert says(mut p, "log.join('|') + v.paused + v.duration", "0|loadedmetadata 640|playing 640falseInfinity")?
+    assert w.heard("hear").is_empty()
+    let _ = p.evaluate("v.muted = false; v.srcObject = far; v.volume = 0.5; v.play(); 0")?
+    w.turn(mut p)
+    assert w.heard("hear").len() == 1 && w.heard("hear")[0].contains("\"src\":3") && w.heard("hear")[0].contains("0.5")
+    let _ = p.evaluate("v.pause(), 0")?
+    w.turn(mut p)
+    assert w.heard("hear").len() == 2 && w.heard("hear")[1].contains("\"volume\":0")
+
+    // Off for the device. With a clone that is on, off for the sender alone.
+    let _ = p.evaluate("var mic = mine.getAudioTracks()[0]; mic.enabled = false; 0")?
+    w.turn(mut p)
+    assert w.heard("enable").len() == 1 && w.heard("enable")[0].contains("false") && w.heard("feed").is_empty()
+    let _ = p.evaluate("var other = mic.clone(); other.enabled = true; 0")?
+    w.turn(mut p)
+    assert w.heard("enable").len() == 2 && w.heard("feed").len() == 1 && w.heard("feed")[0].contains("\"src\":0")
+    let _ = p.evaluate("mic.enabled = true; 0")?
+    w.turn(mut p)
+    assert w.heard("feed").len() == 2 && w.heard("feed")[1].contains("\"src\":1")
+
+    // The device goes off with the last track that uses it.
+    let _ = p.evaluate("mic.stop(); 0")?
+    w.turn(mut p)
+    assert w.heard("stop").is_empty()
+    let _ = p.evaluate("other.stop(); put(mic.readyState); 0")?
+    w.turn(mut p)
+    assert w.heard("stop").len() == 1 && w.heard("stop")[0].contains("\"src\":1")
+    let _ = p.evaluate("log = []; mine.getVideoTracks()[0].onended = () => put('taken'); mine.oninactive = () => put('idle'); 0")?
+    w.tell(mut p, ["{\"ev\":\"ended\",\"src\":2}"])
+    assert says(mut p, "log + mine.active", "taken,idlefalse")?
+}
+
+test "calls: the person says no, there are wrong questions, and devices have names" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow { allow: false }
+    let _ = p.evaluate("""
+        var md = navigator.mediaDevices;
+        md.getUserMedia({audio: true}).catch(e => put(e instanceof DOMException, e.name, e.message));
+        md.getUserMedia({}).catch(bad);
+        md.enumerateDevices().then(l => put(l.length, l[0].kind, l[0].deviceId, l[0].label, l[0].groupId));
+        navigator.getUserMedia({video: true}, () => put('?'), e => put('old', e.name));
+        md.getDisplayMedia({audio: false, video: false}).catch(bad); 0
+    """)?
+    w.turn(mut p)
+    let _ = p.wait(.Function("log.length > 4"), 500)?
+    assert says(mut p, "log.sort().join('|')", "1 audioinput m1 Mic g|TypeError|TypeError|old NotAllowedError|true NotAllowedError Permission denied")?
+    w.allow = true
+    let _ = p.evaluate("log = []; md.getUserMedia({audio: true}).then(s => put(s.getTracks().length)); md.getUserMedia({audio: true, video: true}).then(s => put(s.getTracks().length)); 0")?
+    w.turn(mut p)
+    assert says(mut p, "log", "1,2")?
+}
+
+test "calls: wrong use fails as the standard says" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate("""
+        var no = f => { try { f(); put('fine') } catch (e) { bad(e) } };
+        no(() => new RTCPeerConnection({iceServers: [{urls: 'http://x'}]}));
+        no(() => new RTCPeerConnection({iceServers: [{urls: ['turn:x']}]}));
+        no(() => new RTCIceCandidate({candidate: 'x'}));
+        var a = new RTCPeerConnection({iceServers: [{urls: ['turn:x'], username: 'u', credential: 'c'}]});
+        no(() => a.addTransceiver('smell'));
+        no(() => a.createDataChannel('x', {maxRetransmits: 1, maxPacketLifeTime: 1}));
+        no(() => a.addTransceiver('audio').direction = 'stopped');
+        no(() => a.getSenders()[0].replaceTrack({}));
+        a.addIceCandidate({candidate: 'candidate:1'}).catch(bad);
+        a.createOffer(o => put('old', o.type), () => put('?'));
+        put(RTCRtpSender.getCapabilities('video').codecs[0].mimeType, RTCRtpReceiver.getCapabilities('x'));
+        0
+    """)?
+    w.turn(mut p)
+    let _ = p.wait(.Function("log.length > 9"), 500)?
+    assert says(mut p, "log.join('|')", "SyntaxError|InvalidAccessError|TypeError|TypeError|TypeError|TypeError|fine|video/H264 |TypeError|old offer")?
+}
+
+test "calls: what waits is bounded over all channels, and a refused send changes nothing" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate(TWO_ENDS)?
+    let _ = p.evaluate("var one = a.createDataChannel('chat'), far, big = new Uint8Array(262144), n = 0, fill = c => { try { for (;;) { c.send(big); n++ } } catch (e) { bad(e) } }; b.ondatachannel = e => far = e.channel; connect(); 0")?
+    w.turn(mut p)
+    w.slow = true
+    let _ = p.evaluate("log = []; try { one.send(new Uint8Array(262145)) } catch (e) { bad(e) } fill(one); put(n, one.bufferedAmount, one.readyState); 0")?
+    // 8 MiB is 32 of the largest messages, and the next byte is one too many.
+    assert says(mut p, "log.join('|')", "TypeError|OperationError|32 8388608 open")?
+    let texts: u64 = 0
+    let ops: u64 = 0
+    while p.host.take_rtc(0) is .Some(text) {
+        texts += 1
+        assert text.len() < RTC_TEXT + RTC_LONGEST_OP
+        let v = std.json.Value.parse(text) ?? .Null
+        assert said_small(v, "page") == w.page
+        if v.get_view("ops") is .Some(all) { ops += all.len() }
+    }
+    assert ops == 32 && texts > 8
+    // Still on their way: taken from here, and not answered for.
+    let _ = p.evaluate("log = []; try { one.send('x') } catch (e) { bad(e) } put(one.bufferedAmount); 0")?
+    assert says(mut p, "log.join('|')", "OperationError|8388608")?
+    let dc = 0u32
+    for c in w.channels { if c.0 < RTC_THEIRS { dc = c.0 } }
+    w.tell(mut p, ["{\"ev\":\"dcsent\",\"dc\":$dc,\"buffered\":262144}"])
+    assert says(mut p, "one.bufferedAmount", "8388608")?
+    w.tell(mut p, ["{\"ev\":\"dcsent\",\"dc\":$dc,\"buffered\":0,\"low\":true}"])
+    assert says(mut p, "one.bufferedAmount", "8126464")?
+    let _ = p.evaluate("log = []; n = 0; fill(one); put(n, one.bufferedAmount); 0")?
+    assert says(mut p, "log.join('|')", "OperationError|1 8388608")?
+    // The channels share the room.
+    let _ = p.evaluate("log = []; try { far.send('x') } catch (e) { put(far.readyState, e.name, far.bufferedAmount) } 0")?
+    assert says(mut p, "log.join('|')", "open OperationError 0")?
+    let all: Vec<str> = []
+    for _ in 0..32 { all.push("{\"ev\":\"dcsent\",\"dc\":$dc,\"buffered\":0}") }
+    w.tell(mut p, all)
+    assert says(mut p, "one.bufferedAmount", "0")?
+}
+
+test "calls: a script that asks without end is refused, and one that changes its mind leaves one op" {
+    let p = call_page("")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var a = new RTCPeerConnection(), t = a.addTransceiver('audio'), late = 0;
+        for (let i = 0; i < 20001; i++) t.direction = i % 2 ? 'sendonly' : 'inactive';
+        for (let i = 0; i < 20000; i++) a.createOffer().catch(e => { if (e.name == 'OperationError') late++ });
+        for (let i = 0; i < 999; i++) t.direction = i % 2 ? 'sendonly' : 'recvonly';
+        for (const f of [() => new RTCPeerConnection(), () => a.createDataChannel('x'), () => a.addTransceiver('video')]) { try { f(); put('fine') } catch (e) { bad(e) } }
+        0
+    """)?
+    assert says(mut p, "[late, log, t.direction]", "3619,OperationError,OperationError,OperationError,recvonly")?
+    assert p.host.platform.rtc.out.len() == RTC_WAITING_OPS + 1 && p.host.platform.rtc.full()
+    let first = p.host.take_rtc(0) ?? ""
+    assert first.contains("\"dir\":\"inactive\"") && !first.contains("\"dir\":\"sendonly\"")
+    while p.host.take_rtc(0).is_some() {}
+    assert !p.host.platform.rtc.full() && p.host.platform.rtc.waiting == 0
+}
+
+test "calls: texts that are too long for one op are refused" {
+    let p = call_page("")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var a = new RTCPeerConnection(), no = f => { try { f(); put('fine') } catch (e) { bad(e) } }, ctl = String.fromCharCode(1).repeat(65535);
+        no(() => a.createDataChannel('x'.repeat(65535)));
+        no(() => a.createDataChannel('x'.repeat(65536)));
+        no(() => a.createDataChannel(ctl, {protocol: ctl}));
+        no(() => new RTCPeerConnection({iceServers: [{urls: 'stun:' + 'x'.repeat(70000)}]}));
+        no(() => new RTCPeerConnection({iceServers: [{urls: Array(33).fill('stun:x')}]}));
+        a.setRemoteDescription({type: 'offer', sdp: 'x'.repeat(262145)}).catch(bad);
+        a.setRemoteDescription({type: 'offer', sdp: String.fromCharCode(1).repeat(262144)}).catch(bad);
+        a.setLocalDescription({type: 'offer', sdp: 'x'.repeat(262145)}).catch(bad); 0
+    """)?
+    let _ = p.wait(.Function("log.length > 7"), 500)?
+    assert says(mut p, "log.join('|')", "fine|TypeError|TypeError|NotSupportedError|NotSupportedError|TypeError|TypeError|TypeError")?
+    assert (p.host.take_rtc(0) ?? "").len() < 70_000 && p.host.take_rtc(0).is_none()
+}
+
+test "calls: a stopped line ends at once, the preview goes on, and the next offer says so" {
+    let p = call_page("<video id=v autoplay muted></video>")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate(TWO_ENDS)?
+    let _ = p.evaluate("""
+        var mine; navigator.mediaDevices.getUserMedia({audio: true, video: true}).then(s => { mine = s; v.srcObject = s; for (const t of s.getTracks()) a.addTrack(t, s); return connect() }); 0
+    """)?
+    w.turn(mut p)
+    w.tell(mut p, ["{\"ev\":\"size\",\"src\":2,\"w\":640,\"h\":480}"])
+    let before = w.said.len()
+    let _ = p.evaluate("var line = a.getTransceivers()[1], cam = mine.getVideoTracks()[0]; log = []; a.onnegotiationneeded = () => put('needed'); line.receiver.track.onended = () => put('?'); line.stop(); line.stop(); put(line.direction, line.currentDirection, line.receiver.track.readyState, line.sender.track === cam, a.getTransceivers().length); 0")?
+    w.turn(mut p)
+    assert w.said.len() == before + 1 && w.said[before].contains("\"op\":\"end\"")
+    assert says(mut p, "log.join('|')", "stopped sendonly ended true 2|needed")?
+    // The camera and what shows it are untouched, and nothing sets the line any more.
+    assert says(mut p, "[cam.readyState, cam.muted, v.videoWidth, v.paused, mine.active]", "live,false,640,false,true")?
+    let _ = p.evaluate("log = []; try { line.direction = 'sendrecv' } catch (e) { bad(e) } line.sender.replaceTrack(null).catch(bad); cam.enabled = false; cam.enabled = true; 0")?
+    w.turn(mut p)
+    assert says(mut p, "log.join('|')", "InvalidStateError|InvalidStateError")?
+    assert w.heard("dir").is_empty() && w.heard("feed").is_empty() && w.heard("stop").is_empty()
+    // Both sides know after the next round, and then it is gone.
+    let _ = p.evaluate("log = []; connect(); 0")?
+    w.turn(mut p)
+    assert says(mut p, "[line.currentDirection, a.getTransceivers().length, a.getSenders().length]", "stopped,1,1")?
+    // Its number is free: 64 lines at a time, however many came and went.
+    let _ = p.evaluate("for (let i = 0; i < 200; i++) a.addTransceiver('audio').stop(); 0")?
+    assert p.host.platform.rtc.count(RTC_LINE) < MAX_LINES
+}
+
+test "calls: a line that the other side gives up is stopped" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate("var a = new RTCPeerConnection(), mine; navigator.mediaDevices.getUserMedia({video: true}).then(s => { mine = s; a.addTrack(s.getTracks()[0], s) }); 0")?
+    w.turn(mut p)
+    let line = p.host.platform.rtc.last
+    let _ = p.evaluate("var t = a.getTransceivers()[0]; 0")?
+    let id = 0u32
+    for l in w.lines { id = l.0 }
+    assert id != 0 && id <= line
+    let before = w.said.len()
+    w.tell(mut p, ["{\"ev\":\"stopped\",\"tr\":${id + 9}}", "{\"ev\":\"stopped\",\"tr\":$id}", "{\"ev\":\"stopped\",\"tr\":$id}"])
+    w.turn(mut p)
+    assert says(mut p, "[t.direction, t.currentDirection, t.receiver.track.readyState, t.sender.track.readyState, mine.active, a.getTransceivers().length]", "stopped,stopped,ended,live,true,0")?
+    let _ = p.evaluate("t.stop(), 0")?
+    w.turn(mut p)
+    assert w.said.len() == before && p.host.platform.rtc.count(RTC_LINE) == 0
+}
+
+test "calls: what the window can't do is refused, and nothing looks as if it had been done" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate("""
+        var no = f => { try { f(); put('fine') } catch (e) { bad(e) } }, s = {urls: 'turn:x', username: 'u', credential: 'c'};
+        var a = new RTCPeerConnection({iceServers: [s], iceCandidatePoolSize: 1}), same = JSON.stringify(a.getConfiguration());
+        no(() => a.setConfiguration({iceServers: [{urls: ['turn:x'], username: 'u', credential: 'c'}], iceCandidatePoolSize: 1}));
+        no(() => a.setConfiguration({iceServers: [s], iceCandidatePoolSize: 1, iceTransportPolicy: 'relay'}));
+        no(() => a.setConfiguration({iceServers: [], iceCandidatePoolSize: 1}));
+        no(() => a.setConfiguration({iceServers: [s]}));
+        no(() => a.setConfiguration({iceServers: [s], iceCandidatePoolSize: 1, bundlePolicy: 'max-bundle'}));
+        no(() => a.setConfiguration({iceServers: [s], iceCandidatePoolSize: 1, certificates: [{}]}));
+        put(JSON.stringify(a.getConfiguration()) == same);
+        no(() => a.restartIce());
+        no(() => new RTCPeerConnection({bundlePolicy: 'max-compat'}));
+        no(() => new RTCPeerConnection({certificates: [{}]}));
+        0
+    """)?
+    assert says(mut p, "log.join('|')", "fine|NotSupportedError|NotSupportedError|NotSupportedError|InvalidModificationError|InvalidModificationError|true|NotSupportedError|NotSupportedError|NotSupportedError")?
+    let _ = p.evaluate("""
+        log = []; a.createDataChannel('x');
+        (async () => {
+            await a.createOffer({iceRestart: true}).catch(bad);
+            const o = await a.createOffer();
+            await a.setLocalDescription({type: 'offer', sdp: o.sdp + 'a=changed'}).catch(bad);
+            put(a.signalingState, a.localDescription, a.pendingLocalDescription);
+            await a.setLocalDescription(o); put(a.signalingState);
+            no(() => a.setConfiguration({iceServers: [s], iceCandidatePoolSize: 2}));
+        })(); 0
+    """)?
+    w.turn(mut p)
+    assert says(mut p, "log.join('|')", "NotSupportedError|InvalidModificationError|stable  |have-local-offer|InvalidModificationError")?
+    assert w.heard("offer").len() == 1 && !w.heard("offer")[0].contains("restart") && w.heard("local")[0].contains("a=changed")
+}
+
+test "calls: encodings, streams and codecs either hold or are refused" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate("""
+        var no = f => { try { f(); put('fine') } catch (e) { bad(e) } }, a = new RTCPeerConnection(), x = new MediaStream(), y = new MediaStream();
+        no(() => a.addTransceiver('video', {sendEncodings: [{rid: 'a', maxBitrate: 100000}, {rid: 'b'}]}));
+        no(() => a.addTransceiver('video', {streams: [x, y]}));
+        put(a.getTransceivers().length);
+        var t = a.addTransceiver('video', {streams: [x], sendEncodings: [{rid: 'a'}, {rid: 'b'}]}), s = t.sender;
+        put(JSON.stringify(s.getParameters().encodings));
+        no(() => s.setStreams(x)); no(() => s.setStreams(y)); no(() => s.setStreams());
+        no(() => t.setCodecPreferences(RTCRtpSender.getCapabilities('video').codecs));
+        no(() => t.setCodecPreferences([{mimeType: 'video/VP8'}, {mimeType: 'video/H264'}]));
+        var set = async c => { const q = s.getParameters(); c(q); try { await s.setParameters(q); put('set') } catch (e) { bad(e) } };
+        (async () => {
+            await set(q => q.encodings[0].maxBitrate = 300000);
+            await set(q => q.encodings[0].maxBitrate = 4000000);
+            await set(q => q.encodings[0].scaleResolutionDownBy = 2);
+            await set(q => q.encodings.push({}));
+            await set(q => q.encodings[0].rid = 'z');
+            await set(q => q.codecs = [{mimeType: 'video/VP8'}]);
+            await set(q => q.encodings[0].active = false);
+            put(JSON.stringify(s.getParameters().encodings));
+        })(); 0
+    """)?
+    w.turn(mut p)
+    assert says(mut p, "log.join('|')", "NotSupportedError|NotSupportedError|0|[{\"active\":true}]|fine|NotSupportedError|NotSupportedError|fine|InvalidModificationError|NotSupportedError|set|NotSupportedError|InvalidModificationError|InvalidModificationError|InvalidModificationError|set|[{\"active\":false,\"maxBitrate\":4000000}]")?
+}
+
+test "calls: constraints that a device can't meet fail, and a device that was insisted on has no stand-in" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate("var md = navigator.mediaDevices, t; md.getUserMedia({video: {deviceId: {exact: 'd-video'}}}).then(s => { t = s.getTracks()[0]; put('one') }); md.getUserMedia({video: {deviceId: {exact: 'gone'}}}).catch(bad); md.getUserMedia({video: {facingMode: {exact: 'environment'}}}).catch(bad); 0")?
+    w.turn(mut p)
+    let _ = p.wait(.Function("log.length > 2"), 500)?
+    assert says(mut p, "log.sort().join('|')", "OverconstrainedError|OverconstrainedError|one")?
+    assert w.heard("media").len() == 2 && w.heard("stop").len() == 1 && w.heard("stop")[0].contains("\"src\":2")
+    w.tell(mut p, ["{\"ev\":\"size\",\"src\":1,\"w\":640,\"h\":480}"])
+    let _ = p.evaluate("""
+        log = []; var ask = c => t.applyConstraints(c).then(() => put('fine'), bad);
+        (async () => {
+            await ask({width: 1280, frameRate: {ideal: 60}}); await ask({width: {exact: 1280}}); await ask({height: {min: 480, max: 480}});
+            await ask({frameRate: {min: 60}}); await ask({deviceId: {exact: ['x', 'd-video']}}); await ask({echoCancellation: {exact: false}});
+            put(JSON.stringify(t.getConstraints()));
+        })(); 0
+    """)?
+    let _ = p.wait(.Function("log.length > 6"), 500)?
+    assert says(mut p, "log.join('|')", "fine|OverconstrainedError|fine|OverconstrainedError|fine|OverconstrainedError|{\"deviceId\":{\"exact\":[\"x\",\"d-video\"]}}")?
+}
+
+/// How many devices `enumerateDevices` gives document `doc` by itself, none when it asks the window.
+priv fn devices_told(mut p: Page, doc: u32) -> Option<u64> fails { js.Throw } {
+    let h = p.open_heap(doc) ?? return .None
+    let asked = p.runtimes[h.ix].host.platform.rtc.asked
+    let got = MediaDevices_enumerate_devices(mut p.runtimes[h.ix])?
+    let said = p.runtimes[h.ix].host.platform.rtc.asked != asked
+    let n: Option<u64> = if said { .None } else { .Some(p.runtimes[h.ix].array_len(got.ix()).to_u64()) }
+    let captures = (try capture(mut p.runtimes[h.ix], MediaStreamConstraints { audio: js.TRUE, video: js.FALSE }, js.UNDEFINED, js.UNDEFINED)).is_ok()
+    p.close_heap(h)
+    assert captures == said
+    n
+}
+
+test "calls: frames hear of devices only where they could have one" {
+    let p = call_page("<iframe srcdoc=\"<iframe srcdoc='x'></iframe>\"></iframe><iframe sandbox='allow-scripts' srcdoc=\"<iframe srcdoc='x'></iframe>\"></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    assert p.host.documents() == 5
+    // The tab, a frame of its origin, and one in that. The others are in a sandbox.
+    let own: Vec<u32> = []
+    let boxed: Vec<u32> = []
+    let inner = 0u32
+    for d in 0u32..5 {
+        if frame_origin(p.host, d) == "null" { boxed.push(d); continue }
+        own.push(d)
+        if d != 0 && frame_view(p.host, d).parent != 0 { inner = d }
+    }
+    assert own.len() == 3 && boxed.len() == 2 && inner != 0
+    for d in own { assert devices_told(mut p, d)?.is_none() }
+    for d in boxed { assert devices_told(mut p, d)? == .Some(0) }
+    // Another site between two of the same: neither it nor the inner one may ask.
+    let middle = frame_view(p.host, inner).parent
+    p.host.enter(0)
+    p.host.parked[inner].doc.url = "https://call.test/in"
+    for url in ["https://other.test/", "data:text/html,x"] {
+        p.host.parked[middle].doc.url = url.clone()
+        assert frame_origin(p.host, inner) == "https://call.test"
+        for d in [middle, inner] { assert devices_told(mut p, d)? == .Some(0) }
+        p.host.enter(0)
+    }
+    assert devices_told(mut p, 0)?.is_none()
+}
+
+test "calls: a track added to a line of the other side goes out under its names" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate(TWO_ENDS)?
+    let _ = p.evaluate("""
+        var s; a.addTransceiver('audio');
+        navigator.mediaDevices.getUserMedia({audio: true}).then(async m => { s = m; await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); b.addTrack(m.getTracks()[0], m); put(b.getTransceivers().length, b.getTransceivers()[0].direction) }); 0
+    """)?
+    w.turn(mut p)
+    assert says(mut p, "log.filter(x => x[0] == '1').join()", "1 sendrecv")?
+    let fed = w.heard("feed")
+    let name = p.evaluate("s.id")?
+    assert fed.len() == 1 && fed[0].contains("\"stream\":$name") && fed[0].contains("\"id\":")
+}
+
+test "calls: close ends everything, and answers that come later reach nobody" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate("""
+        var a = new RTCPeerConnection(), c = a.createDataChannel('x'), t = a.addTransceiver('video'); 0
+    """)?
+    w.turn(mut p)
+    w.slow = true
+    let _ = p.evaluate("a.createOffer().then(() => put('late'), () => put('late')); a.getStats().then(r => put('stats', r.size)); 0")?
+    w.turn(mut p)
+    let _ = p.evaluate("a.close(); a.close(); put(a.signalingState, a.connectionState, c.readyState, t.receiver.track.readyState); a.createOffer().catch(bad); a.getStats().then(r => put(r.size)); 0")?
+    w.turn(mut p)
+    w.tell(mut p, w.held)
+    assert w.heard("close").len() == 1
+    assert says(mut p, "log.join('|')", "closed closed closed ended|InvalidStateError|0|stats 1")?
+    assert !p.host.platform.rtc.busy()
+}
+
+test "calls: a frame may ask only with the page's own origin, and what it had ends with it" {
+    let p = call_page("<iframe id=f srcdoc='x'></iframe><iframe id=g sandbox='allow-scripts' srcdoc='x'></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let w = FakeWindow {}
+    let _ = p.evaluate("""
+        var k = f.contentWindow, pc = new k.RTCPeerConnection(), pending;
+        k.navigator.mediaDevices.getUserMedia({audio: true}).then(s => put(s.getTracks().length)); 0
+    """)?
+    w.turn(mut p)
+    assert says(mut p, "log", "1")?
+    w.slow = true
+    let _ = p.evaluate("k.navigator.mediaDevices.getUserMedia({video: true}).then(() => put('late')); 0")?
+    w.turn(mut p)
+    let _ = p.evaluate("f.remove(), 0")?
+    w.slow = false
+    w.turn(mut p)
+    assert w.heard("close").len() == 1 && w.heard("stop").len() == 1
+    // The camera was allowed when nobody was left to ask for it.
+    w.tell(mut p, w.held)
+    w.turn(mut p)
+    assert w.heard("stop").len() == 2 && says(mut p, "log", "1")?
+    assert !p.host.platform.rtc.busy()
+
+    let boxed = p.host.documents() - 1
+    let h = p.open_heap(boxed) ?? return
+    let refused = try capture(mut p.runtimes[h.ix], MediaStreamConstraints { audio: js.TRUE, video: js.FALSE }, js.UNDEFINED, js.UNDEFINED)
+    p.close_heap(h)
+    assert refused.is_err()
+}
+
+test "calls: another document counts as another page, and hears nothing of the one before" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow { slow: true }
+    let _ = p.evaluate("var a = new RTCPeerConnection(); a.createOffer(); 0")?
+    w.turn(mut p)
+    let first = w.page
+    let _ = p.set_content("<script>var log=[]</script>", "https://call.test/next")
+    let text = p.host.take_rtc(0) ?? ""
+    assert text == "{\"page\":${first + 1},\"ops\":[]}"
+    w.tell(mut p, w.held)
+    assert says(mut p, "log.length", "0")?
+    assert p.host.take_rtc(0).is_none() && !p.host.platform.rtc.busy()
+}
+
+test "calls: nonsense from the window is dropped" {
+    let p = call_page("")?
+    defer p.close()
+    let w = FakeWindow {}
+    let _ = p.evaluate("var a = new RTCPeerConnection(); a.onconnectionstatechange = a.ontrack = a.ondatachannel = e => put(e.type); 0")?
+    w.turn(mut p)
+    let id = p.host.platform.rtc.last
+    w.tell(mut p, [
+        "7", "{}", "{\"ev\":\"state\",\"pc\":$id,\"what\":\"connection\",\"value\":\"lost\"}", "{\"ev\":\"state\",\"pc\":-1,\"what\":\"connection\",\"value\":\"failed\"}"
+        "{\"ev\":\"track\",\"pc\":$id,\"tr\":3,\"kind\":\"video\",\"src\":9}", "{\"ev\":\"track\",\"pc\":$id,\"tr\":1048576,\"kind\":\"smell\",\"src\":9}"
+        "{\"ev\":\"dc\",\"pc\":$id,\"dc\":2}", "{\"ev\":\"done\",\"req\":99,\"ok\":true}", "{\"ev\":\"cand\",\"pc\":\"$id\"}"
+    ])
+    assert says(mut p, "log.length", "0")?
+    let v = std.json.Value.parse("{\"page\":${w.page + 1},\"events\":[{\"ev\":\"state\",\"pc\":$id,\"what\":\"connection\",\"value\":\"failed\"}]}") ?? .Null
+    p.deliver_rtc(0, v)
+    assert says(mut p, "log.length", "0")?
+}
+
+test "descriptions are read by their sections" {
+    let s = sdp_sections("v=0\r\na=sendonly\r\nm=audio 9 X\r\na=mid:a\r\nm=video 0 X\r\na=mid:b\r\na=sendrecv\r\nm=application 9 X\r\na=mid:c\r\na=recvonly\r\n")
+    assert s.len() == 3 && s[0] == ("a", true, false) && s[1].0 == "b" && s[2] == ("c", false, true)
+    let c = ice_candidate("candidate:842163049 1 udp 1677729535 203.0.113.9 46154 typ srflx raddr 10.0.0.1 rport 5 generation 0 ufrag EsAw", .Some("0"), .None, .None)
+    assert c.part(4) == .Some("203.0.113.9") && c.after("raddr") == .Some("10.0.0.1") && c.ufrag == .Some("EsAw")
+    assert ice_candidate("candidate:1 1 udp", .None, .None, .None).parts.is_empty()
+}
