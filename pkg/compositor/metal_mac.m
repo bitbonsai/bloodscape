@@ -356,6 +356,23 @@ uint64_t navita_gpu_wait(uint64_t handle) {
     }
 }
 
+// Keep the newest frame and any surface the window still shows.
+void navita_gpu_trim(uint64_t handle) {
+    @autoreleasepool {
+        NavitaGpu *g = gpu_of(handle);
+        if (!g || atomic_load(&g->turns->done) != g->next - 1) return;
+        g->last = nil;
+        int keep = newest(g);
+        for (int i = 0; i < RING; i++) {
+            if (i == keep || !g->surfaces[i] || IOSurfaceIsInUse(g->surfaces[i])) continue;
+            g->frames[i] = nil;
+            CFRelease(g->surfaces[i]);
+            g->surfaces[i] = NULL;
+            g->turn[i] = 0;
+        }
+    }
+}
+
 // The newest finished frame's IOSurfaceRef, still ours, and its turn. 0 when there is none.
 uint64_t navita_gpu_surface(uint64_t handle, uint64_t *turn) {
     if (!handle) return 0;
