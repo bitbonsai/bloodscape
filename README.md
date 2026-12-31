@@ -42,7 +42,7 @@ From the command line, on macOS and Linux:
 
 - Screenshots, PDF, Markdown, text, links and structured data from any page.
 - A server for Playwright, Puppeteer and Selenium.
-- An MCP server with 24 browser tools.
+- An MCP server with 27 browser tools.
 
 [What works and what doesn't](docs/SUPPORT.md) has the full list.
 
@@ -58,7 +58,7 @@ An agent has to wait for its browser to start. This is the engine next to Chrome
 | Memory, five pages | 149 MiB | 343 MiB |
 | Size on disk | 34.8 MB | 793 MB |
 
-Chrome is still ahead on large JavaScript apps, because Bloodscape runs JavaScript in an interpreter. We haven't compared the two with their windows open. [Benchmark 5](docs/benchmarks/bench5.md) has every run and the script.
+Chrome is still ahead on large JavaScript apps, because Bloodscape runs JavaScript in an interpreter. With one tab and its window open, Bloodscape takes 168 MiB and Chrome 297. [Benchmark 5](docs/benchmarks/bench5.md) has every run and the script.
 
 ## Build it
 

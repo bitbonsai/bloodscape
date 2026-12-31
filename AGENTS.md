@@ -10,12 +10,12 @@ macOS browser with its own engine, written in Blood. Fork of Blood Browser (Cont
 
 - Summed RSS vs Chrome misleads: counts shared memory once per process, made gap look 7x. Use `/usr/bin/footprint`.
 - Chrome memory needs 30 s settle: 362 MiB at 15 s, 216 at 30 s, one page headless. Earlier readings flatter us.
-- Bloodscape window vs headless Chrome not like for like: window has Metal surfaces (247 vs 218 MiB). Compare headless with headless.
+- Window vs headless Chrome not like for like: window has Metal surfaces. Compare headless with headless, window with window.
 - `blood build` in another worktree doubles timings for both browsers. `bench/mac.py` waits for 80% idle CPU.
 - `ps` lists Chrome's exited updater as zombie, `footprint` can't read it. Skip stat `Z`.
 - Idle CPU vs Chrome unstable: 0.1% one round, 2.3% next. Don't publish.
 - Page loads vs Chrome 159 mixed: new tab, ours ahead on 5 of 8 sites; fresh browser, Chrome ahead on 6 of 8. Show all sites, don't claim faster browsing.
-- "147 vs 221 MiB, one tab in window" not like for like: Chrome figure supplied, never rerun, no window stated. Show ours alone.
+- One tab, both windows on screen: 168 vs Chrome 297 MiB (`bench/mac.py --only shown`). 147 = probe, window never shown. 221 and 218 = headless Chrome. Don't mix them. Chrome still grabs focus for a moment despite `open -g`.
 - `tests/boxes` against Chrome started by Playwright: 97.84%. Plain Chrome over CDP: 99.69%. Say which.
 
 ### Product claims
