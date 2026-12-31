@@ -1,0 +1,447 @@
+/// The Appearance pane of Settings: the window's colour on a canvas, and sliders that are whole rows. What is dragged shows at once in the
+/// window and is written down when it is let go.
+namespace shell
+
+/// What can be held in the pane.
+@derive(Copy, Eq)
+pub enum Knob {
+    Dial(Dial)
+    /// The colours on the canvas.
+    Canvas
+    /// The picker: all shades of a hue, the hues, and how much of the colour there is.
+    Shade
+    Hue
+    Alpha
+}
+
+pub enum LookMsg {
+    /// The left button on `on`, at a part of its width and height from 0 to 1.
+    Press { on: Knob, x: f32, y: f32, clicks: u32 }
+    Slide { x: f32, y: f32, mods: ui.Mods }
+    Drop
+    /// An arrow key: so many steps to the right and down.
+    Nudge { on: Knob, x: i64, y: i64 }
+    /// The keyboard goes to the next colour on the canvas, or takes the selected one away.
+    NextStop
+    RemoveStop
+    Mode { mixed: bool }
+    Pick(Swatch)
+    Picker { open: bool }
+    Hex(ui.FieldChange)
+    HexDone
+}
+
+/// What is open and held in the pane.
+pub struct ColorLab {
+    /// The picker.
+    pub open: bool = false
+    /// Where it stands. Black and grey have no hue, so the colour alone doesn't say.
+    pub hue: f32 = 0.0
+    pub sat: f32 = 0.0
+    pub val: f32 = 0.0
+    pub hex: ui.TextField = ui.TextField {}
+    pub held: Option<Knob> = .None
+    /// The direction the gradient is held at while one of its first two colours is dragged.
+    pub snap: Option<f32> = .None
+}
+
+fn ColorLab.read(mut l: ColorLab, p: Stop) {
+    let (h, s, v) = hsv_of(p.rgb, l.hue)
+    l.hue = h
+    l.sat = s
+    l.val = v
+    l.hex.set(color_code(p.rgb))
+}
+
+priv fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+/// Has the window show `w`, and the picker what is selected in it.
+priv fn Scene.set_color(mut s: Scene, w: WindowColor, keep: bool) {
+    s.set_look(Look { color: w, ..s.look }, keep)
+    if s.settings.lab.open { s.settings.lab.read(w.now()) }
+}
+
+/// The colour the picker stands at.
+priv fn Scene.set_shade(mut s: Scene) {
+    let w = s.look.color
+    let l: view ColorLab = s.settings.lab
+    let rgb = rgb_of(l.hue, l.sat, l.val)
+    w.set(Stop { rgb, swatch: swatch_of(rgb), ..w.now() })
+    s.set_look(Look { color: w, ..s.look }, false)
+    s.settings.lab.hex.set(color_code(rgb))
+}
+
+priv fn Scene.set_alpha(mut s: Scene, percent: f32) {
+    let w = s.look.color
+    w.set(Stop { alpha: std.f32.clamp(percent.round(), 0.0, 100.0), ..w.now() })
+    s.set_look(Look { color: w, ..s.look }, false)
+}
+
+/// What shows now is what is written down.
+priv fn Scene.keep_look(mut s: Scene) { let look = s.look; s.set_look(look, true) }
+
+/// What is held goes to `x`, `y` of its size.
+priv fn Scene.pull(mut s: Scene, on: Knob, x: f32, y: f32, mods: ui.Mods) {
+    match on {
+        .Dial(d) => { let look = s.look; look.turn(d, ui.kit.slider_from_ratio(unit(x), d.range())); s.set_look(look, false) }
+        .Canvas => {
+            let w = s.look.color
+            s.settings.lab.snap = w.drag(x * 100.0, y * 100.0, s.settings.lab.snap, mods.opt, mods.shift)
+            s.set_look(Look { color: w, ..s.look }, false)
+        }
+        .Shade => { s.settings.lab.sat = unit(x); s.settings.lab.val = 1.0 - unit(y); s.set_shade() }
+        .Hue => { s.settings.lab.hue = std.f32.min(unit(x) * 360.0, 359.0); s.set_shade() }
+        .Alpha => s.set_alpha(unit(x) * 100.0)
+    }
+}
+
+fn Scene.edit_look(mut s: Scene, move m: LookMsg, mut cmds: ui.Cmds<Msg>) {
+    if !s.settings.open { return }
+    match move m {
+        .Press { on, x, y, clicks } => {
+            s.settings.lab.held = .Some(on)
+            s.settings.lab.snap = .None
+            if on is .Canvas {
+                let w = s.look.color
+                if w.hit(x * 100.0, y * 100.0) is .Some(i) { w.at = i; s.set_color(w, false); return }
+                if clicks >= 2 && w.add(x * 100.0, y * 100.0) { s.set_color(w, true); return }
+                // Nothing is there to hold.
+                s.settings.lab.held = .None
+                return
+            }
+            if clicks < 2 || on is .Shade | .Hue { s.pull(on, x, y, NO_MODS); return }
+            // A double click brings back just this one.
+            s.settings.lab.held = .None
+            if on is .Dial(d) { let look = s.look; look.turn(d, d.usual()); s.set_look(look, true) } else { s.set_alpha(100.0); s.keep_look() }
+        }
+        .Slide { x, y, mods } => if s.settings.lab.held is .Some(on) { s.pull(on, x, y, mods) }
+        .Drop => {
+            s.settings.lab.held = .None
+            s.settings.lab.snap = .None
+            s.keep_look()
+        }
+        .Nudge { on, x, y } => {
+            let l: view ColorLab = s.settings.lab
+            let (sat, val, hue) = (l.sat, l.val, l.hue)
+            match on {
+                .Dial(d) => { let look = s.look; look.turn(d, ui.kit.slider_step_by(look.at(d), x - y, d.range())); s.set_look(look, false) }
+                .Canvas => if s.look.color.mixed { let p = s.look.color.now(); s.pull(on, p.x / 100.0 + x.to_f32() * 0.03, p.y / 100.0 + y.to_f32() * 0.03, ui.Mods { opt: true }) }
+                .Shade => s.pull(on, sat + x.to_f32() * 0.01, 1.0 - val + y.to_f32() * 0.01, NO_MODS)
+                .Hue => s.pull(on, (hue + (x - y).to_f32() * 2.0) / 360.0, 0.0, NO_MODS)
+                .Alpha => s.set_alpha(s.look.color.now().alpha + (x - y).to_f32())
+            }
+            s.keep_look()
+        }
+        .NextStop => { let w = s.look.color; if w.mixed { w.at = (w.at + 1) % w.n; s.set_color(w, true) } }
+        .RemoveStop => { let w = s.look.color; if w.remove() { s.set_color(w, true) } }
+        .Mode { mixed } => { let w = s.look.color; if mixed { w.mix() } else { w.mixed = false }; s.set_color(w, true) }
+        .Pick(x) => { let w = s.look.color; w.set(Stop { swatch: x, rgb: x.rgb(), ..w.now() }); s.set_color(w, true) }
+        .Picker { open } => {
+            s.settings.lab.open = open
+            s.settings.lab.held = .None
+            if open { s.settings.lab.read(s.look.color.now()); cmds.focus(lab_id().child("shades").child("grip")) } else { cmds.focus(appearance_id().child("swatches").child("custom")) }
+        }
+        .Hex(change) => { let _ = s.settings.lab.hex.apply_change(change) }
+        // What isn't a colour gives way to the one there is.
+        .HexDone => {
+            let w = s.look.color
+            if read_hex(s.settings.lab.hex.value) is .Some((rgb, alpha)) { w.set(Stop { rgb, swatch: swatch_of(rgb), alpha: alpha ?? w.now().alpha, ..w.now() }) }
+            s.set_color(w, true)
+        }
+    }
+}
+
+// ---- Drawing
+
+fn appearance_id() -> ui.Id { settings_id().child("appearance").child("all") }
+priv fn lab_id() -> ui.Id { appearance_id().child("lab") }
+
+/// Lets the node before be held as `on`, by the pointer and by the arrow keys. `held` while it is.
+priv fn hold(mut v: ui.View<Msg>, on: Knob, held: bool) {
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Key), { move e =>
+        let (x, y) = (e.x / std.f32.max(1.0, e.rect.w), e.y / std.f32.max(1.0, e.rect.h))
+        match e.kind {
+            .Down { button: .Left, clicks } => .Send(.Look(.Press { on, x, y, clicks }))
+            .Move => if held { .Send(.Look(.Slide { x, y, mods: e.mods })) } else { .Pass }
+            .Up { .. } | .Cancel => if held { .Send(.Look(.Drop)) } else { .Pass }
+            .Key { key, .. } => {
+                if e.mods != NO_MODS { return .Pass }
+                if on is .Canvas && key is .Space | .Enter { return .Send(.Look(.NextStop)) }
+                if on is .Canvas && key is .Backspace | .Delete { return .Send(.Look(.RemoveStop)) }
+                let (dx, dy): (i64, i64) = match key {
+                    .Left => (-1, 0)
+                    .Right => (1, 0)
+                    .Up => (0, -1)
+                    .Down => (0, 1)
+                    .PageUp => (0, -10)
+                    .PageDown => (0, 10)
+                    .Home => (-1_000, 0)
+                    .End => (1_000, 0)
+                    _ => (0, 0)
+                }
+                if dx == 0 && dy == 0 { .Pass } else { .Send(.Look(.Nudge { on, x: dx, y: dy })) }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+/// Puts something `w` by `h` with its middle at `x`, `y` of what it is in.
+priv fn draw_at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.max(0.0, x - w / 2.0), top: std.f32.max(0.0, y - h / 2.0) } }) { mut v =>
+        v.decorative()
+        body(mut v)
+    }
+}
+
+fn draw_appearance(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks) {
+    let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c.ink) })
+    let w = s.look.color
+    v.scroll("appearance", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { pad: ui.Insets { left: SETTINGS_PAD, right: SETTINGS_PAD, top: 10.0, bottom: 16.0 } }) { mut v =>
+            v.row("color", ui.Box { h: .Fixed(42.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.text("title", "Window color", head)
+                v.describe_heading()
+                v.text_box("degrees", if w.mixed { "${w.degrees()}°" } else { "" }, .Fill, .Fixed(16.0), ink.value)
+                draw_modes(mut v, c, w.mixed)
+            }
+            draw_canvas(s, mut v, c)
+            draw_swatches(s, mut v, c)
+            if s.settings.lab.open { draw_lab(s, mut v, c, ink) }
+            for d in COLOR_DIALS { draw_dial(s, mut v, c, ink, d) }
+            v.spacer("between", .Fill, .Fixed(16.0))
+            v.text("layout", "Layout", head)
+            v.describe_heading()
+            v.row("place", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets { left: 11.0 } }) { mut v =>
+                v.text_box("label", "Location bar", .Fill, .Fixed(20.0), ink.label)
+                let both = v.style(ui.Style { bg: .Some(c.key), radius: c.button + 1.0, pad: ui.Insets.all(2.0) })
+                v.row("both", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 2.0, style: both }) { mut v =>
+                    for (key, label, beside) in [("top", "Top", false), ("side", "Sidebar", true)] {
+                        let on = s.look.bar_in_side == beside
+                        let half = v.style(ui.Style {
+                            font: ui.Font.sized(13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), text_align: .Some(.Center), color: .Some(if on { c.primary_ink } else { c.ink }), radius: c.button - 1.0, pad: ui.Insets {}
+                            bg: .Some(if on { c.primary } else { ui.Color.clear() }), hover_bg: .Some(if on { c.primary } else { c.hover }), pressed_bg: .Some(if on { c.primary } else { c.active })
+                        })
+                        v.button_box(key, label, .Fixed(72.0), .Fixed(28.0), half, .PlaceBar { beside })
+                        v.describe_label("Location bar: $label")
+                        v.describe_radio(on)
+                    }
+                }
+            }
+            for d in LAYOUT_DIALS { draw_dial(s, mut v, c, ink, d) }
+        }
+    }
+}
+
+/// One colour or a gradient.
+priv fn draw_modes(mut v: ui.View<Msg>, c: Chrome, mixed: bool) {
+    let both = v.style(ui.Style { bg: .Some(c.key), radius: c.button + 1.0, pad: ui.Insets.all(2.0) })
+    v.row("mode", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 2.0, style: both }) { mut v =>
+        for (key, label, second) in [("solid", "Solid", false), ("gradient", "Gradient", true)] {
+            let on = mixed == second
+            let half = v.style(ui.Style {
+                bg: .Some(if on { c.primary } else { ui.Color.clear() }), hover_bg: .Some(if on { c.primary } else { c.hover }), pressed_bg: .Some(if on { c.primary } else { c.active }), radius: c.button - 1.0
+            })
+            let ink = if on { c.primary_ink } else { c.dim }
+            let mark = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink, to: if second { ink.with_alpha(0.08) } else { ink }, vertical: false }), border_w: 1.0, border: .Some(ink), radius: 4.0 })
+            v.row(key, ui.Box { w: .Fixed(38.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: half }) { mut v =>
+                v.on_click(.Look(.Mode { mixed: second }))
+                v.rect("mark", ui.Box { w: .Fixed(16.0), h: .Fixed(14.0), style: mark })
+            }
+            v.describe_label("Window color: $label")
+            v.describe_radio(on)
+        }
+    }
+}
+
+/// How large a colour on the canvas is, and the selected one.
+const STOP: f32 = 25.0
+const STOP_ON: f32 = 29.0
+priv const IVORY: u32 = 0xFFF9EC
+priv const GUIDE: u32 = 0x201820
+
+/// The window's colour as it is without what shines through, with its colours to drag.
+priv fn draw_canvas(s: Scene, mut v: ui.View<Msg>, c: Chrome) {
+    let w = s.look.color
+    let (own, r) = (s.own_chrome(), s.ramp())
+    let lab: view ColorLab = s.settings.lab
+    let held = lab.held == .Some(.Canvas)
+    let ivory = ui.Color.from_rgb(IVORY, 1.0)
+    let round = c.button + 4.0
+    let paper = v.style(ui.Style { bg: .Some(own.bottom), radius: round, clip_children: true })
+    v.stack("canvas", ui.Box { w: .Fixed(CANVAS_W), h: .Fixed(CANVAS_H), style: paper }) { mut v =>
+        if w.mixed && s.paint.canvas.is_some() { draw_picture(mut v, "paint", CANVAS_SLOT, CANVAS_W, CANVAS_H, ui.StyleId.none()) } else {
+            v.rect("paint", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: r.ink[0], to: r.ink[r.n - 1], vertical: true }) }) })
+        }
+        draw_grain(s, mut v, CANVAS_W, CANVAS_H, ui.Rect.zero())
+        let place: fn(Stop) -> (f32, f32) = { p => (p.x / 100.0 * CANVAS_W, p.y / 100.0 * CANVAS_H) }
+        let guide = ui.Color.from_rgb(GUIDE, 0.66)
+        let turning = held && w.mixed && w.at < 2
+        if turning {
+            let ((ax, ay), (bx, by)) = (place(w.stops[0]), place(w.stops[1]))
+            let pen = ui.canvas.StrokeStyle { width: if lab.snap.is_some() { 2.5 } else { 1.5 }, ink: guide }
+            let long = std.f32.max(1.0, std.f32.hypot(bx - ax, by - ay))
+            v.canvas_static("guide", ui.Size { w: CANVAS_W, h: CANVAS_H }, { mut g =>
+                let from: f32 = 0.0
+                while from < long {
+                    let (a, b) = (from / long, std.f32.min(1.0, (from + 5.0) / long))
+                    g.line(ui.canvas.Pt.new(ax + (bx - ax) * a, ay + (by - ay) * a), ui.canvas.Pt.new(ax + (bx - ax) * b, ay + (by - ay) * b), pen)
+                    from += 9.0
+                }
+            })
+        }
+        for i in 0..(if w.mixed { w.n } else { 1 }) {
+            // The selected one last, so that it lies on top.
+            let at = if !w.mixed { 0 } else if i + 1 == w.n { w.at } else if i >= w.at { i + 1 } else { i }
+            let p = if w.mixed { w.stops[at] } else { w.solid }
+            let size = if !w.mixed || at == w.at { STOP_ON } else { STOP }
+            let color = if p.swatch is .Garnet { own.top } else { ui.Color.from_rgb(p.rgb, 1.0) }
+            let dot = v.style(ui.Style { bg: .Some(color), border_w: 2.0, border: .Some(ivory), radius: size / 2.0, shadow_blur: 6.0, shadow_dy: 1.5, shadow_alpha: 0.4 })
+            let (x, y) = place(p)
+            draw_at(mut v, "stop$at", x, y, size, size) { mut v => v.rect("dot", ui.Box { w: .Fixed(size), h: .Fixed(size), style: dot }) }
+        }
+        if turning {
+            let (x, y) = place(w.now())
+            let words = "${w.degrees()}°"
+            let on = lab.snap.is_some()
+            let wide = v.measure_text(words, ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)).ceil() + (if on { 28.0 } else { 14.0 })
+            let badge = v.style(ui.Style { bg: .Some(guide.with_alpha(0.85)), border_w: 1.0, border: .Some(ivory.with_alpha(if on { 0.35 } else { 0.15 })), radius: 6.0 })
+            draw_at(mut v, "badge", std.f32.clamp(x, 36.0, CANVAS_W - 36.0), if w.now().y < 50.0 { y + 32.0 } else { y - 32.0 }, wide, 22.0) { mut v =>
+                v.row("box", ui.Box { w: .Fixed(wide), h: .Fixed(22.0), align: .Center, justify: .Center, gap: 3.0, style: badge }) { mut v =>
+                    if on { draw_symbol(mut v, "held", .Check, 11.0, 11.0, ivory) }
+                    v.text("words", words, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)) }))
+                }
+            }
+        }
+        v.rect("grip", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 1.0, border: .Some(c.glass_line), radius: round }) })
+        v.describe_label(if w.mixed { "Gradient, color ${w.at + 1} of ${w.n}. Drag it, or double-click to add one. Delete takes it away." } else { "Window color. Double-click for a gradient." })
+        hold(mut v, .Canvas, held)
+    }
+}
+
+priv const DOT: f32 = 24.0
+/// With the ring around the one that is picked.
+priv const RING: f32 = 31.0
+
+priv fn draw_swatches(s: Scene, mut v: ui.View<Msg>, c: Chrome) {
+    let now = s.look.color.now()
+    let own = s.own_chrome()
+    let ring: fn(mut ui.View<Msg>, Chrome, bool) -> ui.StyleId = { mut v, c, on =>
+        v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 1.5, border: .Some(if on { c.ink } else { ui.Color.clear() }), hover_border: .Some(if on { c.ink } else { c.line }), radius: RING / 2.0 })
+    }
+    v.row("swatches", ui.Box { h: .Fixed(55.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+        for x in SWATCHES {
+            let color = if x is .Garnet { own.top } else { ui.Color.from_rgb(x.rgb(), 1.0) }
+            v.row(x.label(), ui.Box { w: .Fixed(RING), h: .Fixed(RING), align: .Center, justify: .Center, style: ring(mut v, c, now.swatch == x) }) { mut v =>
+                v.on_click(.Look(.Pick(x)))
+                v.rect("dot", ui.Box { w: .Fixed(DOT), h: .Fixed(DOT), style: v.style(ui.Style { bg: .Some(color), border_w: 1.0, border: .Some(c.glass_line), radius: DOT / 2.0 }) })
+            }
+            v.describe_label(x.label())
+            v.describe_radio(now.swatch == x)
+        }
+        let open = s.settings.lab.open
+        v.stack("custom", ui.Box { w: .Fixed(RING), h: .Fixed(RING), style: ring(mut v, c, now.swatch is .Own) }) { mut v =>
+            v.on_click(.Look(.Picker { open: !open }))
+            v.canvas_static("rainbow", ui.Size { w: RING, h: RING }, { mut g => paint_rainbow(mut g) })
+            v.row("mark", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => draw_symbol(mut v, "icon", if open { .Up } else { .Down }, ICON_SMALL, ICON_SMALL, ui.Color.from_rgb(0x2C1E1B, 1.0)) }
+        }
+        v.describe_label(if open { "Close the color picker" } else { "Custom color" })
+    }
+}
+
+/// A disc with all hues around it.
+priv fn paint_rainbow(mut g: ui.canvas.Ctx) {
+    let n: u64 = 36
+    let middle = ui.canvas.Pt.new(RING / 2.0, RING / 2.0)
+    let rim: fn(u64) -> ui.canvas.Pt = { i => let a = i.to_f32() * 10.0 / TURN; ui.canvas.Pt.new(RING / 2.0 + std.f32.sin(a) * DOT / 2.0, RING / 2.0 - std.f32.cos(a) * DOT / 2.0) }
+    for i in 0..n { g.tri_solid(middle, rim(i), rim(i + 1), ui.Color.from_rgb(rgb_of(i.to_f32() * 10.0, 0.45, 0.95), 1.0), ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA) }
+}
+
+/// The picker for the selected colour.
+priv fn draw_lab(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks) {
+    let w = s.look.color
+    let lab: view ColorLab = s.settings.lab
+    let now = w.now()
+    let color = if now.swatch is .Garnet { s.own_chrome().top } else { ui.Color.from_rgb(now.rgb, 1.0) }
+    let room = CANVAS_W - 24.0
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let white = ui.Color.from_rgb(0xFFFFFF, 1.0)
+    let knob = v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 2.0, border: .Some(white), radius: 7.0, shadow_blur: 2.0, shadow_dy: 0.0, shadow_alpha: 0.5 })
+    v.col("lab", ui.Box { gap: 10.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(c.hover), radius: c.button + 4.0 }) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(20.0), align: .Center }) { mut v =>
+            v.text_box("which", if w.mixed { "Editing color ${w.at + 1} of ${w.n}" } else { "Editing solid color" }, .Fill, .Fixed(16.0), ink.quiet)
+            draw_icon_button(mut v, "close", .Close, 24.0, 24.0, c.dim, ink.row, "Close the color picker", .Look(.Picker { open: false }), ICON_SMALL)
+        }
+        v.stack("shades", ui.Box { w: .Fixed(room), h: .Fixed(110.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb_of(lab.hue, 1.0, 1.0), 1.0)), radius: c.button, clip_children: true }) }) { mut v =>
+            if s.paint.hue.is_some() { draw_picture(mut v, "all", SHADES_SLOT, room, 110.0, ui.StyleId.none()) }
+            draw_at(mut v, "at", std.f32.clamp(lab.sat * room, 7.0, room - 7.0), std.f32.clamp((1.0 - lab.val) * 110.0, 7.0, 103.0), 14.0, 14.0) { mut v => v.rect("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob }) }
+            v.rect("grip", ui.Box { w: .Fill, h: .Fill, style: clear })
+            v.describe_label("Saturation and brightness")
+            hold(mut v, .Shade, lab.held == .Some(.Shade))
+        }
+        v.stack("hues", ui.Box { w: .Fixed(room), h: .Fixed(18.0) }) { mut v =>
+            v.row("strip", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                v.row("all", ui.Box { w: .Fill, h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xFF0000, 1.0)), radius: 6.0, clip_children: true }) }) { mut v =>
+                    for i in 0u64..12 {
+                        let (from, to) = (rgb_of(i.to_f32() * 30.0, 1.0, 1.0), rgb_of((i + 1).to_f32() * 30.0, 1.0, 1.0))
+                        v.rect("part$i", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(from, 1.0), to: ui.Color.from_rgb(to, 1.0), vertical: false }) }) })
+                    }
+                }
+            }
+            draw_at(mut v, "at", std.f32.clamp(lab.hue / 360.0 * room, 7.0, room - 7.0), 9.0, 14.0, 14.0) { mut v => v.rect("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob }) }
+            v.rect("grip", ui.Box { w: .Fill, h: .Fill, style: clear })
+            v.describe_label("Hue")
+            v.describe_range(lab.hue, 0.0, 360.0, false, true)
+            hold(mut v, .Hue, lab.held == .Some(.Hue))
+        }
+        draw_meter(s, mut v, c, ink, "alpha", .Alpha, .Contrast, "Alpha", now.alpha / 100.0, "${now.alpha.to_i64()}%", "100%", room)
+        v.row("code", ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0 }) { mut v =>
+            v.rect("sample", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: v.style(ui.Style { bg: .Some(color), border_w: 1.0, border: .Some(c.glass_line), radius: c.button }) })
+            let field = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(c.ink), caret_ink: .Some(c.ink), bg: .Some(c.hover), border_w: 1.0, border: .Some(c.line), radius: c.button, pad: ui.Insets { left: 10.0, right: 10.0 } })
+            v.text_field("hex", "#RRGGBB", lab.hex, ui.FieldSpec { h: .Fixed(32.0), style: field }, { move change => .Look(.Hex(change)) })
+            v.on_key(.Enter, NO_MODS, .Look(.HexDone))
+        }
+    }
+    v.spacer("lab_end", .Fill, .Fixed(12.0))
+}
+
+priv const METER: f32 = 37.0
+
+priv fn draw_dial(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, d: Dial) {
+    let now = s.look.at(d)
+    draw_meter(s, mut v, c, ink, d.key(), .Dial(d), d.icon(), d.label(), ui.kit.slider_ratio(now, d.range()), d.words(now), d.words(d.usual()), CANVAS_W)
+    v.spacer("after_${d.key()}", .Fill, .Fixed(4.0))
+}
+
+/// A slider that is a whole row: a press anywhere on it sets it, and a double click brings back `usual`, which shows while the pointer is there.
+priv fn draw_meter(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, key: str, on: Knob, icon: icons.Icon, label: str, part: f32, now: str, usual: str, wide: f32) {
+    let held = s.settings.lab.held == .Some(on)
+    v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(METER), style: v.style(ui.Style { bg: .Some(c.hover), radius: c.button, clip_children: true }) }) { mut v =>
+        let near = held || v.is_hovered(v.scope_id().child("grip"))
+        v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.decorative(); v.rect("part", ui.Box { w: .Fixed(wide * part), h: .Fill, style: v.style(ui.Style { bg: .Some(c.active) }) }) }
+        if near {
+            v.row("tick", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: std.f32.clamp(wide * part - 1.0, 3.0, wide - 5.0), bottom: 2.0 } }) { mut v =>
+                v.decorative()
+                v.rect("mark", ui.Box { w: .Fixed(2.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(c.ink.scale_alpha(0.55)), radius: 1.0 }) })
+            }
+        }
+        v.row("words", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 11.0, right: 11.0 } }) { mut v =>
+            v.decorative()
+            draw_symbol(mut v, "icon", icon, 16.0, 16.0, c.dim)
+            v.text_box("label", label, .Fill, .Fixed(18.0), ink.name)
+            if near && now != usual { v.text("usual", "Double-click for $usual", ink.quiet) }
+            // The leading icon is a tight corner. This is the other end.
+            if on == .Dial(.Round) {
+                let pen = ui.canvas.StrokeStyle { width: 1.4, ink: c.dim, caps: ui.CAP_ROUND }
+                v.canvas_static("soft", ui.Size { w: 13.0, h: 13.0 }, { mut g => g.arc(ui.canvas.Pt.new(12.0, 12.0), 11.0, 3.1415927, 4.712389, pen) })
+            }
+            v.text("now", now, ink.value)
+        }
+        v.rect("grip", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 1.0, border: .Some(ui.Color.clear()), hover_border: .Some(c.line), pressed_border: .Some(c.dim), radius: c.button }) })
+        v.describe_label("$label, $now. Double-click for $usual.")
+        let range = if on is .Dial(d) { d.range() } else { ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0 } }
+        v.describe_range(range.min + (range.max - range.min) * part, range.min, range.max, false, true)
+        hold(mut v, on, held)
+    }
+}
