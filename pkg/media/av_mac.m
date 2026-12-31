@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-@interface NavitaMedia : NSObject {
+@interface BloodscapeMedia : NSObject {
 @public
     NSString *tempPath;
     AVPlayer *player;
@@ -24,7 +24,7 @@
     _Atomic uint64_t pendingSeek;
 }
 @end
-@implementation NavitaMedia
+@implementation BloodscapeMedia
 - (void)dealloc {
     if (frame) CVPixelBufferRelease(frame);
     if (tempPath) {
@@ -68,11 +68,11 @@ static NSString *stage_media_file(const uint8_t *bytes, size_t len, uint32_t kin
     return result;
 }
 
-uint64_t navita_media_open(const uint8_t *bytes, size_t len, uint32_t kind) {
+uint64_t bloodscape_media_open(const uint8_t *bytes, size_t len, uint32_t kind) {
     @autoreleasepool {
         NSString *path = stage_media_file(bytes, len, kind);
         if (!path) return 0;
-        NavitaMedia *m = [NavitaMedia new];
+        BloodscapeMedia *m = [BloodscapeMedia new];
         m->tempPath = path;
         NSURL *url = [NSURL fileURLWithPath:path];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetReferenceRestrictionsKey:@(AVAssetReferenceRestrictionForbidAll)}];
@@ -91,9 +91,9 @@ uint64_t navita_media_open(const uint8_t *bytes, size_t len, uint32_t kind) {
     }
 }
 
-void navita_media_close(uint64_t handle) {
+void bloodscape_media_close(uint64_t handle) {
     @autoreleasepool {
-        NavitaMedia *m = (__bridge_transfer NavitaMedia *)(void *)handle;
+        BloodscapeMedia *m = (__bridge_transfer BloodscapeMedia *)(void *)handle;
         [m->player pause];
         [m->player replaceCurrentItemWithPlayerItem:nil];
         if (m->tempPath) {
@@ -104,9 +104,9 @@ void navita_media_close(uint64_t handle) {
 }
 
 typedef struct { double duration, time; uint64_t pixel; uint32_t w, h, playing, ended, seeking; } State;
-void navita_media_tick(uint64_t handle, double rate, double volume, double seek, State *s) {
+void bloodscape_media_tick(uint64_t handle, double rate, double volume, double seek, State *s) {
     @autoreleasepool {
-        NavitaMedia *m = (__bridge NavitaMedia *)(void *)handle;
+        BloodscapeMedia *m = (__bridge BloodscapeMedia *)(void *)handle;
         // The headless Metal probe has no AppKit event loop to deliver AVPlayer callbacks.
         if ([NSThread isMainThread]) {
             CFStringRef mode = CFRunLoopCopyCurrentMode(CFRunLoopGetCurrent());
@@ -125,11 +125,11 @@ void navita_media_tick(uint64_t handle, double rate, double volume, double seek,
             m->seekTarget = MIN(duration, seek);
             uint64_t serial = ++m->seekSerial;
             atomic_store(&m->pendingSeek, serial);
-            __weak NavitaMedia *owner = m;
+            __weak BloodscapeMedia *owner = m;
             [p seekToTime:CMTimeMakeWithSeconds(m->seekTarget, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
                 completionHandler:^(BOOL finished) {
                     // A cancelled seek may finish after its replacement was submitted.
-                    NavitaMedia *current = owner;
+                    BloodscapeMedia *current = owner;
                     uint64_t expected = serial;
                     if (current) atomic_compare_exchange_strong(&current->pendingSeek, &expected, 0);
                 }];

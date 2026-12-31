@@ -4,6 +4,7 @@
 /// AAD binding `profile_id` and ALL cookie identity & security metadata (`domain`, `path`, `name`,
 /// `partition`, `cross_site_ancestor`, `host_only`, `secure`, `http_only`, `same_site`,
 /// `source_scheme`, `expires`). Tampering with any flag, partition, or profile fails AEAD open.
+/// The AAD starts with its version: values are sealed as v3, and v2 ones still open.
 ///
 /// `ProfileKeyHost.Memory` provides a deterministic in-memory key store for unit tests without
 /// touching macOS Keychain.
@@ -92,7 +93,7 @@ pub layer ProfileKeyHost.Memory: ProfileKeyHost, MemoryKeyCtrl {
 /// Used ONLY for headless `--data-dir` test probes so restarts reuse the same key without
 /// prompting macOS Keychain.
 pub fn deterministic_test_key(seed: str, profile_id: u64) -> [u8; 32] needs { crypto.Crypto } {
-    let tag = "navita-test-key-v1:$profile_id"
+    let tag = "bloodscape-test-key-v1:$profile_id"
     let key_bytes = std.bytes.of_str(seed)
     let data_bytes = std.bytes.of_str(tag)
     let h = crypto.Crypto.hmac_sha256(key_bytes, data_bytes) catch { _ => [0u8; 32] }
@@ -125,10 +126,15 @@ priv fn push_lp(mut b: std.bytes.Bytes, s: str) {
     b.push_str("|")
 }
 
+/// Start of the AAD of every value sealed now.
+priv const COOKIE_AAD_V3: str = "bloodscape:cookie:v3|"
+/// Only to open cookies saved under the browser's old name. Don't rename it: people would be signed out.
+priv const COOKIE_AAD_V2: str = "navita:cookie:v2|"
+
 /// Unambiguous length-prefixed AAD covering profile_id and every cookie identity & security field.
-priv fn cookie_aad(profile_id: u64, c: StoredCookie) -> Vec<u8> {
+priv fn cookie_aad(version: str, profile_id: u64, c: StoredCookie) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(128)
-    b.push_str("navita:cookie:v2|")
+    b.push_str(version)
     b.push_str("$profile_id|")
     push_lp(mut b, c.domain)
     push_lp(mut b, c.path)
@@ -155,7 +161,7 @@ pub fn seal_cookie_value(
     if raw_nonce.len() != COOKIE_NONCE_LEN { fail crypto.Error.InvalidNonceLength }
     let nonce: [u8; 12] = [0u8; 12]
     for i in 0..COOKIE_NONCE_LEN { nonce[i] = raw_nonce[i] }
-    let aad = cookie_aad(profile_id, c)
+    let aad = cookie_aad(COOKIE_AAD_V3, profile_id, c)
     let out: Vec<u8> = Vec.with_capacity(COOKIE_NONCE_LEN + c.value.len() + COOKIE_TAG_LEN)
     for i in 0..COOKIE_NONCE_LEN { out.push(nonce[i]) }
     crypto.Crypto.aes_gcm_seal_into(key[0..32], nonce, aad, std.bytes.of_str(c.value), mut out)?
@@ -164,7 +170,7 @@ pub fn seal_cookie_value(
 
 /// Open a sealed cookie value (`nonce (12B) || ciphertext || tag (16B)`), verifying all security
 /// metadata in AAD. Fails `crypto.Error.AuthFailed` on truncation, wrong key, wrong profile, or
-/// tampering with any flag/partition/attribute.
+/// tampering with any flag/partition/attribute. A v2 value opens too, and becomes v3 when it is saved again.
 pub fn open_cookie_value(
     key: [u8; 32],
     profile_id: u64,
@@ -174,8 +180,13 @@ pub fn open_cookie_value(
     if sealed.len() < COOKIE_NONCE_LEN + COOKIE_TAG_LEN { fail crypto.Error.AuthFailed }
     let nonce: [u8; 12] = [0u8; 12]
     for i in 0..COOKIE_NONCE_LEN { nonce[i] = sealed[i] }
-    let aad = cookie_aad(profile_id, c)
+    let aad = cookie_aad(COOKIE_AAD_V3, profile_id, c)
     let plain: Vec<u8> = []
-    crypto.Crypto.aes_gcm_open_into(key[0..32], nonce, aad, sealed[COOKIE_NONCE_LEN..sealed.len()], mut plain)?
+    if (try crypto.Crypto.aes_gcm_open_into(key[0..32], nonce, aad, sealed[COOKIE_NONCE_LEN..sealed.len()], mut plain)) is .Err(e) {
+        if e != .AuthFailed { fail e }
+        let legacy = cookie_aad(COOKIE_AAD_V2, profile_id, c)
+        plain.clear()
+        crypto.Crypto.aes_gcm_open_into(key[0..32], nonce, legacy, sealed[COOKIE_NONCE_LEN..sealed.len()], mut plain)?
+    }
     std.text.from_utf8(plain) catch { _ => fail crypto.Error.AuthFailed }
 }

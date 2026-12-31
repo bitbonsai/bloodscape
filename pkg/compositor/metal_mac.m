@@ -35,17 +35,17 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
 #define FAILED UINT64_MAX
 
 // The last turn the GPU is through with, the last one that worked, and how long that took.
-@interface NavitaTurns : NSObject {
+@interface BloodscapeTurns : NSObject {
 @public
     _Atomic uint64_t done, good, gpu_ns;
     // The same for the frames of WebGL canvases.
     _Atomic uint64_t gl_done, gl_ns;
 }
 @end
-@implementation NavitaTurns
+@implementation BloodscapeTurns
 @end
 
-@interface NavitaProgram : NSObject {
+@interface BloodscapeProgram : NSObject {
 @public
     id<MTLFunction> vertex, fragment;
     uint32_t uniforms;
@@ -53,11 +53,11 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
     bool checked, bad;
 }
 @end
-@implementation NavitaProgram
+@implementation BloodscapeProgram
 @end
 
 // A WebGL canvas. What it shows is the texture in its slot.
-@interface NavitaCanvas : NSObject {
+@interface BloodscapeCanvas : NSObject {
 @public
     uint32_t w, h, flags;
     // The GPU gave up on an upload or a frame, so what is in here isn't what the page has sent.
@@ -65,16 +65,16 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
     id<MTLTexture> smooth, depth;
     id<MTLBuffer> buffers[GL_SLOTS];
     id<MTLTexture> textures[GL_SLOTS];
-    NSMutableDictionary<NSNumber *, NavitaProgram *> *programs;
+    NSMutableDictionary<NSNumber *, BloodscapeProgram *> *programs;
     NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *pipes;
     NSMutableDictionary<NSData *, id<MTLDepthStencilState>> *depths;
     NSMutableDictionary<NSData *, id<MTLSamplerState>> *samplers;
 }
 @end
-@implementation NavitaCanvas
+@implementation BloodscapeCanvas
 @end
 
-@interface NavitaGpu : NSObject {
+@interface BloodscapeGpu : NSObject {
 @public
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -85,8 +85,8 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
     uint64_t turn[RING];
     uint64_t next;
     id<MTLCommandBuffer> last;
-    NavitaTurns *turns;
-    NSMutableDictionary<NSNumber *, NavitaCanvas *> *canvases;
+    BloodscapeTurns *turns;
+    NSMutableDictionary<NSNumber *, BloodscapeCanvas *> *canvases;
     uint64_t gl_next;
     id<MTLLibrary> gl_clear;
     // By shape, then by what a texel is: a float, an integer, one without sign, a depth.
@@ -95,19 +95,19 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
     uint64_t last_purge_ns;
 }
 @end
-@implementation NavitaGpu
+@implementation BloodscapeGpu
 - (void)dealloc {
     for (int i = 0; i < RING; i++) if (surfaces[i]) CFRelease(surfaces[i]);
 }
 @end
 
 // A frame that another set of frames reads. It counts as in use for as long.
-@interface NavitaLoan : NSObject {
+@interface BloodscapeLoan : NSObject {
     IOSurfaceRef surface;
 }
 - (instancetype)initWith:(IOSurfaceRef)s;
 @end
-@implementation NavitaLoan
+@implementation BloodscapeLoan
 - (instancetype)initWith:(IOSurfaceRef)s {
     if ((self = [super init])) {
         surface = (IOSurfaceRef)CFRetain(s);
@@ -121,11 +121,11 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
 }
 @end
 
-static NavitaGpu *gpu_of(uint64_t g) { return (__bridge NavitaGpu *)(void *)(uintptr_t)g; }
+static BloodscapeGpu *gpu_of(uint64_t g) { return (__bridge BloodscapeGpu *)(void *)(uintptr_t)g; }
 
 // Returns freed large/small empty malloc magazines to macOS at most once every 2s so
 // one-shot page-load bursts (images, layer uploads, media decode) don't stay resident.
-static void maybe_purge_malloc(NavitaGpu *g, bool force) {
+static void maybe_purge_malloc(BloodscapeGpu *g, bool force) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!force && g->last_purge_ns != 0 && now - g->last_purge_ns < 2000000000ULL) return;
     g->last_purge_ns = now;
@@ -137,7 +137,7 @@ static void raise_to(_Atomic uint64_t *at, uint64_t turn) {
     while (was < turn && !atomic_compare_exchange_weak(at, &was, turn)) {}
 }
 
-static void settle(NavitaTurns *t, id<MTLCommandBuffer> cb, uint64_t turn) {
+static void settle(BloodscapeTurns *t, id<MTLCommandBuffer> cb, uint64_t turn) {
     if (cb.status != MTLCommandBufferStatusError) {
         atomic_store(&t->gpu_ns, (uint64_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e9));
         raise_to(&t->good, turn);
@@ -145,7 +145,7 @@ static void settle(NavitaTurns *t, id<MTLCommandBuffer> cb, uint64_t turn) {
     raise_to(&t->done, turn);
 }
 
-static id<MTLRenderPipelineState> make_pipe(NavitaGpu *g, id<MTLLibrary> lib, NSString *name, bool over, NSError **error) {
+static id<MTLRenderPipelineState> make_pipe(BloodscapeGpu *g, id<MTLLibrary> lib, NSString *name, bool over, NSError **error) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"quad_vs"];
     d.fragmentFunction = [lib newFunctionWithName:name];
@@ -160,13 +160,13 @@ static id<MTLRenderPipelineState> make_pipe(NavitaGpu *g, id<MTLLibrary> lib, NS
 }
 
 // A handle, or 0 with the reason in `why`.
-uint64_t navita_gpu_open(const uint8_t *msl, size_t msl_len, uint8_t *why, size_t why_len) {
+uint64_t bloodscape_gpu_open(const uint8_t *msl, size_t msl_len, uint8_t *why, size_t why_len) {
     @autoreleasepool {
         NSError *error = nil;
-        NavitaGpu *g = [NavitaGpu new];
+        BloodscapeGpu *g = [BloodscapeGpu new];
         g->device = MTLCreateSystemDefaultDevice();
         g->queue = [g->device newCommandQueue];
-        g->turns = [NavitaTurns new];
+        g->turns = [BloodscapeTurns new];
         g->next = 1;
         g->gl_next = 1;
         g->canvases = [NSMutableDictionary new];
@@ -189,10 +189,10 @@ uint64_t navita_gpu_open(const uint8_t *msl, size_t msl_len, uint8_t *why, size_
     }
 }
 
-void navita_gpu_close(uint64_t handle) {
+void bloodscape_gpu_close(uint64_t handle) {
     if (!handle) return;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
+        BloodscapeGpu *g = gpu_of(handle);
         [g->last waitUntilCompleted];
         [g->gl_last waitUntilCompleted];
         CFRelease((void *)(uintptr_t)handle);
@@ -201,10 +201,10 @@ void navita_gpu_close(uint64_t handle) {
 
 // Makes the texture of a slot, or frees it when w is 0. Work the GPU still has keeps the old one.
 // Kind: 0 RGBA, 1 BGRA, 2 a target.
-uint64_t navita_gpu_texture(uint64_t handle, uint32_t slot, uint32_t w, uint32_t h, uint32_t kind) {
+uint64_t bloodscape_gpu_texture(uint64_t handle, uint32_t slot, uint32_t w, uint32_t h, uint32_t kind) {
     if (!handle || slot == 0 || slot >= SLOTS || w > 16384 || h > 16384) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
+        BloodscapeGpu *g = gpu_of(handle);
         g->slots[slot] = nil;
         [g->canvases removeObjectForKey:@(slot)];
         if (w == 0 || h == 0) return 1;
@@ -218,10 +218,10 @@ uint64_t navita_gpu_texture(uint64_t handle, uint32_t slot, uint32_t w, uint32_t
 }
 
 // Command buffers retain the texture. Pin its decoder buffer until the last GPU reader finishes.
-uint64_t navita_gpu_video(uint64_t handle, uint32_t slot, uint64_t pixel) {
+uint64_t bloodscape_gpu_video(uint64_t handle, uint32_t slot, uint64_t pixel) {
     if (!handle || !pixel || !slot || slot >= FIRST_TARGET) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
+        BloodscapeGpu *g = gpu_of(handle);
         CVPixelBufferRef p = (CVPixelBufferRef)(uintptr_t)pixel;
         IOSurfaceRef surface = CVPixelBufferGetIOSurface(p);
         if (!surface || CVPixelBufferGetPixelFormatType(p) != kCVPixelFormatType_32BGRA) return 0;
@@ -240,14 +240,14 @@ uint64_t navita_gpu_video(uint64_t handle, uint32_t slot, uint64_t pixel) {
 }
 
 // Another set of frames on the same device and queue, with the shaders that are there already: for what the window draws of its own.
-uint64_t navita_gpu_beside(uint64_t handle) {
+uint64_t bloodscape_gpu_beside(uint64_t handle) {
     if (!handle) return 0;
     @autoreleasepool {
-        NavitaGpu *of = gpu_of(handle), *g = [NavitaGpu new];
+        BloodscapeGpu *of = gpu_of(handle), *g = [BloodscapeGpu new];
         g->device = of->device;
         g->queue = of->queue;
         for (int i = 0; i < PIPES; i++) g->pipes[i] = of->pipes[i];
-        g->turns = [NavitaTurns new];
+        g->turns = [BloodscapeTurns new];
         g->next = 1;
         g->gl_next = 1;
         g->canvases = [NSMutableDictionary new];
@@ -256,10 +256,10 @@ uint64_t navita_gpu_beside(uint64_t handle) {
 }
 
 // Copies pixels into a texture after the frames already sent, which still show the old ones.
-uint64_t navita_gpu_upload(uint64_t handle, uint32_t slot, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *px, size_t len) {
+uint64_t bloodscape_gpu_upload(uint64_t handle, uint32_t slot, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *px, size_t len) {
     if (!handle || slot == 0 || slot >= FIRST_TARGET || !px || w == 0 || h == 0 || w > 16384 || h > 16384 || len != (size_t)w * h * 4) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
+        BloodscapeGpu *g = gpu_of(handle);
         id<MTLTexture> t = g->slots[slot];
         if (!t || x > t.width || y > t.height || w > t.width - x || h > t.height - y) return 0;
         id<MTLBuffer> b = [g->device newBufferWithBytes:px length:len options:MTLResourceStorageModeShared];
@@ -276,7 +276,7 @@ uint64_t navita_gpu_upload(uint64_t handle, uint32_t slot, uint32_t x, uint32_t 
 }
 
 // The newest finished frame, or -1. A frame that failed is never it.
-static int newest(NavitaGpu *g) {
+static int newest(BloodscapeGpu *g) {
     uint64_t good = atomic_load(&g->turns->good);
     for (int i = 0; i < RING; i++) if (good && g->turn[i] == good) return i;
     return -1;
@@ -284,23 +284,23 @@ static int newest(NavitaGpu *g) {
 
 // Puts the newest finished frame of `from` in a slot, without a copy. Its width and height, or 0 when there is none. Command buffers retain
 // the texture, and that the loan, so `from` doesn't draw on the surface before the last one that reads it is through.
-uint64_t navita_gpu_borrow(uint64_t handle, uint32_t slot, uint64_t from) {
+uint64_t bloodscape_gpu_borrow(uint64_t handle, uint32_t slot, uint64_t from) {
     if (!handle || !from || !slot || slot >= FIRST_TARGET) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle), *o = gpu_of(from);
+        BloodscapeGpu *g = gpu_of(handle), *o = gpu_of(from);
         g->slots[slot] = nil;
         int i = newest(o);
         if (i < 0 || !o->frames[i] || o->device != g->device) return 0;
         id<MTLTexture> t = [o->frames[i] newTextureViewWithPixelFormat:o->frames[i].pixelFormat];
         if (!t) return 0;
         static char key;
-        objc_setAssociatedObject(t, &key, [[NavitaLoan alloc] initWith:o->surfaces[i]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(t, &key, [[BloodscapeLoan alloc] initWith:o->surfaces[i]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         g->slots[slot] = t;
         return (uint64_t)t.width << 32 | t.height;
     }
 }
 
-static bool make_frame(NavitaGpu *g, int i, uint32_t w, uint32_t h) {
+static bool make_frame(BloodscapeGpu *g, int i, uint32_t w, uint32_t h) {
     if (g->surfaces[i]) CFRelease(g->surfaces[i]);
     g->surfaces[i] = NULL;
     g->frames[i] = nil;
@@ -321,18 +321,18 @@ static bool make_frame(NavitaGpu *g, int i, uint32_t w, uint32_t h) {
     return g->frames[i] != nil;
 }
 
-static id<MTLBuffer> buffer_of(NavitaGpu *g, const void *at, size_t len) {
+static id<MTLBuffer> buffer_of(BloodscapeGpu *g, const void *at, size_t len) {
     static const uint8_t none[256];
     return len ? [g->device newBufferWithBytes:at length:len options:MTLResourceStorageModeShared]
                : [g->device newBufferWithBytes:none length:sizeof none options:MTLResourceStorageModeShared];
 }
 
 // Runs a frame on a surface nobody uses. Its turn, BUSY when every surface is still in use, or FAILED.
-uint64_t navita_gpu_render(uint64_t handle, uint32_t w, uint32_t h, const Pass *passes, size_t n_passes, const Cmd *cmds, size_t n_cmds,
+uint64_t bloodscape_gpu_render(uint64_t handle, uint32_t w, uint32_t h, const Pass *passes, size_t n_passes, const Cmd *cmds, size_t n_cmds,
                            const void *quads, size_t n_quads, const void *clips, size_t n_clips, const void *vals, size_t n_vals) {
     if (!handle || w == 0 || h == 0 || w > 16384 || h > 16384) return FAILED;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
+        BloodscapeGpu *g = gpu_of(handle);
         uint64_t done = atomic_load(&g->turns->done);
         // Not the newest: the caller may be about to show it. The window's renderer marks the one it shows in use.
         int keep = newest(g), at = -1;
@@ -388,7 +388,7 @@ uint64_t navita_gpu_render(uint64_t handle, uint32_t w, uint32_t h, const Pass *
         uint64_t turn = g->next++;
         g->turn[at] = turn;
         g->last = cb;
-        NavitaTurns *turns = g->turns;
+        BloodscapeTurns *turns = g->turns;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { settle(turns, b, turn); }];
         [cb commit];
         maybe_purge_malloc(g, false);
@@ -397,10 +397,10 @@ uint64_t navita_gpu_render(uint64_t handle, uint32_t w, uint32_t h, const Pass *
 }
 
 // Waits for the last frame sent. Gives the newest finished turn, which is lower when that one failed.
-uint64_t navita_gpu_wait(uint64_t handle) {
+uint64_t bloodscape_gpu_wait(uint64_t handle) {
     if (!handle) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
+        BloodscapeGpu *g = gpu_of(handle);
         if (g->last) {
             [g->last waitUntilCompleted];
             settle(g->turns, g->last, g->next - 1);
@@ -411,9 +411,9 @@ uint64_t navita_gpu_wait(uint64_t handle) {
 }
 
 // Keep the newest frame and any surface the window still shows.
-void navita_gpu_trim(uint64_t handle) {
+void bloodscape_gpu_trim(uint64_t handle) {
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
+        BloodscapeGpu *g = gpu_of(handle);
         if (!g || atomic_load(&g->turns->done) != g->next - 1) return;
         g->last = nil;
         int keep = newest(g);
@@ -428,21 +428,21 @@ void navita_gpu_trim(uint64_t handle) {
 }
 
 // The newest finished frame's IOSurfaceRef, still ours, and its turn. 0 when there is none.
-uint64_t navita_gpu_surface(uint64_t handle, uint64_t *turn) {
+uint64_t bloodscape_gpu_surface(uint64_t handle, uint64_t *turn) {
     if (!handle) return 0;
-    NavitaGpu *g = gpu_of(handle);
+    BloodscapeGpu *g = gpu_of(handle);
     int i = newest(g);
     *turn = i < 0 ? 0 : g->turn[i];
     return i < 0 ? 0 : (uint64_t)(uintptr_t)g->surfaces[i];
 }
 
 // How long the GPU took for the last frame it finished.
-uint64_t navita_gpu_time(uint64_t handle) { return handle ? atomic_load(&gpu_of(handle)->turns->gpu_ns) : 0; }
+uint64_t bloodscape_gpu_time(uint64_t handle) { return handle ? atomic_load(&gpu_of(handle)->turns->gpu_ns) : 0; }
 
 // Copies the newest finished frame, BGRA rows without gaps. For tests and captures. The bytes written, or 0.
-uint64_t navita_gpu_read(uint64_t handle, uint8_t *into, size_t len) {
+uint64_t bloodscape_gpu_read(uint64_t handle, uint8_t *into, size_t len) {
     if (!handle) return 0;
-    NavitaGpu *g = gpu_of(handle);
+    BloodscapeGpu *g = gpu_of(handle);
     int i = newest(g);
     if (i < 0 || !into) return 0;
     IOSurfaceRef s = g->surfaces[i];
@@ -458,37 +458,37 @@ uint64_t navita_gpu_read(uint64_t handle, uint8_t *into, size_t len) {
 // WebGL canvases. gl.blood has checked every number that comes here against what the page has sent, so nothing below
 // can reach outside a buffer. The shaders are the page's: `program_ok` looks at what they bind.
 
-static NavitaCanvas *canvas_of(NavitaGpu *g, uint32_t slot) { return g->canvases[@(slot)]; }
+static BloodscapeCanvas *canvas_of(BloodscapeGpu *g, uint32_t slot) { return g->canvases[@(slot)]; }
 
-static void gl_ended(NavitaCanvas *c, bool failed) { if (failed) atomic_store(&c->broken, true); }
-static void gl_watch(NavitaCanvas *c, id<MTLCommandBuffer> cb) {
+static void gl_ended(BloodscapeCanvas *c, bool failed) { if (failed) atomic_store(&c->broken, true); }
+static void gl_watch(BloodscapeCanvas *c, id<MTLCommandBuffer> cb) {
     [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { gl_ended(c, b.status == MTLCommandBufferStatusError); }];
 }
 
 // Whether something the GPU did for a canvas has failed since. Known once the work is done.
-uint64_t navita_gpu_gl_broken(uint64_t handle, uint32_t slot) {
+uint64_t bloodscape_gpu_gl_broken(uint64_t handle, uint32_t slot) {
     if (!handle) return 0;
-    NavitaCanvas *c = canvas_of(gpu_of(handle), slot);
+    BloodscapeCanvas *c = canvas_of(gpu_of(handle), slot);
     return c && atomic_load(&c->broken) ? 1 : 0;
 }
 // For tests: as if its last command buffer had ended in an error.
-void navita_gpu_gl_break(uint64_t handle, uint32_t slot) {
+void bloodscape_gpu_gl_break(uint64_t handle, uint32_t slot) {
     if (!handle) return;
-    NavitaCanvas *c = canvas_of(gpu_of(handle), slot);
+    BloodscapeCanvas *c = canvas_of(gpu_of(handle), slot);
     if (c) gl_ended(c, true);
 }
 // Whether samples and depth of a canvas that doesn't keep them take no memory of their own.
-static bool tiled(NavitaGpu *g) { return [g->device supportsFamily:MTLGPUFamilyApple1]; }
-uint64_t navita_gpu_gl_tiled(uint64_t handle) { return handle && tiled(gpu_of(handle)) ? 1 : 0; }
+static bool tiled(BloodscapeGpu *g) { return [g->device supportsFamily:MTLGPUFamilyApple1]; }
+uint64_t bloodscape_gpu_gl_tiled(uint64_t handle) { return handle && tiled(gpu_of(handle)) ? 1 : 0; }
 
 // Makes the canvas of a slot, or gives it another size. It is blank until its first frame.
-uint64_t navita_gpu_gl_canvas(uint64_t handle, uint32_t slot, uint32_t w, uint32_t h, uint32_t flags) {
+uint64_t bloodscape_gpu_gl_canvas(uint64_t handle, uint32_t slot, uint32_t w, uint32_t h, uint32_t flags) {
     if (!handle || slot == 0 || slot >= FIRST_TARGET || w == 0 || h == 0 || w > 16384 || h > 16384) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
-        NavitaCanvas *c = canvas_of(g, slot);
+        BloodscapeGpu *g = gpu_of(handle);
+        BloodscapeCanvas *c = canvas_of(g, slot);
         if (!c) {
-            c = [NavitaCanvas new];
+            c = [BloodscapeCanvas new];
             c->programs = [NSMutableDictionary new];
             c->pipes = [NSMutableDictionary new];
             c->depths = [NSMutableDictionary new];
@@ -531,11 +531,11 @@ uint64_t navita_gpu_gl_canvas(uint64_t handle, uint32_t slot, uint32_t w, uint32
 }
 
 // Writes bytes of a buffer, after the frames already sent. `fresh` makes it anew, and size 0 frees it.
-uint64_t navita_gpu_gl_buffer(uint64_t handle, uint32_t slot, uint32_t id_, uint32_t size, uint32_t from, uint32_t fresh, const uint8_t *px, size_t len) {
+uint64_t bloodscape_gpu_gl_buffer(uint64_t handle, uint32_t slot, uint32_t id_, uint32_t size, uint32_t from, uint32_t fresh, const uint8_t *px, size_t len) {
     if (!handle || id_ == 0 || id_ >= GL_SLOTS) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
-        NavitaCanvas *c = canvas_of(g, slot);
+        BloodscapeGpu *g = gpu_of(handle);
+        BloodscapeCanvas *c = canvas_of(g, slot);
         if (!c) return 0;
         if (size == 0) { c->buffers[id_] = nil; return 1; }
         if (!px || len == 0 || len > size || from > size - len) return 0;
@@ -561,7 +561,7 @@ uint64_t navita_gpu_gl_buffer(uint64_t handle, uint32_t slot, uint32_t id_, uint
     }
 }
 
-static id<MTLTexture> gl_make_texture(NavitaGpu *g, GlTexture t) {
+static id<MTLTexture> gl_make_texture(BloodscapeGpu *g, GlTexture t) {
     static const MTLPixelFormat formats[7] = { MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm_sRGB, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA32Float, MTLPixelFormatDepth32Float, MTLPixelFormatRGBA32Sint, MTLPixelFormatRGBA32Uint };
     static const MTLTextureType types[SHAPES] = { MTLTextureType2D, MTLTextureTypeCube, MTLTextureType3D, MTLTextureType2DArray };
     if (t.shape >= SHAPES || t.format >= 7 || !t.w || !t.h || !t.d || !t.levels) return nil;
@@ -580,7 +580,7 @@ static id<MTLTexture> gl_make_texture(NavitaGpu *g, GlTexture t) {
     return [g->device newTextureWithDescriptor:d];
 }
 // Copies `n` layers of a level from `z` on. The command buffer is on its way then, or nil.
-static id<MTLCommandBuffer> gl_fill(NavitaGpu *g, id<MTLTexture> to, GlTexture t, uint32_t level, uint32_t z, uint32_t n, const uint8_t *px, size_t len) {
+static id<MTLCommandBuffer> gl_fill(BloodscapeGpu *g, id<MTLTexture> to, GlTexture t, uint32_t level, uint32_t z, uint32_t n, const uint8_t *px, size_t len) {
     static const uint32_t texels[7] = { 4, 4, 8, 16, 4, 16, 16 };
     if (!to || !px || t.format >= 7 || t.shape >= SHAPES || level >= t.levels) return nil;
     size_t w = MAX(t.w >> level, 1u), h = MAX(t.h >> level, 1u), layers = t.shape == 2 ? MAX(t.d >> level, 1u) : t.d;
@@ -603,11 +603,11 @@ static id<MTLCommandBuffer> gl_fill(NavitaGpu *g, id<MTLTexture> to, GlTexture t
 }
 
 // Writes layers of a level of a texture. The first of level 0 make it anew, and w 0 frees it.
-uint64_t navita_gpu_gl_texture(uint64_t handle, uint32_t slot, uint32_t id_, const GlTexture *image, uint32_t level, uint32_t z, uint32_t n, const uint8_t *px, size_t len) {
+uint64_t bloodscape_gpu_gl_texture(uint64_t handle, uint32_t slot, uint32_t id_, const GlTexture *image, uint32_t level, uint32_t z, uint32_t n, const uint8_t *px, size_t len) {
     if (!handle || !image || id_ == 0 || id_ >= GL_SLOTS) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
-        NavitaCanvas *c = canvas_of(g, slot);
+        BloodscapeGpu *g = gpu_of(handle);
+        BloodscapeCanvas *c = canvas_of(g, slot);
         GlTexture t = *image;
         if (!c) return 0;
         if (t.w == 0) { c->textures[id_] = nil; return 1; }
@@ -623,7 +623,7 @@ uint64_t navita_gpu_gl_texture(uint64_t handle, uint32_t slot, uint32_t id_, con
 }
 
 // What a sampler without a texture reads. A comparison with it never holds, by the sampler.
-static id<MTLTexture> gl_black(NavitaGpu *g, uint32_t what) {
+static id<MTLTexture> gl_black(BloodscapeGpu *g, uint32_t what) {
     if (what >= SHAPES * KINDS) return nil;
     if (g->black[what]) return g->black[what];
     static const uint32_t formats[KINDS] = { 0, 5, 6, 4 };
@@ -641,17 +641,17 @@ static id<MTLTexture> gl_black(NavitaGpu *g, uint32_t what) {
 }
 
 // Compiles a program. 0 when Metal can't.
-uint64_t navita_gpu_gl_program(uint64_t handle, uint32_t slot, uint32_t id_, uint32_t uniforms, const uint8_t *msl, size_t len) {
+uint64_t bloodscape_gpu_gl_program(uint64_t handle, uint32_t slot, uint32_t id_, uint32_t uniforms, const uint8_t *msl, size_t len) {
     if (!handle || !msl || id_ == 0) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
-        NavitaCanvas *c = canvas_of(g, slot);
+        BloodscapeGpu *g = gpu_of(handle);
+        BloodscapeCanvas *c = canvas_of(g, slot);
         if (!c) return 0;
         [c->programs removeObjectForKey:@(id_)];
         [c->pipes removeAllObjects];
         NSString *text = [[NSString alloc] initWithBytes:msl length:len encoding:NSUTF8StringEncoding];
         id<MTLLibrary> lib = text ? [g->device newLibraryWithSource:text options:nil error:nil] : nil;
-        NavitaProgram *p = [NavitaProgram new];
+        BloodscapeProgram *p = [BloodscapeProgram new];
         p->vertex = [lib newFunctionWithName:@"nv_vertex"];
         p->fragment = [lib newFunctionWithName:@"nv_fragment"];
         p->uniforms = uniforms;
@@ -771,7 +771,7 @@ static bool stage_ok(NSArray<id<MTLBinding>> *list, uint32_t uniforms, uint32_t 
 
 typedef struct { uint32_t program, how, src, dst, src_a, dst_a, eq, eq_a; struct { uint32_t kind, size, flags, stride, divisor; } in[16]; } PipeKey;
 
-static id<MTLRenderPipelineState> gl_pipe(NavitaGpu *g, NavitaCanvas *c, const GlCmd *m, const GlAttr *attrs, const GlLook *looks) {
+static id<MTLRenderPipelineState> gl_pipe(BloodscapeGpu *g, BloodscapeCanvas *c, const GlCmd *m, const GlAttr *attrs, const GlLook *looks) {
     const uint32_t *s = m->state;
     PipeKey key;
     memset(&key, 0, sizeof key);
@@ -791,7 +791,7 @@ static id<MTLRenderPipelineState> gl_pipe(NavitaGpu *g, NavitaCanvas *c, const G
     NSData *name = [NSData dataWithBytes:&key length:sizeof key];
     id<MTLRenderPipelineState> had = c->pipes[name];
     if (had) return had;
-    NavitaProgram *p = m->clear ? nil : c->programs[@(m->program)];
+    BloodscapeProgram *p = m->clear ? nil : c->programs[@(m->program)];
     if (!m->clear && (!p || p->bad)) return nil;
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = p ? p->vertex : [g->gl_clear newFunctionWithName:@"clear_vs"];
@@ -873,7 +873,7 @@ static MTLStencilDescriptor *gl_side(const uint32_t *s) {
     return d;
 }
 
-static id<MTLDepthStencilState> gl_depth(NavitaGpu *g, NavitaCanvas *c, const GlCmd *m) {
+static id<MTLDepthStencilState> gl_depth(BloodscapeGpu *g, BloodscapeCanvas *c, const GlCmd *m) {
     const uint32_t *s = m->state;
     uint32_t key[16] = { 0 };
     if (m->clear) {
@@ -918,7 +918,7 @@ static MTLSamplerAddressMode gl_wrap(uint32_t x) {
     return x == 33071 ? MTLSamplerAddressModeClampToEdge : x == 33648 ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeRepeat;
 }
 
-static id<MTLSamplerState> gl_sampler(NavitaGpu *g, NavitaCanvas *c, GlLook l) {
+static id<MTLSamplerState> gl_sampler(BloodscapeGpu *g, BloodscapeCanvas *c, GlLook l) {
     GlLook key = l;
     key.vertex = key.index = key.slot = key.what = key.pad = 0;
     NSData *name = [NSData dataWithBytes:&key length:sizeof key];
@@ -948,12 +948,12 @@ static NSString *const CLEAR_MSL = @"#include <metal_stdlib>\nusing namespace me
     "fragment float4 clear_fs(constant Clear &c [[buffer(0)]]) { return c.color; }\n";
 
 // Draws a frame of a canvas. Its turn, or FAILED when Metal can't do all of it.
-uint64_t navita_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *start, const GlCmd *cmds, size_t n_cmds, const GlAttr *attrs, size_t n_attrs,
+uint64_t bloodscape_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *start, const GlCmd *cmds, size_t n_cmds, const GlAttr *attrs, size_t n_attrs,
                              const GlLook *looks, size_t n_looks, const uint32_t *words, size_t n_words, const uint32_t *extra, size_t n_extra) {
     if (!handle || !start) return FAILED;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
-        NavitaCanvas *c = canvas_of(g, slot);
+        BloodscapeGpu *g = gpu_of(handle);
+        BloodscapeCanvas *c = canvas_of(g, slot);
         id<MTLTexture> shown = slot < FIRST_TARGET ? g->slots[slot] : nil;
         if (!c || !shown || atomic_load(&c->broken)) return FAILED;
         if (!g->gl_clear) g->gl_clear = [g->device newLibraryWithSource:CLEAR_MSL options:nil error:nil];
@@ -1060,7 +1060,7 @@ uint64_t navita_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *star
         [e endEncoding];
         uint64_t turn = g->gl_next++;
         g->gl_last = cb;
-        NavitaTurns *turns = g->turns;
+        BloodscapeTurns *turns = g->turns;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
             bool failed = b.status == MTLCommandBufferStatusError;
             if (!failed) atomic_store(&turns->gl_ns, (uint64_t)((b.GPUEndTime - b.GPUStartTime) * 1e9));
@@ -1074,11 +1074,11 @@ uint64_t navita_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *star
 }
 
 // Copies a canvas once all its frames are done: RGBA rows without gaps, the texture's first row first. The bytes written, or 0.
-uint64_t navita_gpu_gl_read(uint64_t handle, uint32_t slot, uint8_t *into, size_t len) {
+uint64_t bloodscape_gpu_gl_read(uint64_t handle, uint32_t slot, uint8_t *into, size_t len) {
     if (!handle || !into) return 0;
     @autoreleasepool {
-        NavitaGpu *g = gpu_of(handle);
-        NavitaCanvas *c = canvas_of(g, slot);
+        BloodscapeGpu *g = gpu_of(handle);
+        BloodscapeCanvas *c = canvas_of(g, slot);
         id<MTLTexture> from = slot < FIRST_TARGET ? g->slots[slot] : nil;
         if (!c || !from || len != (size_t)c->w * c->h * 4) return 0;
         id<MTLBuffer> b = [g->device newBufferWithLength:len options:MTLResourceStorageModeShared];
@@ -1098,7 +1098,7 @@ uint64_t navita_gpu_gl_read(uint64_t handle, uint32_t slot, uint8_t *into, size_
 }
 
 // The last turn of a canvas's frame that the GPU is through with, whether it worked or not.
-uint64_t navita_gpu_gl_done(uint64_t handle) { return handle ? atomic_load(&gpu_of(handle)->turns->gl_done) : 0; }
+uint64_t bloodscape_gpu_gl_done(uint64_t handle) { return handle ? atomic_load(&gpu_of(handle)->turns->gl_done) : 0; }
 
 // How long the GPU took for it.
-uint64_t navita_gpu_gl_time(uint64_t handle) { return handle ? atomic_load(&gpu_of(handle)->turns->gl_ns) : 0; }
+uint64_t bloodscape_gpu_gl_time(uint64_t handle) { return handle ? atomic_load(&gpu_of(handle)->turns->gl_ns) : 0; }
