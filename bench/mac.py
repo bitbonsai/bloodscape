@@ -164,7 +164,7 @@ def shown(who):
     # Chrome drops the pixels of a window that others cover. Bloodscape keeps them, so Chrome has to as well.
     subprocess.run(['open', '-g', '-n', app] + (['--args', '--no-first-run', '--no-default-browser-check', '--use-mock-keychain',
         '--disable-backgrounding-occluded-windows', '--user-data-dir=' + d, '--window-size=1200,864', SITES[0]] if who == 'Chrome' else
-        ['--env', 'NAVITA_DATA_DIR=' + d, '--args', SITES[0]]), check=True)
+        ['--env', 'BLOODSCAPE_DATA_DIR=' + d, '--args', SITES[0]]), check=True)
     time.sleep(2)
     pid, = running() - before
     time.sleep(38)
