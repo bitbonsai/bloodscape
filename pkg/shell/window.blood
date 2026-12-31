@@ -1,12 +1,13 @@
-/// The native window around the page: the sidebar, a top strip with the page's title, the location bar, and the page.
+/// The native window around the page: the sidebar, the location bar above the page or in the sidebar, and the page on a card.
 namespace shell
 
-/// Room for the window's own buttons, which macOS draws over our content. It keeps clicks here for
-/// itself, to move the window, so the location bar has a row of its own below.
-pub const STRIP: f32 = 28.0
-pub const BAR: f32 = 36.0
-/// What lies above the page.
-pub const TOP: f32 = STRIP + BAR
+/// Around the page, and between it and the location bar.
+pub const FRAME: f32 = 8.0
+pub const BAR: f32 = 35.0
+/// What lies above the page with the location bar there. The window's own buttons are in the middle of it, over the sidebar.
+pub const TOP: f32 = FRAME + BAR + FRAME
+/// How round the page's corners are.
+pub const CARD: f32 = 10.0
 pub const START_W: f32 = 1200.0
 pub const START_H: f32 = 864.0
 /// The page's picture among the window's textures, two for each pane. Only a tab on show has one, and a Profile or Space switch leaves
@@ -67,6 +68,21 @@ pub enum Msg {
     FileTab { id: u64, folder: u64 }
     MoveTab { id: u64, space: u64 }
     Folder { id: u64 }
+    /// A new Folder inside `parent`, at the top for 0. Another place for one, and none.
+    NewFolder { parent: u64 }
+    NestFolder { id: u64, parent: u64 }
+    DropFolder { id: u64 }
+    AskDeleteSpace
+    /// The location bar above the page, or in the sidebar.
+    PlaceBar { beside: bool }
+    /// Cmd+,. Until Settings have a place of their own, the palette lists them.
+    Settings
+    /// A small sheet over the window, and what its button does.
+    Sheet(Sheet)
+    SheetGone
+    SheetDo
+    /// The left button went down where the window has nothing else.
+    Grip { clicks: u32 }
     NewSpace
     PickSpace { id: u64 }
     /// Cmd+Ctrl+Left and Cmd+Ctrl+Right.
@@ -173,6 +189,17 @@ pub struct Scene {
     pub find: FindState = FindState {}
     pub finding: bool = false
     pub palette: PaletteState = PaletteState {}
+    pub sheet: Option<Sheet> = .None
+    /// The location bar is in the sidebar while that shows. Kept in `window.json`.
+    pub bar_in_side: bool = false
+    look_dirty: bool = false
+    /// Whether the sidebar's list has more above and below what shows, and where it is in the window: `Shown.turn_list`.
+    more_above: bool = false
+    more_below: bool = false
+    list_y: f32 = 0.0
+    list_h: f32 = 0.0
+    /// Clicks of a press on an empty part of the window's edge, 0 for none.
+    grip: u32 = 0
     /// Console REPL text input field for the DevTools drawer.
     pub devtools_repl: ui.TextField = ui.TextField {}
     /// Device Mode toolbar fields (width, height, custom preset name).
@@ -262,8 +289,20 @@ pub fn Scene.new(view: View) -> Scene {
 
 /// Height of the bars above the page.
 priv fn Scene.top(s: Scene) -> f32 {
-    TOP + (if s.find.open { FIND_BAR } else { 0.0 }) + (if s.has_pdf() { PDF_BAR } else { 0.0 })
+    s.bar_bottom() + (if s.find.open { FIND_BAR } else { 0.0 }) + (if s.has_pdf() { PDF_BAR } else { 0.0 })
 }
+
+/// Whether the location bar is in the sidebar now. Without the sidebar it is above the page, or there would be none.
+fn Scene.bar_beside(s: Scene) -> bool { s.bar_in_side && s.sidebar }
+
+/// How wide the location bar is.
+fn Scene.bar_width(s: Scene) -> f32 { if s.bar_beside() { SIDEBAR - PAD * 2.0 } else { s.body().w - s.title_pad() } }
+
+/// Whether the location bar has little room: in the sidebar, and above the page in a small window. Whose page shows needs it most then.
+fn Scene.bar_tight(s: Scene) -> bool { s.bar_width() < 420.0 }
+
+/// Where the location bar ends, and the frame below it.
+fn Scene.bar_bottom(s: Scene) -> f32 { if s.bar_beside() { FRAME } else { TOP } }
 
 /// Whether there is a PDF in either pane. The room for its bar stays when the other one has the focus.
 priv fn Scene.has_pdf(s: Scene) -> bool { s.browser.page.pdf.is_some() || (s.browser.beside is .Some(p) && p.held.page.pdf.is_some()) }
@@ -275,7 +314,8 @@ priv fn Scene.body_beside(s: Scene, x: f32) -> ui.Rect {
     let y = s.top()
     let w = if s.wide > 0.0 { s.wide } else { START_W }
     let h = if s.high > 0.0 { s.high } else { START_H }
-    ui.Rect { x, y, w: std.f32.max(0.0, w - x), h: std.f32.max(0.0, h - y) }
+    let left = s.left_edge(x)
+    ui.Rect { x: left, y, w: std.f32.max(0.0, w - left - FRAME), h: std.f32.max(0.0, h - y - FRAME) }
 }
 
 /// Where the page is in the window now. DevTools lies over it and takes nothing away.
@@ -479,6 +519,7 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
             .Char { ch: 's' } | .Char { ch: '\\' } => .Some(.Sidebar)
             .Char { ch: 'l' } => .Some(.Locate)
             .Char { ch: 'k' } => .Some(.PaletteToggle)
+            .Char { ch: ',' } => .Some(.Settings)
             .Char { ch: 'f' } => .Some(.FindOpen)
             .Char { ch: 'g' } => .Some(.FindStep { forward: true })
             .Char { ch: '=' } | .Char { ch: '+' } => .Some(.ZoomIn)
@@ -498,6 +539,7 @@ pub fn window_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
             .Char { ch: 'm' } | .Char { ch: 'M' } => .Some(.DeviceToggle)
             .Char { ch: 'w' } | .Char { ch: 'W' } => .Some(.Close)
             .Char { ch: 'g' } | .Char { ch: 'G' } => .Some(.FindStep { forward: false })
+            .Char { ch: 't' } | .Char { ch: 'T' } => .Some(.Sheet(.Restore))
             .Char { ch: '=' } | .Char { ch: '+' } => .Some(.ZoomIn)
             .Char { ch: ']' } | .Char { ch: '}' } => .Some(.Step { forward: true })
             .Char { ch: '[' } | .Char { ch: '{' } => .Some(.Step { forward: false })
@@ -553,108 +595,124 @@ pub fn shortcut_key(key: ui.KeyIn, mods: ui.Mods, editing: bool) -> Option<Msg> 
 fn main_id() -> ui.Id { ui.key("root").child("all").child("main") }
 fn body_id() -> ui.Id { main_id().child("body") }
 priv fn page_id() -> ui.Id { body_id().child("page") }
-priv fn field_id() -> ui.Id { main_id().child("bar").child("address") }
+priv fn bar_id() -> ui.Id { main_id().child("head").child("bar") }
+priv fn field_id() -> ui.Id { bar_id().child("address") }
+/// The address field, wherever the location bar is now.
+fn Scene.address_id(s: Scene) -> ui.Id {
+    if s.bar_beside() { ui.key("root").child("all").child("side").child("sidebar").child("bar").child("address") } else { field_id() }
+}
 priv fn find_field_id() -> ui.Id { main_id().child("find_bar").child("find_input") }
 priv fn devtools_repl_id() -> ui.Id { drawer_id().child("dt_repl_bar").child("dt_repl_input") }
 
-priv fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
-    let t = palette_of(s.theme)
-    let bar = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 12.0, right: 12.0, bottom: 6.0 } })
-    let nav_on = v.style(ui.Style {
-        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
-        text_align: .Some(.Center)
-        color: .Some(t.text)
-        hover_color: .Some(t.text)
-        pressed_color: .Some(t.accent)
-        bg: .Some(t.bg)
-        hover_bg: .Some(t.surface)
-        pressed_bg: .Some(t.border)
-        radius: 6.0
-        border_w: 1.0
-        border: .Some(ui.Color.clear())
-        hover_border: .Some(t.border)
-        pressed_border: .Some(t.border)
+/// An empty part of the window's edge. The window moves by it, and a double click zooms it.
+fn draw_grip(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing) {
+    v.rect(key, ui.Box { w, h, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+    v.on_input_masked(ui.InputMask.of(.Down), { move e =>
+        if e.kind is .Down { button: .Left, clicks } { .Send(.Grip { clicks }) } else { .Pass }
     })
-    let off_ink = t.subtle.with_alpha(0.45)
-    let nav_off = v.style(ui.Style {
-        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
-        text_align: .Some(.Center)
-        color: .Some(off_ink)
-        hover_color: .Some(off_ink)
-        pressed_color: .Some(off_ink)
-        bg: .Some(t.bg)
-        hover_bg: .Some(t.bg)
-        pressed_bg: .Some(t.bg)
-        radius: 6.0
-        border_w: 1.0
-        border: .Some(ui.Color.clear())
-        hover_border: .Some(ui.Color.clear())
-        pressed_border: .Some(ui.Color.clear())
-    })
-    let whose = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let field = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), bg: .Some(t.surface)
-        radius: 6.0, border_w: 1.0, border: .Some(t.border), pressed_border: .Some(t.accent), pad: ui.Insets { left: 8.0, right: 8.0 }
-    })
-    let can_back = s.browser.can_back()
-    let can_fwd = s.browser.can_forward()
-    let can_reload = s.browser.can_reload()
-    let loading = s.browser.is_loading()
-    v.row("bar", ui.Box { h: .Fixed(BAR), align: .Center, gap: 10.0, style: bar }) { mut v =>
-        v.row("nav", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-            v.button_box("sidebar", "☰", .Fixed(28.0), .Fixed(28.0), nav_on, .Sidebar)
-            v.button_box("back", "←", .Fixed(28.0), .Fixed(28.0), if can_back { nav_on } else { nav_off }, .Back)
-            v.button_box("forward", "→", .Fixed(28.0), .Fixed(28.0), if can_fwd { nav_on } else { nav_off }, .Forward)
-            if loading {
-                v.button_box("reload", "×", .Fixed(28.0), .Fixed(28.0), nav_on, .Stop)
-            } else {
-                v.button_box("reload", "↻", .Fixed(28.0), .Fixed(28.0), if can_reload { nav_on } else { nav_off }, .Reload { hard: false })
-            }
+}
+
+/// The location bar: back, forward and reload, whose page shows, and what there is to say about it. A click makes it a field.
+/// It is as wide as the page above it, and narrow in the sidebar.
+fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
+    let c = s.chrome()
+    let narrow = s.bar_beside()
+    let tight = s.bar_tight()
+    let bar = v.style(ui.Style { bg: .Some(c.bar), border_w: 1.0, border: .Some(c.line.scale_alpha(0.6)), radius: 8.0, clip_children: true, pad: ui.Insets { left: 3.0, right: 3.0 } })
+    let push = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: 6.0 })
+    let still = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let whose = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.ink) })
+    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim) })
+    let field = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if s.bar.value == "" { c.dim } else { c.ink }), caret_ink: .Some(c.ink), bg: .Some(ui.Color.clear()), radius: 6.0, pad: ui.Insets { left: 8.0, right: 8.0 } })
+    let off = c.ink.with_alpha(0.32)
+    let step = if tight { 26.0 } else { 29.0 }
+    let (can_back, can_fwd, can_reload) = (s.browser.can_back(), s.browser.can_forward(), s.browser.can_reload())
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR), align: .Center, gap: 2.0, style: bar }) { mut v =>
+        draw_icon_button(mut v, "back", "chevron.left", step, 28.0, if can_back { c.ink } else { off }, if can_back { push } else { still }, "Back", .Back)
+        draw_icon_button(mut v, "forward", "chevron.right", step, 28.0, if can_fwd { c.ink } else { off }, if can_fwd { push } else { still }, "Forward", .Forward)
+        if s.browser.is_loading() {
+            draw_icon_button(mut v, "reload", "xmark", step, 28.0, c.ink, push, "Stop", .Stop)
+        } else {
+            draw_icon_button(mut v, "reload", "arrow.clockwise", step, 28.0, if can_reload { c.ink } else { off }, if can_reload { push } else { still }, "Reload", .Reload { hard: false })
         }
-        v.text("place", s.place(), whose)
-        v.text_field("address", "Address", s.bar, ui.FieldSpec { h: .Fixed(28.0), style: field }, { move c => .Edit(c) })
-        v.on_key(.Enter, ui.Mods {}, .Open)
-        v.on_key(.Escape, ui.Mods {}, .Restore)
-        v.on_input { move e =>
-            if !s.editing && e.kind is .Down { button: .Left, .. } { .Send(.Locate) } else { .Pass }
-        }
-        draw_call_mark(s, mut v)
+        let place = if s.browser.is_empty() { "" } else { s.place() }
         let reading = s.browser.reading() != 0
-        if reading || s.browser.can_read() {
-            let reader_on = v.style(ui.Style {
-                font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(t.accent)
-                bg: .Some(t.surface), hover_bg: .Some(t.border), pressed_bg: .Some(t.border), radius: 6.0, border_w: 1.0, border: .Some(t.border)
-            })
-            v.button_box("reader", "Aa", .Fixed(32.0), .Fixed(26.0), if reading { reader_on } else { nav_on }, .ReaderToggle)
+        let reader = reading || s.browser.can_read()
+        // A PDF's own bar has it, and the site needs the room more beside the mark of a camera.
+        let zoom = if s.browser.page.pdf.is_some() || (tight && s.shows_call_mark()) { "" } else { zoom_label(s.browser.zoom_pct()) }
+        let badge = if tight { 36.0 } else { 46.0 }
+        let aa = if tight { 26.0 } else { 30.0 }
+        let inset = if tight { 4.0 } else { 6.0 }
+        // What is left for the site once everything else has its place.
+        let room = s.bar_width() - 6.0 - (step + 2.0) * 3.0 - (if reader { aa + 2.0 } else { 0.0 }) - (if zoom != "" { badge + 2.0 } else { 0.0 })
+        let mark = call_mark_width(s, mut v)
+        if mark > 0.0 { room -= mark + 2.0 }
+        let unseen = if narrow { "" } else { unseen_words(s, mut v) }
+        if unseen != "" { room -= v.measure_text(unseen, ui.Font.sized(12.0, ui.FACE_SEMIBOLD)) + 2.0 }
+        // As wide as the buttons at the other end, so that the address is in the middle. A long one gets that room too.
+        let even = step * 3.0 + 4.0
+        let centred = false
+        if s.editing {
+            // Whose page shows stays there while the person types.
+            if !narrow && place != "" { v.text("place", end_of_place(place, mut v, 12.0, ui.FACE_REGULAR, std.f32.max(0.0, room * 0.5)), quiet) }
+            v.text_field("address", "Enter an address", s.bar, ui.FieldSpec { h: .Fixed(28.0), style: field }, { move c => .Edit(c) })
+            v.on_key(.Enter, ui.Mods {}, .Open)
+            v.on_key(.Escape, ui.Mods {}, .Restore)
+            if !narrow && s.message() != "" { v.text("message", one_line(s.message(), mut v, 12.0, ui.FACE_REGULAR, 420.0), quiet) }
+        } else {
+            let lock = !tight && s.browser.page.url.starts_with("https://") && s.trouble() == ""
+            room -= inset * 2.0 + (if lock { 21.0 } else { 0.0 })
+            let words = if place == "" { "Enter an address" } else { place }
+            let wide = v.measure_text(words, ui.Font.sized(13.0, ui.FACE_REGULAR))
+            centred = !narrow && wide <= room - even - 2.0
+            if centred { room -= even + 2.0 }
+            let shown = end_of_place(words, mut v, 13.0, ui.FACE_REGULAR, std.f32.max(0.0, room))
+            v.row("where", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: if narrow { .Start } else { .Center }, gap: 7.0, pad: ui.Insets { left: inset, right: inset }, style: push }) { mut v =>
+                v.on_click(.Locate)
+                if lock { draw_symbol(mut v, "lock", "lock", 14.0, 10.5, c.dim) }
+                v.text("place", shown, if place == "" { quiet } else { whose })
+                // Only in the room the site leaves.
+                let rest = std.f32.min(420.0, room - wide - 7.0)
+                if !narrow && s.message() != "" && rest >= 60.0 {
+                    let message = s.message()
+                    // A site that is on its way isn't cut at its end either.
+                    if s.note == "" && s.browser.bound_for() != "" && v.measure_text(message, ui.Font.sized(12.0, ui.FACE_REGULAR)) > rest { message = "Loading…" }
+                    v.text("message", one_line(message, mut v, 12.0, ui.FACE_REGULAR, rest), quiet)
+                }
+            }
+            v.describe_label(if place == "" { "Address" } else { "Address, $place" })
+        }
+        if !narrow { draw_unseen_mark(s, mut v) }
+        draw_call_mark(s, mut v)
+        let pill = v.style(ui.Style {
+            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(if reading { c.accent } else { c.dim }), hover_color: .Some(c.ink)
+            bg: .Some(if reading { c.active } else { ui.Color.clear() }), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: 6.0, pad: ui.Insets {}
+        })
+        if reader {
+            v.button_box("reader", "Aa", .Fixed(aa), .Fixed(26.0), pill, .ReaderToggle)
             v.describe_label(if reading { "Exit Reader Mode" } else { "Reader Mode" })
         }
-        // A PDF's own bar has it.
-        let z_text = if s.browser.page.pdf.is_some() { "" } else { zoom_label(s.browser.zoom_pct()) }
-        if z_text != "" {
-            let z_pill = v.style(ui.Style {
-                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
-                text_align: .Some(.Center)
-                color: .Some(t.accent)
-                bg: .Some(t.surface)
-                hover_bg: .Some(t.border)
-                pressed_bg: .Some(t.border)
-                radius: 6.0
-                border_w: 1.0
-                border: .Some(t.border)
-            })
-            v.button_box("zoom_badge", z_text, .Fixed(48.0), .Fixed(26.0), z_pill, .ZoomReset)
+        if zoom != "" {
+            v.button_box("zoom_badge", zoom, .Fixed(badge), .Fixed(26.0), pill, .ZoomReset)
+            v.describe_label("Reset zoom, $zoom")
         }
+        if centred { draw_grip(mut v, "even", .Fixed(even), .Fixed(28.0)) }
     }
+}
+
+/// Under a location bar in the sidebar: what it has no room for.
+fn draw_bar_notice(s: Scene, mut v: ui.View<Msg>) {
+    draw_unseen_mark(s, mut v)
+    let words = if s.note != "" { s.note.clone() } else { s.browser.hint.clone() }
+    if words == "" { return }
+    let c = s.chrome()
+    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim), pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 } })
+    v.text("notice", words, quiet)
 }
 
 priv fn draw_find_bar(s: Scene, mut v: ui.View<Msg>) {
     let t = palette_of(s.theme)
-    let row_style = v.style(ui.Style {
-        bg: .Some(t.surface)
-        border_w: 1.0
-        border: .Some(t.border)
-        pad: ui.Insets { left: 12.0, right: 12.0 }
-    })
+    let row_style = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 4.0, right: 4.0, bottom: 6.0 } })
     let input_style = v.style(ui.Style {
         font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text), bg: .Some(t.bg)
         radius: 5.0, border_w: 1.0, border: .Some(t.border), pressed_border: .Some(t.accent)
@@ -683,26 +741,30 @@ priv fn draw_find_bar(s: Scene, mut v: ui.View<Msg>) {
     }
 }
 
-/// The strip above the location bar, and the page below it.
+/// The location bar, unless the sidebar has it, and the page on its card below.
 priv fn draw_main(s: Scene, mut v: ui.View<Msg>) {
-    let t = palette_of(s.theme)
-    // The window's own buttons are over the sidebar, or here without one.
-    let strip = v.style(ui.Style { clip_children: true, bg: .Some(t.bg), pad: ui.Insets { left: s.title_pad(), right: 12.0 } })
-    let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let p_color = if s.browser.active_profile() is .Some(p) { p.color } else { workspace.DEFAULT_PROFILE_COLOR }
-    let accent_bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p_color, 1.0)) })
-    v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.rect("profile_accent", ui.Box { h: .Fixed(2.0), style: accent_bar })
-        v.row("strip", ui.Box { h: .Fixed(STRIP - 2.0), align: .Center, gap: 12.0, style: strip }) { mut v =>
-            let message = s.message()
-            draw_unseen_mark(s, mut v)
-            if message == "" { v.text("title", s.title(), name) } else { v.text("message", message, quiet) }
+    let c = s.chrome()
+    let shown = s.sidebar_shown()
+    let card = v.style(ui.Style { bg: .Some(palette_of(s.theme).bg), radius: CARD, clip_children: true })
+    v.col("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: s.left_edge(shown) - shown, right: FRAME, bottom: FRAME } }) { mut v =>
+        draw_grip(mut v, "grip", .Fill, .Fixed(FRAME))
+        if !s.bar_beside() {
+            v.row("head", ui.Box { h: .Fixed(BAR), align: .Center }) { mut v =>
+                let lead = s.title_pad()
+                if lead > 0.0 {
+                    draw_grip(mut v, "lights", .Fixed(std.f32.min(lead, LIGHTS)), .Fill)
+                    if lead < LEAD { v.spacer("room", .Fixed(std.f32.max(0.0, lead - LIGHTS)), .Fixed(1.0)) } else {
+                        let push = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: 7.0 })
+                        draw_icon_button(mut v, "sidebar", "sidebar.left", LEAD - LIGHTS, 30.0, c.ink, push, "Show the sidebar", .Sidebar)
+                    }
+                }
+                draw_bar(s, mut v)
+            }
+            v.spacer("below", .Fill, .Fixed(FRAME))
         }
-        draw_bar(s, mut v)
         if s.find.open { draw_find_bar(s, mut v) }
         if s.browser.page.pdf is .Some(p) { draw_pdf_bar(s, p, mut v) } else if s.has_pdf() { v.spacer("pdf_bar", .Fill, .Fixed(PDF_BAR)) }
-        v.stack("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.stack("body", ui.Box { w: .Fill, h: .Fill, style: card }) { mut v =>
             draw_panes(s, mut v)
             if s.browser.devtools.open { draw_devtools(s, mut v) }
         }
@@ -809,24 +871,19 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
         let over = s.drawer_over(k.area)
         if k.focus { draw_toast(s, over, mut v) }
         if k.focus && s.browser.active_download is .Some(dl) {
-            let toast_bg = v.style(ui.Style {
-                bg: .Some(t.surface)
-                border_w: 1.0
-                border: .Some(t.border)
-                radius: 8.0
-                pad: ui.Insets { left: 10.0, right: 6.0, top: 6.0, bottom: 6.0 }
-            })
-            let toast_text = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+            let c = s.chrome()
+            let glass = v.style(toast_glass(c))
+            let toast_text = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.ink) })
             let toast_x = v.style(ui.Style {
-                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center)
-                color: .Some(t.muted), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 4.0
+                font: ui.Font.sized(13.0, ui.FACE_REGULAR), text_align: .Some(.Center)
+                color: .Some(c.dim), hover_color: .Some(c.ink), bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), radius: 5.0
             })
-            v.col("dl_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start, pad: over }) { mut v =>
-                v.row("dl_pad", ui.Box { h: .Hug, pad: ui.Insets { left: 12.0, bottom: 12.0 } }) { mut v =>
-                    v.row("dl_toast", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 8.0, style: toast_bg }) { mut v =>
-                        v.text("dl_label", format_download_status(dl), toast_text)
-                        v.button_box("dl_close", "×", .Fixed(20.0), .Fixed(20.0), toast_x, .DismissDownload)
-                    }
+            // Above the other toast while both show.
+            let up = over.bottom + TOAST_GAP + (if s.browser.toast != "" { TOAST_H + 8.0 } else { 0.0 })
+            v.col("dl_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: up, ..over } }) { mut v =>
+                v.row("dl_toast", ui.Box { w: .Hug, h: .Fixed(TOAST_H), align: .Center, gap: 10.0, style: glass }) { mut v =>
+                    v.text("dl_label", format_download_status(dl), toast_text)
+                    v.button_box("dl_close", "×", .Fixed(22.0), .Fixed(22.0), toast_x, .DismissDownload)
                 }
             }
         }
@@ -880,15 +937,17 @@ priv fn draw_page(s: Scene, page: Page, k: Sight, mut v: ui.View<Msg>) {
 }
 
 /// Letters that mean something to the window with Cmd, and with Cmd and Shift.
-priv const CMD_KEYS: [u32; 27] = ['l', 'k', 'f', 'g', '=', '+', '-', '0', 'w', 'q', '[', ']', 'r', 't', 'd', 's', '\\', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' ']
+priv const CMD_KEYS: [u32; 28] = [',', 'l', 'k', 'f', 'g', '=', '+', '-', '0', 'w', 'q', '[', ']', 'r', 't', 'd', 's', '\\', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' ']
 /// Those that go on while the palette is open: it closes, and the window does.
 priv const PALETTE_KEYS: [u32; 2] = ['k', 'q']
 /// And R with Cmd and Option, which types ®.
 const RELOAD_KEYS: [u32; 3] = ['r', 'R', 0x00AE]
-priv const CMD_SHIFT_KEYS: [u32; 16] = ['r', 'R', 'd', 'D', 'm', 'M', 'w', 'W', 'g', 'G', '=', '+', '[', ']', '{', '}']
+priv const CMD_SHIFT_KEYS: [u32; 18] = ['t', 'T', 'r', 'R', 'd', 'D', 'm', 'M', 'w', 'W', 'g', 'G', '=', '+', '[', ']', '{', '}']
 
 pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
-    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    let c = s.chrome()
+    let back = v.style(ui.Style { bg: .Some(c.bottom), gradient: .Some(ui.Gradient { from: c.top, to: c.bottom, vertical: true }) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
         v.row("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             // At its full width all the way, and cut off by the window's edge.
             let shown = s.sidebar_shown()
@@ -899,11 +958,11 @@ pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
             draw_main(s, mut v)
         }
         draw_device_panels(s, mut v)
-        if s.palette.open {
+        if s.palette.open || s.sheet.is_some() {
             // The rest of the window waits, its shortcuts too.
             for ch in PALETTE_KEYS { if window_key(.Char { ch }, CMD) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
             if window_key(.Char { ch: 'k' }, TAB_ON) is .Some(m) { v.key(.Char { ch: 'k' }, TAB_ON, move m) }
-            draw_palette(s, mut v)
+            if s.palette.open { draw_palette(s, mut v) } else if s.sheet is .Some(x) { draw_sheet(s, x, mut v) }
             return
         }
         // Window shortcuts when the keyboard isn't with the page.
@@ -939,7 +998,8 @@ priv const NODES: u64 = 6_144
 
 pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     // In a window with tabs macOS leaves Cmd+W to us, and closes the window with Cmd+Shift+W.
-    let kind = ui.app.WindowKind.Standard { initial_size: ui.Size.new(START_W, START_H), min: .Some(ui.Size.new(480.0, 280.0)), tabbed: true }
+    // With a toolbar, though it is empty, the window's own buttons are in the middle of the row the location bar is in.
+    let kind = ui.app.WindowKind.Standard { initial_size: ui.Size.new(START_W, START_H), min: .Some(ui.Size.new(544.0, 280.0)), toolbar: .Unified {}, tabbed: true }
     sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: ui_theme(s.theme), capacity: NODES })
     sh.on_change({ info => .Changed(info) })
     if s.wake >= 0 { sh.fd(s.wake, .Wake) }
@@ -1076,6 +1136,33 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .FileTab { id, folder } => { s.browser.file_tab(id, folder); s.settled(mut cmds) }
         .MoveTab { id, space } => { s.browser.move_tab(id, space); s.settled(mut cmds) }
         .Folder { id } => s.browser.toggle_folder(id)
+        .NewFolder { parent } => { s.browser.new_folder(parent); s.settled(mut cmds) }
+        .NestFolder { id, parent } => { s.browser.nest_folder(id, parent); s.settled(mut cmds) }
+        .DropFolder { id } => { s.browser.drop_folder(id); s.settled(mut cmds) }
+        .PlaceBar { beside } => {
+            if s.bar_in_side == beside { return }
+            s.leave_bar()
+            s.bar_in_side = beside
+            s.look_dirty = true
+            s.save_due = true
+            // There is nowhere else for it.
+            if beside && !s.sidebar { s.slide_sidebar() }
+            s.fit_pages()
+        }
+        .Settings => {
+            s.sheet = .None
+            s.open_palette(mut cmds)
+            s.palette.field.set("settings")
+            s.palette.hits = palette_find(s.palette_items(), "settings")
+        }
+        .AskDeleteSpace => {
+            let here = s.browser.workspace.active_space_id ?? 0
+            if s.browser.space_after(here).is_some() { s.open_sheet(.DeleteSpace { id: here }, mut cmds) } else { s.browser.say("A Profile keeps at least one Space.") }
+        }
+        .Sheet(x) => s.open_sheet(x, mut cmds)
+        .SheetGone => s.close_sheet(mut cmds)
+        .SheetDo => s.do_sheet(mut cmds)
+        .Grip { clicks } => s.grip = clicks
         .NewSpace => s.change_space(mut cmds, { mut b => b.new_space() })
         .PickSpace { id } => s.change_space(mut cmds, { mut b => b.pick_space(id) })
         // It stops at the first and the last, as with Profiles.
@@ -1427,7 +1514,7 @@ priv fn close_find(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
 priv fn locate(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     s.editing = true
     s.bar.select_all()
-    cmds.focus(field_id())
+    cmds.focus(s.address_id())
 }
 
 /// The window and its child.
@@ -1515,7 +1602,7 @@ priv fn flush_profile_db_saves(mut scene: Scene) needs { std.sys.Fs, std.sys.Ran
 
 /// `url` is one that `read_address` let through, or "" to begin with the bar.
 pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: str, move setup: Setup, handoff_fd: i32 = -1, handoff_path: str = "") -> Shown needs { CoreFoundation, DefaultBrowserHost, compositor.Metal, ui.WindowHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } fails { std.os.Errno } {
-    let view = view_of(if setup.bare { START_W } else { START_W - SIDEBAR }, START_H, TOP, 2.0)
+    let view = view_of(START_W - FRAME - (if setup.bare { FRAME } else { SIDEBAR }), START_H - FRAME, TOP, 2.0)
     // Pages have the interfaces for calls only where the window can make one.
     let can_call = webrtc.library() != ""
     let child = Child.start(child_args(program, view.w, view.h, can_call))?
@@ -1530,6 +1617,8 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     scene.setup = move setup
     let presets_file = device_presets_path(scene.setup)
     if presets_file != "" { scene.browser.device.custom_presets = load_custom_presets(presets_file) }
+    scene.bar_in_side = read_look(look_path(scene.setup))
+    take_window_edge()
     if scene.setup.data_dir != "" {
         match workspace.ProfileDiskStore.open(scene.setup.data_dir) {
             .Opened(store) => {
@@ -1626,6 +1715,7 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
         if path != "" { let _ = save_custom_presets(path, w.scene.browser.device.custom_presets) }
         w.scene.browser.device.presets_dirty = false
     }
+    if std.mem.replace(mut w.scene.look_dirty, false) { let _ = write_look(look_path(w.scene.setup), w.scene.bar_in_side) }
     flush_profile_db_saves(mut w.scene)
     if std.mem.replace(mut w.scene.profile_store, .None) is .Some(store) {
         w.scene.browser.note_tab()
@@ -1648,6 +1738,10 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
     took = .None
     let changed = false
+    // While the button is still down.
+    let clicks = std.mem.replace(mut w.scene.grip, 0)
+    if clicks != 0 { move_window(clicks) }
+    if w.turn_list() { w.runner.invalidate(.Main) }
     w.free_panes()
     // Drain external URLs from macOS `kAEGetURL` and single-instance handoff socket.
     let ext_activate = false
@@ -1868,6 +1962,28 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     }
     w.scene.behind = w.child.behind()
     open && !w.scene.closing
+}
+
+/// Looks how far the sidebar's list is scrolled, for its fading ends. True when the window must redraw.
+priv fn Shown.turn_list(mut w: Shown) -> bool {
+    if w.scene.sidebar_part() == 0.0 { return false }
+    let .Some(ix) = w.runner.find_slot(.Main) else { return false }
+    let .Some(slot) = w.runner.take_slot(ix) else { return false }
+    let list = slot.session.scene.rect_of(tabs_id())
+    let end = slot.session.scene.rect_of(tabs_id().child("end"))
+    let scrolled = slot.session.scene.scroll_of(tabs_id())
+    w.runner.restore_slot(ix, move slot)
+    let (.Some(l), .Some(e)) = (list, end) else { return false }
+    let more = list_goes_on(scrolled, e.y + e.h - l.y, l.h)
+    let was = (w.scene.more_above, w.scene.more_below)
+    if more == was && l.y == w.scene.list_y && l.h == w.scene.list_h { return false }
+    // Where it is only matters to a fade that shows.
+    let seen = more != was || more.0 || more.1
+    w.scene.more_above = more.0
+    w.scene.more_below = more.1
+    w.scene.list_y = l.y
+    w.scene.list_h = l.h
+    seen
 }
 
 /// Has the calls of all tabs go on, and asks for the devices of the one in focus. True when the window must redraw.

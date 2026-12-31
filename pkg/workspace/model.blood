@@ -11,6 +11,8 @@ pub const MAX_TABS_PER_SPACE: u64 = 1000
 pub const MAX_TOTAL_TABS: u64 = 32_000
 pub const MAX_FAVORITES_PER_PROFILE: u64 = 64
 pub const MAX_FOLDERS_PER_SPACE: u64 = 128
+/// Folders inside each other, the outermost counted.
+pub const MAX_FOLDER_DEPTH: u64 = 4
 pub const MAX_ARCHIVED_TABS: u64 = 500
 pub const MAX_URL_BYTES: u64 = 65_536
 pub const MAX_TITLE_BYTES: u64 = 4_096
@@ -283,6 +285,8 @@ pub struct Folder {
     pub name: str
     pub open: bool = true
     pub pins: Vec<u64> = []
+    /// The Folder of the same Space it is in, 0 at the top.
+    pub parent: u64 = 0
 }
 
 pub struct Space {
@@ -405,6 +409,17 @@ fn Space.folder_idx(s: Space, folder_id: u64) -> Option<u64> {
         if s.folders[i].id == folder_id { return .Some(i) }
     }
     .None
+}
+
+/// How many Folders are around `folder_id`, counted up to `MAX_FOLDER_DEPTH`, which a circle reaches too.
+fn Space.folder_depth(s: Space, folder_id: u64) -> u64 {
+    let at = folder_id
+    for n in 0..MAX_FOLDER_DEPTH {
+        let .Some(i) = s.folder_idx(at) else { return n }
+        at = s.folders[i].parent
+        if at == 0 { return n }
+    }
+    MAX_FOLDER_DEPTH
 }
 
 fn Space.tab_count(s: Space) -> u64 {
@@ -870,7 +885,7 @@ pub fn Workspace.unfavorite_tab(mut w: Workspace, tab_id: u64) -> (bool, Vec<Tab
     (true, move acts)
 }
 
-/// Create a flat Folder inside a Space.
+/// Create a Folder at the top of a Space. `nest_folder` puts it inside another.
 pub fn Workspace.create_folder(mut w: Workspace, space_id: u64, name: str) -> Option<u64> {
     if name == "" || name.len() > MAX_NAME_BYTES { return .None }
     let .Some(si) = w.space_idx(space_id) else { return .None }
@@ -885,6 +900,23 @@ pub fn Workspace.rename_folder(mut w: Workspace, space_id: u64, folder_id: u64, 
     let .Some(si) = w.space_idx(space_id) else { return false }
     let .Some(fi) = w.spaces[si].folder_idx(folder_id) else { return false }
     w.spaces[si].folders[fi].name = name.clone()
+    true
+}
+
+/// Puts a Folder inside `parent` of the same Space, or at the top for 0. Refuses one that would hold itself or go deeper than
+/// `MAX_FOLDER_DEPTH`, and leaves everything as it was then.
+pub fn Workspace.nest_folder(mut w: Workspace, space_id: u64, folder_id: u64, parent: u64) -> bool {
+    let .Some(si) = w.space_idx(space_id) else { return false }
+    let .Some(fi) = w.spaces[si].folder_idx(folder_id) else { return false }
+    if parent != 0 && w.spaces[si].folder_idx(parent).is_none() { return false }
+    let was = w.spaces[si].folders[fi].parent
+    w.spaces[si].folders[fi].parent = parent
+    for i in 0..w.spaces[si].folders.len() {
+        if w.spaces[si].folder_depth(w.spaces[si].folders[i].id) >= MAX_FOLDER_DEPTH {
+            w.spaces[si].folders[fi].parent = was
+            return false
+        }
+    }
     true
 }
 
@@ -945,7 +977,7 @@ fn Workspace.push_archived(mut w: Workspace, space_id: u64, url: str, title: str
     true
 }
 
-/// Delete a Folder cleanly. Its pins are removed (and optionally archived when not in a private profile),
+/// Delete a Folder cleanly. The Folders in it move up to where it was. Its pins are removed (and optionally archived when not in a private profile),
 /// and any live workers for those pins are terminated.
 /// When `archive_pins` is true on a non-private Space, preflights ID capacity before detaching
 /// the folder so ID exhaustion never silently drops tabs.
@@ -973,6 +1005,9 @@ pub fn Workspace.delete_folder(
     }
 
     let removed = w.spaces[si].folders.remove(fi) catch { std.NotFound { .. } => return actions }
+    for i in 0..w.spaces[si].folders.len() {
+        if w.spaces[si].folders[i].parent == folder_id { w.spaces[si].folders[i].parent = removed.parent }
+    }
 
     for i in 0..removed.pins.len() {
         let tid = removed.pins[i]

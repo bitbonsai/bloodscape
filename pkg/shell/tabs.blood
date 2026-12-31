@@ -605,13 +605,23 @@ pub fn Browser.close_tab(mut b: Browser, tab: u64) -> bool {
     b.open_tab(BLANK)
 }
 
-/// The tabs of the Space on show, as the sidebar has them: Favorites, Pinned, Folders, Today.
+/// The tabs in the Folders of `parent`, and in those inside them, as the sidebar has them.
+priv fn push_folder_tabs(s: workspace.Space, parent: u64, depth: u64, mut out: Vec<u64>) {
+    if depth >= workspace.MAX_FOLDER_DEPTH { return }
+    for f in s.folders {
+        if f.parent != parent { continue }
+        push_folder_tabs(s, f.id, depth + 1, mut out)
+        for id in f.pins { out.push(id) }
+    }
+}
+
+/// The tabs of the Space on show, as the sidebar has them: Favorites, Folders, Pinned, Today.
 pub fn Browser.order(b: Browser) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(s) = b.space() else { return out }
     for id in b.favorites() { out.push(id) }
+    push_folder_tabs(s, 0, 0, mut out)
     for id in s.pins { out.push(id) }
-    for f in s.folders { for id in f.pins { out.push(id) } }
     for id in s.today { out.push(id) }
     out
 }
@@ -820,6 +830,85 @@ pub fn Browser.file_tab(mut b: Browser, tab: u64, folder: u64) {
 
 pub fn Browser.toggle_folder(mut b: Browser, folder: u64) {
     if b.workspace.active_space_id is .Some(space) { let _ = b.workspace.toggle_folder(space, folder) }
+}
+
+/// Makes an empty Folder in the Space on show, inside `parent` or at the top for 0.
+pub fn Browser.new_folder(mut b: Browser, parent: u64) {
+    let .Some(space) = b.workspace.active_space_id else { return }
+    let .Some(made) = b.workspace.create_folder(space, "Folder") else { b.hint = "There is no room for another Folder."; return }
+    if parent == 0 || b.workspace.nest_folder(space, made, parent) { return }
+    let _ = b.workspace.delete_folder(space, made, false)
+    b.hint = "Folders can't go deeper than this."
+}
+
+/// Puts `folder` inside `parent`, or at the top for 0.
+pub fn Browser.nest_folder(mut b: Browser, folder: u64, parent: u64) {
+    let .Some(space) = b.workspace.active_space_id else { return }
+    if !b.workspace.nest_folder(space, folder, parent) { b.hint = "Folders can't go deeper than this." }
+}
+
+/// Takes `folder` away. Its tabs become pins of the Space, and the Folders in it move up.
+pub fn Browser.drop_folder(mut b: Browser, folder: u64) {
+    let .Some(s) = b.space() else { return }
+    let .Some(i) = s.folders.find_index({ f => f.id == folder }) else { return }
+    for tab in s.folders[i].pins { let _ = b.workspace.remove_pin_from_folder(s.id, folder, tab) }
+    let acts = b.workspace.delete_folder(s.id, folder, false)
+    b.settle(acts)
+}
+
+/// The Space of the same Profile that is there when `space` is gone, none when it is the only one.
+pub fn Browser.space_after(b: Browser, space: u64) -> Option<u64> {
+    let pid = b.workspace.profile_of_space(space)?
+    let all: Vec<u64> = []
+    for x in b.workspace.spaces { if x.profile_id == pid { all.push(x.id) } }
+    let i = all.find_index({ x => x == space })?
+    if i > 0 { .Some(all[i - 1]) } else if all.len() > 1 { .Some(all[1]) } else { .None }
+}
+
+/// Deletes `space` and closes its tabs. Favorites are the Profile's, so they stay, and so does what was archived. A Profile keeps
+/// its last Space.
+pub fn Browser.delete_space(mut b: Browser, space: u64) -> bool {
+    if b.gone != "" { return false }
+    let .Some(next) = b.space_after(space) else { return false }
+    if b.workspace.active_space_id == .Some(space) { b.pick_space(next) }
+    let closing: Vec<u64> = []
+    for i in 0..b.workspace.tabs.len() {
+        if b.workspace.tabs[i].space_id != space { continue }
+        if b.workspace.tabs[i].kind is .Favorite { b.workspace.tabs[i].space_id = next } else { closing.push(b.workspace.tabs[i].id) }
+    }
+    for tab in closing {
+        let acts = b.workspace.close_tab(tab)
+        b.execute(acts)
+    }
+    for i in 0..b.workspace.archived.len() { if b.workspace.archived[i].space_id == space { b.workspace.archived[i].space_id = next } }
+    b.workspace.spaces.retain { x => x.id != space }
+    for i in 0..b.workspace.profiles.len() {
+        b.workspace.profiles[i].spaces.retain { x => x != space }
+        if b.workspace.profiles[i].last_space_id == .Some(space) { b.workspace.profiles[i].last_space_id = .Some(next) }
+    }
+    b.last_space_by_profile.retain { p => p.1 != space }
+    true
+}
+
+/// The tabs archived from the Space on show, the newest last.
+pub fn Browser.archived_here(b: Browser) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let here = b.workspace.active_space_id
+    for a in b.workspace.archived { if here == .Some(a.space_id) { out.push(a.id) } }
+    out
+}
+
+/// Brings the tabs archived from the Space on show back. They sleep, and the newest comes to the front. Gives how many came.
+pub fn Browser.restore_here(mut b: Browser) -> u64 {
+    if b.gone != "" { return 0 }
+    let all = b.archived_here()
+    let n: u64 = 0
+    for i in 0..all.len() {
+        let (made, acts) = b.workspace.restore_archived(all[i], i + 1 == all.len())
+        b.settle(acts)
+        if made.is_some() { n += 1 }
+    }
+    n
 }
 
 pub fn Browser.move_tab(mut b: Browser, tab: u64, space: u64) {
