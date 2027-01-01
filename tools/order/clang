@@ -4,9 +4,10 @@
 real=${ORDER_CLANG:-clang}
 for arg; do case $arg in -c|-S|-E|-fsyntax-only|-v|-###|--version|-print*|--print*|-dump*) exec "$real" "$@";; esac; done
 list=${ORDER_LIST:-$(dirname "$(realpath "$0")")/functions.txt}
-[ "$(uname -s)" = Linux ] && [ -s "$list" ] || exec "$real" "$@"
+system=$(uname -s)
+case $system in Linux|Darwin) [ -s "$list" ] || exec "$real" "$@";; *) exec "$real" "$@";; esac
 # Only lld takes a list of names. With another linker the program is the same, its pages just don't lie together.
-case " $* " in
+[ "$system" = Darwin ] || case " $* " in
   *" -fuse-ld=lld "*|*" --ld-path="*lld*) ;;
   *) if "$real" -fuse-ld=lld -Wl,--version >/dev/null 2>&1; then set -- "$@" -fuse-ld=lld; else exec "$real" "$@"; fi;;
 esac
@@ -14,24 +15,36 @@ esac
 # before. So link once to read the names, and once more in the right order (from the cache of the first time).
 tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
-case "$* ${BLOOD_LTO:+-flto}" in *-flto*) cache=-Wl,--thinlto-cache-dir=$tmp/cache;; *) cache=;; esac
-"$real" "$@" $cache "-Wl,-Map=$tmp/map" || exit
-awk '
+if [ "$system" = Darwin ]; then cache=-Wl,-cache_path_lto,$tmp/cache map=-Wl,-map,$tmp/map; else cache=-Wl,--thinlto-cache-dir=$tmp/cache map=-Wl,-Map=$tmp/map; fi
+case "$* ${BLOOD_LTO:+-flto}" in *-cache_path_lto*) cache=;; *-flto*) ;; *) cache=;; esac
+"$real" "$@" $cache "$map" || exit
+LC_ALL=C awk -v mac="$([ "$system" = Darwin ] && echo 1)" '
   function bare(s) {
     sub(/\$[0-9a-f]+$/, "", s)
     if (match(s, /[_.][0-9a-f]+$/) && RLENGTH > 20) s = substr(s, 1, RSTART - 1)
     return s
   }
   NR == FNR { place[$1] = ++n; plain[n] = bare($1); next }
-  match($0, /\(\.text\.[^)]*\)$/) {
-    name = substr($0, RSTART + 7, RLENGTH - 8); sub(/^(hot|unlikely|startup|split)\./, "", name)
+  # "0x100000328 0x00000014 [  1] _main" in the map of macOS, where each name of C has one _ more.
+  mac && /^# Dead Stripped/ { exit }
+  mac ? /^0x[0-9A-F]+\t0x[0-9A-F]+\t\[ *[0-9]+\] _/ : match($0, /\(\.text\.[^)]*\)$/) {
+    if (mac) { name = $0; sub(/^[^]]*\] _/, "", name) }
+    else { name = substr($0, RSTART + 7, RLENGTH - 8); sub(/^(hot|unlikely|startup|split)\./, "", name) }
     known = name; sub(/\.llvm\.[0-9]+$/, "", known)
+    if (mac) name = known  # The linker of Apple looks for the name without that suffix.
     if (known in place) found[place[known]] = name; else { b = bare(known); other[b] = other[b] name "\n"; count[b]++ }
   }
   # A listed function that is gone gives its place to new ones of the same name, unless that is a crowd of
   # instances of one generic function.
   END { for (i = 1; i <= n; i++) {
-    if (i in found) print found[i]
-    else if (plain[i] in other && count[plain[i]] <= 8) { printf "%s", other[plain[i]]; delete other[plain[i]] }
+    if (i in found) print (mac ? "_" : "") found[i]
+    else if (plain[i] in other && count[plain[i]] <= 8) {
+      names = other[plain[i]]; if (mac) { gsub(/\n/, "\n_", names); names = "_" substr(names, 1, length(names) - 1) }
+      printf "%s", names; delete other[plain[i]]
+    }
   } }' "$list" "$tmp/map" >"$tmp/list"
+if [ "$system" = Darwin ]; then
+  if [ -s "$tmp/list" ]; then "$real" "$@" $cache "-Wl,-order_file,$tmp/list"; fi
+  exit
+fi
 "$real" "$@" $cache "-Wl,--symbol-ordering-file=$tmp/list" -Wl,--no-warn-symbol-ordering

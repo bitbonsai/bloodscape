@@ -2,6 +2,11 @@
 
     bench/pgo/build.sh OUT              # two builds, one after the other; writes OUT and OUT.profdata
     bench/pgo/build.sh OUT PROFILE      # only the second build, with an earlier profile
+    bench/pgo/build.sh --shell OUT      # the window of macOS (bloodscape), trained with the browser in BROWSER
+    scripts/bundle_macos.sh --pgo       # both, in out/pgo, and the app made of them
+
+It runs on Linux and on macOS (Apple Clang, whose `llvm-profdata` is in Xcode). Training needs Node and, once,
+`python3 bench/js/run.py --fetch`.
 
 ThinLTO lets small functions of one package be inlined in another. Blood
 0.0.21 emits real calls for them otherwise, even with `@inline(always)`:
@@ -9,8 +14,10 @@ ThinLTO lets small functions of one package be inlined in another. Blood
 12 of them in the interpreter's dispatch loop. The profile then says which
 paths are hot. `train.mjs` collects it on public material only: 500 pages of
 the generated corpus, React, Vue, jQuery and lodash mounted under a generated
-stylesheet of 3,000 rules with forced reads, `tests/bench/rows.html`, and the
-JavaScript kernels. It fails when one of its own pages reports an error. No
+stylesheet of 3,000 rules with forced reads, `tests/bench/rows.html`, the
+JavaScript kernels, and a scene as made with three.js: vectors, matrices and
+typed arrays, and points and triangles in WebGL. The window is trained by
+`shell.probe`, which runs its code without showing it. It fails when one of its own pages reports an error. No
 recordings take part.
 
 An old profile stays useful: functions are matched by name, and those that
