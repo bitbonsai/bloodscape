@@ -10,14 +10,18 @@ BUNDLE_ID="org.bloodscape.Bloodscape"
 BUNDLE_NAME="Bloodscape"
 VERSION="0.1"
 SIGN_ID="${BLOODSCAPE_SIGN_ID:-}"
+PGO=""
 
 usage() {
     cat <<EOF
-usage: $0 [--shell PATH] [--browser PATH] [--rtc-lib PATH] [--out PATH] [--version VER] [--sign IDENTITY]
+usage: $0 [--pgo] [--shell PATH] [--browser PATH] [--rtc-lib PATH] [--out PATH] [--version VER] [--sign IDENTITY]
 
 Packages the native shell (default: out/bloodscape) and browser engine (default: out/blood-browser)
 into a signed macOS application bundle (default: out/Bloodscape.app). With the WebRTC library that
 pkg/webrtc/build_lib.py makes (default: out/libdatachannel.dylib) pages can make calls; without it they can't.
+--pgo is for releases: it first makes the fastest build of both programs (bench/pgo/build.sh) in out/pgo and packages
+those. It needs Node, "bench/js/run.py --fetch" once and, for a new profile, four builds instead of two. The profiles,
+out/pgo/*.profdata, are used again while they are there: delete them after large changes.
 The lists of Shields come from resources/blocklists; fetch_blocklists.sh gets them when they are missing or old.
 
 Signing identity resolution:
@@ -30,6 +34,7 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --pgo) PGO=1; SHELL_BIN="out/pgo/bloodscape"; BROWSER_BIN="out/pgo/blood-browser"; shift ;;
         --shell) SHELL_BIN="$2"; shift 2 ;;
         --browser) BROWSER_BIN="$2"; shift 2 ;;
         --rtc-lib) RTC_LIB="$2"; shift 2 ;;
@@ -40,6 +45,18 @@ while [ "$#" -gt 0 ]; do
         *) echo "bundle_macos.sh: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+if [ -n "$PGO" ]; then
+    PGO_BUILD="$(dirname "$0")/../bench/pgo/build.sh"
+    PGO_DIR="$PWD/out/pgo"
+    fastest() { # NAME [--shell]
+        if [ -f "$PGO_DIR/$1.profdata" ]; then set -- "$@" "$PGO_DIR/$1" "$PGO_DIR/$1.profdata"; else set -- "$@" "$PGO_DIR/$1"; fi
+        shift
+        "$PGO_BUILD" "$@"
+    }
+    fastest blood-browser
+    BROWSER="$PGO_DIR/blood-browser" fastest bloodscape --shell
+fi
 
 if [ ! -f "$SHELL_BIN" ]; then
     echo "bundle_macos.sh: missing shell binary: $SHELL_BIN" >&2
