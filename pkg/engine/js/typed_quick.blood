@@ -4,31 +4,54 @@ namespace js
 /// By kind, the logarithm of an element's size.
 priv const TYPED_SHIFTS: [u8; 12] = [0, 0, 0, 1, 1, 2, 2, 3, 3, 1, 2, 3]
 
-/// `v[index]` of the typed array at `o`, or EMPTY when the general rules are needed.
-@inline(never)
+/// The high bits of an int32 that isn't negative, as `bits >> 31`. Any other value has others.
+priv const TYPED_SIZE: u64 = 0x1_FFF2_0000
+
+/// `v[index]` of the typed array at `o`, or EMPTY when the general rules are needed. The usual kinds are read in place.
+///
+/// A view that follows its buffer's length has no int for its own, and a detached buffer has a negative place. Whether the window
+/// still lies in the buffer is asked each time: script can shrink one.
+@inline
+@overflow(wrap)
 priv fn typed_get_quick(rt: Runtime, o: u32, index: u32) -> Value {
-    let buffer = rt.val(o + 2)
-    let place = rt.hidden(buffer, 0)
-    let off = rt.val(o + 3)
-    let size = rt.val(o + 4)
-    if !off.is_int() || !size.is_int() || !place.is_int() || place.as_int() < 0 { return EMPTY }
-    let b: [u8] = rt.buffers[place.ix()]
-    let from = off.ix().to_u64()
-    let bytes = size.ix().to_u64()
+    let view = rt.heap[(o + 2).to_u64()..(o + 6).to_u64()]
+    let place = rt.heap[view[0].to_u32() + 2]
+    if place >> 31 != TYPED_SIZE || view[1] >> 31 != TYPED_SIZE || view[2] >> 31 != TYPED_SIZE { return EMPTY }
+    let from = view[1].to_u32().to_u64()
+    let bytes = view[2].to_u32().to_u64()
+    let kind = view[3].to_u32()
+    let b: [u8] = rt.buffers[place.to_u32()]
     if from + bytes > b.len() { return EMPTY }
-    let kind = rt.val(o + 5).ix()
+    if kind == 10 {
+        let at = index.to_u64() << 2
+        return if at < bytes { Value.num(std.f32.from_bits(std.bytes.load_u32_le(b, from + at)).to_f64()) } else { UNDEFINED }
+    }
+    if kind == 11 {
+        let at = index.to_u64() << 3
+        return if at < bytes { Value.num(std.f64.from_bits(std.bytes.load_u64_le(b, from + at))) } else { UNDEFINED }
+    }
+    if kind == 1 || kind == 2 {
+        let at = index.to_u64()
+        return if at < bytes { Value.int(b[from + at].to_i32()) } else { UNDEFINED }
+    }
+    if kind == 5 {
+        let at = index.to_u64() << 2
+        return if at < bytes { Value.int(std.bytes.load_u32_le(b, from + at).to_i32()) } else { UNDEFINED }
+    }
+    typed_get_other(b, kind, from, bytes, index)
+}
+
+/// The same for the other kinds, when it's known that the window lies in the buffer.
+@inline(never)
+priv fn typed_get_other(b: [u8], kind: u32, from: u64, bytes: u64, index: u32) -> Value {
     let at = index.to_u64() << TYPED_SHIFTS[kind]
     if at >= bytes { return UNDEFINED }
     at += from
     match kind {
-        1 | 2 => Value.int(b[at].to_i32())
         0 => Value.int(b[at].to_i8().to_i32())
         3 => Value.int(std.bytes.load_u16_le(b, at).to_i16().to_i32())
         4 => Value.int(std.bytes.load_u16_le(b, at).to_i32())
-        5 => Value.int(std.bytes.load_u32_le(b, at).to_i32())
         6 => Value.uint(std.bytes.load_u32_le(b, at).to_u64())
-        10 => Value.num(std.f32.from_bits(std.bytes.load_u32_le(b, at)).to_f64())
-        11 => Value.num(std.f64.from_bits(std.bytes.load_u64_le(b, at)))
         _ => EMPTY
     }
 }
@@ -49,27 +72,49 @@ priv fn typed_length_quick(rt: Runtime, site: u32, v: Value) -> Value {
     Value.uint(bytes >> TYPED_SHIFTS[rt.val(o + 5).ix()])
 }
 
-/// Stores a number; false when the general rules are needed.
-@inline(never)
+/// Stores a number; false when the general rules are needed. The usual kinds are written in place.
+@inline
+@overflow(wrap)
 priv fn typed_set_quick(mut rt: Runtime, o: u32, index: u32, x: Value) -> bool {
-    if !x.is_number() { return false }
-    let buffer = rt.val(o + 2)
-    let place = rt.hidden(buffer, 0)
-    let off = rt.val(o + 3)
-    let size = rt.val(o + 4)
-    if !off.is_int() || !size.is_int() || !place.is_int() || place.as_int() < 0 || immutable_buffer(rt, buffer) { return false }
-    let kind = rt.val(o + 5).ix()
+    let view = rt.heap[(o + 2).to_u64()..(o + 6).to_u64()]
+    let from = view[1]
+    let bytes = view[2]
+    let kind = view[3].to_u32()
+    let buffer = view[0].to_u32()
+    let place = rt.heap[buffer + 2]
+    // As `immutable_buffer`.
+    if !x.is_number() || rt.heap[buffer + 5] == TRUE.bits ||
+        place >> 31 != TYPED_SIZE || from >> 31 != TYPED_SIZE || bytes >> 31 != TYPED_SIZE { return false }
+    from = from.to_u32().to_u64()
+    bytes = bytes.to_u32().to_u64()
+    if from + bytes > rt.buffers[place.to_u32()].len() { return false }
+    if kind == 10 {
+        let at = index.to_u64() << 2
+        if at < bytes { std.bytes.store_u32_le_slice(mut rt.buffers[place.to_u32()], from + at, x.as_num().to_f32().to_bits()) }
+        return true
+    }
+    if x.is_int() && (kind == 1 || kind == 5) {
+        if kind == 1 {
+            if index.to_u64() < bytes { rt.buffers[place.to_u32()][from + index.to_u64()] = x.ix().to_u8() }
+            return true
+        }
+        let at = index.to_u64() << 2
+        if at < bytes { std.bytes.store_u32_le_slice(mut rt.buffers[place.to_u32()], from + at, x.ix()) }
+        return true
+    }
+    typed_set_other(mut rt, place.to_u32(), kind, from, bytes, index, x)
+}
+
+/// The same for the other kinds, when it's known that the window lies in the buffer.
+@inline(never)
+priv fn typed_set_other(mut rt: Runtime, place: u32, kind: u32, from: u64, bytes: u64, index: u32, x: Value) -> bool {
     if kind >= 7 && kind <= 9 { return false }
-    let from = off.ix().to_u64()
-    let bytes = size.ix().to_u64()
-    if from + bytes > rt.buffers[place.ix()].len() { return false }
     let at = index.to_u64() << TYPED_SHIFTS[kind]
     if at >= bytes { return true }
     at += from
-    let b = rt.buffers[place.ix()].slice_mut(at, at + (1u64 << TYPED_SHIFTS[kind]))
+    let b = rt.buffers[place].slice_mut(at, at + (1u64 << TYPED_SHIFTS[kind]))
     match kind {
         2 => { b[0] = if x.is_int() { if x.as_int() < 0 { 0 } else if x.as_int() > 255 { 255 } else { x.ix().to_u8() } } else { js.num.to_uint8_clamp(x.as_num()) } }
-        10 => std.bytes.store_u32_le_slice(mut b, 0, x.as_num().to_f32().to_bits())
         11 => {
             let raw = x.as_num().to_bits()
             std.bytes.store_u32_le_slice(mut b, 0, raw.to_u32())
