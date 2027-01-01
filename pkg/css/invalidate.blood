@@ -108,7 +108,9 @@ priv fn reaching_out(s:Selector) -> Vec<Selector> {
 /// subject of a selector has no name, those in a place.
 @derive(Default)
 priv struct Subjects {
+    /// Those inside of the changed element, and those that can also be beside it.
     names:Vec<u32> = []
+    near:Vec<u32> = []
     /// Children of the changed element, whatever they are.
     children:bool = false
     /// Anything inside of it.
@@ -133,7 +135,10 @@ priv fn add_subjects(mut to:Subjects, names:[u32], place:u8) {
         match place { CHILDREN => to.children = true, INSIDE => to.inside = true, _ => to.beside = true }
         return
     }
-    for name in names { if to.names.len() > 64 || !to.names.contains(name) { to.names.push(name) } }
+    for name in names {
+        if place == BESIDE { if to.near.len() > 64 || !to.near.contains(name) { to.near.push(name) } }
+        else if to.names.len() > 64 || !to.names.contains(name) { to.names.push(name) }
+    }
 }
 
 /// Collect the names of one element that decide whether another one matches, and where that one is, seen
@@ -145,7 +150,7 @@ priv fn other_names(mut out:Vec<(u32,u8)>, s:Selector, own:bool, place:u8) {
         let c = s.parts[i]
         let mine = own && i == last
         let at = if i == last { place } else if s.parts[i+1].comb is '+' | '~' { BESIDE }
-            else if own && i+1 == last && s.parts[last].comb == '>' { CHILDREN } else { INSIDE }
+            else if own && i+1 == last && s.parts[last].comb == '>' && !crosses(s.parts[last],kw.SLOTTED) && !crosses(s.parts[last],kw.PART) { CHILDREN } else { INSIDE }
         // These two are about a slot or a host, and match something else.
         let other = !mine || crosses(c,kw.SLOTTED) || crosses(c,kw.PART)
         if mine { at = BESIDE }
@@ -172,6 +177,114 @@ priv fn other_names(mut out:Vec<(u32,u8)>, s:Selector, own:bool, place:u8) {
             let from = if t.k is kw.HOST_CONTEXT { INSIDE } else if t.k is kw.NTH_CHILD | kw.NTH_LAST_CHILD { BESIDE } else { at }
             for sub in t.sub.items { other_names(mut out,sub,inside,from) }
         }
+    }
+}
+/// Whether a selector sees through the edge of a shadow tree more than who is in which slot, which the children
+/// of the host are matched again for: what a slot has in it (`:has-slotted`), or what is around or below the
+/// slot or host of a `::slotted()` or `::part()`.
+priv fn looks_across(s:Selector) -> bool {
+    if asks_for(s,true) { return true }
+    let last = s.parts[s.parts.len()-1]
+    if !crosses(last,kw.SLOTTED) && !crosses(last,kw.PART) { return false }
+    if s.parts.len() > 1 && crosses(last,kw.PART) || asks_for(s,false) { return true }
+    for c in s.parts { if c.comb is '+' | '~' { return true } }
+    false
+}
+/// `slots`: for `:has-slotted` alone. Else for anything that looks at other elements, outside of the
+/// argument of `::slotted()`: that is about the child itself, in its own list.
+priv fn asks_for(s:Selector, slots:bool) -> bool {
+    for c in s.parts {
+        for t in c.tests {
+            if slots && t.k == kw.HAS_SLOTTED { return true }
+            if !slots && t.k is kw.EMPTY | kw.FIRST_CHILD | kw.LAST_CHILD | kw.ONLY_CHILD | kw.FIRST_OF_TYPE | kw.LAST_OF_TYPE | kw.ONLY_OF_TYPE |
+                kw.NTH_CHILD | kw.NTH_LAST_CHILD | kw.NTH_OF_TYPE | kw.NTH_LAST_OF_TYPE | kw.HAS | kw.FOCUS_WITHIN | kw.VALID | kw.INVALID { return true }
+            if !slots && t.k == kw.SLOTTED { continue }
+            for sub in t.sub.items { if asks_for(sub,slots) { return true } }
+        }
+    }
+    false
+}
+/// Whether a rule asks what has the focus, or another state, inside of an element.
+priv fn asks_focus(e:Engine) -> bool {
+    let state = hash_lower(STATE)
+    for w in e.watches { if w.names.contains(state) { return true } }
+    false
+}
+/// Whether the focus is somewhere in `top`, its shadow trees and children without a slot included. True when
+/// that is too much to look through.
+priv fn holds_focus(d:dom.Document, top:base.NodeId, mut left:u32, depth:u32) -> bool {
+    let n = top
+    while n.is_some() {
+        if left == 0 || depth >= 32 { return true }
+        left -= 1
+        if d.at(n).flags & dom.F_FOCUS != 0 { return true }
+        if d.at(n).shadow.is_some() && holds_focus(d,d.at(n).shadow,mut left,depth+1) { return true }
+        n = d.next_in(n,top)
+    }
+    false
+}
+/// Whether a slot came or went with one of these changes. Without, every child of a host stays in its slot.
+priv fn slots_moved(d:dom.Document, changes:[dom.Change]) -> bool {
+    let left:u32 = 20000
+    for c in changes {
+        let .Children { added,removed,.. } = c else { continue }
+        for pass in 0..2 {
+            for top in (if pass == 0 { added.view_of() } else { removed.view_of() }) {
+                let n = top
+                while n.is_some() {
+                    if left == 0 || d.is_element(n,base.atom.SLOT) { return true }
+                    left -= 1
+                    n = d.next_in(n,top)
+                }
+            }
+        }
+    }
+    false
+}
+/// Whether a child that has the focus, or something in it, can have come to another slot by one of these changes.
+/// To those around its slots that is as if the focus moved, though no element says so.
+priv fn refocuses(e:Engine, d:dom.Document, changes:[dom.Change], moved:bool) -> bool {
+    if d.shadows == 0 || !asks_focus(e) { return false }
+    let seen:Set<u32> = Set.new()
+    for c in changes {
+        let n = match c {
+            // A child of a host can also hide or show what its slot has of its own, with the focus in it.
+            .Children { target,.. } => if moved || d.at(target).shadow.is_some() { target } else { base.NO_NODE }
+            .Attr { target,name,.. } => if name == base.atom.SLOT { d.at(target).parent } else if name == base.atom.NAME && d.is_element(target,base.atom.SLOT) { target } else { base.NO_NODE }
+            _ => base.NO_NODE
+        }
+        if n.is_none() { continue }
+        let outer = outer_host(d,n)
+        // Neither in a shadow tree nor a host: no slots are concerned.
+        if outer == n && d.at(n).shadow.is_none() { continue }
+        if outer.is_none() || !seen.insert(outer.ix) { continue }
+        let left:u32 = 20000
+        if holds_focus(d,outer,mut left,0) { return true }
+    }
+    false
+}
+/// A change in the list of `here`, when slots `moved`, or a shadow tree that `here` just got (`own`), can give children of hosts
+/// another slot: those of the host whose tree it is in, and of hosts around it, whose slots pass theirs on.
+/// What is inside of these children follows by what it inherits.
+priv fn slots_changed(e:Engine, d:dom.Document, here:base.NodeId, own:bool, moved:bool, refocused:bool, mut plan:Plan) {
+    let host = if d.at(here).shadow.is_some() && (own || e.looks_across) { here } else { d.at(d.root_of(here)).host }
+    if host.is_none() || !own && !moved && !e.looks_across { return }
+    let outer = outer_host(d,host)
+    // Slots and containers far from the change can be concerned, all inside of the outermost host. So can whoever
+    // has the focus inside: a child takes it along to its new slot.
+    if e.looks_across || e.asks_containers || refocused {
+        plan.deep.insert(outer.ix)
+        plan.why |= W_HOST
+        return
+    }
+    slotted_again(d,host,mut plan)
+}
+/// Match the children of `host` again, and those of the hosts around it.
+priv fn slotted_again(d:dom.Document, host:base.NodeId, mut plan:Plan) {
+    let at = host
+    while at.is_some() {
+        plan.lists.insert(at.ix)
+        at = d.at(d.root_of(at)).host
     }
 }
 /// Whether a match hangs on siblings, order or emptiness: 0 no, 1 of the list that the subject is in or of
@@ -214,7 +327,8 @@ priv fn placed(s:Selector, mut above:Vec<(u32,bool)>) -> u8 {
     }
     out
 }
-priv fn note_reads(mut reads:Map<u32,Subjects>, mut places:Subjects, mut place_reads:Map<u32,Subjects>, mut place_under:Map<u32,Subjects>, mut by_list:bool, s:Selector, scopes:Vec<Scope>) {
+priv fn note_reads(mut reads:Map<u32,Subjects>, mut places:Subjects, mut place_reads:Map<u32,Subjects>, mut place_under:Map<u32,Subjects>, mut by_list:bool, mut across:bool, s:Selector, scopes:Vec<Scope>) {
+    if !across && looks_across(s) { across = true }
     if scopes.is_empty() && s.parts.len() == 1 && s.parts[0].tests.is_empty() { return }
     let subjects = subjects_of(s)
     let names:Vec<(u32,u8)> = []
@@ -222,6 +336,8 @@ priv fn note_reads(mut reads:Map<u32,Subjects>, mut places:Subjects, mut place_r
     let above:Vec<(u32,bool)> = []
     let place = placed(s,mut above)
     for scope in scopes {
+        for sel in scope.start.items { if looks_across(sel) { across = true } }
+        for sel in scope.limit.items { if looks_across(sel) { across = true } }
         for sel in scope.start.items { other_names(mut names,sel,false,INSIDE); if placed(sel,mut above) != 0 { place = 2; above.push((0,false)) } }
         for sel in scope.limit.items { other_names(mut names,sel,false,INSIDE); if placed(sel,mut above) != 0 { place = 2; above.push((0,false)) } }
     }
@@ -346,6 +462,8 @@ priv struct Watch {
 priv struct Concerned { all:bool = false, down:Set<u32> = Set.new(), side:Set<u32> = Set.new(), subjects:Vec<u32> = []
     /// Somebody without a name looks: anyone above the change, or beside those.
     path:bool = false, beside:bool = false
+    /// Something has or had the focus or another state, which shows through slots.
+    state:bool = false
     /// And whoever is inside of one that looks can depend on it: of anyone, or of those with one of these names.
     blunt:bool = false
     vague_down:Set<u32> = Set.new(), vague_side:Set<u32> = Set.new()
@@ -448,7 +566,7 @@ priv fn names_in(d:dom.Document, top:base.NodeId, mut names:Set<u32>, mut left:u
 
 /// Which watches the changes since `first` can concern. Taken together: a node may have been changed
 /// first and moved later, so no single change says where a name was seen.
-priv fn concerned(e:Engine, d:dom.Document, changes:[dom.Change]) -> Concerned {
+priv fn concerned(e:Engine, d:dom.Document, changes:[dom.Change], refocused:bool) -> Concerned {
     let out = Concerned {}
     if e.watches.is_empty() { return out }
     let names:Set<u32> = Set.new()
@@ -476,6 +594,8 @@ priv fn concerned(e:Engine, d:dom.Document, changes:[dom.Change]) -> Concerned {
             }
         }
     }
+    if refocused { names.insert(hash_lower(STATE)) }
+    out.state = names.contains(hash_lower(STATE))
     for w in e.watches {
         let hit = w.any && structural
         if !hit { for name in w.names { if names.contains(name) { hit = true; break } } }
@@ -661,6 +781,8 @@ priv struct Plan {
     /// something else than before.
     forced:Set<u32> = Set.new()
     only:Set<u32> = Set.new()
+    /// The same names, but only inside of these nodes: find_named() puts who has them into `forced`.
+    asked:Map<u32,Set<u32>> = Map.new()
     /// All children of these nodes.
     lists:Set<u32> = Set.new()
     /// Everything inside of elements with one of these names.
@@ -744,7 +866,9 @@ priv fn unseen(d:dom.Document, styled:[u32], added:Set<u32>, n:base.NodeId) -> b
 /// Plan for these changes and, with `sheets`, for sheets that came or went.
 priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change], sheets:bool) -> Plan {
     let plan = Plan {}
-    let w = concerned(e,d,changes)
+    let moved = d.shadows != 0 && slots_moved(d,changes)
+    let refocused = refocuses(e,d,changes,moved)
+    let w = concerned(e,d,changes,refocused)
     let seen:Set<u32> = Set.new()
     for name in w.subjects { plan.only.insert(name) }
     let added = added_nodes(changes)
@@ -783,7 +907,8 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
             .State { target,.. } => {
                 plan.forced.insert(target.ix)
                 here = target
-                if d.at(target).shadow.is_some() { deep = true; plan.why |= W_HOST }
+                // This is also how a new shadow tree is announced.
+                if d.at(target).shadow.is_some() { slots_changed(e,d,target,true,true,refocused,mut plan) }
                 let own:Set<u32> = Set.new()
                 names_of(d,target,mut own)
                 for name in own.items_view() { names.insert(state_on(name)) }
@@ -794,12 +919,20 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
                 here = target
                 structural = true
                 // Slots: who is in which is no business of selectors.
-                if d.at(target).shadow.is_some() || d.at(d.root_of(target)).host.is_some() { deep = true; plan.why |= W_HOST }
+                slots_changed(e,d,target,false,moved,refocused,mut plan)
                 for x in added { plan.deep.insert(x.ix); if e.explaining && d.at(x).first.is_some() { plan.why |= W_ADDED } }
             }
         }
         let foreign = d.root_of(here) != d.root
-        let vague = if !deep && here.is_some() && (!w.vague_down.is_empty() || !w.vague_side.is_empty()) { if foreign { d.root } else { vague_from(e,d,here,structural,w) } } else { base.NO_NODE }
+        let vague = if !deep && here.is_some() && (!w.vague_down.is_empty() || !w.vague_side.is_empty()) {
+            if !foreign { vague_from(e,d,here,structural,w) }
+            else {
+                // No `:has()` looks into a shadow tree from outside, but the focus shows through.
+                let host = outer_host(d,here)
+                let top = if w.state { vague_from(e,d,host,false,w) } else { base.NO_NODE }
+                if top.is_some() { top } else { host }
+            }
+        } else { base.NO_NODE }
         if vague.is_some() {
             plan.why |= W_UNNAMED
             if vague == d.root { deep = true } else { plan.deep.insert(vague.ix) }
@@ -807,8 +940,8 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
         if structural {
             // Another list of children.
             plan.forced.insert(here.ix)
-            for name in e.places.names { plan.only.insert(name) }
             let up = if e.escapes.child_state { d.at(here).parent } else { here }
+            ask_inside(mut plan,if up.is_some() && up != d.root { up } else if foreign { outer_host(d,here) } else { d.root },e.places.names)
             if e.by_list { plan.lists.insert(here.ix); plan.lists.insert(up.ix) }
             if e.place_reads.len() != 0 {
                 // Elements that get or lose their place, and who looks at that from inside of them.
@@ -839,7 +972,7 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
                 if w.path {
                     plan.forced.insert(p.ix)
                     // Slots of a host look at the focus of its children.
-                    if d.at(p).shadow.is_some() { plan.deep.insert(p.ix); plan.why |= W_SHADOW }
+                    if d.at(p).shadow.is_some() && (w.state || e.looks_across) { plan.deep.insert(p.ix); plan.why |= W_SHADOW }
                 }
                 let up = d.at(p).parent
                 if w.beside { plan.lists.insert(up.ix) }
@@ -850,13 +983,20 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
         for name in names.items_view() {
             let .Some(s) = e.reads.get_view(name) else { continue }
             below = true
-            for x in s.names { plan.only.insert(x) }
+            ask_inside(mut plan,here,s.names)
+            // A slot inside of it can have rules for what it takes.
+            if s.inside && foreign { slotted_again(d,d.at(d.root_of(here)).host,mut plan) }
+            if !s.near.is_empty() {
+                let up = d.at(here).parent
+                ask_inside(mut plan,if foreign { outer_host(d,here) } else if up.is_some() { up } else { d.root },s.near)
+            }
             if s.children { plan.lists.insert(here.ix) }
             if s.inside { plan.deep.insert(here.ix); plan.why |= W_INSIDE }
             if s.beside {
                 plan.why |= W_BESIDE
                 let up = d.at(here).parent
-                if foreign || up.is_none() || up == d.root { deep = true } else { plan.deep.insert(up.ix) }
+                if foreign { plan.deep.insert(outer_host(d,here).ix) }
+                else if up.is_none() || up == d.root { deep = true } else { plan.deep.insert(up.ix) }
             }
         }
         if !(d.at(n).kind is .Element) {
@@ -885,6 +1025,7 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
             if !seen.contains(n.ix) { seen.insert(n.ix); plan.roots.push(n) }
         }
     }
+    find_named(d,mut plan)
     if plan.everywhere { plan.roots.clear(); plan.alone.clear() }
     outermost(d,mut plan.roots,seen)
     plan.alone.retain { n =>
@@ -901,6 +1042,57 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
     }
     plan
 }
+/// Elements in `top` with one of these names have to be matched again.
+priv fn ask_inside(mut plan:Plan, top:base.NodeId, names:[u32]) {
+    if names.is_empty() { return }
+    let i = plan.asked.ensure_default(top.ix)
+    let slots = plan.asked.values_view_mut()
+    for name in names { slots[i].insert(name) }
+}
+/// Look up who was asked for. A name like `[class]` or `div` is that of half the page, and matching all of it
+/// again because of one button costs far more than this look around the button.
+priv fn find_named(d:dom.Document, mut plan:Plan) {
+    if plan.asked.is_empty() { return }
+    let asked = std.mem.take(mut plan.asked)
+    // By atom: twice the number of the question, and one more when the name is one of those asked for.
+    let known:Vec<u32> = []
+    let left = d.nodes.len() * 3 + 1000
+    let mark:u32 = 0
+    for top in asked.keys_view() {
+        let .Some(names) = asked.get_view(top) else { continue }
+        mark += 2
+        if plan.all || !named_in(d,base.NodeId { ix:top },names,mut known,mark,mut plan.forced,mut left,0) {
+            for name in names.items_view() { plan.only.insert(name) }
+        }
+    }
+}
+/// Put the elements of `top` and its shadow trees that have one of `names` into `out`. False when that takes too long.
+priv fn named_in(d:dom.Document, top:base.NodeId, names:Set<u32>, mut known:Vec<u32>, mark:u32, mut out:Set<u32>, mut left:u64, depth:u32) -> bool {
+    let n = top
+    while n.is_some() {
+        if left == 0 || depth >= 32 { return false }
+        left -= 1
+        let el = d.at(n)
+        if el.kind is .Element {
+            let hit = named_atom(d,el.name,names,mut known,mark) || el.id != base.NO_ATOM && named_atom(d,el.id,names,mut known,mark)
+            if !hit { for cl in el.classes { if named_atom(d,cl,names,mut known,mark) { hit = true; break } } }
+            if !hit { for at in el.attrs { if named_atom(d,at.name,names,mut known,mark) { hit = true; break } } }
+            if !hit && el.parent == d.root && names.contains(hash_lower(ROOT_NAME)) { hit = true }
+            if !hit && el.shadow.is_some() && names.contains(hash_lower(HOST_NAME)) { hit = true }
+            if hit { out.insert(n.ix) }
+            if el.shadow.is_some() && !named_in(d,el.shadow,names,mut known,mark,mut out,mut left,depth+1) { return false }
+        }
+        n = d.next_in(n,top)
+    }
+    true
+}
+@inline
+priv fn named_atom(d:dom.Document, a:base.Atom, names:Set<u32>, mut known:Vec<u32>, mark:u32) -> bool {
+    let i = a.ix.to_u64()
+    while known.len() <= i { known.push(0) }
+    if known[i] & ~1u32 != mark { known[i] = mark | (if names.contains(hash_lower(d.atoms.text(a))) { 1 } else { 0 }) }
+    known[i] & 1 != 0
+}
 /// Element `n` has a name that `reads` knows. Whom that concerns is inside of `inside`.
 priv fn place_changed(reads:Map<u32,Subjects>, d:dom.Document, n:base.NodeId, inside:base.NodeId, mut plan:Plan) {
     let el = d.at(n)
@@ -910,7 +1102,7 @@ priv fn place_changed(reads:Map<u32,Subjects>, d:dom.Document, n:base.NodeId, in
     for at in el.attrs { names.push(hash_lower(d.atoms.text(at.name))) }
     for name in names {
         let .Some(s) = reads.get_view(name) else { continue }
-        for x in s.names { plan.only.insert(x) }
+        ask_inside(mut plan,inside,s.names)
         if s.inside { plan.deep.insert(inside.ix); plan.why |= W_PLACE }
     }
 }
@@ -933,14 +1125,14 @@ priv struct Outline {
     whole:bool = false
     /// It names layers.
     layered:bool = false
+    rules:u64 = 0
     /// Every subject has at least one of these names, or is inside of an element with one of `insides`.
     names:Vec<u32> = []
     insides:Vec<u32> = []
 }
 
 priv fn outline(sh:Sheet, held:Sheet) -> Outline {
-    let out = Outline { edition:sh.edition,tree:sh.tree }
-    for at in held.at_rules { if at.name is "property" | "counter-style" | "view-transition" { out.general = true } }
+    let out = Outline { edition:sh.edition,tree:sh.tree,rules:held.rules.len(),general:speaks_for_all(held) }
     if !held.layers.is_empty() { out.layered = true }
     for rule in held.rules {
         if !rule.layer_name.is_empty() { out.layered = true }
@@ -1019,7 +1211,7 @@ priv fn note_sheets(mut e:Engine) {
             if last is .Some(k) && k > j { e.sheets_new = true }
             last = .Some(j)
             kept.insert(j)
-            now.push(Outline { edition:sh.edition,tree:sh.tree,general:old[j].general,layered:old[j].layered,whole:old[j].whole,names:std.mem.take(mut old[j].names),insides:std.mem.take(mut old[j].insides) })
+            now.push(Outline { edition:sh.edition,tree:sh.tree,general:old[j].general,layered:old[j].layered,rules:old[j].rules,whole:old[j].whole,names:std.mem.take(mut old[j].names),insides:std.mem.take(mut old[j].insides) })
         } else {
             let o = outline(sh,e.sheets[holder(e.sheets,i.to_u32(),e.author_start)])
             note_outline(mut e,o)
