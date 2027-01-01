@@ -8,6 +8,12 @@ Object.assign(paths,{
  expand:'M11 3h4q2 0 2 2v4M16.5 3.5 11 9M9 17H5q-2 0-2-2v-4M3.5 16.5 9 11',
  route:'M2 10h15m-5-5 5 5-5 5'
 });
+Object.assign(paths,{
+ shield:'M10 2Q7 4 3.5 4.5V9q0 6 6.5 9 6.5-3 6.5-9V4.5Q13 4 10 2Z',
+ cookie:'M17.8 9A8 8 0 1 1 11 2.2Q10 6 14 6q0 4 3.8 3ZM6.5 8h.2M9 13h.2M13 11h.2',
+ mic:'M7 5a3 3 0 0 1 6 0v4a3 3 0 0 1-6 0ZM4 9a6 6 0 0 0 12 0M10 15v3',
+ bell:'M10 3q5 0 5 6c0 3 2 3 2 4.5q0 1-1.5 1h-11q-1.5 0-1.5-1C3 12 5 12 5 9q0-6 5-6ZM8 17q2 2 4 0'
+});
 const iconFills={side:'<rect x="4.6" y="5.6" width="3" height="8.8" rx=".85" fill="currentColor" stroke="none"/>',map:'<circle cx="10" cy="8" r="2.25" fill="currentColor" stroke="none"/>'};
 const iconBody=id=>`<path d="${paths[id]}"/>`+(iconFills[id]||'');
 const icon=id=>id.startsWith('emoji:')?`<span class="spaceEmoji" aria-hidden="true">${emoji[id.slice(6)]}</span>`:`<svg viewBox="0 0 20 20" aria-hidden="true">${iconBody(id)}</svg>`;

@@ -62,6 +62,8 @@ Personal opens the Fieldwork story under a National Geographic sample tab. AllTr
 
 ## Controls and overlays
 
+**[Tooltips and popovers](design.html#help)** share the same glass: 12 px backdrop blur, 14 px corners and 14 px system text. Tooltips contain plain text. Hover or keyboard focus reveals them. Leaving or blurring the trigger dismisses them. Interactive content uses a popover. Click or activate the info button with the keyboard to open it. It stays open while the pointer or focus moves to a link. Click outside, activate the button again or press Escape to dismiss. Escape closes either surface before the parent panel. Link underlines use 35% text opacity at rest and full opacity on hover or keyboard focus.
+
 Rounded rectangles, usually 7 px radius. Standard target height 32 px. Dialog actions 38 px minimum, 8 px block padding, 15 px inline, 17 px inline for primary. Use 9 px between icon, label and shortcut. Optional 15 px icon on the left. Show the real keyboard shortcut on the right whenever assigned. A shortcut is a hint, never a separate button: 12 px text, 21 px minimum square, 5 px corners, translucent fill `#fff5ed0e`, no border. Use `#35261f12` on light glass. In dialogs, set `esc` beside Cancel in a borderless 18 px keycap with 4 px corners and 5 px horizontal padding. Use an 8% ivory fill on dark glass and an 8% brown fill on light glass. Set the hint text to 88% of the label color. Use system glyphs for ⌘, ⇧, ⌥ and ⌃ in button shortcuts, with 1.8 px between keys. Keep the rounded 15 px SVG Return arrow directly on the primary button glass. Show keyboard focus with a contrasting fill.
 
 | Role | Rest | Hover |
@@ -94,15 +96,17 @@ All search fields start with a magnifying glass. Bloodscape draws tooltips on tr
 
 ## Live Settings
 
+Outlined search, URL and domain inputs keep a 1 px inset line. Their text-color fill uses 5% opacity at rest, 7% on hover and 9% on focus.
+
 The drawer opens with Search settings above General, Appearance, Spaces & Profiles, Search, Routing, Keyboard Shortcuts and Privacy & Security, in that order.
 
 - General uses full-width glass rows for the default browser, Hold `⌘Q` to quit and update checks. Inline shortcuts use 12 px system monospace on a faint translucent fill with 4 px corners. General rows have a 16 px right inset. In two-line rows, center the leading icon on the first line and the trailing action on the full row. System actions are simulated.
 - Spaces & Profiles groups Sleep after (10 minutes), Auto-archive after (12 hours) and Restore tabs on startup under Tabs. Downloads uses one Save to setting across all Profiles and Spaces. Each 38 px glass row has a leading icon and a right-aligned value or action. The entire row opens the menu.
 - Search uses one default engine across all Profiles and Spaces. Unscoped queries use Startpage (`www.startpage.com`) initially. Site shortcuts take precedence. Edit name and shortcut side by side in glass fields. The URL spans the next row. The selected color uses the Profile swatch’s 2 px outer ring with a 2 px gap. Cancel uses muted text that brightens on hover or keyboard focus. Deletion requires a second click.
-- Keyboard Shortcuts previews recording, conflict handling and reset. The lab’s own bindings stay active.
-- Privacy & Security shares Shields, permission defaults and exceptions across Profiles. Each Profile keeps its own site data. Clearing data requires confirmation and affects only the named Profile.
+- Keyboard Shortcuts groups actions under Tabs & windows and Browser. Both action groups collapse independently. Search expands matching groups and restores their previous state when cleared. Each 40 px glass row pairs an action icon with right-aligned keycaps. Keycaps are 23 px tall with a 1.8 px gap. Widths are 23 px for ordinary keys, 28 px for Command, Option and Control, and 34 px for Shift. Search matches action names and key combinations. Selecting a row starts recording. Escape cancels. Duplicate shortcuts identify the conflicting action. A dot marks changed bindings. Prefer website shortcuts appears below the action groups and defaults to off. Reset to defaults restores the preview bindings and turns the switch off. The lab’s own bindings stay active.
+- Privacy & Security shares Shields, permission defaults and exceptions across Profiles. The 38 px glass rows pair leading icons with right-aligned values. The entire row opens the menu. The info button beside Block ads and trackers opens a glass popover with links to EasyList and EasyPrivacy. Exceptions use the site favicon. Site data shows the active Profile icon and name beside its site count and storage use. Clear browsing data opens an inline confirmation naming that Profile. Only the final action uses rose. Cancel receives focus. Escape cancels.
 
-Settings disclosures use a right-facing SVG chevron. It rotates 90° as the content expands and reverses on collapse. Both transitions take 180 ms. Reduced motion switches states immediately.
+Keyboard Shortcuts and Privacy & Security use 12 px medium group titles with 13 px chevrons. Groups start open and collapse independently. Selecting a Settings search result opens its group. Settings disclosures use a right-facing SVG chevron. It rotates 90° as the content expands and reverses on collapse. Both transitions take 180 ms. Reduced motion switches states immediately.
 
 The Settings icon and ⌘, are **toggles**. A second activation or a click outside closes the drawer from any level. The same click activates the target. Routing preview controls belong to the drawer. Slide the whole drawer in from the right and back out over 220 ms, `cubic-bezier(.22,.7,.25,1)`. No opacity fade. Keep it inert when closed. In reduced motion, switch immediately.
 
