@@ -84,6 +84,8 @@ A frame counts once it is ready for the display, which adds its own delay.
 
 `blood-browser` (26,207,818 bytes) and the window (8,587,187 bytes) take **34.8 MB**. Chrome.app takes 793 MB.
 
+Bloodscape.app as released in version 0.1.0 takes **41.9 MB**, all files counted. That includes the lists for Shields (3.8 MB) and the library for calls (1.6 MB).
+
 ## What didn't hold
 
 - **Waiting changes Chrome's memory.** After 15 seconds Chrome used 362 MiB for one page without a window, and after 30 seconds 216. Its spare processes had ended by then. Only the 30-second numbers count here.

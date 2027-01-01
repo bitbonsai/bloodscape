@@ -38,6 +38,7 @@ macOS browser with its own engine, written in Blood. Fork of Blood Browser (Cont
 - Film plays on every visit. Inline script in `site.html` decides: reload below half a screen restores scroll, `#section` waits in `window.goal` until film ends.
 - bloodscape.org = repo `bitbonsai/bloodscape.org` (`~/bit/bloodscape.org`): `bun run sync <landing/>`, commit, `bun ship`. Its Caddy entry must not send `X-Frame-Options: DENY`, page frames itself.
 - Check landing in five setups: desktop, phone, reduced motion, no WebGL (`--disable-3d-apis`), scroll during film. Without WebGL hero covered whole page, reduced motion showed empty tab, nobody saw it.
-- `blood-browser` is on PATH only after "Install Command Line Tool" in Command Palette. Commands for visitors need `/Applications/Bloodscape.app/Contents/MacOS/blood-browser`, or a line that says so.
+- `bloodscape` is on PATH only after "Install Command Line Tool" in Command Bar. Commands for visitors say so, or use `/Applications/Bloodscape.app/Contents/MacOS/blood-browser`.
+- Download buttons link to zip of one version (`releases/download/v0.1.0/…`): file name has version in it, so `releases/latest/download/…` breaks with next release. Change both on each release.
 - JavaScript colours in both DevTools demos come from `colour()` in `site.js`, not from UI Lab copy. Drop it once UI Lab has its own. Page inside hero's DevTools is copy of hero, ids included.
 - `docs/SUPPORT.md` "Works" and "Not yet" lists parsed by `apps/web/lib/repo.ts`: each item `- **Name.** One sentence.` on one line.

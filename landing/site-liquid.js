@@ -435,7 +435,7 @@
   // ---- Size on disk. Volume grows evenly, so the radius follows its cube root. ----
   const disk = document.querySelector('#disk');
   if (disk) scene(disk,DROPS,{high:2.7,wide:4.35},(gl,at,out)=>{
-    const goal = [34.8,793], RATE = 230; // MB a second
+    const goal = [41.9,793], RATE = 230; // MB a second
     const uS = at('S[0]');
     const v = goal.map(()=>({mb:0,w:0,vw:0,x:0,y:0,vx:0,vy:0,on:false}));
     const S = new Float32Array(8);
