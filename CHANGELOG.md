@@ -6,6 +6,8 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Changed
 
+- WebGL framebuffers are drawn by the GPU in the macOS window and with `--gpu`. Bloom, blur, shadows and other effects of
+  three.js pages no longer run on the CPU.
 - Pages that draw with WebGL load faster. After a long task the network goes before the next animation frame until `load`, large
   draws of a page in the browser use several cores, also into float textures, and so do points.
 - A WebGL canvas may use 256 MB for its buffers and textures, twice as much as before. Full-screen effects on a Retina

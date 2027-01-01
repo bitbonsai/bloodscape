@@ -316,3 +316,417 @@ test "a draw that is an error is one when it is logged" {
     gl(mut g,"drawArrays",[4,0,0])
     assert g.error == 0 && g.log.steps.is_empty()
 }
+
+// -- framebuffers ---------------------------------------------------------------------------------------------
+
+priv fn to_frame(mut g: Context, fb: u32, target: u32 = 36160) { let _ = execute(mut g,"bindFramebuffer",Args { u:[target,0,0,0,0,0,0,0,0,0,0,0],id:[0,fb,0] }) }
+priv fn to_texture(mut g: Context, t: u32) { let _ = execute(mut g,"bindTexture",Args { u:[3553,0,0,0,0,0,0,0,0,0,0,0],id:[0,t,0] }) }
+priv fn empty_texture(mut g: Context, t: u32, format: u32, kind: u32, w: u32 = 16, h: u32 = 12) {
+    to_texture(mut g,t)
+    let _ = execute(mut g,"texImage2D",Args { u:[3553,0,format,w,h,0,6408,kind,0,0,0,0],storage:true })
+    gl(mut g,"texParameteri",[3553,10241,9728])
+}
+priv fn attach(mut g: Context, fb: u32, t: u32) {
+    to_frame(mut g,fb)
+    let _ = execute(mut g,"framebufferTexture2D",Args { u:[36160,36064,3553,0,0,0,0,0,0,0,0,0],attachment:t })
+}
+priv fn attach_depth(mut g: Context, fb: u32, rb: u32, format: u32 = 35056, w: u32 = 16, h: u32 = 12) {
+    let _ = execute(mut g,"bindRenderbuffer",Args { u:[36161,0,0,0,0,0,0,0,0,0,0,0],id:[0,rb,0] })
+    gl(mut g,"renderbufferStorage",[36161,format,w,h])
+    to_frame(mut g,fb)
+    let _ = execute(mut g,"framebufferRenderbuffer",Args { u:[36160,if format == 35056 { 33306 } else { 36096 },36161,0,0,0,0,0,0,0,0,0],attachment:rb })
+}
+/// The canvas of `scene` with two framebuffers on textures 2 (bytes) and 3 (halves), each with a depth.
+priv fn studio(preserve: bool = true, record: bool = true) -> Context {
+    let g = scene(preserve,record)
+    gl(mut g,"float_color",[])
+    for _ in 0..3 { gl(mut g,"createTexture",[]) }
+    for _ in 0..2 { gl(mut g,"createFramebuffer",[]); gl(mut g,"createRenderbuffer",[]) }
+    empty_texture(mut g,2,6408,5121)
+    empty_texture(mut g,3,34842,5131)
+    attach(mut g,1,2)
+    attach_depth(mut g,1,1)
+    attach(mut g,2,3)
+    attach_depth(mut g,2,2,33190)
+    to_frame(mut g,0)
+    to_texture(mut g,1)
+    assert g.error == 0
+    g
+}
+priv fn seen_frame(mut g: Context, fb: u32) -> Vec<u8> {
+    to_frame(mut g,fb)
+    let out = match execute(mut g,"readPixels",Args { u:[0,0,16,12,6408,if fb == 2 { 5126 } else { 5121 },0,0,0,0,0,0],count:3072 }) { .Bytes(b) => b.clone(), _ => [] }
+    to_frame(mut g,0)
+    out
+}
+/// One pass of an effect: what texture `from` holds goes to framebuffer `fb`.
+priv fn pass(mut g: Context, fb: u32, from: u32) {
+    to_frame(mut g,fb)
+    to_texture(mut g,from)
+    gl(mut g,"clear",[16640])
+    draw_all(mut g)
+}
+priv fn targets_of(f: GpuFrame) -> Vec<u32> { f.draws.map({ d => d.target }) }
+
+test "framebuffers are logged with the canvas, in order, and nothing is drawn here until somebody reads" {
+    let g = studio()
+    let plain = studio(true,false)
+    for x in [0u64,1] {
+        let g2 = if x == 0 { std.mem.replace(mut g,Context.new(Attributes {},1,1)) } else { std.mem.replace(mut plain,Context.new(Attributes {},1,1)) }
+        pass(mut g2,1,1)
+        pass(mut g2,2,2)
+        pass(mut g2,0,3)
+        if x == 0 { g = move g2 } else { plain = move g2 }
+    }
+    assert g.error == 0 && g.log.frames == 4 && g.caught_up() == 0 && g.log.missed == "" && g.tex.textures[2].levels[0].rgba.all({ b => b == 0 })
+    let .Some(f) = g.gpu_frame() else { assert false; return }
+    // The canvas's clear is where its pass begins.
+    assert targets_of(f) == [1u32,1,2,2,0] && f.fresh && f.targets.len() == 2
+    assert f.needs.any({ n => n is .Blank { id,opaque,.. } && id == 2 && !opaque }) && f.needs.any({ n => n is .Blank { id,.. } && id == 3 })
+    // Texels go for the picture only. A depth without a stencil can stay in tile memory.
+    assert f.needs.all({ n => !(n is .Texture { id,.. } && id != 1) })
+    assert f.needs.any({ n => n is .Render { id,transient,.. } && id == 1 && !transient }) && f.needs.any({ n => n is .Render { id,transient,.. } && id == 2 && transient })
+    assert seen(mut g) == seen(mut plain) && g.caught_up() == 1
+    assert seen_frame(mut g,1) == seen_frame(mut plain,1) && seen_frame(mut g,2) == seen_frame(mut plain,2) && g.caught_up() == 1
+    assert seen_frame(mut g,1).any({ b => b != 0 })
+}
+
+test "an effect that runs for ever sends its textures once and keeps one frame of steps" {
+    let g = studio(false)
+    for round in 0..40u64 {
+        pass(mut g,1,1)
+        pass(mut g,2,2)
+        pass(mut g,0,3)
+        let .Some(f) = g.gpu_frame() else { assert false; return }
+        assert f.fresh && f.draws.len() == 5 && (round == 0 || f.needs.is_empty())
+        assert g.log.steps.len() <= 10
+    }
+    assert g.caught_up() == 0 && g.gpu_refused() == ""
+    // A window that has lost everything gets it from the log, without a pixel from here.
+    g.gpu_forget()
+    let .Some(f) = g.gpu_frame() else { assert false; return }
+    assert f.needs.filter({ n => n is .Blank { .. } }).len() == 2 && g.caught_up() == 0
+}
+
+test "what was drawn once stays in the log for as long as it can be seen" {
+    let g = studio(false)
+    let plain = studio(true,false)
+    // A picture that is made at the start, and its source changes.
+    pass(mut g,1,1)
+    pass(mut plain,1,1)
+    to_texture(mut g,1)
+    picture(mut g,77)
+    for _ in 0..5 { pass(mut g,0,2); assert g.gpu_frame().is_some(); assert g.log.frames == 2 }
+    assert seen_frame(mut g,1) == seen_frame(mut plain,1)
+    // Once it is gone, so is the rest.
+    let _ = execute(mut g,"deleteTexture",Args { id:[2,0,0] })
+    let _ = execute(mut g,"deleteRenderbuffer",Args { id:[1,0,0] })
+    gl(mut g,"clear",[17664])
+    assert g.log.frames == 0 && g.log.kept.is_empty() && g.log.steps.len() == 1
+}
+
+test "a texture that is deleted after it was read is still there for the draw" {
+    let a = studio()
+    let b = studio(true,false)
+    for logged in [true,false] {
+        let g = std.mem.replace(mut a,Context.new(Attributes {},1,1))
+        if !logged { a = move g; g = std.mem.replace(mut b,Context.new(Attributes {},1,1)) }
+        let had = g.bytes
+        pass(mut g,1,1)
+        pass(mut g,2,2)
+        let _ = execute(mut g,"deleteTexture",Args { id:[2,0,0] })
+        let _ = execute(mut g,"deleteRenderbuffer",Args { id:[1,0,0] })
+        assert g.bytes == had-16*12*4-16*12*5
+        pass(mut g,0,3)
+        assert g.error == 0
+        if logged { assert g.caught_up() == 0 }
+        if logged { a = move g } else { b = move g }
+    }
+    let .Some(f) = a.gpu_frame() else { assert false; return }
+    assert f.targets.len() == 2 && f.draws.len() == 5
+    assert seen(mut a) == seen(mut b) && seen_frame(mut a,2) == seen_frame(mut b,2)
+}
+
+test "the square of an effect covers what was there, as triangles, a strip or one large triangle" {
+    for (corners,mode,over) in [
+        ([-1.0f32,-1.0,0.0, 1.0,-1.0,0.0, -1.0,1.0,0.0, 1.0,1.0,0.0],5u32,true), ([-1.0,-1.0,0.0, 3.0,-1.0,0.0, -1.0,3.0,0.0, 0.0,0.0,0.0],4,true)
+        ([-1.0,-1.0,0.0, 1.0,-1.0,0.0, 1.0,1.0,0.0, -1.0,1.0,0.0],6,true), ([-0.9,-1.0,0.0, 1.0,-1.0,0.0, -1.0,1.0,0.0, 1.0,1.0,0.0],5,false)
+        ([-1.0,-1.0,0.0, 1.0,-1.0,0.0, -1.0,1.0,0.0, -1.0,-1.0,0.0],5,false), ([-1.0,-1.0,2.0, 3.0,-1.0,2.0, -1.0,3.0,2.0, 0.0,0.0,2.0],4,false)
+    ] {
+        let g = studio(false)
+        let _ = execute(mut g,"bufferData",Args { u:[34962,0,35044,0,0,0,0,0,0,0,0,0],bytes:floats_of(corners) })
+        gl(mut g,"viewport",[0,0,16,12])
+        to_frame(mut g,1)
+        for _ in 0..6 { gl(mut g,"drawArrays",[mode,0,if mode == 4 { 3 } else { 4 }]) }
+        assert g.error == 0 && g.log.frames == 6
+        g.sweep(true)
+        assert g.log.frames == (if over { 1u64 } else { 6u64 })
+        // Not when something of it may be left.
+        for what in [0x0be2u32,0x0b90,0x0c11,0x0b71] {
+            gl(mut g,"enable",[what])
+            gl(mut g,"blendFunc",[770,771])
+            gl(mut g,"scissor",[0,0,15,12])
+            let had = g.log.frames
+            for _ in 0..3 { gl(mut g,"drawArrays",[mode,0,if mode == 4 { 3 } else { 4 }]) }
+            g.sweep(true)
+            assert g.log.frames == had+3
+            gl(mut g,"disable",[what])
+        }
+    }
+}
+
+test "a scene of many draws isn't taken for one that piles up" {
+    let g = studio(false)
+    for _ in 0..12u64 {
+        pass(mut g,1,1)
+        for _ in 0..700u64 { draw_all(mut g) }
+        pass(mut g,2,2)
+        pass(mut g,0,3)
+        assert g.gpu_frame().is_some()
+    }
+    assert g.caught_up() == 0 && g.log.missed == "" && g.gpu_refused() == ""
+}
+
+test "pictures drawn on top of each other for ever, or read all the time, go back to the CPU alone" {
+    let g = studio(false)
+    gl(mut g,"enable",[0x0be2])
+    gl(mut g,"blendFunc",[1,1])
+    let plain = studio(false,false)
+    gl(mut plain,"enable",[0x0be2])
+    gl(mut plain,"blendFunc",[1,1])
+    for _ in 0..400u64 {
+        for logged in [true,false] {
+            let c = std.mem.replace(mut g,Context.new(Attributes {},1,1))
+            if !logged { g = move c; c = std.mem.replace(mut plain,Context.new(Attributes {},1,1)) }
+            to_frame(mut c,2)
+            to_texture(mut c,1)
+            draw_all(mut c)
+            pass(mut c,0,3)
+            if logged { let _ = c.gpu_frame(); g = move c } else { plain = move c }
+        }
+    }
+    assert g.log.missed == "a picture that is read here" && g.gpu_refused() == "" && g.gpu_ready() && g.log.frames == 0 && g.caught_up() == 1
+    assert seen_frame(mut g,2) == seen_frame(mut plain,2)
+    // One that a script looks at each time.
+    let h = studio(false)
+    for i in 0..6u64 {
+        pass(mut h,1,1)
+        assert seen_frame(mut h,1).any({ b => b != 0 })
+        assert h.caught_up() == std.num.min(i+1,2)
+    }
+}
+
+test "framebuffers the GPU can't draw on are drawn here, and the canvas stays with the GPU" {
+    for way in 0u32..7 {
+        let a = studio(false)
+        let b = studio(false,false)
+        for logged in [true,false] {
+            let g = std.mem.replace(mut a,Context.new(Attributes {},1,1))
+            if !logged { a = move g; g = std.mem.replace(mut b,Context.new(Attributes {},1,1)) }
+            match way {
+                // Floats that are mixed, which not every GPU can.
+                0 => { empty_texture(mut g,4,34836,5126); attach(mut g,1,4); gl(mut g,"enable",[0x0be2]) }
+                // A texture that reads itself.
+                1 => { to_frame(mut g,1); to_texture(mut g,2); gl(mut g,"texParameteri",[3553,10241,9728]) }
+                2 => { gl(mut g,"enable",[0x80a0]) }
+                3 => { gl(mut g,"createQuery",[]); let _ = execute(mut g,"beginQuery",Args { u:[0x8c2f,0,0,0,0,0,0,0,0,0,0,0],id:[0,1,0] }) }
+                // Integers, a level that isn't there, and no colour at all.
+                4 => { empty_texture(mut g,4,36238,5124); to_frame(mut g,1) }
+                5 => { empty_texture(mut g,4,6408,5121); attach(mut g,1,4); gl(mut g,"texParameteri",[3553,33084,3]) }
+                _ => { let _ = execute(mut g,"framebufferTexture2D",Args { u:[36160,36064,3553,0,0,0,0,0,0,0,0,0],attachment:0 }) }
+            }
+            g.error = 0
+            to_frame(mut g,1)
+            gl(mut g,"clear",[16640])
+            if way == 1 { to_texture(mut g,2) } else { to_texture(mut g,1) }
+            draw_all(mut g)
+            if logged { assert (way is 4 | 6) || g.log.missed != "" }
+            if way == 3 { gl(mut g,"endQuery",[0x8c2f]) }
+            gl(mut g,"disable",[0x80a0])
+            gl(mut g,"disable",[0x0be2])
+            pass(mut g,0,2)
+            if logged { a = move g } else { b = move g }
+        }
+        assert a.error == b.error && a.gpu_refused() == "" && a.gpu_frame().is_some()
+        if way != 0 && way != 5 && way != 6 { assert seen_frame(mut a,1) == seen_frame(mut b,1) }
+        assert a.error == b.error
+    }
+}
+
+test "a canvas that reads a picture twice, with a draw on it in between, keeps the order" {
+    let g = studio(false)
+    pass(mut g,1,1)
+    pass(mut g,0,2)
+    assert !g.splits()
+    shift(mut g,0.4,0.0)
+    to_frame(mut g,1)
+    to_texture(mut g,1)
+    draw_all(mut g)
+    to_frame(mut g,0)
+    to_texture(mut g,2)
+    draw_all(mut g)
+    assert g.splits()
+    let .Some(f) = g.gpu_frame() else { assert false; return }
+    assert targets_of(f) == [1u32,1,0,2,0]
+}
+
+test "a copy between framebuffers is one step, and comes out as it did" {
+    for (src,dst,mask,filter) in [([0.0f32,0.0,16.0,12.0],[0u32,0,16,12],16384u32,9728u32), ([0.0,0.0,16.0,12.0],[0,0,16,12],16640,9728), ([0.0,12.0,16.0,0.0],[2,1,9,12],16384,9729), ([-4.0,2.0,20.0,8.0],[0,0,16,12],16384,9728)] {
+        let a = studio()
+        let b = studio(true,false)
+        for logged in [true,false] {
+            let g = std.mem.replace(mut a,Context.new(Attributes {},1,1))
+            if !logged { a = move g; g = std.mem.replace(mut b,Context.new(Attributes {},1,1)) }
+            gl(mut g,"enable",[0x0b71])
+            pass(mut g,1,1)
+            shift(mut g,0.3,0.3)
+            pass(mut g,2,1)
+            to_frame(mut g,1,36008)
+            to_frame(mut g,2,36009)
+            let _ = execute(mut g,"blitFramebuffer",Args { u:[0,0,0,0,dst[0],dst[1],dst[2],dst[3],mask,filter,0,0],f:[src[0],src[1],src[2],src[3],0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0] })
+            assert g.error == 0
+            // The depth that was copied counts for the next draw.
+            to_frame(mut g,2)
+            shift(mut g,-0.2,0.1)
+            draw_all(mut g)
+            if logged { assert g.log.missed == "" && g.caught_up() == 0 }
+            if logged { a = move g } else { b = move g }
+        }
+        assert seen_frame(mut a,2) == seen_frame(mut b,2)
+    }
+}
+
+test "whatever a page does with framebuffers, they hold what they would without the log" (seed: u64) {
+    let x = seed*0x9E37_79B9+88172645463325252
+    let preserve = seed%2 == 0
+    let a = studio(preserve)
+    let b = studio(preserve,false)
+    for round in 0..160u64 {
+        x = x^((x&0x7_FFFF_FFFF_FFFF)<<13)
+        x = x^(x>>7)
+        x = x^((x&0x7FFF_FFFF_FFFF)<<17)
+        let k = (x>>9)%32
+        let n = ((x>>20)&255).to_u32()
+        let f = n.to_f64()/255.0
+        let fb = n%3
+        for logged in [true,false] {
+            let g = std.mem.replace(mut a,Context.new(Attributes {},1,1))
+            if !logged { a = move g; g = std.mem.replace(mut b,Context.new(Attributes {},1,1)) }
+            match k {
+                0 | 1 | 2 | 3 => to_frame(mut g,fb)
+                4 | 5 | 6 => to_texture(mut g,1+n%3)
+                7 | 8 => { let _ = execute(mut g,"clearColor",Args { f:[f.to_f32(),0.5,0.25,1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0] }); gl(mut g,"clear",[if n%2 == 0 { 17664 } else { 16384 }]) }
+                9 => tint(mut g,f)
+                10 => shift(mut g,f-0.5,0.2-f*0.4)
+                11 => gl(mut g,if n%3 == 0 { "disable" } else { "enable" },[[0x0be2u32,0x0b71,0x0c11,0x0b90][(n%4).to_u64()]])
+                12 => gl(mut g,"scissor",[n%8,n%5,20,15])
+                13 => gl(mut g,"blendFunc",[770,771])
+                // What is drawn on changes under the log: in part, as a whole, and in size.
+                14 => { to_texture(mut g,2+n%2); let _ = execute(mut g,"texSubImage2D",Args { u:[3553,0,n%8,n%4,4,4,6408,if n%2 == 0 { 5121 } else { 5126 },0,0,0,0],bytes:floats_of([0.5;64]) }) }
+                15 => { to_texture(mut g,1); picture(mut g,n) }
+                16 => { empty_texture(mut g,2,6408,5121) }
+                17 => { to_texture(mut g,2); gl(mut g,"generateMipmap",[3553]) }
+                18 => { attach_depth(mut g,1+n%2,1+n%2,if n%2 == 0 { 35056 } else { 33190 }) }
+                19 => if logged { let _ = g.gpu_frame() }
+                20 => if logged { g.gpu_forget() }
+                21 => { let _ = seen_frame(mut g,1+n%2) }
+                22 => { to_frame(mut g,1+n%2,36008); to_frame(mut g,2-n%2,36009); let _ = execute(mut g,"blitFramebuffer",Args { u:[0,0,0,0,n%5,n%3,16-n%4,12,if n%7 == 0 { 16640 } else { 16384 },9728+u32_of(n%7 != 0 && n%2 == 0),0,0],f:[0.0,0.0,16.0,12.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0] }) }
+                23 => gl(mut g,"stencilFunc",[[519u32,514][(n%2).to_u64()],1,255])
+                24 => gl(mut g,"stencilOp",[7680,7680,7681])
+                25 => gl(mut g,"colorMask",[1,n%2,1,1])
+                26 => { to_texture(mut g,3); let _ = execute(mut g,"deleteTexture",Args { id:[2,0,0] }); gl(mut g,"createTexture",[]); g.tex.textures[2].target = 3553; empty_texture(mut g,2,6408,5121) }
+                _ => draw_all(mut g)
+            }
+            // A mode the texture's format doesn't take is an error for both.
+            if logged { a = move g } else { b = move g }
+        }
+        assert a.error == b.error
+        a.error = 0
+        b.error = 0
+        if round%20 == 19 {
+            let (ra,rb) = (a.frames.draw,b.frames.draw)
+            for i in 1u32..3 { assert seen_frame(mut a,i) == seen_frame(mut b,i) }
+            if preserve { assert seen(mut a) == seen(mut b) }
+            a.error = 0
+            b.error = 0
+            to_frame(mut a,ra)
+            to_frame(mut b,rb)
+            // Reading is rare, or there would be nothing left to test.
+            for t in 0..a.tex.textures.len() { a.tex.textures[t].asked = 0 }
+            for t in 0..a.frames.rb.len() { a.frames.rb[t].asked = 0 }
+        }
+    }
+    assert a.gpu_refused() == "" && a.log.on
+}
+priv fn u32_of(x: bool) -> u32 { if x { 1 } else { 0 } }
+
+/// Copies part of framebuffer `from` to `to`, so that what was there before still counts.
+priv fn copy_part(mut g: Context, from: u32, to: u32, n: u32, linear: bool) {
+    to_frame(mut g,from,36008)
+    to_frame(mut g,to,36009)
+    let _ = execute(mut g,"blitFramebuffer",Args { u:[0,0,0,0,n%7,n%5,n%7+4,n%5+3,if linear { 16640 } else { 16384 },if linear { 9729 } else { 9728 },0,0],f:[0.0,0.0,if linear { 8.0 } else { 4.0 },if linear { 6.0 } else { 3.0 },0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0] })
+}
+
+test "more copies than the window takes in a frame are the CPU's, with the same pixels" {
+    // There and back, each is a pass with two targets. One way, mixed and with a depth, each is two draws.
+    for (linear,count,fits) in [(false,2000u32,true),(false,2100,false),(true,2000,true),(true,2100,false)] {
+        let a = studio()
+        let b = studio(true,false)
+        for logged in [true,false] {
+            let g = std.mem.replace(mut a,Context.new(Attributes {},1,1))
+            if !logged { a = move g; g = std.mem.replace(mut b,Context.new(Attributes {},1,1)) }
+            pass(mut g,1,1)
+            shift(mut g,0.3,0.2)
+            pass(mut g,2,1)
+            for i in 0..count { if linear || i%2 == 0 { copy_part(mut g,1,2,i,linear) } else { copy_part(mut g,2,1,i,linear) } }
+            pass(mut g,0,3)
+            assert g.error == 0
+            if logged { a = move g } else { b = move g }
+        }
+        assert a.log.missed == "" && a.caught_up() == 0 && a.log.steps.len() <= LOG_MOST
+        let f = a.gpu_frame()
+        assert f.is_some() == fits && (a.gpu_refused() == "") == fits
+        if f is .Some(x) { assert x.draws.len() <= LOG_MOST && x.targets.len() <= LOG_MOST && (if linear { x.draws.len() } else { x.targets.len() }) > 4000 }
+        assert seen(mut a) == seen(mut b)
+        for i in 1u32..3 { assert seen_frame(mut a,i) == seen_frame(mut b,i) }
+    }
+}
+/// `compositor.MAX_GL_STEPS`.
+priv const LOG_MOST: u64 = 4096
+
+test "a picture that is bound but can't be read while it is drawn on is the old one when it is deleted" {
+    let a = studio()
+    let b = studio(true,false)
+    for logged in [true,false] {
+        let g = std.mem.replace(mut a,Context.new(Attributes {},1,1))
+        if !logged { a = move g; g = std.mem.replace(mut b,Context.new(Attributes {},1,1)) }
+        // The size of what is bound tells one texture from another, even where its texels are black.
+        gl(mut g,"createShader",[35633])
+        gl(mut g,"createShader",[35632])
+        gl(mut g,"createProgram",[])
+        for (i,text) in [(3u32,"#version 300 es\nlayout(location=0) in vec3 p;void main(){gl_Position=vec4(p,1.);}"),(4,"#version 300 es\nprecision highp float;uniform sampler2D map;out vec4 c;void main(){c=texture(map,vec2(.5))+vec4(float(textureSize(map,0).x)/32.,0.,0.,0.);}")] {
+            let _ = execute(mut g,"shaderSource",Args { id:[i,0,0],text:base.own(text) })
+            let _ = execute(mut g,"compileShader",Args { id:[i,0,0] })
+            let _ = execute(mut g,"attachShader",Args { id:[2,i,0] })
+        }
+        let _ = execute(mut g,"linkProgram",Args { id:[2,0,0] })
+        // Smaller levels are asked for, and there are none.
+        to_frame(mut g,1)
+        to_texture(mut g,2)
+        gl(mut g,"texParameteri",[3553,10241,9984])
+        gl(mut g,"clear",[16640])
+        let _ = execute(mut g,"useProgram",Args { id:[2,0,0] })
+        draw_all(mut g)
+        let _ = execute(mut g,"useProgram",Args { id:[1,0,0] })
+        gl(mut g,"texParameteri",[3553,10241,9728])
+        pass(mut g,0,2)
+        let _ = execute(mut g,"deleteTexture",Args { id:[2,0,0] })
+        assert g.error == 0
+        if logged {
+            assert g.log.missed == "" && g.caught_up() == 0 && g.log.steps.any({ s => s.holds.contains(s.on.color) }) && g.log.kept.any({ k => k.moved })
+            a = move g
+        } else { b = move g }
+    }
+    let want = seen(mut b)
+    assert want.any({ x => x != 0 && x != 255 }) && seen(mut a) == want && a.gpu_refused() == ""
+}

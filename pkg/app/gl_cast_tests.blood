@@ -131,8 +131,8 @@ priv fn gl_said(mut c: Cdp, mut p: web.Page) -> Vec<Vec<u8>> needs { std.sys.Clo
     messages
 }
 /// A page whose script draws on the 100 by 60 canvas `c` once. `program(vs, fs)` links and uses.
-priv fn gl_once(mut c: Cdp, mut p: web.Page, how: str, script: str) {
-    p.record_canvases(gl_smooth(false))
+priv fn gl_once(mut c: Cdp, mut p: web.Page, how: str, script: str, window: bool = true) {
+    if window { p.record_canvases(gl_smooth(false)) }
     let _ = p.set_content("<!doctype html><style>body{margin:0;background:white}canvas{display:block}</style><canvas id=c width=100 height=60></canvas><script>const gl=c.getContext('webgl2',{antialias:false,${how}});function program(v,f){const p=gl.createProgram();[v,f].forEach((s,i)=>{const h=gl.createShader(i?gl.FRAGMENT_SHADER:gl.VERTEX_SHADER);gl.shaderSource(h,'#version 300 es\\n'+s);gl.compileShader(h);gl.attachShader(p,h)});gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));gl.useProgram(p);return p}function quad(){gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0)}${script}</script>", "https://example.test/")
     c.frames[0].commit_ns += 1
 }
@@ -396,6 +396,157 @@ test "the window shows a canvas where the painter puts it, with the same pixels"
             // Filters and edges differ by a little where it is scaled or turned.
             if off > most { dbg(style.clone()); dbg(off) }
             assert off <= most
+        }
+    }
+}
+
+// -- framebuffers ---------------------------------------------------------------------------------------------
+
+/// Before a script of `gl_full`: `shade(fs)` is a program that fills what is drawn on, `tex(format, w, h)` an empty texture,
+/// `on(t, depth)` a framebuffer on it, `fill()` a draw and `home(t)` goes back to the canvas to read `t`.
+priv const GL_FRAMES: str = """
+    const main=gl.getParameter(gl.CURRENT_PROGRAM);gl.getExtension('EXT_color_buffer_float');
+    const VS='layout(location=0) in vec2 a;uniform vec3 at;out vec2 v;void main(){v=a;gl_Position=vec4(a*(at.z==0.?1.:at.z)+at.xy,0.,1.);}';
+    function shade(fs,x,y,z){const p=program(VS,'precision highp float;in vec2 v;uniform sampler2D m;out vec4 o;'+fs);gl.uniform3f(gl.getUniformLocation(p,'at'),x||0,y||0,z||1);return p}
+    function tex(f,w,h){const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texStorage2D(gl.TEXTURE_2D,1,f,w,h);near(gl.TEXTURE_2D);return t}
+    function on(t,w,h,d,samples){const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.viewport(0,0,w,h);
+        if(t)gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+        if(samples){gl.bindRenderbuffer(gl.RENDERBUFFER,gl.createRenderbuffer());gl.renderbufferStorageMultisample(gl.RENDERBUFFER,samples,gl.RGBA8,w,h);gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.RENDERBUFFER,gl.getParameter(gl.RENDERBUFFER_BINDING))}
+        if(d){gl.bindRenderbuffer(gl.RENDERBUFFER,gl.createRenderbuffer());gl.renderbufferStorageMultisample(gl.RENDERBUFFER,samples||0,d,w,h);gl.framebufferRenderbuffer(gl.FRAMEBUFFER,d==gl.DEPTH24_STENCIL8?gl.DEPTH_STENCIL_ATTACHMENT:gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,gl.getParameter(gl.RENDERBUFFER_BINDING))}
+        return f}
+    function wipe(r,g,b,a){gl.clearColor(r,g,b,a);gl.clear(17664)}
+    function fill(){gl.drawArrays(gl.TRIANGLE_STRIP,0,4)}
+    function home(t){gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,100,60);gl.useProgram(main);gl.bindTexture(gl.TEXTURE_2D,t);gl.disable(gl.BLEND);gl.disable(gl.DEPTH_TEST);gl.disable(gl.STENCIL_TEST);gl.disable(gl.SCISSOR_TEST);gl.clearColor(0,0,0,0)}
+    """
+priv fn gl_on(script: str, fs: str = "uniform sampler2D m;void main(){o=vec4(texture(m,v*.5+.5).rgb,1.);}") -> str { gl_full(fs, "${GL_FRAMES}$script") }
+/// How many targets the frames among `messages` have.
+priv fn gl_targets(messages: [Vec<u8>]) -> u64 {
+    let n: u64 = 0
+    for m in messages { if compositor.decode(m) is .Ok(x) { if x.op is .Gl { id: _, op } { if op is .Frame(f) { n += f.targets.len() } } } }
+    n
+}
+
+test "framebuffers look the same on both" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        let ramp = "void main(){o=vec4(v*.5+.5,.3,1.);}"
+        for (name, script, most) in [
+            ("bytes", gl_on("const t=tex(gl.RGBA8,50,30);on(t,50,30);wipe(.2,.4,.6,1);shade('$ramp',.11,.21,.5);fill();home(t)"), 0u64)
+            ("a part of it", gl_on("const t=tex(gl.RGBA8,50,30);on(t,50,30);wipe(.2,.4,.6,1);gl.enable(gl.SCISSOR_TEST);gl.scissor(5,3,20,11);wipe(1,0,0,1);gl.scissor(30,9,60,60);shade('$ramp');fill();home(t)"), 0)
+            ("brighter than white", gl_on("const t=tex(gl.RGBA16F,50,30);on(t,50,30);wipe(3,-1,.5,1);shade('void main(){o=vec4(v*4.,2.,1.);}',.01,.02,.5);fill();home(t)", "uniform sampler2D m;void main(){vec4 x=texture(m,v*.5+.5);o=vec4(x.rgb*.2+.3,1.);}"), 0)
+            ("floats of 32 bits", gl_on("const t=tex(gl.RGBA32F,50,30);on(t,50,30);wipe(3,-1,.5,1);shade('void main(){o=vec4(v*4.,2.,1.);}',.01,.02,.5);fill();home(t)", "uniform sampler2D m;void main(){vec4 x=texture(m,v*.5+.5);o=vec4(x.rgb*.2+.3,1.);}"), 0)
+            ("sRGB", gl_on("const t=tex(gl.SRGB8_ALPHA8,50,30);on(t,50,30);wipe(.2,.4,.6,1);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);shade('void main(){o=vec4(v*.5+.5,.3,.5);}',.01,.02,.5);fill();home(t)"), 0)
+            ("without alpha", gl_on("const t=tex(gl.RGB8,50,30);on(t,50,30);wipe(.2,.4,.6,.1);gl.enable(gl.BLEND);gl.blendFunc(gl.DST_ALPHA,gl.ZERO);shade('void main(){o=vec4(v*.5+.5,.3,.2);}',.01,.02,.5);fill();home(t)", "uniform sampler2D m;void main(){vec4 x=texture(m,v*.5+.5);o=vec4(x.rgb*x.a,1.);}"), 0)
+            ("one channel", gl_on("const t=tex(gl.R8,50,30);on(t,50,30);wipe(.2,.4,.6,.1);shade('$ramp',.01,.02,.5);fill();home(t)", "uniform sampler2D m;void main(){o=texture(m,v*.5+.5);}"), 0)
+            ("depth", gl_on("const t=tex(gl.RGBA8,50,30);on(t,50,30,gl.DEPTH_COMPONENT24);gl.enable(gl.DEPTH_TEST);wipe(0,0,0,1);const p=program('layout(location=0) in vec2 a;uniform vec3 k;void main(){gl_Position=vec4(a*.6+k.xy,a.x*k.z,1.);}','precision highp float;uniform vec3 c;out vec4 o;void main(){o=vec4(c,1.);}');const K=gl.getUniformLocation(p,'k'),C=gl.getUniformLocation(p,'c');gl.uniform3f(K,.11,0,.9);gl.uniform3f(C,1,0,0);fill();gl.uniform3f(K,-.11,.2,-.7);gl.uniform3f(C,0,1,0);fill();home(t)"), 2)
+            ("stencil", gl_on("const t=tex(gl.RGBA8,50,30);on(t,50,30,gl.DEPTH24_STENCIL8);gl.enable(gl.STENCIL_TEST);gl.clearStencil(2);wipe(0,0,0,1);gl.stencilFunc(gl.ALWAYS,5,255);gl.stencilOp(gl.KEEP,gl.KEEP,gl.REPLACE);shade('$ramp',.01,.02,.5);fill();gl.stencilFunc(gl.EQUAL,2,255);shade('void main(){o=vec4(1.);}',.51,0,.6);fill();home(t)"), 0)
+            ("a depth that is read", gl_on("const t=tex(gl.RGBA8,50,30),d=tex(gl.DEPTH_COMPONENT24,50,30);on(t,50,30);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,d,0);gl.enable(gl.DEPTH_TEST);wipe(0,0,0,1);program('layout(location=0) in vec2 a;void main(){gl_Position=vec4(a*.6,a.x*.7,1.);}','precision highp float;out vec4 o;void main(){o=vec4(1.);}');fill();home(d)", "uniform sampler2D m;void main(){o=vec4(texture(m,v*.5+.5).rgb,1.);}"), 0)
+            // Nine blurs of a bloom, each on half of the last, added up on what they came from.
+            ("bloom", gl_on("const s=tex(gl.RGBA16F,100,60);for(const q of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,q,gl.LINEAR);on(s,100,60,gl.DEPTH_COMPONENT24);const S=gl.getParameter(gl.FRAMEBUFFER_BINDING);wipe(0,0,0,1);shade('void main(){o=vec4(6.,3.,1.,1.);}',.31,.11,.15);fill();let last=s;const all=[];for(let i=1;i<5;i++){const w=100>>i,h=60>>i;for(const q of ['vec2(1.,0.)','vec2(0.,1.)']){const t=tex(gl.RGBA16F,w,h);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);on(t,w,h);gl.clear(16384);gl.bindTexture(gl.TEXTURE_2D,last);shade('void main(){vec4 x=vec4(0.);for(int i=-3;i<4;i++)x+=texture(m,v*.5+.5+float(i)*'+q+'/vec2('+w+'.,'+h+'.));o=x/7.;}');fill();last=t}all.push(last)}gl.bindFramebuffer(gl.FRAMEBUFFER,S);gl.viewport(0,0,100,60);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);shade('void main(){o=texture(m,v*.5+.5);}');for(const t of all){gl.bindTexture(gl.TEXTURE_2D,t);fill()}home(s)", "uniform sampler2D m;void main(){vec3 x=texture(m,v*.5+.5).rgb;o=vec4(x/(x+1.),1.);}"), 0)
+            ("a face of a cube", gl_on("const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_CUBE_MAP,t);for(let i=0;i<6;i++)gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X+i,0,gl.RGBA,16,16,0,gl.RGBA,gl.UNSIGNED_BYTE,null);near(gl.TEXTURE_CUBE_MAP);for(let i=3;i<6;i++){on(null,16,16);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_CUBE_MAP_POSITIVE_X+i,t,0);wipe(i/6,0,0,1);shade('$ramp',.31,0,.4);fill()}home(null);gl.bindTexture(gl.TEXTURE_CUBE_MAP,t)", "uniform samplerCube m;void main(){o=texture(m,vec3(v,1.1));}"), 600)
+            ("a layer of an array", gl_on("const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,t);gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,gl.RGBA8,50,30,3);near(gl.TEXTURE_2D_ARRAY);for(let i=0;i<2;i++){on(null,50,30);gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,t,0,i+1);wipe(i/2,.2,0,1);shade('$ramp',.31,0,.4);fill()}home(null);gl.bindTexture(gl.TEXTURE_2D_ARRAY,t)", "uniform sampler2DArray m;void main(){o=texture(m,vec3(v.x*.5+.5,v.y*.5+.5,v.x>0.?1.:v.y>0.?2.:0.));}"), 0)
+            ("a smaller level", gl_on("const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texStorage2D(gl.TEXTURE_2D,3,gl.RGBA8,64,32);near(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST_MIPMAP_NEAREST);on(null,32,16);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,1);wipe(0,.2,0,1);shade('$ramp',.31,0,.4);fill();home(t)", "uniform sampler2D m;void main(){o=textureLod(m,v*.5+.5,1.);}"), 2000)
+            ("a copy", gl_on("const s=tex(gl.RGBA8,50,30),t=tex(gl.RGBA16F,50,30);const a=on(s,50,30);wipe(.2,.4,.6,1);shade('$ramp',.01,.02,.5);fill();const b=on(t,50,30);wipe(1,0,0,1);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,a);gl.blitFramebuffer(0,0,50,30,0,0,50,30,16384,gl.NEAREST);gl.blitFramebuffer(0,0,50,30,45,2,5,28,16384,gl.LINEAR);gl.blitFramebuffer(-9,-9,20,20,10,10,30,25,16384,gl.NEAREST);home(t)"), 0)
+            ("a depth that is copied", gl_on("const s=tex(gl.RGBA8,50,30),t=tex(gl.RGBA8,50,30);gl.enable(gl.DEPTH_TEST);const a=on(s,50,30,gl.DEPTH_COMPONENT24);wipe(0,0,0,1);const p=program('layout(location=0) in vec2 a;uniform float k;void main(){gl_Position=vec4(a*k,k*.4+a.x*.33,1.);}','precision highp float;uniform float k;out vec4 o;void main(){o=vec4(k,1.,0.,1.);}');const K=gl.getUniformLocation(p,'k');gl.uniform1f(K,.6);fill();const b=on(t,50,30,gl.DEPTH_COMPONENT24);wipe(0,0,1,1);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,a);gl.blitFramebuffer(0,0,50,30,0,0,50,30,256,gl.NEAREST);gl.uniform1f(K,-.8);fill();home(t)"), 2)
+            // Its edges are between pixels, and here they have one sample: 80 texels around it, four pixels each, in red and green.
+            ("samples that are resolved", gl_on("const t=tex(gl.RGBA8,50,30);const a=on(null,50,30,gl.DEPTH_COMPONENT24,4);gl.enable(gl.DEPTH_TEST);wipe(0,0,0,1);shade('void main(){o=vec4(1.,.5,0.,1.);}',.013,.017,.5);fill();const b=on(t,50,30);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,a);gl.blitFramebuffer(0,0,50,30,0,0,50,30,16384,gl.NEAREST);home(t)"), 640)
+            // What is in the texture already, and a picture that is drawn on twice while the canvas looks.
+            ("on top of a picture", gl_on("const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,16,16,0,gl.RGBA,gl.UNSIGNED_BYTE,noise(1024));near(gl.TEXTURE_2D);on(t,16,16);shade('$ramp',.01,.02,.5);fill();home(t)"), 0)
+            ("in between", gl_on("const t=tex(gl.RGBA8,50,30);const f=on(t,50,30);wipe(.2,.4,.6,1);home(t);gl.clear(16640);gl.enable(gl.SCISSOR_TEST);gl.scissor(0,0,40,60);fill();gl.disable(gl.SCISSOR_TEST);gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.viewport(0,0,50,30);wipe(1,0,0,1);home(t);gl.clear=()=>{gl.enable(gl.SCISSOR_TEST);gl.scissor(50,0,50,60)}"), 0)
+        ] {
+            let p = layer_page(net.Handle.offline()?, "<p>")
+            defer p.close()
+            let c = layer_cdp()
+            gl_once(mut c, mut p, "", script)
+            let failed = p.evaluate("gl.getError()")?
+            if failed != "0" { dbg(name.clone()); dbg(failed) }
+            let messages = gl_said(mut c, mut p)
+            let r = receiver()
+            receive_all(mut r, messages)
+            for why in p.gpu_misses() { dbg((name.clone(), why.clone())) }
+            // All of it went to the GPU.
+            if gl_targets(messages) == 0 || gl_caught(mut p) != 0 { dbg((name.clone(), gl_targets(messages))) }
+            assert r.c.canvases.len() == 1 && gl_caught(mut p) == 0 && p.gpu_misses().is_empty() && gl_targets(messages) != 0
+            let s = compositor.Screen.open()
+            defer s.close()
+            let got = on_screen(mut s, messages, 400, 300, std.perf.now_ns())
+            if !s.failed.is_empty() { dbg(name.clone()) }
+            assert s.failed.is_empty()
+            p.host.enter(p.top)
+            p.prepare_canvases()
+            let want = plain_shot(mut p, base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, []).px
+            let off = apart(got, want, 2)
+            if off > most { dbg((name.clone(), off)) }
+            assert off <= most
+            assert apart(want, Vec.filled(want.len(), 255u8), 2) > 40
+        }
+    }
+}
+
+/// Three textures with framebuffers that a page does anything with, `step(seed)`, before the canvas shows them side by side.
+priv const GL_ANYTHING: str = """
+    ${GL_FRAMES}
+    const S=[[gl.RGBA8,50,30,gl.DEPTH24_STENCIL8],[gl.RGBA16F,50,30,gl.DEPTH_COMPONENT24],[gl.RGB8,32,16,gl.DEPTH_COMPONENT16]];
+    const T=S.map(s=>tex(s[0],s[1],s[2])),F=S.map((s,i)=>{const f=on(T[i],s[1],s[2],s[3]);gl.clearColor(0,0,0,1);gl.clear(17664);return f});
+    const VS2='layout(location=0) in vec2 a;uniform vec4 at;out vec2 v;void main(){v=a*.5+.5;gl_Position=vec4(a*at.z+at.xy,at.w,1.);}';
+    const look=program(VS2,'precision highp float;in vec2 v;uniform sampler2D m;uniform vec4 c;out vec4 o;void main(){o=texture(m,v)*c+vec4(0.,0.,0.,.25);}');
+    const A=gl.getUniformLocation(look,'at'),C=gl.getUniformLocation(look,'c');
+    let turn=0;
+    function step(seed){
+        let x=seed;const r=n=>{x=(x*1103515245+12345)%2147483648;return Math.floor(x/65536)%n};
+        gl.useProgram(look);let to=r(3);const go=i=>{to=i;gl.bindFramebuffer(gl.FRAMEBUFFER,F[i]);gl.viewport(0,0,S[i][1],S[i][2])};go(to);
+        for(let k=0;k<14;k++){const q=r(20);
+            if(q<4)go(r(3));
+            else if(q==4||q==5){gl.clearColor(r(5)/4,r(5)/4,r(5)/4,1);gl.clear([16384,16640,17664][r(3)])}
+            else if(q==6){gl.enable(gl.SCISSOR_TEST);gl.scissor(r(20),r(10),9+r(30),5+r(20))}
+            else if(q==7){r(2)?gl.enable(gl.BLEND):gl.disable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,[gl.ONE,gl.ONE_MINUS_SRC_ALPHA][r(2)])}
+            else if(q==8)r(2)?gl.enable(gl.DEPTH_TEST):gl.disable(gl.DEPTH_TEST);
+            else if(q==9){const i=r(3);if(i!=to){gl.disable(gl.SCISSOR_TEST);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,F[i]);gl.blitFramebuffer(0,0,S[i][1],S[i][2],r(9),r(9),20+r(9),14,16384,gl.NEAREST);go(to)}}
+            else if(q==10&&r(4)==0){const i=r(2);gl.bindTexture(gl.TEXTURE_2D,T[i]);i?gl.texSubImage2D(gl.TEXTURE_2D,0,3,2,8,8,gl.RGBA,gl.FLOAT,new Float32Array(256).fill(r(5)/4)):gl.texSubImage2D(gl.TEXTURE_2D,0,3,2,8,8,gl.RGBA,gl.UNSIGNED_BYTE,noise(256))}
+            else if(q==11&&r(6)==0){const b=new Uint8Array(4);if(to!=1)gl.readPixels(5,5,1,1,gl.RGBA,gl.UNSIGNED_BYTE,b)}
+            else if(q==12&&r(3)==0){gl.deleteTexture(T[to]);T[to]=tex(S[to][0],S[to][1],S[to][2]);gl.bindFramebuffer(gl.FRAMEBUFFER,F[to]);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,T[to],0)}
+            else{gl.bindTexture(gl.TEXTURE_2D,T[(to+1+r(2))%3]);gl.uniform4f(A,(r(9)-4)/8+.003,(r(9)-4)/8+.007,(1+r(4))/4,(r(9)-4)/5+(turn++%60)*.003);gl.uniform4f(C,r(5)/4,r(5)/4,r(5)/4,r(5)/4);fill()}
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,100,60);for(const c of [gl.BLEND,gl.DEPTH_TEST,gl.SCISSOR_TEST])gl.disable(c);
+        gl.clearColor(0,0,0,1);gl.clear(16640);gl.uniform4f(C,1,1,1,1);
+        for(let i=0;i<3;i++){gl.viewport(i*33,0,32,i==2?32:60);gl.bindTexture(gl.TEXTURE_2D,T[i]);gl.uniform4f(A,0,0,1,0);fill()}
+    }
+    """
+
+test "frame after frame of anything on framebuffers looks as it does without a GPU" (seed: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        let script = gl_full("void main(){o=vec4(1.);}", GL_ANYTHING)
+        let p = layer_page(net.Handle.offline()?, "<p>")
+        defer p.close()
+        let c = layer_cdp()
+        gl_once(mut c, mut p, "", script)
+        // The same without a window: all of it is drawn at once, here.
+        let q = layer_page(net.Handle.offline()?, "<p>")
+        defer q.close()
+        let d = layer_cdp()
+        gl_once(mut d, mut q, "", script, false)
+        let s = compositor.Screen.open()
+        defer s.close()
+        for round in 0u64..10 {
+            let _ = p.evaluate("step(${seed * 1000 + round * 7 + 1})")?
+            let _ = q.evaluate("step(${seed * 1000 + round * 7 + 1})")?
+            assert (p.evaluate("gl.getError()")?) == (q.evaluate("gl.getError()")?)
+            // A window that has lost everything gets it again.
+            if round == 6 && seed % 2 == 0 {
+                let _ = trim_memory(mut c, mut p)
+                let _ = cast_command(mut c, 1, "Page.startScreencast", std.json.Value.parse("{\"bloodscapeLayers\":true,\"bloodscapeEpoch\":${round + 2}}") ?? .Null)?
+            }
+            let got = on_screen(mut s, gl_said(mut c, mut p), 400, 300, std.perf.now_ns())
+            assert s.failed.is_empty() && p.gpu_misses().is_empty()
+            q.host.enter(q.top)
+            q.host.ensure_layout()
+            q.prepare_canvases()
+            let want = plain_shot(mut q, base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, []).px
+            let off = apart(got, want, 3)
+            // Where an edge or a depth runs through the middle of a pixel. Each texel of the small one is twelve bytes here.
+            if off > 60 { dbg((seed, round, off)) }
+            assert off <= 60
         }
     }
 }

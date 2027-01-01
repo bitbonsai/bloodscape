@@ -2,8 +2,10 @@
 /// the canvas since it was last blank, so the GPU can make the picture from it whenever it is asked to, and so can the
 /// rasterizer here, once somebody reads the pixels.
 ///
-/// Only the canvas's own buffer is logged. Framebuffers are always drawn here, and what comes out of them reaches the
-/// GPU as a texture. What the GPU can't do ends the log for good: `Context.fall_back`.
+/// Framebuffers are logged in the same list, in the order of the page, so a picture that one draw makes is there for the
+/// next without coming back here. Their steps outlive the canvas's frame: they stay for as long as somebody could still see
+/// what they drew (`Context.sweep`). What the GPU can't do on a framebuffer is done here after all that was logged, and
+/// ends up in a texture that the GPU gets. What it can't do on the canvas ends the log for good: `Context.fall_back`.
 namespace webgl
 
 priv const LOG_STEPS: u64 = 4096
@@ -13,7 +15,22 @@ priv const LOG_UNSEEN: u64 = 256
 /// Old contents that logged draws still need.
 priv const LOG_KEPT: u64 = 67_108_864
 /// Buffers and textures of one canvas in the window, which stops a page at more.
-priv const LOG_SENT: u64 = 100_663_296
+priv const LOG_SENT: u64 = 167_772_160
+/// Frames of the canvas that one picture may be made of. A page that draws on top of its old pictures for ever needs one
+/// more with each, and all of them if somebody reads here.
+priv const LOG_LAYERS: u32 = 8
+/// Steps of old frames that may stay, for pictures that were drawn once.
+priv const LOG_HELD: u64 = 1024
+/// Steps after which a page that leaves its canvas alone has its framebuffers looked through.
+priv const LOG_SWEEP: u64 = 512
+/// Textures that the page has deleted and logged draws still need.
+priv const LOG_MOVED: u64 = 268_435_456
+/// How often somebody here may ask for a picture the GPU has before it is drawn here from then on.
+priv const LOG_ASKED: u32 = 2
+/// All that a clear can name: colour, depth and stencil.
+priv const PLANES: [u32;3] = [16384,256,1024]
+/// As in the window, for one of its clears.
+priv const LOG_BLANK: u32 = 64
 priv const LOG_SLOTS: u64 = 1024
 /// A buffer or one level of a texture has to fit a message.
 priv const LOG_LEVEL: u64 = 33_000_000
@@ -30,13 +47,48 @@ pub const GPU_STATE: u64 = 45
 
 /// A buffer or texture as a draw saw it.
 @derive(Copy, Eq)
-priv struct Used { texture: bool, id: u32, version: u64 }
+priv struct Used { texture: bool, id: u32, version: u64, render: bool = false }
+/// What a step on a framebuffer draws on. No width: the canvas.
+@derive(Copy)
+priv struct Surface {
+    w: u32 = 0
+    h: u32 = 0
+    frame: Frame = Frame {}
+    color: Used = Used { texture:false,id:0,version:0 }
+    /// Brings the stencil along.
+    depth: Used = Used { texture:false,id:0,version:0 }
+    format: Format = Format {}
+    deep: bool = false
+    stencil: bool = false
+    /// The planes it draws on, those it covers so that nothing older is left, and those it looks at.
+    writes: u32 = 0
+    fills: u32 = 0
+    reads: u32 = 0
+}
+/// One plane of one picture of a texture or renderbuffer.
+@derive(Copy, Eq)
+priv struct Place { of: Used, key: u32, layer: u32, plane: u32 }
+/// `blitFramebuffer`.
+@derive(Copy)
+priv struct Blit {
+    mask: u32 = 0
+    from: Surface = Surface {}
+    src: [f32;4] = [0.0;4]
+    dst: [i32;4] = [0;4]
+    linear: bool = false
+}
 /// `id` is what the GPU reads, 0 for black. `bound` is what the page had bound, which may be incomplete.
 @derive(Copy)
 priv struct Look { vertex: bool, index: u32, id: u32, bound: u32, with: Sampler, shadow: bool = false, fetch: bool = false }
 priv struct Step {
     /// What `clear` clears, 0 for a draw.
     clear: u32 = 0
+    on: Surface = Surface {}
+    blit: Blit = Blit {}
+    /// Vertices, and indices that the window makes for it.
+    costs: [u64;2] = [0;2]
+    /// `Log.turn` when it was logged.
+    turn: u64 = 0
     state: State
     program: u32 = 0
     vao: Vao = Vao {}
@@ -56,10 +108,10 @@ priv struct Step {
     looks: Vec<Look> = []
 }
 /// What a buffer or texture was before it changed.
-priv struct Kept { of: Used, buffer: Buffer = Buffer {}, texture: Texture = Texture {} }
+priv struct Kept { of: Used, buffer: Buffer = Buffer {}, texture: Texture = Texture {}, render: Renderbuffer = Renderbuffer {}, bytes: u64 = 0, moved: bool = false }
 /// A place for a buffer or texture in the window. No id: free.
 @derive(Copy)
-priv struct Slot { id: u32 = 0, version: u64 = 0, bytes: u64 = 0, pass: u64 = 0 }
+priv struct Slot { id: u32 = 0, version: u64 = 0, bytes: u64 = 0, pass: u64 = 0, transient: bool = false }
 
 priv struct Log {
     on: bool = false
@@ -77,6 +129,16 @@ priv struct Log {
     vertices: u64 = 0
     indices: u64 = 0
     kept_bytes: u64 = 0
+    moved_bytes: u64 = 0
+    /// How many of the steps draw on framebuffers, and how many steps there were after the last `sweep`.
+    frames: u64 = 0
+    swept: u64 = 0
+    /// Goes up when the canvas begins anew.
+    turn: u64 = 0
+    /// The canvas has read a picture that was then drawn on again, so its steps and those of framebuffers can't be sorted.
+    split: bool = false
+    /// Why the last draw on a framebuffer that wasn't logged wasn't, for tests.
+    missed: str = ""
     /// Goes up with each new log, so that a buffer knows if this one needs it.
     run: u64 = 1
     /// Steps the CPU's target has too, and whether that was made blank before them.
@@ -101,6 +163,7 @@ priv struct Log {
     lent: u64 = 0
     buffers: Vec<Slot> = []
     textures: Vec<Slot> = []
+    renders: Vec<Slot> = []
     pass: u64 = 0
 }
 
@@ -125,19 +188,29 @@ pub fn Context.gpu_ready(g: Context) -> bool { g.log.on && g.log.blank && !g.los
 /// Why the GPU can't have this canvas, "" when it can.
 pub fn Context.gpu_refused(g: Context) -> view str from { g } { g.log.why }
 /// Whether the window hasn't got everything yet.
-pub fn Context.gpu_waits(g: Context) -> bool { g.gpu_ready() && (!g.log.began || g.log.sent < g.log.steps.len()) }
+pub fn Context.gpu_waits(g: Context) -> bool { g.gpu_ready() && (!g.log.began || g.canvas_since(g.log.sent)) }
+/// Whether the window has to keep the samples and the depth of the canvas within a frame.
+pub fn Context.splits(g: Context) -> bool { g.log.split }
+/// Whether the canvas has been drawn on since step `from`. Framebuffers alone change nothing that is seen.
+priv fn Context.canvas_since(g: Context, from: u64) -> bool {
+    let k = g.log.steps.len()
+    while k > from { k -= 1; if g.log.steps[k].on.w == 0 { return true } }
+    false
+}
 /// Whether pixels read now would be old ones.
 pub fn Context.behind(g: Context) -> bool { g.log.lent != g.log.changes && g.undrawn() }
 /// Whether the CPU hasn't drawn all of the log itself.
-priv fn Context.undrawn(g: Context) -> bool { g.log.on && g.log.blank && (!g.log.based || g.log.done < g.log.steps.len()) }
+priv fn Context.undrawn(g: Context) -> bool { g.log.on && g.log.blank && (!g.log.based || g.canvas_since(g.log.done)) }
 /// The canvas as the GPU has drawn it, for a page without a window: rows of RGBA, the bottom one first. They stand until
 /// something changes. Then, or when a script reads pixels, the CPU draws the whole log, which has more than colours.
 pub fn Context.take_pixels(mut g: Context, move pixels: Vec<u8>) -> bool {
     if !g.gpu_ready() || pixels.len() != g.target.color.len() { return false }
+    // Framebuffers have moved on here, so what was drawn on the canvas before that can't be drawn again.
+    if g.log.frames != 0 { for k in 0..g.log.done { if g.log.steps[k].on.w == 0 { return false } } }
     g.target.color = move pixels
     g.target.dirty = true
     g.log.based = false
-    g.log.done = 0
+    if g.log.frames == 0 { g.log.done = 0 }
     // Changes begin at one, as making a canvas is one.
     g.log.lent = g.log.changes
     true
@@ -154,6 +227,7 @@ pub fn Context.fall_back(mut g: Context, why: str) {
     replay(mut g,serial_draw)
     g.log.on = false
     g.log.why = base.own(why)
+    g.drop_steps()
     g.wipe()
     g.log.blank = false
     g.log.based = true
@@ -163,17 +237,30 @@ pub fn Context.fall_back(mut g: Context, why: str) {
 
 // -- the log --------------------------------------------------------------------------------------------------
 
-/// The canvas is blank now, whatever was logged.
-priv fn Context.wipe(mut g: Context) {
+priv fn Context.drop_steps(mut g: Context) {
     g.log.steps.clear()
     g.log.kept.clear()
     g.log.words = 0
     g.log.vertices = 0
     g.log.indices = 0
     g.log.kept_bytes = 0
+    g.log.moved_bytes = 0
+    g.log.frames = 0
+    g.log.swept = 0
     g.log.run += 1
     g.log.done = 0
     g.log.sent = 0
+}
+/// The canvas is blank now, whatever was logged.
+priv fn Context.wipe(mut g: Context) {
+    if g.log.frames == 0 { g.drop_steps() } else {
+        g.sweep(false)
+        let old: u64 = 0
+        for s in g.log.steps { if s.turn < g.log.turn { old += 1 } }
+        let piled = g.piled()
+        if !piled.is_empty() || old > LOG_HELD { g.take_over(piled) }
+    }
+    g.log.turn += 1
     g.log.began = false
     g.log.shown = false
     g.log.deep = false
@@ -181,6 +268,7 @@ priv fn Context.wipe(mut g: Context) {
     g.log.clears = false
     g.log.blank = true
     g.log.based = false
+    g.log.since = std.perf.now_ns()
 }
 fn Context.resized(mut g: Context) {
     g.wipe()
@@ -204,7 +292,11 @@ fn Context.logs_clear(mut g: Context, s: State, mask: u32) -> bool {
     let stencil = g.settings.stencil && (mask & 1024) != 0
     let all = r == [0,0,g.target.w.to_i32(),g.target.h.to_i32()] && (mask & 16384) != 0 && s.rgba[0] && s.rgba[1] && s.rgba[2]
         && (s.rgba[3] || g.target.opaque) && (depth || !g.log.deep) && ((stencil && s.front.write == 255) || !g.log.stenciled)
-    if all { g.wipe(); g.log.clears = true } else if !g.log.blank { return false }
+    if all { g.wipe(); g.log.clears = true } else if !g.log.blank {
+        if depth && s.clear_z != 1.0 { g.log.deep = true }
+        if stencil && s.clear_s != 0 { g.log.stenciled = true }
+        return false
+    }
     let planes = (mask & 16384) | (if depth { 256u32 } else { 0u32 }) | (if stencil { 1024u32 } else { 0u32 })
     if planes == 0 { return true }
     if g.log.steps.len() >= LOG_STEPS { g.fall_back("too many steps"); return false }
@@ -283,18 +375,27 @@ fn Context.logs_draw(mut g: Context, args: DrawArgs) -> Option<Reply> {
     // Nothing gets to the canvas.
     if g.state.discard { return .None }
     g.next_frame()
-    if !g.log.blank { return .None }
+    if !g.log.blank {
+        if g.state.depth && g.state.write_z { g.log.deep = true }
+        if g.state.stencil { g.log.stenciled = true }
+        return .None
+    }
     let src = match source_of(mut g,args) { .Ok(s) => s, .Err(code) => return .Some(error(mut g,code)) }
     let code = g.draw_error(src)
     if code != 0 { return .Some(error(mut g,code)) }
     if src.count == 0 || src.instances == 0 { return .Some(.Void) }
     if src.mode >= 4 && g.state.cull && g.state.face == 1032 { return .Some(.Void) }
-    let why = g.log_step(src,args)
+    // The last step of an effect covers the canvas as a clear would.
+    if !g.log.stenciled && g.canvas_since(0) && g.translated(g.program) == "" {
+        let over = g.covers(src,g.target.w,g.target.h,if g.target.opaque { 3 } else { 4 },g.settings.depth)
+        if (over & 16384) != 0 && ((over & 256) != 0 || !g.log.deep) { g.wipe() }
+    }
+    let why = g.log_step(src,args,Surface {})
     if why != "" { g.fall_back(why); return .None }
     .Some(.Void)
 }
-/// Gives the reason when the GPU can't do it.
-priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
+/// Gives the reason when the GPU can't do it. `on` is the framebuffer, or nothing for the canvas.
+priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs, on: Surface) -> str {
     let stream = g.streams[g.feedback]
     if stream.active && !stream.paused { return "transform feedback" }
     if g.counters.occlusion != 0 { return "an occlusion query" }
@@ -304,8 +405,8 @@ priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
     if why != "" { return why }
     let .Some(m) = std.mem.replace(mut g.programs[id].msl,.None) else { return "no program" }
     let s = Step { state:g.state,program:id,vao:src.vao,generic:src.generic,whole:src.whole,units:g.tex.units,args,
-        count:src.count,first:src.first,index:src.index,instances:src.instances }
-    let height = g.target.h
+        count:src.count,first:src.first,index:src.index,instances:src.instances,on }
+    let height = if on.w != 0 { on.h } else { g.target.h }
     let flat = m.flat
     if !g.msl_uniforms(id,m,height,mut s.words) { why = "uniforms without a buffer" }
     for a in m.attributes { if src.vao.attrs[a.location].enabled && g.buffers[src.vao.attrs[a.location].buffer].data.len() > LOG_LEVEL { why = "a buffer that is too large" } }
@@ -329,6 +430,7 @@ priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
             tex = 0
         }
         if tex != 0 {
+            if on.w != 0 && ((on.color.texture && on.color.id == tex) || (on.depth.texture && on.depth.id == tex)) { why = "a texture that is drawn on and read at once" }
             let unfit = texture_unfit(from,t,with)
             if unfit != "" { why = unfit }
             if t.shadow && first_level(from).format.depth == 32 { s.words[4] = s.words[4] | t.place() }
@@ -338,21 +440,420 @@ priv fn Context.log_step(mut g: Context, src: Source, args: DrawArgs) -> str {
     }
     g.programs[id].msl = .Some(move m)
     if why != "" { return why }
-    g.log.words += s.words.len()
-    g.log.vertices += src.count.to_u64()*src.instances.to_u64()
+    s.costs = [src.count.to_u64()*src.instances.to_u64(),0]
     // The window makes lists of these: up to three indices for each.
-    if src.index == 1 || src.mode == 2 || src.mode == 6 || (flat && src.mode != 0) { g.log.indices += src.count.to_u64()*3 }
-    if g.log.steps.len() >= LOG_STEPS || g.log.words > LOG_WORDS || g.log.vertices > LOG_VERTICES || g.log.indices > LOG_INDICES { return "too many steps" }
-    for u in s.uses { if u.texture { g.tex.textures[u.id].used_in = g.log.run } else { g.buffers[u.id].used_in = g.log.run } }
-    for u in s.holds { g.tex.textures[u.id].used_in = g.log.run }
-    g.programs[id].used_in = g.log.run
-    if g.state.depth && g.state.write_z { g.log.deep = true }
-    if g.state.stencil { g.log.stenciled = true }
-    if g.log.steps.is_empty() { g.log.since = std.perf.now_ns() }
-    g.log.steps.push(move s)
-    g.log.changes += 1
+    if src.index == 1 || src.mode == 2 || src.mode == 6 || (flat && src.mode != 0) { s.costs[1] = src.count.to_u64()*3 }
+    if g.log.steps.len() >= LOG_STEPS || g.log.words+s.words.len() > LOG_WORDS || g.log.vertices+s.costs[0] > LOG_VERTICES || g.log.indices+s.costs[1] > LOG_INDICES { return "too many steps" }
+    if on.w == 0 {
+        if g.state.depth && g.state.write_z { g.log.deep = true }
+        if g.state.stencil { g.log.stenciled = true }
+        g.log.changes += 1
+    }
+    g.put_step(move s)
     ""
 }
+priv fn Context.put_step(mut g: Context, move s: Step) {
+    g.log.words += s.words.len()
+    g.log.vertices += s.costs[0]
+    g.log.indices += s.costs[1]
+    mark_step(mut g,s)
+    if s.on.w != 0 {
+        g.log.frames += 1
+        for u in [s.on.color,s.on.depth] { if u.render { g.frames.rb[u.id].known = g.frames.rb[u.id].known | s.on.fills } }
+        // Steps of the canvas that have been shown are gone with the next one.
+        if !g.log.split && (g.settings.preserve || !g.log.shown) {
+            for k in 0..g.log.steps.len() {
+                let old: view Step = g.log.steps[k]
+                if old.on.w == 0 && old.uses.any({ u => u == s.on.color || u == s.on.depth }) { g.log.split = true; break }
+            }
+        }
+    }
+    if g.log.steps.is_empty() { g.log.since = std.perf.now_ns() }
+    s.turn = g.log.turn
+    g.log.steps.push(move s)
+}
+/// Notes in everything a step needs that this log has it.
+priv fn mark_step(mut g: Context, s: Step) {
+    for u in s.uses { g.mark(u,false) }
+    for u in s.holds { g.mark(u,false) }
+    for u in [s.blit.from.color,s.blit.from.depth] { g.mark(u,false) }
+    for u in [s.on.color,s.on.depth] { g.mark(u,true) }
+    if s.program != 0 { g.programs[s.program].used_in = g.log.run }
+}
+priv fn Context.mark(mut g: Context, u: Used, drawn: bool) {
+    if u.id == 0 || !g.current(u) { return }
+    let run = g.log.run
+    if u.render {
+        g.frames.rb[u.id].used_in = run
+        if drawn { g.frames.rb[u.id].drawn_in = run }
+    } else if u.texture {
+        g.tex.textures[u.id].used_in = run
+        if drawn { g.tex.textures[u.id].drawn_in = run }
+    } else { g.buffers[u.id].used_in = run }
+}
+/// Whether that is still what it was.
+priv fn Context.current(g: Context, u: Used) -> bool {
+    u.version == (if u.render { g.frames.rb[u.id].version } else if u.texture { g.tex.textures[u.id].version } else { g.buffers[u.id].version })
+}
+/// Whether the log has steps that draw on it.
+priv fn Context.drawn(g: Context, u: Used) -> bool {
+    g.log.on && u.id != 0 && g.log.frames != 0 && g.log.run == (if u.render { g.frames.rb[u.id].drawn_in } else if u.texture { g.tex.textures[u.id].drawn_in } else { 0 })
+}
+
+// -- framebuffers ---------------------------------------------------------------------------------------------
+
+/// Looks up what framebuffer `id` draws on. Gives the reason when the GPU can't draw on that.
+priv fn Context.surface_of(g: Context, id: u32, mut on: Surface) -> str {
+    let f = g.frames.fb[id]
+    if f.color.id == 0 { return "no colour" }
+    let (w,h) = dimensions(g,f.color,0)
+    on.w = w
+    on.h = h
+    on.frame = f
+    let samples: u32 = 1
+    if f.color.kind == TEXTURE {
+        let t: view Texture = g.tex.textures[f.color.id]
+        let why = undrawable(t,f.color)
+        if why != "" { return why }
+        on.format = t.levels[f.color.key].format
+        on.color = Used { texture:true,id:f.color.id,version:t.version }
+    } else {
+        let r: view Renderbuffer = g.frames.rb[f.color.id]
+        if r.asked >= LOG_ASKED { return "a picture that is read here" }
+        on.format = r.target.format
+        on.color = Used { texture:false,render:true,id:f.color.id,version:r.version }
+        samples = gpu_samples(r)
+    }
+    if on.format.store > 2 { return "integers" }
+    if w.to_u64()*h.to_u64()*texel_bytes(gpu_format(on.format)) > LOG_LEVEL { return "a picture that is too large" }
+    let deep: u32 = 1
+    if f.depth.id != 0 {
+        on.deep = true
+        if f.depth.kind == TEXTURE {
+            let t: view Texture = g.tex.textures[f.depth.id]
+            let why = undrawable(t,f.depth)
+            if why != "" { return why }
+            if t.levels[f.depth.key].format.stencil { return "a depth texture with a stencil" }
+            on.depth = Used { texture:true,id:f.depth.id,version:t.version }
+        } else {
+            let r: view Renderbuffer = g.frames.rb[f.depth.id]
+            if r.asked >= LOG_ASKED { return "a depth that is read here" }
+            on.depth = Used { texture:false,render:true,id:f.depth.id,version:r.version }
+            deep = gpu_samples(r)
+        }
+        if deep != samples { return "samples of two kinds" }
+    }
+    if f.stencil.id != 0 {
+        if f.stencil.kind != RENDERBUFFER || f.depth.kind != RENDERBUFFER || f.stencil.id != f.depth.id { return "a stencil of its own" }
+        on.stencil = true
+    }
+    ""
+}
+priv fn undrawable(t: Texture, a: Attachment) -> str {
+    if t.asked >= LOG_ASKED { return "a picture that is read here" }
+    if t.target == 32879 { return "a volume" }
+    if a.level < t.base_level || a.level-t.base_level >= t.chain { return "a level that the texture doesn't have" }
+    let l: view Level = t.levels[a.key]
+    if t.target == 34067 && l.w != l.h { return "a cube that isn't square" }
+    ""
+}
+/// The window has one or four, and floats are never smoothed.
+priv fn gpu_samples(r: Renderbuffer) -> u32 { if r.samples > 1 && r.target.format.store != 1 { 4 } else { 1 } }
+
+/// Whether framebuffers are logged now. The steps of one are of no use without those of the canvas.
+priv fn Context.logs_frames(mut g: Context) -> bool {
+    if !g.log.on || !g.log.blank || g.lost { return false }
+    if g.log.frames != 0 && g.log.steps.len() >= g.log.swept+LOG_SWEEP { g.sweep(true) }
+    true
+}
+/// Whether the GPU has, or gets with the log, what a step needs of the renderbuffers it draws on. Their texels can't be sent.
+priv fn Context.knows(g: Context, on: Surface) -> bool {
+    let needs = (on.writes | on.reads) & ~on.fills
+    for u in [on.color,on.depth] {
+        if !u.render { continue }
+        let mine = needs & (if u == on.color { 16384u32 } else { 1280u32 })
+        if (mine & ~g.frames.rb[u.id].known) != 0 { return false }
+    }
+    true
+}
+priv fn whole_mask(rgba: [bool;4], channels: u32) -> bool {
+    for j in 0u32..channels { if !rgba[j] { return false } }
+    true
+}
+priv fn some_mask(rgba: [bool;4], channels: u32) -> bool {
+    for j in 0u32..channels { if rgba[j] { return true } }
+    false
+}
+
+/// True when a clear of framebuffer `id` needn't be done here.
+fn Context.logs_frame_clear(mut g: Context, id: u32, s: State, mask: u32) -> bool {
+    if !g.logs_frames() { return false }
+    let on = Surface {}
+    g.log.missed = g.surface_of(id,mut on)
+    if g.log.missed != "" { return false }
+    let r = clip_rect(Target { w:on.w,h:on.h },s)
+    if r[0] >= r[2] || r[1] >= r[3] { return true }
+    let n = on.format.channels
+    let color = (mask & 16384) != 0 && some_mask(s.rgba,n)
+    let depth = on.deep && (mask & 256) != 0 && s.write_z
+    let stencil = on.stencil && (mask & 1024) != 0 && s.front.write != 0
+    if color && !s.clear.all({ x => x.is_finite() }) { g.log.missed = "a clear to infinity"; return false }
+    on.writes = (if color { 16384u32 } else { 0u32 }) | (if depth { 256u32 } else { 0u32 }) | (if stencil { 1024u32 } else { 0u32 })
+    if on.writes == 0 { return true }
+    if r == [0,0,on.w.to_i32(),on.h.to_i32()] {
+        on.fills = (if color && whole_mask(s.rgba,n) { 16384u32 } else { 0u32 }) | (on.writes & 256) | (if stencil && s.front.write == 255 { 1024u32 } else { 0u32 })
+    }
+    if !g.knows(on) { g.log.missed = "a renderbuffer that was drawn here"; return false }
+    if g.log.steps.len() >= LOG_STEPS { g.log.missed = "too many steps"; return false }
+    g.put_step(Step { clear:on.writes,state:s,on })
+    true
+}
+
+/// Logs a draw on framebuffer `id`. `None` when it has to be done here.
+fn Context.logs_frame_draw(mut g: Context, id: u32, args: DrawArgs) -> Option<Reply> {
+    if g.state.discard || !g.logs_frames() { return .None }
+    let on = Surface {}
+    g.log.missed = g.surface_of(id,mut on)
+    if g.log.missed != "" { return .None }
+    let src = match source_of(mut g,args) { .Ok(s) => s, .Err(code) => return .Some(error(mut g,code)) }
+    let code = g.draw_error(src)
+    if code != 0 { return .Some(error(mut g,code)) }
+    if src.count == 0 || src.instances == 0 { return .Some(.Void) }
+    let s = g.state
+    if src.mode >= 4 && s.cull && s.face == 1032 { return .Some(.Void) }
+    let deep = on.deep && s.depth
+    let stencil = on.stencil && s.stencil
+    on.reads = (if deep { 256u32 } else { 0u32 }) | (if stencil { 1024u32 } else { 0u32 })
+    on.writes = (if some_mask(s.rgba,on.format.channels) { 16384u32 } else { 0u32 }) | (if deep && s.write_z { 256u32 } else { 0u32 }) | (if stencil { 1024u32 } else { 0u32 })
+    if on.writes == 0 { return .Some(.Void) }
+    let why = if s.blend && on.format.store == 1 { "floats that are mixed" } else { g.translated(g.program) }
+    if why == "" {
+        on.fills = g.covers(src,on.w,on.h,on.format.channels,on.deep) & on.writes
+        why = if g.knows(on) { g.log_step(src,args,on) } else { "a renderbuffer that was drawn here" }
+    }
+    let logged = why == ""
+    g.log.missed = move why
+    if logged { .Some(.Void) } else { .None }
+}
+
+/// True when `blitFramebuffer` between two framebuffers needn't be done here.
+fn Context.logs_blit(mut g: Context, read: u32, draw: u32, b: Blit) -> bool {
+    if read == 0 || draw == 0 || !g.logs_frames() { return false }
+    let on = Surface {}
+    let from = Surface {}
+    g.log.missed = g.surface_of(draw,mut on)
+    if g.log.missed == "" { g.log.missed = g.surface_of(read,mut from) }
+    if g.log.missed != "" { return false }
+    let planes = (b.mask & 16384) | (if on.deep && from.deep { b.mask & 256 } else { 0u32 })
+    let scaled = (b.src[2]-b.src[0]).abs() != (b.dst[2]-b.dst[0]).to_f32().abs() || (b.src[3]-b.src[1]).abs() != (b.dst[3]-b.dst[1]).to_f32().abs()
+    let soft = b.linear && scaled
+    if (b.mask & 1024) != 0 && on.stencil && from.stencil { g.log.missed = "a stencil that is copied"; return false }
+    if on.color == from.color || ((planes & 256) != 0 && on.depth == from.depth) { g.log.missed = "a picture that is copied to itself"; return false }
+    if (on.color.render && gpu_samples(g.frames.rb[on.color.id]) != 1) || (soft && from.format.store == 1) { g.log.missed = "a copy between samples"; return false }
+    for i in 0..4 { if b.dst[i] < -32768 || b.dst[i] > 32768 || !(b.src[i].abs() <= 65536.0) { g.log.missed = "a copy from far away"; return false } }
+    // Only what is inside both the scissor and the place it goes to.
+    let r = clip_rect(Target { w:on.w,h:on.h },g.state)
+    let low = [std.num.min(b.dst[0],b.dst[2]),std.num.min(b.dst[1],b.dst[3])]
+    let high = [std.num.max(b.dst[0],b.dst[2]),std.num.max(b.dst[1],b.dst[3])]
+    let s = g.state
+    s.clip = true
+    for i in 0..2 {
+        s.scissor[i] = std.num.max(r[i],low[i])
+        s.scissor[i+2] = std.num.max(0,std.num.min(r[i+2],high[i])-s.scissor[i])
+    }
+    if planes == 0 || s.scissor[2] == 0 || s.scissor[3] == 0 { return true }
+    on.writes = planes
+    from.reads = planes
+    let inside = b.src[0] >= 0.0 && b.src[2] >= 0.0 && b.src[1] >= 0.0 && b.src[3] >= 0.0 && b.src[0] <= from.w.to_f32() && b.src[2] <= from.w.to_f32()
+        && b.src[1] <= from.h.to_f32() && b.src[3] <= from.h.to_f32() && b.src[0] != b.src[2] && b.src[1] != b.src[3]
+    if inside && s.scissor == [0,0,on.w.to_i32(),on.h.to_i32()] { on.fills = planes }
+    if !g.knows(on) || !g.knows(from) { g.log.missed = "a renderbuffer that was drawn here"; return false }
+    if g.log.steps.len() >= LOG_STEPS { g.log.missed = "too many steps"; return false }
+    g.put_step(Step { state:s,on,blit:Blit { mask:planes,from,linear:soft,..b } })
+    true
+}
+
+/// The planes that a draw covers from edge to edge, whatever was there: the screen-wide triangle or square of an effect.
+priv fn Context.covers(g: Context, src: Source, w: u32, h: u32, channels: u32, deep: bool) -> u32 {
+    let s = g.state
+    if src.mode < 4 || src.count < 3 || src.count > 6 || src.instances != 1 || s.stencil || s.alpha_coverage || s.offset || !whole_mask(s.rgba,channels) { return 0 }
+    if s.blend && !(s.src == 1 && s.dst == 0 && s.src_a == 1 && s.dst_a == 0 && s.eq == 32774 && s.eq_a == 32774) { return 0 }
+    let v = s.viewport
+    if v[0] > 0 || v[1] > 0 || v[0].to_i64()+v[2].to_i64() < w.to_i64() || v[1].to_i64()+v[3].to_i64() < h.to_i64() { return 0 }
+    if clip_rect(Target { w,h },s) != [0,0,w.to_i32(),h.to_i32()] { return 0 }
+    let p: view Program = g.programs[g.program]
+    let tests = deep && s.depth
+    if p.fragment.code.any({ c => c.op is .Stop }) || (tests && p.fragment.sets_depth) { return 0 }
+    if p.msl is .Some(m) { if m.textures.any({ t => t.vertex }) { return 0 } } else { return 0 }
+    let vm = machine(p.vertex)
+    vm.r[18] = splat(s.near)
+    vm.r[19] = splat(s.far)
+    vm.r[20] = splat(s.far-s.near)
+    let fuel: i64 = 1_000_000
+    let at: [[f32;2];6] = [[0.0;2];6]
+    for j in 0u32..src.count {
+        let id = if src.index != 0 { bits(g.buffers[src.vao.index].data,src.first.to_u64()+(j*src.index).to_u64(),src.index) } else { src.first+j }
+        if !fetch(mut vm,p,src,g.buffers,id,0) || !run(mut vm,p.vertex,g.tex,mut fuel) { return 0 }
+        let c = vertex(vm,p)
+        if !(c.w > 0.0) || !(c.z.abs() <= c.w) || !c.w.is_finite() || !c.x.is_finite() || !c.y.is_finite() { return 0 }
+        at[j] = [c.x/c.w,c.y/c.w]
+        let z = s.near+(c.z/c.w+1.0)*0.5*(s.far-s.near)
+        // Nothing is nearer than the near plane.
+        if tests && !(s.compare == 519 || (s.compare == 515 && z <= 0.0) || (s.compare == 518 && z >= 1.0)) { return 0 }
+    }
+    let over = false
+    let missing: u32 = 9
+    let k: u32 = 2
+    while k < src.count {
+        let (a,b) = if src.mode == 6 { (at[0],at[k-1]) } else if src.mode == 5 && k%2 != 0 { (at[k-1],at[k-2]) } else { (at[k-2],at[k-1]) }
+        let c = at[k]
+        k += if src.mode == 4 { 3 } else { 1 }
+        let det = (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+        if det == 0.0 || !det.is_finite() { continue }
+        if s.cull && ((det > 0.0) == s.ccw) == (s.face == 1028) { continue }
+        let turn: f32 = if det > 0.0 { 1.0 } else { -1.0 }
+        let all = true
+        for q in [[-1.0f32,-1.0],[1.0,-1.0],[-1.0,1.0],[1.0,1.0]] {
+            for (d,e) in [(a,b),(b,c),(c,a)] { if ((e[0]-d[0])*(q[1]-d[1])-(e[1]-d[1])*(q[0]-d[0]))*turn < 0.0 { all = false } }
+        }
+        if all { over = true; break }
+        // Half of the square: two of them that lack opposite corners are all of it.
+        let has: u32 = 0
+        for q in [a,b,c] { if q[0].abs() == 1.0 && q[1].abs() == 1.0 { has = has | (1u32 << ((if q[0] > 0.0 { 1u32 } else { 0u32 })+(if q[1] > 0.0 { 2u32 } else { 0u32 }))) } }
+        let lacks: u32 = match has { 14 => 0, 13 => 1, 11 => 2, 7 => 3, _ => 8 }
+        if lacks < 4 && missing < 4 && (lacks ^ missing) == 3 { over = true; break }
+        if lacks < 4 { missing = lacks }
+    }
+    if !over { return 0 }
+    16384 | (if tests && s.write_z { 256u32 } else { 0u32 })
+}
+
+// -- steps that have served -----------------------------------------------------------------------------------
+
+priv fn Surface.place(on: Surface, plane: u32) -> Place {
+    if plane == 16384 { Place { of:on.color,key:on.frame.color.key,layer:on.frame.color.layer,plane } }
+    else { Place { of:on.depth,key:on.frame.depth.key,layer:on.frame.depth.layer,plane } }
+}
+/// Drops steps on framebuffers that nobody can see the result of any more: what they drew is covered or gone. With
+/// `canvas` the canvas and what it has read stays, without it its steps go too.
+fn Context.sweep(mut g: Context, canvas: bool) {
+    let old = std.mem.take(mut g.log.steps)
+    let places: Vec<Place> = []
+    for s in old {
+        if s.on.w == 0 { continue }
+        for plane in PLANES { if (s.on.writes & plane) != 0 { let p = s.on.place(plane); if !places.contains(p) { places.push(p) } } }
+    }
+    // From the last step back: whose result is still wanted?
+    let live: Vec<bool> = places.map({ p => g.current(p.of) })
+    let keep: Vec<bool> = Vec.filled(old.len(),false)
+    let k = old.len()
+    while k > 0 {
+        k -= 1
+        let s: view Step = old[k]
+        if s.on.w == 0 { if !canvas { continue } }
+        else {
+            let wanted = false
+            for i in 0..places.len() { if live[i] && (s.on.writes & places[i].plane) != 0 && s.on.place(places[i].plane) == places[i] { wanted = true } }
+            if !wanted { continue }
+            for i in 0..places.len() { if s.on.place(places[i].plane) == places[i] {
+                if (s.on.fills & places[i].plane) != 0 { live[i] = false } else if ((s.on.writes | s.on.reads) & places[i].plane) != 0 { live[i] = true }
+            } }
+            for i in 0..places.len() { if (s.blit.mask & places[i].plane) != 0 && s.blit.from.place(places[i].plane) == places[i] { live[i] = true } }
+        }
+        keep[k] = true
+        for u in s.uses { if u.texture { for i in 0..places.len() { if places[i].of == u { live[i] = true } } } }
+    }
+    let (done,sent) = (g.log.done,g.log.sent)
+    g.log.done = 0
+    g.log.sent = 0
+    g.log.words = 0
+    g.log.vertices = 0
+    g.log.indices = 0
+    g.log.frames = 0
+    g.log.run += 1
+    let i: u64 = 0
+    for s in move old {
+        if keep[i] {
+            if i < done { g.log.done += 1 }
+            if i < sent { g.log.sent += 1 }
+            if s.on.w != 0 { g.log.frames += 1 }
+            g.log.words += s.words.len()
+            g.log.vertices += s.costs[0]
+            g.log.indices += s.costs[1]
+            mark_step(mut g,s)
+            g.log.steps.push(move s)
+        }
+        i += 1
+    }
+    g.log.swept = g.log.steps.len()
+    // Old contents that only dropped steps needed.
+    let kept = std.mem.take(mut g.log.kept)
+    g.log.kept_bytes = 0
+    g.log.moved_bytes = 0
+    for x in move kept {
+        if !g.needed(x.of) { continue }
+        if x.moved { g.log.moved_bytes += x.bytes } else { g.log.kept_bytes += x.bytes }
+        g.log.kept.push(move x)
+    }
+}
+priv fn step_has(s: Step, u: Used) -> bool { s.on.color == u || s.on.depth == u || s.blit.from.color == u || s.blit.from.depth == u || s.uses.contains(u) || s.holds.contains(u) }
+/// Whether a logged step draws on it or reads it.
+priv fn Context.needed(g: Context, u: Used, from: u64 = 0) -> bool {
+    for k in from..g.log.steps.len() { if step_has(g.log.steps[k],u) { return true } }
+    false
+}
+/// Whether steps `from` to `to` draw on it.
+priv fn Context.drawn_by(g: Context, u: Used, from: u64, to: u64) -> bool {
+    for k in from..to { if g.log.steps[k].on.w != 0 && (g.log.steps[k].on.color == u || g.log.steps[k].on.depth == u) { return true } }
+    false
+}
+/// Pictures made of too many frames.
+priv fn Context.piled(g: Context) -> Vec<Used> {
+    // The last turn that drew on it, and how many did.
+    let seen: Vec<(Used,u64,u32)> = []
+    for s in g.log.steps {
+        for u in [s.on.color,s.on.depth] {
+            if u.id == 0 { continue }
+            if seen.find_index({ x => x.0 == u }) is .Some(i) { if seen[i].1 != s.turn { seen[i] = (u,s.turn,seen[i].2+1) } } else { seen.push((u,s.turn,1)) }
+        }
+    }
+    let out: Vec<Used> = []
+    for x in seen { if x.2 > LOG_LAYERS { out.push(x.0) } }
+    out
+}
+/// Does here all that was logged for framebuffers, and forgets it. `stays`: those are drawn here from now on.
+priv fn Context.take_over(mut g: Context, stays: [Used]) {
+    replay(mut g,serial_draw)
+    let run = g.log.run
+    for i in 0..g.tex.textures.len() {
+        if g.tex.textures[i].drawn_in != run { continue }
+        if stays.any({ u => u.texture && u.id.to_u64() == i }) { g.tex.textures[i].asked = LOG_ASKED }
+        g.tex.textures[i].version = g.stamp()
+        g.tex.textures[i].drawn_in = 0
+    }
+    for i in 0..g.frames.rb.len() {
+        if g.frames.rb[i].drawn_in != run { continue }
+        if stays.any({ u => u.render && u.id.to_u64() == i }) { g.frames.rb[i].asked = LOG_ASKED }
+        g.frames.rb[i].version = g.stamp()
+        g.frames.rb[i].drawn_in = 0
+        g.frames.rb[i].known = 0
+    }
+    g.drop_steps()
+}
+/// The window can't be told how the pictures came to be, so this frame is the CPU's. The next one is logged again.
+priv fn Context.settle(mut g: Context) {
+    g.take_over([])
+    // A clear of the colours alone isn't a new beginning where these were drawn on.
+    g.log.deep = !g.target.depth.all({ z => z == 1.0 })
+    g.log.stenciled = !g.target.stencil.all({ s => s == 0 })
+    g.log.blank = false
+    g.log.based = true
+    g.log.began = false
+    g.log.shown = !g.settings.preserve
+    g.log.changes += 1
+    g.target.dirty = true
+}
+
 priv fn same_sampler(a: Sampler, b: Sampler) -> bool {
     a.min == b.min && a.mag == b.mag && a.wrap == b.wrap && a.min_lod == b.min_lod && a.max_lod == b.max_lod && a.mode == b.mode && a.compare == b.compare
 }
@@ -382,7 +883,7 @@ priv fn texture_unfit(t: Texture, m: MslTexture, with: Sampler) -> str {
 
 // -- what changes under the log -------------------------------------------------------------------------------
 
-priv fn Context.stamp(mut g: Context) -> u64 { g.versions += 1; g.versions }
+fn Context.stamp(mut g: Context) -> u64 { g.versions += 1; g.versions }
 
 /// Before a buffer changes: logged draws keep the old bytes. With `replaced` those may be taken away.
 fn Context.touch_buffer(mut g: Context, i: u32, replaced: bool) {
@@ -391,7 +892,7 @@ fn Context.touch_buffer(mut g: Context, i: u32, replaced: bool) {
         if g.log.kept_bytes+n > LOG_KEPT { g.fall_back("too much that changes") }
         else {
             let old = Buffer { data:if replaced { std.mem.take(mut g.buffers[i].data) } else { g.buffers[i].data.clone() },target:g.buffers[i].target }
-            g.log.kept.push(Kept { of:Used { texture:false,id:i,version:g.buffers[i].version },buffer:move old })
+            g.log.kept.push(Kept { of:Used { texture:false,id:i,version:g.buffers[i].version },buffer:move old,bytes:n })
             g.log.kept_bytes += n
         }
     }
@@ -405,23 +906,102 @@ priv fn changed_bytes(mut b: Buffer, from: u64, to: u64) {
     b.high = std.num.max(b.high,to)
 }
 fn Context.touch_texture(mut g: Context, i: u32) {
-    if g.log.on && g.tex.textures[i].used_in == g.log.run {
+    let was = Used { texture:true,id:i,version:g.tex.textures[i].version }
+    if g.drawn(was) {
+        g.ask(was,false,serial_draw)
+        // Done here to the last step, so only the window can still need it, and that has drawn it or will.
+        let t: view Texture = g.tex.textures[i]
+        let bare = Texture { target:t.target,with:t.with,base_level:t.base_level,max_level:t.max_level,chain:t.chain,whole:t.whole,version:t.version }
+        for l in t.levels { bare.levels.push(Level { w:l.w,h:l.h,d:l.d,format:l.format }) }
+        if g.log.on { g.log.kept.push(Kept { of:was,texture:move bare }) }
+    } else if g.log.on && g.tex.textures[i].used_in == g.log.run {
         let n = texture_bytes(g.tex.textures[i])
         if g.log.kept_bytes+n > LOG_KEPT { g.fall_back("too much that changes") }
         else {
             let old = g.tex.textures[i].clone()
-            g.log.kept.push(Kept { of:Used { texture:true,id:i,version:old.version },texture:move old })
+            g.log.kept.push(Kept { of:Used { texture:true,id:i,version:old.version },texture:move old,bytes:n })
             g.log.kept_bytes += n
         }
     }
     g.tex.textures[i].used_in = 0
+    g.tex.textures[i].drawn_in = 0
     g.tex.textures[i].version = g.stamp()
 }
-/// Before something is drawn on a framebuffer.
-fn Context.touch_frame(mut g: Context, id: u32) {
+/// Before a renderbuffer is drawn on here.
+priv fn Context.touch_render(mut g: Context, i: u32) {
+    let was = Used { texture:false,render:true,id:i,version:g.frames.rb[i].version }
+    if g.drawn(was) {
+        g.ask(was,false,serial_draw)
+        if g.log.on { g.log.kept.push(Kept { of:was,render:bare_render(g.frames.rb[i]) }) }
+    }
+    g.frames.rb[i].used_in = 0
+    g.frames.rb[i].drawn_in = 0
+    g.frames.rb[i].known = 0
+    g.frames.rb[i].version = g.stamp()
+}
+/// What the window has to know of it.
+priv fn bare_render(r: Renderbuffer) -> Renderbuffer {
+    Renderbuffer { format:r.format,samples:r.samples,version:r.version,target:Target { w:r.target.w,h:r.target.h,format:r.target.format,depth_bits:r.target.depth_bits } }
+}
+/// Before somebody here reads a picture, or changes it: first what was logged for it is drawn. `reads`: it stays as it is.
+fn Context.ask(mut g: Context, u: Used, reads: bool, schedule: (mut Context, move DrawArgs) -> Reply) {
+    if !g.drawn(u) || !(if reads { g.drawn_by(u,g.log.done,g.log.steps.len()) } else { g.needed(u,g.log.done) }) { return }
+    if u.render { g.frames.rb[u.id].asked += 1 } else { g.tex.textures[u.id].asked += 1 }
+    replay(mut g,schedule)
+}
+/// The colour of a framebuffer that is read here.
+fn Context.ask_frame(mut g: Context, id: u32, schedule: (mut Context, move DrawArgs) -> Reply) {
     if id == 0 { return }
     let f = g.frames.fb[id]
-    for a in [f.color,f.depth,f.stencil] { if a.kind == TEXTURE && a.id != 0 && a.id < g.tex.textures.len() { g.touch_texture(a.id) } }
+    for a in [f.color,f.depth,f.stencil] { g.ask(g.attached(a),true,schedule) }
+}
+priv fn Context.attached(g: Context, a: Attachment) -> Used {
+    if a.id == 0 { return Used { texture:false,id:0,version:0 } }
+    if a.kind == TEXTURE { Used { texture:true,id:a.id,version:g.tex.textures[a.id].version } } else { Used { texture:false,render:true,id:a.id,version:g.frames.rb[a.id].version } }
+}
+/// Before something is drawn here on framebuffer `id`. `draws`: with a program, which may read textures.
+fn Context.touch_frame(mut g: Context, id: u32, draws: bool, schedule: (mut Context, move DrawArgs) -> Reply) {
+    if draws { g.ask_units(schedule) }
+    if id == 0 { return }
+    let f = g.frames.fb[id]
+    for a in [f.color,f.depth,f.stencil] {
+        if a.id == 0 { continue }
+        g.ask(g.attached(a),false,schedule)
+        if a.kind == TEXTURE { g.touch_texture(a.id) } else { g.touch_render(a.id) }
+    }
+}
+/// Before a program runs here: it reads what is bound.
+fn Context.ask_units(mut g: Context, schedule: (mut Context, move DrawArgs) -> Reply) {
+    if !g.log.on || g.log.frames == 0 || g.log.replays { return }
+    for unit in 0..32 { for k in 0..4 {
+        let i = g.tex.units[unit][k]
+        if i != 0 { g.ask(Used { texture:true,id:i,version:g.tex.textures[i].version },true,schedule) }
+    } }
+}
+/// Before a texture or a renderbuffer goes, or gets another size: draws that are logged take it with them.
+fn Context.release(mut g: Context, texture: bool, i: u32) {
+    let u = if texture { Used { texture,id:i,version:g.tex.textures[i].version } } else { Used { texture,render:true,id:i,version:g.frames.rb[i].version } }
+    if !g.drawn(u) { return }
+    let next = g.stamp()
+    if texture { g.tex.textures[i].version = next } else { g.frames.rb[i].version = next }
+    g.sweep(true)
+    if !g.needed(u) { return }
+    let n: u64 = 0
+    if texture {
+        n = texture_bytes(g.tex.textures[i])
+        let old = std.mem.replace(mut g.tex.textures[i],Texture { version:next,slot:g.tex.textures[i].slot })
+        g.tex.textures[i].target = old.target
+        old.version = u.version
+        g.log.kept.push(Kept { of:u,texture:move old,bytes:n,moved:true })
+    } else {
+        n = rb_size(g.frames.rb[i])
+        let old = std.mem.replace(mut g.frames.rb[i],Renderbuffer { version:next })
+        old.version = u.version
+        g.log.kept.push(Kept { of:u,render:move old,bytes:n,moved:true })
+    }
+    g.bytes -= n
+    g.log.moved_bytes += n
+    if g.log.moved_bytes > LOG_MOVED { g.fall_back("too much that is gone") }
 }
 /// Before a program is linked again.
 fn Context.touch_program(mut g: Context, i: u32) {
@@ -434,8 +1014,9 @@ fn Context.touch_program(mut g: Context, i: u32) {
 // -- doing it here after all ----------------------------------------------------------------------------------
 
 priv fn replay(mut g: Context, schedule: (mut Context, move DrawArgs) -> Reply) {
-    if !g.undrawn() { return }
-    g.log.lent = 0
+    if !g.log.on || !g.log.blank || g.log.replays || (g.log.based && g.log.done >= g.log.steps.len()) { return }
+    let canvas = g.undrawn()
+    if canvas { g.log.lent = 0 }
     let steps = std.mem.take(mut g.log.steps)
     let kept = (g.state,g.program,g.vaos[g.vao],g.generic,g.whole,g.tex.units,g.tex.sampler,g.error)
     let deadline = g.deadline_ns
@@ -449,7 +1030,8 @@ priv fn replay(mut g: Context, schedule: (mut Context, move DrawArgs) -> Reply) 
     g.tex.sampler = [0;32]
     for i in g.log.done..steps.len() {
         let s: view Step = steps[i]
-        if s.clear != 0 { clear(mut g.target,s.state,s.clear) } else { replay_draw(mut g,s,schedule) }
+        if s.on.w != 0 { replay_frame(mut g,s,schedule) }
+        else if s.clear != 0 { clear(mut g.target,s.state,s.clear) } else { replay_draw(mut g,s,schedule) }
         // The pool may have lost it.
         if g.lost { break }
     }
@@ -465,7 +1047,27 @@ priv fn replay(mut g: Context, schedule: (mut Context, move DrawArgs) -> Reply) 
     g.tex.units = kept.5
     g.tex.sampler = kept.6
     g.error = kept.7
-    g.target.dirty = true
+    if canvas { g.target.dirty = true }
+}
+/// A step on a framebuffer, with everything as it was.
+priv fn replay_frame(mut g: Context, s: Step, schedule: (mut Context, move DrawArgs) -> Reply) {
+    let held = [s.on.color,s.on.depth,s.blit.from.color,s.blit.from.depth]
+    swap_used(mut g,held)
+    if s.blit.mask != 0 {
+        let from = target_of(mut g,s.blit.from.frame)
+        let to = target_of(mut g,s.on.frame)
+        copy_planes(from,mut to,s.state,s.blit)
+        target_back(mut g,s.blit.from.frame,move from)
+        target_back(mut g,s.on.frame,move to)
+    } else {
+        let to = target_of(mut g,s.on.frame)
+        let canvas = std.mem.replace(mut g.target,move to)
+        if s.clear != 0 { clear(mut g.target,s.state,s.clear) } else { replay_draw(mut g,s,schedule) }
+        if g.lost { return }
+        let done = std.mem.replace(mut g.target,move canvas)
+        target_back(mut g,s.on.frame,move done)
+    }
+    swap_used(mut g,held)
 }
 priv fn replay_draw(mut g: Context, s: Step, schedule: (mut Context, move DrawArgs) -> Reply) {
     let p = s.program
@@ -499,14 +1101,20 @@ priv fn replay_draw(mut g: Context, s: Step, schedule: (mut Context, move DrawAr
 }
 /// Puts what the step saw in its place, or back again.
 priv fn swap_kept(mut g: Context, s: Step) {
+    swap_used(mut g,s.uses)
+    // One that is complete in one place and not in another is the same texture. What the step draws on is in its place already.
+    let rest: Vec<Used> = s.holds.filter({ u => !s.uses.contains(u) && u != s.on.color && u != s.on.depth })
+    swap_used(mut g,rest)
+}
+priv fn swap_used(mut g: Context, list: [Used]) {
     let seen: Vec<Used> = []
-    for i in 0..s.uses.len()+s.holds.len() {
-        let u = if i < s.uses.len() { s.uses[i] } else { s.holds[i-s.uses.len()] }
-        if seen.contains(u) { continue }
+    for u in list {
+        if u.id == 0 || seen.contains(u) { continue }
         seen.push(u)
         for k in 0..g.log.kept.len() {
             if g.log.kept[k].of != u { continue }
-            if u.texture { std.mem.swap(mut g.log.kept[k].texture,mut g.tex.textures[u.id]) }
+            if u.render { std.mem.swap(mut g.log.kept[k].render,mut g.frames.rb[u.id]) }
+            else if u.texture { std.mem.swap(mut g.log.kept[k].texture,mut g.tex.textures[u.id]) }
             else { std.mem.swap(mut g.log.kept[k].buffer,mut g.buffers[u.id]) }
             break
         }
@@ -524,6 +1132,33 @@ pub enum GpuNeed {
     Texture { slot: u32, id: u32, version: u64 }
     FreeBuffer { slot: u32 }
     FreeTexture { slot: u32 }
+    /// A texture that is drawn on before anybody reads it, so its texels aren't sent.
+    Blank { slot: u32, id: u32, version: u64, opaque: bool }
+    /// `transient`: each pass of it begins with a clear, and nobody reads it.
+    Render { slot: u32, id: u32, version: u64, transient: bool }
+    FreeRender { slot: u32 }
+}
+/// What draws go to when that isn't the canvas: a texture or a renderbuffer, by its slot.
+@derive(Copy, Eq, Show)
+pub struct GpuTarget {
+    pub render: bool
+    pub slot: u32
+    pub level: u32 = 0
+    pub layer: u32 = 0
+    /// Without a slot it has no depth, or none of its draws looks at it.
+    pub depth_render: bool = false
+    pub depth_slot: u32 = 0
+    pub depth_level: u32 = 0
+    pub depth_layer: u32 = 0
+}
+@derive(Copy, Eq, Show)
+pub struct GpuRender {
+    pub w: u32
+    pub h: u32
+    /// As that of a texture, and 7 for a depth with stencil.
+    pub format: u32
+    pub samples: u32
+    pub opaque: bool
 }
 /// Where an attribute comes from. Without a slot it is `value` for all vertices.
 @derive(Copy)
@@ -583,8 +1218,15 @@ pub struct GpuDraw {
     pub attributes: Vec<GpuAttribute>
     pub looks: Vec<GpuLook>
     pub words: Vec<u32>
+    /// One more than its place in `GpuFrame.targets`, 0 for the canvas.
+    pub target: u32 = 0
+    /// What `blitFramebuffer` copies from that target. `state` has where: `compositor.GlCmd`.
+    pub blit: u32 = 0
+    pub from: u32 = 0
+    pub smooth: bool = false
 }
 pub struct GpuFrame {
+    pub targets: Vec<GpuTarget> = []
     pub needs: Vec<GpuNeed> = []
     /// Starts from a canvas of `clear`, `clear_z` and `clear_s`, not from the last frame.
     pub fresh: bool = false
@@ -595,9 +1237,13 @@ pub struct GpuFrame {
 }
 
 priv fn stencil_words(s: Stencil) -> [u32;7] { [s.func,s.value,s.read,s.write,s.fail_op,s.zfail,s.pass_op] }
-priv fn Context.state_words(g: Context, s: State) -> [u32;45] {
+priv fn Context.state_words(g: Context, s: State, on: Surface) -> [u32;45] {
     let w: [u32;45] = [0;45]
-    let r = clip_rect(g.target,s)
+    let canvas = on.w == 0
+    let r = if canvas { clip_rect(g.target,s) } else { clip_rect(Target { w:on.w,h:on.h },s) }
+    let channels = if !canvas { on.format.channels } else if g.target.opaque { 3 } else { 4 }
+    let (deep,stencil) = if canvas { (g.settings.depth,g.settings.stencil) } else { (on.deep,on.stencil) }
+    let floats = !canvas && on.format.store != 0
     for i in 0..4 { w[i] = s.viewport[i].to_u32() }
     // One beside the canvas lets nothing through, wherever it is.
     if r[0] < r[2] && r[1] < r[3] {
@@ -609,12 +1255,12 @@ priv fn Context.state_words(g: Context, s: State) -> [u32;45] {
     w[8] = s.near.to_bits()
     w[9] = s.far.to_bits()
     // Without a buffer there is no test.
-    let flags = [s.blend,s.depth && g.settings.depth,s.write_z,s.stencil && g.settings.stencil,s.cull,s.ccw,s.offset,s.alpha_coverage,
-        s.rgba[0],s.rgba[1],s.rgba[2],s.rgba[3] && !g.target.opaque]
+    let flags = [s.blend,s.depth && deep,s.write_z,s.stencil && stencil,s.cull,s.ccw,s.offset,s.alpha_coverage,
+        s.rgba[0],s.rgba[1] && channels > 1,s.rgba[2] && channels > 2,s.rgba[3] && channels > 3]
     for i in 0u32..12 { if flags[i] { w[10] |= 1u32 << i } }
     let modes = [s.compare,s.face,s.src,s.dst,s.src_a,s.dst_a,s.eq,s.eq_a]
     for i in 0..8 { w[11+i] = modes[i] }
-    for i in 0..4 { w[19+i] = s.constant[i].to_bits(); w[39+i] = clamp(s.clear[i]).to_bits() }
+    for i in 0..4 { w[19+i] = s.constant[i].to_bits(); w[39+i] = (if floats { s.clear[i] } else { clamp(s.clear[i]) }).to_bits() }
     w[23] = s.factor.to_bits()
     w[24] = s.units.to_bits()
     let front = stencil_words(s.front)
@@ -624,9 +1270,16 @@ priv fn Context.state_words(g: Context, s: State) -> [u32;45] {
     w[44] = s.clear_s & 255
     w
 }
+/// A copy takes as many channels as there are, whatever the mask.
+priv fn Context.blit_words(g: Context, s: Step) -> [u32;45] {
+    let plain = State { clip:true,scissor:s.state.scissor,viewport:[0,0,s.on.w.to_i32(),s.on.h.to_i32()] }
+    let w = g.state_words(plain,s.on)
+    for i in 0..4 { w[19+i] = s.blit.dst[i].to_u32(); w[39+i] = s.blit.src[i].to_bits() }
+    w
+}
 
 /// The slot that has `u` in the window. Asks for it first if there is none. 0 when there is no room.
-priv fn Context.slot_of(mut g: Context, u: Used, mut needs: Vec<GpuNeed>) -> u32 {
+priv fn Context.slot_of(mut g: Context, u: Used, mut needs: Vec<GpuNeed>, blank: bool = false) -> u32 {
     let list: [Slot] = if u.texture { g.log.textures } else { g.log.buffers }
     let hint = if u.texture { g.tex.textures[u.id].slot } else { g.buffers[u.id].slot }
     let at: Option<u64> = .None
@@ -646,8 +1299,8 @@ priv fn Context.slot_of(mut g: Context, u: Used, mut needs: Vec<GpuNeed>) -> u32
     let old = if i < list.len() { list[i] } else { Slot {} }
     let next = Slot { id:u.id,version:u.version,pass }
     if u.texture {
-        next.bytes = texture_bytes(g.texture_at(u.id,u.version))
-        needs.push(.Texture { slot,id:u.id,version:u.version })
+        next.bytes = gpu_texture_bytes(g.texture_at(u.id,u.version))
+        needs.push(if blank { .Blank { slot,id:u.id,version:u.version,opaque:first_level(g.texture_at(u.id,u.version)).format.channels < 4 } } else { .Texture { slot,id:u.id,version:u.version } })
         if i < g.log.textures.len() { g.log.textures[i] = next } else { g.log.textures.push(next) }
         if current { g.tex.textures[u.id].slot = slot }
         return slot
@@ -677,6 +1330,66 @@ priv fn Context.buffer_at(g: Context, id: u32, version: u64) -> view Buffer from
 priv fn Context.texture_at(g: Context, id: u32, version: u64) -> view Texture from { g } {
     if g.tex.textures[id].version != version { for k in 0..g.log.kept.len() { if g.log.kept[k].of == (Used { texture:true,id,version }) { return g.log.kept[k].texture } } }
     g.tex.textures[id]
+}
+priv fn Context.render_at(g: Context, id: u32, version: u64) -> view Renderbuffer from { g } {
+    if g.frames.rb[id].version != version { for k in 0..g.log.kept.len() { if g.log.kept[k].of == (Used { texture:false,render:true,id,version }) { return g.log.kept[k].render } } }
+    g.frames.rb[id]
+}
+/// Levels that the window has of it.
+priv fn gpu_texture_bytes(t: Texture) -> u64 {
+    let n: u64 = 0
+    let faces = faces_of(t)
+    for i in 0..t.chain*faces {
+        let l: view Level = t.levels[t.base_level*faces+i]
+        n += l.w.to_u64()*l.h.to_u64()*l.d.to_u64()*texel_bytes(gpu_format(l.format))
+    }
+    n
+}
+/// Whether a texture is one picture and no more.
+priv fn alone(t: Texture) -> bool { t.target != 34067 && t.levels.len() == 1 && t.levels[0].d == 1 }
+/// Whether all that the window would get is what it makes a blank one of.
+priv fn blank_texture(t: Texture) -> bool {
+    let faces = faces_of(t)
+    if t.chain == 0 || t.chain*t.levels[t.base_level*faces].d*faces > LOG_BLANK { return false }
+    for i in 0..t.chain*faces {
+        let l: view Level = t.levels[t.base_level*faces+i]
+        let n = l.w.to_u64()*l.h.to_u64()*l.d.to_u64()
+        if l.format.store == 3 { if l.depth.len() != n || !l.depth.all({ z => z == 0.0 }) { return false } }
+        else if l.format.store == 0 {
+            if l.rgba.len() != n*4 { return false }
+            let want: u32 = if l.format.channels < 4 { 0xff000000 } else { 0 }
+            for k in 0..n { if std.bytes.load_u32_le(l.rgba,k*4) != want { return false } }
+        } else {
+            if l.fp.len() != n*4 || l.format.store == 4 { return false }
+            let alpha: f32 = if l.format.channels < 4 { 1.0 } else { 0.0 }
+            for k in 0..n { if l.fp[k*4] != 0.0 || l.fp[k*4+1] != 0.0 || l.fp[k*4+2] != 0.0 || l.fp[k*4+3] != alpha { return false } }
+        }
+    }
+    true
+}
+priv fn Context.in_window(g: Context, u: Used) -> Option<Slot> {
+    let list: [Slot] = if u.render { g.log.renders } else if u.texture { g.log.textures } else { g.log.buffers }
+    for s in list { if s.id == u.id && s.version == u.version { return .Some(s) } }
+    .None
+}
+pub fn Context.gpu_render(g: Context, id: u32, version: u64) -> GpuRender {
+    let r = g.render_at(id,version)
+    let t: view Target = r.target
+    let depth = r.format is 33189 | 33190 | 36012 | 35056 | 36013 | 34041 | 6402
+    GpuRender { w:t.w,h:t.h,format:if depth { if r.format is 35056 | 36013 | 34041 { 7 } else { 4 } } else { gpu_format(t.format) },samples:gpu_samples(r),opaque:!depth && t.format.channels < 4 }
+}
+/// As `slot_of`. One that turns out to be needed after its pass is made anew.
+priv fn Context.slot_of_render(mut g: Context, u: Used, mut needs: Vec<GpuNeed>, transient: bool) -> u32 {
+    let at = g.log.renders.find_index({ s => s.id == u.id && s.version == u.version })
+    if at is .Some(i) && (!g.log.renders[i].transient || transient) { g.log.renders[i].pass = g.log.pass; return i.to_u32()+1 }
+    let i = at ?? g.log.renders.find_index({ s => s.id == 0 }) ?? g.log.renders.len()
+    if i >= LOG_SLOTS { return 0 }
+    let r = g.gpu_render(u.id,u.version)
+    let texel: u64 = if r.format == 7 { 8 } else { texel_bytes(r.format) }
+    let next = Slot { id:u.id,version:u.version,pass:g.log.pass,transient,bytes:r.w.to_u64()*r.h.to_u64()*r.samples.to_u64()*texel }
+    needs.push(.Render { slot:i.to_u32()+1,id:u.id,version:u.version,transient })
+    if i < g.log.renders.len() { g.log.renders[i] = next } else { g.log.renders.push(next) }
+    i.to_u32()+1
 }
 /// The bytes of a buffer a `GpuNeed` names.
 pub fn Context.gpu_buffer(g: Context, id: u32, version: u64) -> [u8] from { g } { g.buffer_at(id,version).data }
@@ -723,6 +1436,7 @@ pub fn Context.gpu_program(g: Context, id: u32) -> Option<view MslProgram> from 
 pub fn Context.gpu_forget(mut g: Context) {
     g.log.buffers.clear()
     g.log.textures.clear()
+    g.log.renders.clear()
     for i in 0..g.programs.len() { g.programs[i].sent = false }
     for i in 0..g.buffers.len() { g.buffers[i].slot = 0; g.buffers[i].since = 0 }
     for i in 0..g.tex.textures.len() { g.tex.textures[i].slot = 0 }
@@ -734,62 +1448,175 @@ pub fn Context.gpu_bytes(g: Context) -> u64 {
     let n: u64 = 0
     for s in g.log.buffers { n += s.bytes }
     for s in g.log.textures { n += s.bytes }
+    for s in g.log.renders { n += s.bytes }
     n
 }
 /// The window has a new, blank canvas of another size.
-pub fn Context.gpu_restart(mut g: Context) { g.log.sent = 0; g.log.began = false }
+pub fn Context.gpu_restart(mut g: Context) {
+    g.log.began = false
+    if g.log.frames == 0 { g.log.sent = 0; return }
+    // Framebuffers are as they were there, so their steps can't be sent twice, and what the canvas saw of them in between is gone.
+    for k in 0..g.log.sent { if g.log.steps[k].on.w == 0 { g.settle(); return } }
+}
+
+/// A texture or renderbuffer as the steps of a frame first meet it. `fills`: they cover it before they need it.
+@derive(Copy)
+priv struct Met { of: Used, fills: bool }
+/// Steps of a frame that draw on one thing after each other, which the window does in one pass.
+@derive(Copy)
+priv struct Group { on: Surface, deep: bool = false, loads: bool = false, count: u64 = 0 }
+priv fn same_target(a: Surface, b: Surface) -> bool {
+    a.w == b.w && a.color == b.color && a.depth == b.depth && a.frame.color.key == b.frame.color.key && a.frame.color.layer == b.frame.color.layer
+        && a.frame.depth.key == b.frame.depth.key && a.frame.depth.layer == b.frame.depth.layer
+}
+priv fn meet(mut met: Vec<Met>, of: Used, fills: bool) { if of.id != 0 && !met.any({ m => m.of == of }) { met.push(Met { of,fills }) } }
+
+/// The steps of the next frame in the order the window gets them: framebuffers first, unless the canvas read one that was
+/// then drawn on again.
+priv fn Context.frame_order(g: Context, fresh: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = g.log.steps.len()
+    if !g.log.split { for k in g.log.sent..n { if g.log.steps[k].on.w != 0 { out.push(k) } } }
+    // A frame starts from the colours of the first clear.
+    let skip = fresh && g.log.clears
+    for k in g.log.sent..n {
+        let canvas = g.log.steps[k].on.w == 0
+        if canvas && skip { skip = false; continue }
+        if canvas || g.log.split { out.push(k) }
+    }
+    out
+}
+priv fn Context.frame_groups(g: Context, order: [u64]) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for k in order {
+        let s: view Step = g.log.steps[k]
+        let deep = ((s.on.writes | s.on.reads) & 1280) != 0
+        if out.is_empty() || !same_target(out[out.len()-1].on,s.on) {
+            // The window begins a pass with the clear only where that comes first.
+            out.push(Group { on:s.on,loads:s.clear == 0 || (s.on.fills & 256) == 0 })
+        }
+        let i = out.len()-1
+        out[i].count += 1
+        if deep { out[i].deep = true }
+    }
+    out
+}
+
+/// A frame begins as its first clear leaves it.
+priv fn Context.first_colours(g: Context, mut out: GpuFrame) {
+    if !g.log.clears { return }
+    for k in g.log.sent..g.log.steps.len() {
+        let s: view Step = g.log.steps[k]
+        if s.on.w != 0 { continue }
+        for i in 0..4 { if i != 3 || !g.target.opaque { out.clear[i] = clamp(s.state.clear[i]) } }
+        if (s.clear & 256) != 0 { out.clear_z = s.state.clear_z }
+        // The mask holds for clears too, and what it keeps was 0.
+        if (s.clear & 1024) != 0 { out.clear_s = s.state.clear_s & s.state.front.write & 255 }
+        return
+    }
+}
+priv fn Context.frame_meets(g: Context, order: [u64], groups: [Group], mut loaded: Vec<Used>) -> Vec<Met> {
+    let met: Vec<Met> = []
+    let n: u64 = 0
+    for x in groups {
+        for _ in 0..x.count {
+            let s: view Step = g.log.steps[order[n]]
+            n += 1
+            for u in s.uses { if u.texture { meet(mut met,u,false) } }
+            if s.blit.mask != 0 {
+                meet(mut met,s.blit.from.color,false)
+                if (s.blit.mask & 256) != 0 { meet(mut met,s.blit.from.depth,false); if !loaded.contains(s.blit.from.depth) { loaded.push(s.blit.from.depth) } }
+            }
+            if s.on.w == 0 { continue }
+            meet(mut met,s.on.color,(s.on.fills & 16384) != 0)
+            if x.deep { meet(mut met,s.on.depth,(s.on.fills & 256) != 0 && (!s.on.stencil || (s.on.fills & 1024) != 0)) }
+        }
+    }
+    met
+}
 
 /// What is new since the last frame. `None` when there is nothing, or when it doesn't fit: then this canvas is
-/// the CPU's from here on.
+/// the CPU's from here on, or for this frame.
 pub fn Context.gpu_frame(mut g: Context) -> Option<GpuFrame> {
     if !g.gpu_waits() { return .None }
     let out = GpuFrame { fresh:!g.log.began }
-    let from = g.log.sent
+    let order = g.frame_order(out.fresh)
+    let groups = g.frame_groups(order)
+    // Depths that some pass has to load, or that are copied.
+    let loaded: Vec<Used> = []
+    for x in groups { if x.deep && x.loads && !loaded.contains(x.on.depth) { loaded.push(x.on.depth) } }
+    let met = g.frame_meets(order,groups,mut loaded)
+    // The texels here are of step `done`. Whoever needs older ones can't have them.
+    let blank: Vec<Used> = []
+    for m in met {
+        let had = g.in_window(m.of)
+        if had is .Some(s) && !(s.transient && loaded.contains(m.of)) { continue }
+        let filled = m.fills && (m.of.render || alone(g.texture_at(m.of.id,m.of.version)))
+        if filled { blank.push(m.of); continue }
+        if had.is_some() || g.drawn_by(m.of,g.log.sent,g.log.done) || (!m.of.render && g.bare(m.of)) { g.settle(); return .None }
+        if !m.of.render && g.drawn(m.of) && blank_texture(g.texture_at(m.of.id,m.of.version)) { blank.push(m.of) }
+    }
     g.log.pass += 1
     if out.fresh {
         if g.target.opaque { out.clear[3] = 1.0 }
-        if g.log.clears && !g.log.steps.is_empty() && from == 0 {
-            let s: view Step = g.log.steps[0]
-            for i in 0..4 { if i != 3 || !g.target.opaque { out.clear[i] = clamp(s.state.clear[i]) } }
-            if (s.clear & 256) != 0 { out.clear_z = s.state.clear_z }
-            // The mask holds for clears too, and what it keeps was 0.
-            if (s.clear & 1024) != 0 { out.clear_s = s.state.clear_s & s.state.front.write & 255 }
-            from = 1
-        }
+        g.first_colours(mut out)
     }
     let steps = std.mem.take(mut g.log.steps)
     let full = false
-    for k in from..steps.len() {
-        let s: view Step = steps[k]
-        let d = GpuDraw { clear:s.clear,program:s.program,mode:s.args.u[0],first:s.first,count:s.count,instances:s.instances,index:s.index,index_slot:0
-            state:g.state_words(s.state),attributes:[],looks:[],words:s.words.clone() }
-        if s.clear != 0 { out.draws.push(move d); continue }
-        if !g.programs[s.program].sent { g.programs[s.program].sent = true; out.needs.push(.Program { id:s.program }) }
-        let slots: Vec<u32> = []
-        for u in s.uses {
-            let slot = g.slot_of(u,mut out.needs)
-            if slot == 0 { full = true }
-            slots.push(slot)
+    let n: u64 = 0
+    for x in groups {
+        let target: u32 = 0
+        if x.on.w != 0 {
+            match g.gpu_target(x.on,x.deep,blank,loaded,mut out.needs) { .Some(t) => out.targets.push(t), .None => { full = true; out.targets.push(GpuTarget { render:false,slot:0 }) } }
+            target = out.targets.len().to_u32()
         }
-        let n: u64 = 0
-        if g.programs[s.program].msl is .Some(m) {
-            for a in m.attributes {
-                let x = s.vao.attrs[a.location]
-                let v = s.generic[a.location]
-                let to = GpuAttribute { location:a.location,slot:0,offset:x.offset,stride:if x.stride == 0 { attribute_bytes(x) } else { x.stride },divisor:x.divisor
-                    kind:if x.enabled { x.kind } else { a.kind },size:x.size,normalized:x.normalized,integer:x.integer,value:[v[0].to_bits(),v[1].to_bits(),v[2].to_bits(),v[3].to_bits()] }
-                if x.enabled { to.slot = slots[n]; n += 1 }
-                d.attributes.push(to)
+        for _ in 0..x.count {
+            let s: view Step = steps[order[n]]
+            n += 1
+            let d = GpuDraw { clear:s.clear,program:s.program,mode:s.args.u[0],first:s.first,count:s.count,instances:s.instances,index:s.index,index_slot:0,target
+                state:if s.blit.mask != 0 { g.blit_words(s) } else { g.state_words(s.state,s.on) },attributes:[],looks:[],words:s.words.clone() }
+            if s.blit.mask != 0 {
+                match g.gpu_target(s.blit.from,(s.blit.mask & 256) != 0,blank,loaded,mut out.needs) { .Some(t) => out.targets.push(t), .None => { full = true; out.targets.push(GpuTarget { render:false,slot:0 }) } }
+                d.blit = s.blit.mask
+                d.from = out.targets.len().to_u32()
+                d.smooth = s.blit.linear
+                // Depths are never mixed, so those go by themselves.
+                if d.smooth && d.blit == 16640 {
+                    let deep = GpuDraw { blit:256,smooth:false,attributes:[],looks:[],words:[],..d }
+                    out.draws.push(move deep)
+                    d.blit = 16384
+                }
+                out.draws.push(move d)
+                continue
             }
+            if s.clear != 0 { out.draws.push(move d); continue }
+            if !g.programs[s.program].sent { g.programs[s.program].sent = true; out.needs.push(.Program { id:s.program }) }
+            let slots: Vec<u32> = []
+            for u in s.uses {
+                let slot = g.slot_of(u,mut out.needs,u.texture && blank.contains(u))
+                if slot == 0 { full = true }
+                slots.push(slot)
+            }
+            let n: u64 = 0
+            if g.programs[s.program].msl is .Some(m) {
+                for a in m.attributes {
+                    let x = s.vao.attrs[a.location]
+                    let v = s.generic[a.location]
+                    let to = GpuAttribute { location:a.location,slot:0,offset:x.offset,stride:if x.stride == 0 { attribute_bytes(x) } else { x.stride },divisor:x.divisor
+                        kind:if x.enabled { x.kind } else { a.kind },size:x.size,normalized:x.normalized,integer:x.integer,value:[v[0].to_bits(),v[1].to_bits(),v[2].to_bits(),v[3].to_bits()] }
+                    if x.enabled { to.slot = slots[n]; n += 1 }
+                    d.attributes.push(to)
+                }
+            }
+            if s.index != 0 { d.index_slot = slots[n]; n += 1 }
+            for l in s.looks {
+                let to = GpuLook { vertex:l.vertex,index:l.index,slot:0,min:if l.fetch { 9728 } else { l.with.min },mag:if l.fetch { 9728 } else { l.with.mag },wrap:l.with.wrap
+                    compare:if l.shadow { l.with.compare } else { 0 },min_lod:l.with.min_lod,max_lod:l.with.max_lod }
+                if l.id != 0 { to.slot = slots[n]; n += 1 }
+                d.looks.push(to)
+            }
+            out.draws.push(move d)
         }
-        if s.index != 0 { d.index_slot = slots[n]; n += 1 }
-        for l in s.looks {
-            let to = GpuLook { vertex:l.vertex,index:l.index,slot:0,min:if l.fetch { 9728 } else { l.with.min },mag:if l.fetch { 9728 } else { l.with.mag },wrap:l.with.wrap
-                compare:if l.shadow { l.with.compare } else { 0 },min_lod:l.with.min_lod,max_lod:l.with.max_lod }
-            if l.id != 0 { to.slot = slots[n]; n += 1 }
-            d.looks.push(to)
-        }
-        out.draws.push(move d)
     }
     g.log.steps = move steps
     // Versions nobody will ask for again.
@@ -804,9 +1631,42 @@ pub fn Context.gpu_frame(mut g: Context) -> Option<GpuFrame> {
         if s.id != 0 && s.pass != g.log.pass && g.tex.textures[s.id].version != s.version { g.log.textures[i] = Slot {}; out.needs.push(.FreeTexture { slot:i.to_u32()+1 }) }
         bytes += g.log.textures[i].bytes
     }
-    if full || bytes > LOG_SENT { g.fall_back("too much for the GPU"); return .None }
+    for i in 0..g.log.renders.len() {
+        let s = g.log.renders[i]
+        if s.id != 0 && s.pass != g.log.pass && g.frames.rb[s.id].version != s.version { g.log.renders[i] = Slot {}; out.needs.push(.FreeRender { slot:i.to_u32()+1 }) }
+        bytes += g.log.renders[i].bytes
+    }
+    // The window stops a page at more of either. A copy brings a target of its own, and may be two draws.
+    if full || bytes > LOG_SENT || out.draws.len() > LOG_STEPS || out.targets.len() > LOG_STEPS { g.fall_back("too much for the GPU"); return .None }
     g.log.sent = g.log.steps.len()
     g.log.began = true
     g.log.shown = true
     .Some(move out)
 }
+/// Whether only the size of a texture is left here.
+priv fn Context.bare(g: Context, u: Used) -> bool {
+    let t = g.texture_at(u.id,u.version)
+    !t.levels.is_empty() && first_level(t).w != 0 && level_bytes(first_level(t)) == 0
+}
+priv fn Context.gpu_target(mut g: Context, on: Surface, deep: bool, blank: [Used], loaded: [Used], mut needs: Vec<GpuNeed>) -> Option<GpuTarget> {
+    let t = GpuTarget { render:on.color.render,slot:0,layer:gpu_layer(on.frame.color) }
+    if on.color.render { t.slot = g.slot_of_render(on.color,mut needs,false) } else {
+        t.slot = g.slot_of(on.color,mut needs,blank.any({ u => u == on.color }))
+        t.level = on.frame.color.level-g.texture_at(on.color.id,on.color.version).base_level
+    }
+    if t.slot == 0 { return .None }
+    if !deep { return .Some(t) }
+    t.depth_render = on.depth.render
+    t.depth_layer = gpu_layer(on.frame.depth)
+    if on.depth.render {
+        // A stencil would have to be cleared with it each time.
+        let stays = loaded.any({ u => u == on.depth }) || g.gpu_render(on.depth.id,on.depth.version).format != 4
+        t.depth_slot = g.slot_of_render(on.depth,mut needs,!stays)
+    } else {
+        t.depth_slot = g.slot_of(on.depth,mut needs,blank.any({ u => u == on.depth }))
+        t.depth_level = on.frame.depth.level-g.texture_at(on.depth.id,on.depth.version).base_level
+    }
+    if t.depth_slot == 0 { .None } else { .Some(t) }
+}
+/// The layer of an array, or the face of a cube.
+priv fn gpu_layer(a: Attachment) -> u32 { if a.kind == TEXTURE && a.target >= 34069 && a.target <= 34074 { a.target-34069 } else { a.layer } }

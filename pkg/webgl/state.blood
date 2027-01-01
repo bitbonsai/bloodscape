@@ -166,8 +166,21 @@ priv struct DrawArgs { indexed: bool, instanced: bool, u: [u32;12] }
 
 priv fn draw_call(mut g: Context, name: str, a: Args, schedule: (mut Context, move DrawArgs) -> Reply) -> Reply {
     let args = DrawArgs { indexed:name.starts_with("drawElements"),instanced:name.ends_with("Instanced"),u:a.u }
-    if g.frames.draw == 0 { if g.logs_draw(args) is .Some(reply) { return reply.clone() } }
-    schedule(mut g,args)
+    let fb = g.frames.draw
+    if fb == 0 {
+        if g.logs_draw(args) is .Some(reply) { return reply.clone() }
+        g.ask_units(schedule)
+        return schedule(mut g,args)
+    }
+    if g.logs_frame_draw(fb,args) is .Some(reply) { return reply.clone() }
+    // Before the canvas's own buffer is set aside: logged draws may have to go there.
+    g.touch_frame(fb,true,schedule)
+    let target = target_in(mut g,fb)
+    let old = std.mem.replace(mut g.target,move target)
+    let reply = schedule(mut g,args)
+    let updated = std.mem.replace(mut g.target,move old)
+    target_out(mut g,fb,move updated)
+    move reply
 }
 
 priv fn serial_draw(mut g: Context, move args: DrawArgs) -> Reply {
@@ -284,7 +297,18 @@ priv fn read_pixels(mut g: Context, a: Args) -> Reply {
     .Bytes(move out)
 }
 priv fn clear_canvas(mut g: Context, s: State, mask: u32) {
-    if g.frames.draw != 0 || !g.logs_clear(s,mask) { clear(mut g.target,s,mask) }
+    let fb = g.frames.draw
+    if fb == 0 { if !g.logs_clear(s,mask) { clear(mut g.target,s,mask) }; return }
+    if g.logs_frame_clear(fb,s,mask) { return }
+    g.touch_frame(fb,false,serial_draw)
+    let t = target_in(mut g,fb)
+    clear(mut t,s,mask)
+    target_out(mut g,fb,move t)
+}
+/// Of what is drawn on now.
+priv fn color_store(g: Context) -> u8 {
+    let a = g.frames.fb[g.frames.draw].color
+    if g.frames.draw == 0 { g.target.format.store } else if a.id == 0 { 0 } else if a.kind == TEXTURE { g.tex.textures[a.id].levels[a.key].format.store } else { g.frames.rb[a.id].target.format.store }
 }
 /// `clearBuffer*`: one buffer with values of its own.
 priv fn clear_buffer(mut g: Context, name: str, a: Args) -> Reply {
@@ -302,7 +326,7 @@ priv fn clear_buffer(mut g: Context, name: str, a: Args) -> Reply {
         if a.values.len() < 4 { return error(mut g,1281) }
         let int = name != "clearBufferfv"
         for j in 0..4 { s.clear[j] = if int { as_bits(wrapped(a.values[j])) } else { a.values[j].to_f32() } }
-        if int != (g.target.format.store == 4) { return error(mut g,1282) }
+        if int != (color_store(g) == 4) { return error(mut g,1282) }
         clear_canvas(mut g,s,16384)
     } else if k == 6145 && name == "clearBufferfv" {
         if a.values.is_empty() { return error(mut g,1281) }
@@ -335,11 +359,12 @@ priv fn execute_using(mut g: Context, name: str, a: Args, schedule: (mut Context
     let read = name == "readPixels" || name.starts_with("copyTex")
     let fb = if read { g.frames.read } else { g.frames.draw }
     if read && fb == 0 { replay(mut g,schedule) }
+    if name == "deleteTexture" && a.id[0] != 0 && a.id[0] < g.tex.textures.len() { g.release(true,a.id[0]) }
     if fb != 0 && (read || name.starts_with("clear") && !(name is "clearColor" | "clearDepth" | "clearStencil") || name.starts_with("drawArrays") || name.starts_with("drawElements") || name == "drawRangeElements") {
         if status(g,fb) != 36053 { return error(mut g,1286) }
-        // Before the canvas's own buffer is set aside: logged draws may have to go there.
-        if !read { g.touch_frame(fb) }
-        else if name != "readPixels" && tex_slot(a.u[0]) < 4 {
+        if !read { return bound(mut g,name,a,schedule) }
+        g.ask_frame(fb,schedule)
+        if name != "readPixels" && tex_slot(a.u[0]) < 4 {
             let to = g.tex.units[g.tex.active][tex_slot(a.u[0])]
             if to != 0 { g.touch_texture(to) }
         }
