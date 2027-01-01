@@ -6,6 +6,8 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Changed
 
+- Pages with web components and many style sheets restyle less. A change in a shadow tree stays inside its host, names
+  that selectors look for are looked up around the change, and a new style sheet no longer has all others indexed again.
 - Pages that draw with WebGL load faster. After a long task the network goes before the next animation frame until `load`, large
   draws of a page in the browser use several cores, also into float textures, and so do points.
 - A WebGL canvas may use 256 MB for its buffers and textures, twice as much as before. Full-screen effects on a Retina
