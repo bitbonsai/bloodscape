@@ -1,0 +1,498 @@
+/// Spaces & Profiles in Settings: each Profile with its Spaces on glass of its colour. Names and icons are changed where they stand, Spaces and
+/// Profiles are made there, and their colours are a click away. Picking a Space to go to is the sidebar's.
+namespace shell
+
+/// A Profile or a Space, as what is changed.
+@derive(Copy, Eq)
+pub enum Owner { Profile { id: u64 }, Space { id: u64 }, New }
+
+/// Something that is being made: a Space in `profile`, or a Profile with its first Space for 0.
+pub struct Making {
+    pub profile: u64 = 0
+    pub whose: ui.TextField = ui.TextField {}
+    pub name: ui.TextField = ui.TextField {}
+    pub icon: str = "layers"
+    pub tone: Swatch = .Lagoon
+    /// Why it can't be made, "" for nothing.
+    pub error: str = ""
+}
+
+pub struct SpacesPane {
+    pub making: Option<Making> = .None
+    /// Whose name is typed.
+    pub naming: Option<Owner> = .None
+    pub name: ui.TextField = ui.TextField {}
+    /// Whose icon is picked, from which kind, and what is looked for there.
+    pub glyphs: Option<Owner> = .None
+    pub emoji: bool = false
+    pub find: ui.TextField = ui.TextField {}
+    /// The Space that is asked about before it goes.
+    pub going: u64 = 0
+    /// What is said about a name that can't be.
+    pub error: str = ""
+}
+
+pub enum SpacesMsg {
+    Make { profile: u64 }
+    Whose(ui.FieldChange)
+    Name(ui.FieldChange)
+    Tone(Swatch)
+    Create
+    Cancel
+    Rename(Owner)
+    Typed(ui.FieldChange)
+    Renamed
+    Glyphs(Owner)
+    Kind { emoji: bool }
+    Find(ui.FieldChange)
+    Glyph(str)
+    Color(TintOf)
+    Delete { id: u64 }
+    DeleteNow
+}
+
+/// Puts away the last thing that was opened. False when there was none.
+fn SpacesPane.step_back(mut p: SpacesPane) -> bool {
+    if p.glyphs.is_some() { p.glyphs = .None; return true }
+    if p.naming.is_some() || p.making.is_some() || p.going != 0 { p.naming = .None; p.making = .None; p.going = 0; p.error = ""; return true }
+    false
+}
+
+priv const MOST_NAME: u64 = 32
+
+/// What is typed as a name.
+priv fn name_in(f: ui.TextField) -> str { f.value.trim().clone() }
+
+/// Why `name` can't be one among `taken`, "" for nothing.
+pub fn name_trouble(name: str, taken: [str]) -> str {
+    if name == "" { return "Enter a name." }
+    let n: u64 = 0
+    for _ in name.chars() { n += 1 }
+    if n > MOST_NAME || name.len() > workspace.MAX_NAME_BYTES { return "That name is too long." }
+    let low = std.text.lower(name)
+    if taken.any({ x => std.text.lower(x) == low }) { return "That name is taken." }
+    ""
+}
+
+/// The names of the Spaces of `profile`, and of all Profiles, without that of `but`.
+priv fn Scene.space_names(s: Scene, profile: u64, but: u64) -> Vec<str> { [x.name.clone() for x in s.browser.workspace.spaces if x.profile_id == profile && x.id != but] }
+
+priv fn Scene.profile_names(s: Scene, but: u64) -> Vec<str> { [x.name.clone() for x in s.profile_chips() if x.id != but] }
+
+fn spaces_pane_id() -> ui.Id { settings_id().child("spaces").child("all") }
+priv fn making_id(profile: u64) -> ui.Id { (if profile == 0 { spaces_pane_id() } else { spaces_pane_id().child("profile").index(profile) }).child("making") }
+
+fn Scene.edit_spaces(mut s: Scene, move m: SpacesMsg, mut cmds: ui.Cmds<Msg>) {
+    if !s.settings.open { return }
+    // What it was about may be gone.
+    s.tip = Tip {}
+    match move m {
+        .Make { profile } => {
+            s.settings.spaces = SpacesPane { making: .Some(Making { profile, icon: if profile == 0 { "home" } else { fresh_icon(s.browser.workspace, profile) } }) }
+            cmds.focus(making_id(profile).child(if profile == 0 { "whose" } else { "line" }).child(if profile == 0 { "field" } else { "name" }))
+        }
+        .Whose(x) => if s.settings.spaces.making is .Some(k) { let n = k.clone(); let _ = n.whose.apply_change(x); n.error = ""; s.settings.spaces.making = .Some(move n) }
+        .Name(x) => if s.settings.spaces.making is .Some(k) { let n = k.clone(); let _ = n.name.apply_change(x); n.error = ""; s.settings.spaces.making = .Some(move n) }
+        .Tone(x) => if s.settings.spaces.making is .Some(k) { s.settings.spaces.making = .Some(Making { tone: x, ..k.clone() }) }
+        .Create => s.make_place()
+        .Cancel => s.settings.spaces = SpacesPane {}
+        .Rename(x) => {
+            let now = match x {
+                .Profile { id } => if s.browser.profile_index(id) is .Some(i) { s.browser.workspace.profiles[i].name.clone() } else { return }
+                .Space { id } => if s.browser.workspace.spaces.find_index({ k => k.id == id }) is .Some(i) { s.browser.workspace.spaces[i].name.clone() } else { return }
+                .New => return
+            }
+            s.settings.spaces = SpacesPane { naming: .Some(x) }
+            s.settings.spaces.name.set(now)
+            s.settings.spaces.name.select_all()
+            cmds.focus(s.owner_id(x).child("name"))
+        }
+        .Typed(x) => { let _ = s.settings.spaces.name.apply_change(x); s.settings.spaces.error = "" }
+        .Renamed => s.keep_name()
+        .Glyphs(x) => {
+            let again = s.settings.spaces.glyphs == .Some(x)
+            if !(x is .New) { s.settings.spaces = SpacesPane {} }
+            s.settings.spaces.glyphs = if again { .None } else { .Some(x) }
+            s.settings.spaces.find = ui.TextField {}
+            s.settings.spaces.emoji = is_emoji(s.icon_of_owner(x))
+            if !again { cmds.focus(s.glyphs_id(x).child("find")) }
+        }
+        .Kind { emoji } => s.settings.spaces.emoji = emoji
+        .Find(x) => { let _ = s.settings.spaces.find.apply_change(x) }
+        .Glyph(name) => {
+            match std.mem.replace(mut s.settings.spaces.glyphs, .None) {
+                .Some(.Profile { id }) => if s.browser.workspace.set_profile_icon(id, name) { s.save_due = true }
+                .Some(.Space { id }) => if s.browser.workspace.set_space_icon(id, name) { s.save_due = true }
+                .Some(.New) => if s.settings.spaces.making is .Some(k) { s.settings.spaces.making = .Some(Making { icon: name, ..k.clone() }) }
+                .None => {}
+            }
+        }
+        .Color(x) => {
+            s.show_settings_pane(.Appearance, mut cmds)
+            s.settings.tinting = .Some(x)
+            s.wear_tint()
+        }
+        .Delete { id } => s.settings.spaces = SpacesPane { going: id }
+        .DeleteNow => {
+            let id = s.settings.spaces.going
+            let name = if s.browser.workspace.spaces.find_index({ k => k.id == id }) is .Some(i) { s.browser.workspace.spaces[i].name.clone() } else { "" }
+            s.settings.spaces = SpacesPane {}
+            if s.browser.delete_space(id) { s.browser.say("Deleted $name") }
+            s.settled(mut cmds)
+            cmds.focus(settings_back_id())
+        }
+    }
+}
+
+/// Makes what was asked for. The Space on show stays.
+priv fn Scene.make_place(mut s: Scene) {
+    let .Some(k) = s.settings.spaces.making else { return }
+    let n = k.clone()
+    let (name, whose) = (name_in(n.name), name_in(n.whose))
+    n.error = if n.profile == 0 { name_trouble(whose, s.profile_names(0)) } else { "" }
+    let taken: Vec<str> = if n.profile == 0 { [] } else { s.space_names(n.profile, 0) }
+    if n.error == "" { n.error = name_trouble(name, taken) }
+    if n.error == "" {
+        let owner = n.profile
+        if owner == 0 {
+            owner = s.browser.workspace.create_profile(whose, "person", n.tone.rgb(), false) ?? 0
+            if owner != 0 { let _ = s.browser.workspace.set_profile_tint(owner, encode_tint(Tint { color: WindowColor { solid: Stop.of(n.tone) } })) }
+        }
+        if owner != 0 && s.browser.workspace.create_space(owner, name, n.icon, workspace.DEFAULT_SPACE_COLOR).is_some() {
+            s.settings.spaces = SpacesPane {}
+            s.save_due = true
+            return
+        }
+        n.error = "There is no room for another one."
+    }
+    s.settings.spaces.making = .Some(move n)
+}
+
+/// Takes the name that was typed, if it can be one.
+priv fn Scene.keep_name(mut s: Scene) {
+    let .Some(x) = s.settings.spaces.naming else { return }
+    let name = name_in(s.settings.spaces.name)
+    let taken = match x { .Space { id } => s.space_names(s.browser.workspace.profile_of_space(id) ?? 0, id), .Profile { id } => s.profile_names(id), .New => Vec.new() }
+    s.settings.spaces.error = name_trouble(name, taken)
+    if s.settings.spaces.error != "" { return }
+    let _ = match x { .Space { id } => s.browser.workspace.rename_space(id, name), .Profile { id } => s.browser.workspace.rename_profile(id, name), .New => false }
+    s.settings.spaces = SpacesPane {}
+    s.save_due = true
+}
+
+priv fn Scene.icon_of_owner(s: Scene, x: Owner) -> str {
+    match x {
+        .Profile { id } => if s.browser.profile_index(id) is .Some(i) { s.browser.workspace.profiles[i].icon.clone() } else { "" }
+        .Space { id } => if s.browser.workspace.spaces.find_index({ k => k.id == id }) is .Some(i) { s.browser.workspace.spaces[i].icon.clone() } else { "" }
+        .New => if s.settings.spaces.making is .Some(k) { k.icon.clone() } else { "" }
+    }
+}
+
+priv fn Scene.owner_id(s: Scene, x: Owner) -> ui.Id {
+    match x {
+        .Profile { id } => spaces_pane_id().child("profile").index(id).child("head")
+        .Space { id } => spaces_pane_id().child("profile").index(s.browser.workspace.profile_of_space(id) ?? 0).child("tiles").index(s.row_of(id)).child("space").index(id)
+        .New => spaces_pane_id()
+    }
+}
+
+priv fn Scene.glyphs_id(s: Scene, x: Owner) -> ui.Id {
+    match x {
+        .New => making_id(if s.settings.spaces.making is .Some(k) { k.profile } else { 0 }).child("glyphs")
+        .Profile { id } => spaces_pane_id().child("profile").index(id).child("glyphs")
+        .Space { id } => spaces_pane_id().child("profile").index(s.browser.workspace.profile_of_space(id) ?? 0).child("glyphs")
+    }
+}
+
+/// Spaces in a line.
+priv const IN_LINE: u64 = 3
+priv const SPACE_TILE: f32 = 77.0
+
+/// The line that `space` is in.
+priv fn Scene.row_of(s: Scene, space: u64) -> u64 {
+    let n: u64 = 0
+    let profile = s.browser.workspace.profile_of_space(space) ?? 0
+    for x in s.browser.workspace.spaces {
+        if x.id == space { return n / IN_LINE }
+        if x.profile_id == profile { n += 1 }
+    }
+    0
+}
+
+/// "Work / Research · Custom color", for over the canvas in Appearance. "" where there is nothing to tell apart.
+fn Scene.tint_scope(s: Scene) -> str {
+    match s.tinted() {
+        .Profile { id } => {
+            if s.settings.tinting.is_none() && s.profile_chips().len() < 2 && !s.browser.workspace.spaces.any({ x => x.tint != "" }) { return "" }
+            if s.browser.profile_index(id) is .Some(i) { "Profile · ${s.browser.workspace.profiles[i].name}" } else { "" }
+        }
+        .Space { id } => "${s.place_name(s.browser.workspace.profile_of_space(id) ?? 0, id)} · ${if s.browser.workspace.has_own_tint(id) { "Custom color" } else { "Using Profile color" }}"
+    }
+}
+
+// ---- Drawing
+
+fn draw_spaces_pane(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, wide: f32) {
+    v.scroll("spaces", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { pad: ui.Insets { left: SETTINGS_PAD, right: SETTINGS_PAD, top: 16.0, bottom: 20.0 } }) { mut v =>
+            let several = s.browser.workspace.profiles.len() > 1
+            for p in s.browser.workspace.profiles {
+                draw_profile_card(s, mut v, c, ink, p, wide - 12.0, several)
+                v.spacer("after${p.id}", .Fill, .Fixed(12.0))
+            }
+            if s.settings.spaces.making is .Some(k) && k.profile == 0 { draw_making(s, mut v, c, ink, k, wide); v.spacer("made", .Fill, .Fixed(12.0)) } else {
+                draw_push(mut v, c, "new_profile", "+ New Profile", "", .Plain, .Spaces(.Make { profile: 0 }))
+            }
+            v.spacer("gap", .Fill, .Fixed(16.0))
+            draw_check(mut v, c, ink, "restore", "Restore tabs on startup", s.look.restore, .RestoreTabs)
+            v.text("about", "When this is off, a start puts open tabs in the archive. Pins and Favorites stay.", ink.quiet)
+            v.spacer("low", .Fill, .Fixed(16.0))
+            draw_push(mut v, c, "review", "Review tabs", "", .Plain, .Sheet(.Restore))
+        }
+    }
+}
+
+priv fn draw_profile_card(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, p: workspace.Profile, wide: f32, several: bool) {
+    let pane: view SpacesPane = s.settings.spaces
+    let mine: Vec<workspace.Space> = [x.clone() for x in s.browser.workspace.spaces if x.profile_id == p.id]
+    // The card's own ID has nothing of its surface in it, so that its parts can be found.
+    v.col_at("profile", p.id, ui.Box { style: v.style(card_style(s, c, s.tint_of_profile(p.id))), pad: ui.Insets.all(6.0) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(34.0), align: .Center, gap: 2.0, pad: ui.Insets { left: 4.0, right: 4.0 } }) { mut v =>
+            let me = Owner.Profile { id: p.id }
+            draw_glyph_button(mut v, c, "icon", p.icon, p.name, 32.0, 17.0, pane.glyphs == .Some(me), "Change the icon of ${p.name}", .Spaces(.Glyphs(me)))
+            draw_name(s, mut v, c, me, p.name, 13.0, ui.FACE_SEMIBOLD, wide - 84.0, false)
+            draw_icon_button(mut v, "color", .Tint, 32.0, 30.0, c.dim, ink.row, "Color of ${p.name}", .Spaces(.Color(.Profile { id: p.id })), 15.0)
+            on_tip(s, mut v, "color_profile${p.id}", "Profile color")
+        }
+        if pane.naming == .Some(.Profile { id: p.id }) { draw_trouble(mut v, c, pane.error) }
+        if pane.glyphs == .Some(.Profile { id: p.id }) { draw_glyphs(s, mut v, c, ink, wide) }
+        let one = (wide - 8.0) / IN_LINE.to_f32()
+        let making = pane.making is .Some(k) && k.profile == p.id
+        for l in 0..(mine.len() + (if making { 0 } else { 1 }) + IN_LINE - 1) / IN_LINE {
+            v.row_at("tiles", l, ui.Box { h: .Fixed(SPACE_TILE), gap: 4.0 }) { mut v =>
+                for i in l * IN_LINE..std.num.min(mine.len(), (l + 1) * IN_LINE) { draw_space_tile(s, mut v, c, ink, mine[i], one, mine.len() > 1) }
+                if !making && mine.len() / IN_LINE == l {
+                    v.col("new", ui.Box { w: .Fixed(one), h: .Fill, align: .Center, justify: .Center, gap: 3.0, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: 10.0 }) }) { mut v =>
+                        v.on_click(.Spaces(.Make { profile: p.id }))
+                        draw_symbol(mut v, "icon", .Plus, 38.0, 20.0, c.dim)
+                        // As high as the names beside it.
+                        v.row("words", ui.Box { h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v => v.text("name", "New Space", ink.quiet) }
+                    }
+                    v.describe_label(if several { "New Space in ${p.name}" } else { "New Space" })
+                }
+            }
+        }
+        for x in mine {
+            if pane.naming == .Some(.Space { id: x.id }) { draw_trouble(mut v, c, pane.error) }
+            if pane.glyphs == .Some(.Space { id: x.id }) { draw_glyphs(s, mut v, c, ink, wide) }
+            if pane.going == x.id { draw_going(s, mut v, c, ink, x) }
+        }
+        if pane.making is .Some(k) && k.profile == p.id { draw_making(s, mut v, c, ink, k, wide) }
+    }
+}
+
+/// Glass with a little of a Profile's colour, from its left.
+priv fn card_style(s: Scene, c: Chrome, t: Tint) -> ui.Style {
+    let r = t.color.ramp(s.own_chrome())
+    let on: fn(ui.Color, ui.Color, f32) -> ui.Color = { under, over, k => let all = k + under.a * (1.0 - k); ui.Color { r: (over.r * k + under.r * under.a * (1.0 - k)) / all, g: (over.g * k + under.g * under.a * (1.0 - k)) / all, b: (over.b * k + under.b * under.a * (1.0 - k)) / all, a: all } }
+    ui.Style { gradient: .Some(ui.Gradient { from: on(c.hover, r.ink[0].with_alpha(1.0), 0.28), to: on(c.hover, r.ink[r.n - 1].with_alpha(1.0), 0.04), vertical: false }), radius: 16.0 }
+}
+
+/// An icon that opens the icons to pick from.
+priv fn draw_glyph_button(mut v: ui.View<Msg>, c: Chrome, key: str, icon: str, name: str, box: f32, size: f32, open: bool, label: str, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed(box), h: .Fixed(box), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if open { c.active } else { ui.Color.clear() }), hover_bg: .Some(c.active), pressed_bg: .Some(c.active), radius: 10.0 }) }) { mut v =>
+        v.on_click(move msg)
+        draw_own_icon(mut v, "icon", icon, name, size, size, c.ink)
+    }
+    v.describe_label(label)
+}
+
+/// A name that becomes a field when it is clicked.
+priv fn draw_name(s: Scene, mut v: ui.View<Msg>, c: Chrome, x: Owner, name: str, pt: f32, face: u8, room: f32, middle: bool) {
+    let align: ui.TextAlign = if middle { .Center } else { .Left }
+    let font = ui.Font.sized(pt, face)
+    if s.settings.spaces.naming == .Some(x) {
+        let style = v.style(ui.Style { font, text_align: .Some(align), color: .Some(c.ink), caret_ink: .Some(c.ink), bg: .Some(c.active), radius: 7.0, pad: ui.Insets { left: 6.0, right: 6.0 } })
+        v.text_field("name", "Name", s.settings.spaces.name, ui.FieldSpec { h: .Fixed(26.0), style }, { move k => .Spaces(.Typed(k)) })
+        v.on_key(.Enter, NO_MODS, .Spaces(.Renamed))
+        v.on_key(.Escape, NO_MODS, .Spaces(.Cancel))
+        return
+    }
+    v.row("name", ui.Box { h: .Fixed(26.0), align: .Center, justify: if middle { .Center } else { .Start }, pad: ui.Insets { left: 6.0, right: 6.0 }, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: 7.0 }) }) { mut v =>
+        v.on_click(.Spaces(.Rename(x)))
+        v.text("words", one_line(name, mut v, pt, face, room - 14.0), v.style(ui.Style { font, color: .Some(c.ink) }))
+    }
+    v.describe_label("Rename $name")
+}
+
+/// One Space: its icon, with its colour and the way to delete it beside that while the pointer is there, and its name.
+priv fn draw_space_tile(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, x: workspace.Space, wide: f32, can_go: bool) {
+    let me = Owner.Space { id: x.id }
+    let near = v.hover_within(v.id_at("space", x.id))
+    v.col_at("space", x.id, ui.Box { w: .Fixed(wide), h: .Fill, align: .Center, justify: .Center, gap: 3.0, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()) }) }) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(38.0), align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+            if x.tint != "" || near {
+                // Filled for a colour of its own.
+                v.row("color", ui.Box { w: .Fixed(28.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: ink.row }) { mut v =>
+                    v.on_click(.Spaces(.Color(.Space { id: x.id })))
+                    draw_droplet(s, mut v, c, x)
+                }
+                v.describe_label(if x.tint != "" { "Color of ${x.name}, its own" } else { "Color of ${x.name}, its Profile's" })
+                on_tip(s, mut v, "color_space${x.id}", if x.tint != "" { "Custom color" } else { "Color" })
+            } else { v.spacer("color_room", .Fixed(28.0), .Fixed(1.0)) }
+            draw_glyph_button(mut v, c, "icon", x.icon, x.name, 38.0, 23.0, s.settings.spaces.glyphs == .Some(me), "Change the icon of ${x.name}", .Spaces(.Glyphs(me)))
+            if near && can_go { draw_icon_button(mut v, "delete", .Trash, 28.0, 30.0, c.dim, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.danger), pressed_bg: .Some(c.danger), radius: c.button }), "Delete ${x.name}", .Spaces(.Delete { id: x.id }), 14.0) } else { v.spacer("delete_room", .Fixed(28.0), .Fixed(1.0)) }
+        }
+        draw_name(s, mut v, c, me, x.name, 12.0, ui.FACE_REGULAR, wide, true)
+    }
+}
+
+/// A drop, filled with the Space's colour if that is its own.
+priv fn draw_droplet(s: Scene, mut v: ui.View<Msg>, c: Chrome, x: workspace.Space) {
+    if decode_tint(x.tint) is .Some(t) {
+        let fill = t.color.ramp(s.own_chrome()).ink[0].with_alpha(1.0)
+        v.canvas_static("drop", ui.Size { w: 15.0, h: 15.0 }, { mut g => paint_drop(mut g, 15.0, fill, c.ink) })
+        return
+    }
+    draw_symbol(mut v, "drop", .Tint, 15.0, 15.0, c.dim)
+}
+
+/// The drop of `icons.Icon.Tint` with a fill: half a disc, and above it what runs to its tip.
+priv fn paint_drop(mut g: ui.canvas.Ctx, size: f32, fill: ui.Color, ink: ui.Color) {
+    let k = size / icons.GRID
+    let at: fn(f32, f32, f32) -> ui.canvas.Pt = { x, y, k => ui.canvas.Pt.new(x * k, y * k) }
+    let middle = at(10.0, 12.0, k)
+    let n: u64 = 14
+    let rim: fn(u64, u64) -> (f32, f32) = { i, n => let a = 3.1415927 * i.to_f32() / n.to_f32(); (10.0 + 6.0 * std.f32.cos(a), 12.0 + 6.0 * std.f32.sin(a)) }
+    for i in 0..n { let (a, b) = (rim(i, n), rim(i + 1, n)); g.tri_solid(middle, at(a.0, a.1, k), at(b.0, b.1, k), fill, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA) }
+    // Each side is the same curve.
+    let side: fn(f32, f32) -> (f32, f32) = { t, way => let u = 1.0 - t; (10.0 + way * (2.0 * u * t * 6.0 + t * t * 6.0), u * u * 2.0 + 2.0 * u * t * 8.5 + t * t * 12.0) }
+    for i in 0u64..8 {
+        let (t, next) = (i.to_f32() / 8.0, (i + 1).to_f32() / 8.0)
+        for way in [-1.0f32, 1.0] { let (a, b) = (side(t, way), side(next, way)); g.tri_solid(middle, at(a.0, a.1, k), at(b.0, b.1, k), fill, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA) }
+    }
+    let pen = ui.canvas.StrokeStyle { width: icons.STROKE * k, ink, caps: ui.CAP_ROUND }
+    g.quad_bezier(at(10.0, 2.0, k), at(4.0, 8.5, k), at(4.0, 12.0, k), pen)
+    g.quad_bezier(at(10.0, 2.0, k), at(16.0, 8.5, k), at(16.0, 12.0, k), pen)
+    g.arc(middle, 6.0 * k, 0.0, 3.1415927, pen)
+}
+
+/// What is wrong with a name.
+priv fn draw_trouble(mut v: ui.View<Msg>, c: Chrome, why: str) {
+    if why == "" { return }
+    v.row("trouble", ui.Box { h: .Fixed(22.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => v.text("words", why, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.danger_ink) })) }
+    v.describe_live_polite()
+}
+
+/// The question before a Space goes.
+priv fn draw_going(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, x: workspace.Space) {
+    v.col("going", ui.Box { gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 6.0 } }) { mut v =>
+        v.text("words", "Delete ${x.name} and its ${tabs_of(s.browser.workspace.tab_count_in_space(x.id))}? Favorites stay.", v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.ink) }))
+        v.row("actions", ui.Box { h: .Fixed(34.0), gap: 8.0 }) { mut v =>
+            draw_push(mut v, c, "cancel", "Cancel", "", .Plain, .Spaces(.Cancel))
+            draw_push(mut v, c, "do", "Delete Space", "", .Danger, .Spaces(.DeleteNow))
+        }
+    }
+}
+
+/// A new Space, or a new Profile with its first one.
+priv fn draw_making(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, k: Making, wide: f32) {
+    let fresh = k.profile == 0
+    let owner = if s.browser.profile_index(k.profile) is .Some(i) { s.browser.workspace.profiles[i].name.clone() } else { "" }
+    let plate = ui.Style { bg: .Some(c.hover), radius: 16.0 }
+    let field = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(c.ink), caret_ink: .Some(c.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 4.0, right: 4.0 } })
+    let hint = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c.dim), caret_ink: .Some(c.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 4.0, right: 4.0 } })
+    v.col("making", ui.Box { gap: 6.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets { left: 4.0 } }) { mut v =>
+            let title = if fresh { "New Profile" } else if s.browser.workspace.profiles.len() > 1 { "New Space in $owner" } else { "New Space" }
+            v.text("title", one_line(title, mut v, 13.0, ui.FACE_SEMIBOLD, wide - 80.0), v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c.ink) }))
+            v.row("info", ui.Box { w: .Fixed(28.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) }) { mut v => draw_symbol(mut v, "icon", .Info, 15.0, 15.0, c.dim) }
+            v.describe_label(if fresh { "Profiles keep your logins and history separate." } else { "Each Space has its own tabs and pins. Spaces in one Profile share logins and Favorites." })
+            on_tip(s, mut v, "about_making", if fresh { "Profiles keep your logins and history separate." } else { "Spaces have their own tabs and pins." })
+            v.spacer("room", .Fill, .Fixed(1.0))
+            draw_icon_button(mut v, "cancel", .Close, 28.0, 28.0, c.dim, ink.row, "Cancel", .Spaces(.Cancel), ICON_SMALL)
+        }
+        if fresh {
+            v.row("whose", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets { left: 10.0, right: 10.0 }, style: v.style(plate) }) { mut v =>
+                v.text_field("field", "Profile name", k.whose, ui.FieldSpec { h: .Fixed(32.0), style: if k.whose.value == "" { hint } else { field } }, { move x => .Spaces(.Whose(x)) })
+                v.on_key(.Enter, NO_MODS, .Spaces(.Create))
+                v.on_key(.Escape, NO_MODS, .Spaces(.Cancel))
+            }
+            v.row("tones", ui.Box { h: .Fixed(37.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                for x in SWATCHES {
+                    let on = x == k.tone
+                    let color = if x is .Garnet { s.own_chrome().top } else { ui.Color.from_rgb(x.rgb(), 1.0) }
+                    v.row(x.label(), ui.Box { w: .Fixed(29.0), h: .Fixed(29.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 1.5, border: .Some(if on { c.ink } else { ui.Color.clear() }), hover_border: .Some(if on { c.ink } else { c.line }), radius: 14.5 }) }) { mut v =>
+                        v.on_click(.Spaces(.Tone(x)))
+                        v.rect("dot", ui.Box { w: .Fixed(21.0), h: .Fixed(21.0), style: v.style(ui.Style { bg: .Some(color), border_w: 1.0, border: .Some(c.glass_line), radius: 10.5 }) })
+                    }
+                    v.describe_label(x.label())
+                    v.describe_radio(on)
+                }
+            }
+        }
+        v.row("line", ui.Box { h: .Fixed(46.0), align: .Center, gap: 5.0, pad: ui.Insets.all(4.0), style: v.style(plate) }) { mut v =>
+            draw_glyph_button(mut v, c, "icon", k.icon, k.name.value, 38.0, 20.0, s.settings.spaces.glyphs == .Some(.New), "Choose an icon", .Spaces(.Glyphs(.New)))
+            v.text_field("name", if fresh { "Name your first Space" } else { "Name your Space" }, k.name, ui.FieldSpec { h: .Fixed(32.0), style: if k.name.value == "" { hint } else { field } }, { move x => .Spaces(.Name(x)) })
+            v.on_key(.Enter, NO_MODS, .Spaces(.Create))
+            v.on_key(.Escape, NO_MODS, .Spaces(.Cancel))
+            v.row("do", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.active), pressed_bg: .Some(c.active), radius: 11.0 }) }) { mut v =>
+                v.on_click(.Spaces(.Create))
+                v.text("return", "↵", v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(c.ink) }))
+            }
+            v.describe_label(if fresh { "Create Profile and Space" } else { "Create Space" })
+        }
+        draw_trouble(mut v, c, k.error)
+        if s.settings.spaces.glyphs == .Some(.New) { draw_glyphs(s, mut v, c, ink, wide) }
+    }
+}
+
+priv const GLYPHS_IN_LINE: u64 = 8
+priv const GLYPH_H: f32 = 34.0
+
+/// What fits `query`: each icon's name, or the emoji itself.
+pub fn find_glyphs(emoji: bool, query: str) -> Vec<(str, str)> {
+    let want = std.text.lower(query.trim())
+    let out: Vec<(str, str)> = []
+    if emoji { for (name, x) in SPACE_EMOJI { if name.contains(want) || x == want { out.push((name.clone(), x.clone())) } } } else { for (name, _) in SPACE_ICONS { if name.contains(want) { out.push((name.clone(), name.clone())) } } }
+    out
+}
+
+/// The icons and emoji to pick from.
+priv fn draw_glyphs(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, wide: f32) {
+    let pane: view SpacesPane = s.settings.spaces
+    let all = find_glyphs(pane.emoji, pane.find.value)
+    let now = if pane.glyphs is .Some(x) { s.icon_of_owner(x) } else { "" }
+    v.col("glyphs", ui.Box { gap: 6.0, pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(c.hover), radius: 14.0 }) }) { mut v =>
+        v.row("kinds", ui.Box { h: .Fixed(28.0), justify: .Center, gap: 2.0 }) { mut v =>
+            for (key, label, emoji) in [("icon", "Icon", false), ("emoji", "Emoji", true)] {
+                let on = pane.emoji == emoji
+                let half = v.style(ui.Style { font: ui.Font.sized(13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), text_align: .Some(.Center), color: .Some(if on { c.ink } else { c.dim }), bg: .Some(if on { c.active } else { ui.Color.clear() }), hover_bg: .Some(c.active), pressed_bg: .Some(c.active), radius: c.button, pad: ui.Insets {} })
+                v.button_box(key, label, .Fixed(64.0), .Fixed(28.0), half, .Spaces(.Kind { emoji }))
+                v.describe_radio(on)
+            }
+        }
+        let style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if pane.find.value == "" { c.dim } else { c.ink }), caret_ink: .Some(c.ink), bg: .Some(c.hover), radius: 10.0, pad: ui.Insets { left: 11.0, right: 10.0 } })
+        v.text_field("find", "Search", pane.find, ui.FieldSpec { h: .Fixed(32.0), style }, { move x => .Spaces(.Find(x)) })
+        v.on_key(.Escape, NO_MODS, .SettingsBack)
+        if !all.is_empty() { v.on_key(.Enter, NO_MODS, .Spaces(.Glyph(all[0].1.clone()))) }
+        if all.is_empty() { v.row("none", ui.Box { h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v => v.text("words", "No matches", ink.quiet) } }
+        let one = (wide - 16.0) / GLYPHS_IN_LINE.to_f32()
+        v.col("grid", ui.Box {}) { mut v =>
+            for l in 0..(all.len() + GLYPHS_IN_LINE - 1) / GLYPHS_IN_LINE {
+                v.row_at("line", l, ui.Box { h: .Fixed(GLYPH_H) }) { mut v =>
+                    for i in l * GLYPHS_IN_LINE..std.num.min(all.len(), (l + 1) * GLYPHS_IN_LINE) {
+                        let (name, x) = all[i].clone()
+                        let on = x == now
+                        v.row_at("glyph", i, ui.Box { w: .Fixed(one), h: .Fixed(GLYPH_H), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if on { c.active } else { ui.Color.clear() }), hover_bg: .Some(c.active), pressed_bg: .Some(c.active), radius: 10.0 }) }) { mut v =>
+                            v.on_click(.Spaces(.Glyph(x.clone())))
+                            draw_own_icon(mut v, "icon", x, name, 19.0, 19.0, if on { c.ink } else { c.dim })
+                        }
+                        v.describe_label(name)
+                        v.describe_radio(on)
+                    }
+                }
+            }
+        }
+    }
+}

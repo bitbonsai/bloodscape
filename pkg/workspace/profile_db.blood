@@ -230,7 +230,7 @@ pub fn decode_profile_registry(text: str) -> Result<ProfileRegistry, DecodeError
 // Per-profile bsqlite WAL database (`profiles/<id>/profile.sqlite`)
 // ---------------------------------------------------------------------------
 
-priv const SCHEMA_SQL: [str; 13] = [
+priv const SCHEMA_SQL: [str; 14] = [
     "PRAGMA journal_mode=WAL",
     "PRAGMA foreign_keys=ON",
     "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
@@ -242,6 +242,8 @@ priv const SCHEMA_SQL: [str; 13] = [
     // The one row of `profile` is there once the spaces have been saved. `rev` counts the saves.
     "CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL, name TEXT NOT NULL, icon TEXT NOT NULL, color INTEGER NOT NULL, active_space_id INTEGER, open_secs INTEGER NOT NULL, next_id INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS spaces (id INTEGER PRIMARY KEY, pos INTEGER NOT NULL, name TEXT NOT NULL, icon TEXT NOT NULL, color INTEGER NOT NULL, active_tab INTEGER)",
+    // The window's colour of the Profile and of Spaces with their own, by ID. A table of its own, as a database from before has none.
+    "CREATE TABLE IF NOT EXISTS tints (id INTEGER PRIMARY KEY, tint TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id), pos INTEGER NOT NULL, name TEXT NOT NULL, open INTEGER NOT NULL, parent INTEGER)",
     "CREATE TABLE IF NOT EXISTS tabs (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id), kind TEXT NOT NULL, folder_id INTEGER REFERENCES folders(id), pos INTEGER NOT NULL, url TEXT NOT NULL, canonical_url TEXT NOT NULL, title TEXT NOT NULL, scroll_y REAL NOT NULL, last_viewed_open_secs INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS archived_tabs (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id), pos INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, archived_at_open_secs INTEGER NOT NULL)",
@@ -624,6 +626,7 @@ priv struct ProfileRow {
     active_space_id: Option<u64>
     open_secs: u64
     next_id: u64
+    tint: str = ""
 }
 
 @derive(Eq)
@@ -634,6 +637,7 @@ priv struct SpaceRow {
     icon: str
     color: u32
     active_tab: Option<u64>
+    tint: str = ""
 }
 
 @derive(Eq)
@@ -759,7 +763,7 @@ priv fn rows_of(snap: WorkspaceSnapshot, base: Option<ProfileRows>) -> ProfileRo
         rev
         profile: ProfileRow {
             name: p.name.clone(), icon: p.icon.clone(), color: p.color & 0x00FF_FFFF
-            active_space_id: snap.active_space_id, open_secs: snap.open_secs, next_id: snap.next_id
+            active_space_id: snap.active_space_id, open_secs: snap.open_secs, next_id: snap.next_id, tint: p.tint.clone()
         }
     }
     let spots: Map<u64, (u64, i64)> = Map.new()
@@ -768,7 +772,7 @@ priv fn rows_of(snap: WorkspaceSnapshot, base: Option<ProfileRows>) -> ProfileRo
     for k in 0..p.spaces.len() {
         let .Some(si) = snap.spaces.find_index({ s => s.id == p.spaces[k] }) else { continue }
         let s = snap.spaces[si]
-        out.spaces.push(SpaceRow { id: s.id, pos: space_pos[k], name: s.name.clone(), icon: s.icon.clone(), color: s.color & 0x00FF_FFFF, active_tab: s.active_tab })
+        out.spaces.push(SpaceRow { id: s.id, pos: space_pos[k], name: s.name.clone(), icon: s.icon.clone(), color: s.color & 0x00FF_FFFF, active_tab: s.active_tab, tint: s.tint.clone() })
         place_tabs(mut spots, s.pins, 0, old)
         place_tabs(mut spots, s.today, 0, old)
         let folder_ids: Vec<u64> = [f.id for f in s.folders]
@@ -800,13 +804,13 @@ priv fn rows_of(snap: WorkspaceSnapshot, base: Option<ProfileRows>) -> ProfileRo
 /// The snapshot that rows make, or `None` where they contradict each other or go over a limit.
 priv fn snapshot_of(rows: ProfileRows) -> Option<WorkspaceSnapshot> {
     let r = rows.profile
-    let p = Profile { id: rows.id, name: r.name.clone(), icon: r.icon.clone(), color: r.color }
+    let p = Profile { id: rows.id, name: r.name.clone(), icon: r.icon.clone(), color: r.color, tint: r.tint.clone() }
     let snap = WorkspaceSnapshot { active_space_id: r.active_space_id, open_secs: r.open_secs, next_id: r.next_id }
     let space_at: Map<u64, u64> = Map.new()
     for s in rows.spaces {
         space_at.insert(s.id, snap.spaces.len())
         p.spaces.push(s.id)
-        snap.spaces.push(Space { id: s.id, profile_id: rows.id, name: s.name.clone(), icon: s.icon.clone(), color: s.color, active_tab: s.active_tab })
+        snap.spaces.push(Space { id: s.id, profile_id: rows.id, name: s.name.clone(), icon: s.icon.clone(), color: s.color, active_tab: s.active_tab, tint: s.tint.clone() })
     }
     for f in rows.folders {
         let si = space_at.get_cloned(f.space_id)?
@@ -927,6 +931,13 @@ priv fn read_rows(mut db: bsqlite.Database, profile_id: u64) -> Option<ProfileRo
     for row in db.query("SELECT id, pos, name, icon, color, active_tab FROM spaces ORDER BY pos, id")?.rows {
         out.spaces.push(space_of_row(row.vals) ?? fail bsqlite.Error.Corrupt)
     }
+    if count_rows(mut db, "tints", ["tint"], MAX_SPACES_PER_PROFILE + 1)? != 0 {
+        for row in db.query("SELECT id, tint FROM tints")?.rows {
+            let (Option.Some(id), Option.Some(tint)) = (cell_id(row.vals[0]), cell_text(row.vals[1], MAX_TINT_BYTES)) else { fail bsqlite.Error.Corrupt }
+            // One that a version without colours left behind when it deleted the Space is nobody's.
+            if id == profile_id { out.profile.tint = tint } else if out.spaces.find_index({ s => s.id == id }) is .Some(i) { out.spaces[i].tint = tint }
+        }
+    }
     for row in db.query("SELECT id, space_id, pos, name, open, parent FROM folders ORDER BY pos, id")?.rows {
         out.folders.push(folder_of_row(row.vals) ?? fail bsqlite.Error.Corrupt)
     }
@@ -939,6 +950,12 @@ priv fn read_rows(mut db: bsqlite.Database, profile_id: u64) -> Option<ProfileRo
     .Some(move out)
 }
 
+priv fn write_tint(mut db: bsqlite.Database, id: u64, was: str, tint: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if was == tint { return }
+    if tint == "" { let _ = db.exec_params("DELETE FROM tints WHERE id = ?", [int_of(id)])?; return }
+    let _ = db.exec_params("INSERT OR REPLACE INTO tints(id, tint) VALUES(?, ?)", [int_of(id), text_of(tint)])?
+}
+
 /// Write what differs between `was` and `rows`: new and changed rows first, parents before children, then what is
 /// gone, children before parents.
 priv fn write_changes(mut db: bsqlite.Database, was: ProfileRows, rows: ProfileRows) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -947,6 +964,7 @@ priv fn write_changes(mut db: bsqlite.Database, was: ProfileRows, rows: ProfileR
         "INSERT INTO profile(id, rev, name, icon, color, active_space_id, open_secs, next_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET rev = excluded.rev, name = excluded.name, icon = excluded.icon, color = excluded.color, active_space_id = excluded.active_space_id, open_secs = excluded.open_secs, next_id = excluded.next_id",
         [int_of(rows.id), .Int(rows.rev), text_of(r.name), text_of(r.icon), .Int(r.color.to_i64()), opt_int_of(r.active_space_id), int_of(r.open_secs), int_of(r.next_id)],
     )?
+    write_tint(mut db, rows.id, was.profile.tint, r.tint)?
     let old: Map<u64, u64> = Map.new()
     for i in 0..was.spaces.len() { old.insert(was.spaces[i].id, i) }
     let kept: Set<u64> = Set.new()
@@ -957,6 +975,7 @@ priv fn write_changes(mut db: bsqlite.Database, was: ProfileRows, rows: ProfileR
             "INSERT INTO spaces(id, pos, name, icon, color, active_tab) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, name = excluded.name, icon = excluded.icon, color = excluded.color, active_tab = excluded.active_tab",
             [int_of(s.id), .Int(s.pos), text_of(s.name), text_of(s.icon), .Int(s.color.to_i64()), opt_int_of(s.active_tab)],
         )?
+        write_tint(mut db, s.id, if old.get_cloned(s.id) is .Some(i) { was.spaces[i].tint.clone() } else { "" }, s.tint)?
     }
     old = Map.new()
     for i in 0..was.folders.len() { old.insert(was.folders[i].id, i) }
@@ -992,7 +1011,7 @@ priv fn write_changes(mut db: bsqlite.Database, was: ProfileRows, rows: ProfileR
     for a in was.archived { if !kept_archived.contains(a.id) { let _ = db.exec_params("DELETE FROM archived_tabs WHERE id = ?", [int_of(a.id)])? } }
     for t in was.tabs { if !kept.contains(t.id) { let _ = db.exec_params("DELETE FROM tabs WHERE id = ?", [int_of(t.id)])? } }
     for f in was.folders { if !kept.contains(f.id) { let _ = db.exec_params("DELETE FROM folders WHERE id = ?", [int_of(f.id)])? } }
-    for s in was.spaces { if !kept.contains(s.id) { let _ = db.exec_params("DELETE FROM spaces WHERE id = ?", [int_of(s.id)])? } }
+    for s in was.spaces { if !kept.contains(s.id) { write_tint(mut db, s.id, s.tint, "")?; let _ = db.exec_params("DELETE FROM spaces WHERE id = ?", [int_of(s.id)])? } }
 }
 
 /// Bring `db` to `snap` in one transaction and return the rows it has then. `known` are the rows of the last save or
@@ -1005,7 +1024,7 @@ priv fn save_snapshot_tx(mut db: bsqlite.Database, snap: WorkspaceSnapshot, know
         let base: Option<ProfileRows> = if known is .Some(k) && rev == .Some(k.rev) { .Some(k.clone()) } else { read_rows(mut tx, profile_id)? }
         let rows = rows_of(snap, base)
         rows.rev = rows.rev.wrapping_add(1)
-        write_changes(mut tx, base ?? ProfileRows { id: profile_id, rev: 0, profile: rows.profile.clone() }, rows)?
+        write_changes(mut tx, base ?? ProfileRows { id: profile_id, rev: 0, profile: ProfileRow { tint: "", ..rows.profile.clone() } }, rows)?
         rows
     })?
 }

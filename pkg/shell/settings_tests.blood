@@ -152,8 +152,10 @@ test "Cmd+comma opens Settings from the palette, as its button and its line do" 
     does(mut s, .PaletteToggle)
     assert s.palette.open && !s.settings.open
     assert tap(mut w, mut s, palette_panel_id().child("foot").child("settings")) && !s.palette.open && s.settings.open
-    does(mut s, .Sheet(.Downloads))
-    assert !s.settings.open
+    does(mut s, .NewSpace)
+    s.transition = ProfileTransition {}
+    does(mut s, .AskDeleteSpace)
+    assert s.sheet.is_some() && !s.settings.open
     does(mut s, .PaletteToggle)
     does(mut s, .PaletteEdit(typed(s.palette.field, "settings")))
     assert s.palette.hits[0].act == .Settings
@@ -324,33 +326,130 @@ test "the look is kept, older files are read, and what can't be is as usual" {
     }
 }
 
-test "Spaces are picked, reviewed and deleted from Settings" {
+/// The card of `profile` in Spaces & Profiles, and a Space's place on it.
+priv fn card_of(profile: u64) -> ui.Id { spaces_pane_id().child("profile").index(profile) }
+
+test "Spaces are made, named, given an icon and deleted where their Profile is, and the one on show stays" {
     let s = with_settings(.Spaces)
-    let first = s.browser.workspace.active_space_id ?? 0
-    does(mut s, .NewSpace)
-    s.transition = ProfileTransition {}
-    let second = s.browser.workspace.active_space_id ?? 0
+    let (here, pid) = (s.browser.workspace.active_space_id ?? 0, s.browser.active_profile_id())
     let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
     defer w.close()
-    let row = all_of("spaces").child("space")
     step(mut w, s)
-    assert first != second && w.rect_of(row.index(second).child("here")).is_some() && w.rect_of(row.index(first).child("here")).is_none()
-    assert tap(mut w, mut s, row.index(first)) && s.browser.workspace.active_space_id == .Some(first) && s.settings.open && s.settings.pane is .Spaces
-    s.transition = ProfileTransition {}
+    assert tap(mut w, mut s, card_of(pid).child("tiles").index(0).child("new")) && s.settings.spaces.making.is_some()
     step(mut w, s)
-    assert w.rect_of(row.index(first).child("here")).is_some()
+    assert w.focused() == card_of(pid).child("making").child("line").child("name")
+    // Without a name, and with one that is taken, there is none.
+    does(mut s, .Spaces(.Create))
+    assert s.settings.spaces.making is .Some(k) && k.error == "Enter a name." && s.browser.workspace.spaces.len() == 1
+    let name = s.browser.workspace.spaces[0].name.clone()
+    does(mut s, .Spaces(.Name(typed(ui.TextField {}, std.text.lower(name)))))
+    does(mut s, .Spaces(.Create))
+    assert s.settings.spaces.making is .Some(k) && k.error == "That name is taken."
+    does(mut s, .Spaces(.Cancel))
+    does(mut s, .Spaces(.Make { profile: pid }))
+    does(mut s, .Spaces(.Name(typed(ui.TextField {}, "Recipes"))))
+    does(mut s, .Spaces(.Glyphs(.New)))
+    does(mut s, .Spaces(.Glyph("coffee")))
+    step(mut w, s)
+    s.save_due = false
+    assert tap(mut w, mut s, card_of(pid).child("making").child("line").child("do"))
+    assert s.browser.workspace.spaces.len() == 2 && s.browser.workspace.active_space_id == .Some(here) && s.settings.open && s.save_due && s.settings.spaces.making.is_none()
+    let new = s.browser.workspace.spaces[1].clone()
+    assert new.name == "Recipes" && new.icon == "coffee" && new.profile_id == pid && new.tint == ""
+
+    does(mut s, .Spaces(.Rename(.Space { id: new.id })))
+    does(mut s, .Spaces(.Typed(typed(s.settings.spaces.name, "Cooking"))))
+    does(mut s, .Spaces(.Renamed))
+    does(mut s, .Spaces(.Glyphs(.Space { id: new.id })))
+    does(mut s, .Spaces(.Kind { emoji: true }))
+    assert find_glyphs(true, "rocket").len() == 1 && find_glyphs(true, "🚀").len() == 1 && find_glyphs(false, "").len() == 32 && find_glyphs(false, "zzz").is_empty()
+    does(mut s, .Spaces(.Glyph("🚀")))
+    assert s.browser.workspace.spaces[1].name == "Cooking" && s.browser.workspace.spaces[1].icon == "🚀"
+
+    // It asks first, and Escape is a no.
+    does(mut s, .Spaces(.Delete { id: new.id }))
+    does(mut s, .SettingsBack)
+    assert s.settings.open && s.settings.pane is .Spaces && s.settings.spaces.going == 0 && s.browser.workspace.spaces.len() == 2
+    does(mut s, .Spaces(.Delete { id: new.id }))
+    step(mut w, s)
+    assert tap(mut w, mut s, card_of(pid).child("going").child("actions").child("do")) && s.browser.workspace.spaces.len() == 1 && s.browser.workspace.active_space_id == .Some(here) && s.settings.open
 
     assert s.look.restore && tap(mut w, mut s, all_of("spaces").child("restore")) && !s.look.restore && s.look_dirty && s.save_due
     // Without anything to review it says so, and Settings stay.
-    let actions = all_of("spaces").child("actions")
-    assert tap(mut w, mut s, actions.child("review")) && s.sheet.is_none() && s.settings.open && s.browser.toast.contains("no archived tabs")
-    let _ = s.browser.workspace.push_archived(first, "https://old.test/", "Old")
-    assert tap(mut w, mut s, actions.child("review")) && s.sheet == .Some(.Restore) && !s.settings.open
-    does(mut s, .SheetGone)
+    assert tap(mut w, mut s, all_of("spaces").child("review")) && s.sheet.is_none() && s.settings.open && s.browser.toast.contains("no archived tabs")
+    let _ = s.browser.workspace.push_archived(here, "https://old.test/", "Old")
+    assert tap(mut w, mut s, all_of("spaces").child("review")) && s.sheet == .Some(.Restore) && !s.settings.open
+}
+
+test "a new Profile has its own colour and its first Space, and the one on show stays" {
+    let s = with_settings(.Spaces)
+    let here = s.browser.workspace.active_space_id
+    does(mut s, .Spaces(.Make { profile: 0 }))
+    does(mut s, .Spaces(.Name(typed(ui.TextField {}, "Projects"))))
+    does(mut s, .Spaces(.Create))
+    assert s.settings.spaces.making is .Some(k) && k.error == "Enter a name."
+    does(mut s, .Spaces(.Whose(typed(ui.TextField {}, "Studio"))))
+    does(mut s, .Spaces(.Tone(.Iris)))
+    does(mut s, .Spaces(.Create))
+    assert s.browser.workspace.profiles.len() == 2 && s.browser.workspace.active_space_id == here && s.settings.open
+    let p = s.browser.workspace.profiles[1].clone()
+    assert p.name == "Studio" && p.spaces.len() == 1 && s.tint_of_profile(p.id).color.solid.swatch is .Iris && s.look.color.solid.swatch is .Garnet
+    assert s.tint_of(p.spaces[0]) == s.tint_of_profile(p.id)
+}
+
+test "a Space has its Profile's colour until it gets its own, and goes back to it" {
+    let s = with_settings(.Spaces)
+    let (here, pid) = (s.browser.workspace.active_space_id ?? 0, s.browser.active_profile_id())
+    let second = s.browser.workspace.create_space(pid, "Second", "home", 0) ?? 0
+    let w = ui.Scene.open<Msg>(6_144, 1200.0, 864.0)
+    defer w.close()
+    // The Profile's colour is that of both.
+    does(mut s, .Spaces(.Color(.Profile { id: pid })))
+    assert s.settings.pane is .Appearance && s.tint_scope().starts_with("Profile · ")
+    does(mut s, .Look(.Pick(.Moss)))
+    assert s.tint_of(here) == s.tint_of(second) && s.tint_of(here).color.solid.swatch is .Moss && s.look.color.solid.swatch is .Moss
+    does(mut s, .SettingsBack)
+    assert s.settings.pane is .Spaces && s.settings.tinting.is_none()
+
+    // One that isn't on show is seen in the window while it is changed, and no longer.
+    does(mut s, .Spaces(.Color(.Space { id: second })))
+    assert s.tint_scope().ends_with("Second · Using Profile color")
+    does(mut s, .Look(.Mode { mixed: true }))
+    does(mut s, .Turn { dial: .Tint, to: 60.0, keep: true })
+    assert s.tint_scope().ends_with("Second · Custom color") && s.look.color.mixed && s.look.tint == 60.0 && s.browser.workspace.has_own_tint(second) && !s.browser.workspace.has_own_tint(here)
+    step(mut w, s)
+    // Only what is a Space's own is there.
+    assert w.rect_of(appearance_id().child("tint")).is_some() && w.rect_of(appearance_id().child("blur")).is_none() && w.rect_of(appearance_id().child("place")).is_none()
+    does(mut s, .SettingsClose)
+    assert !s.look.color.mixed && s.look.color.solid.swatch is .Moss && s.look.tint == 24.0
+    let _ = settle_settings(mut s)
+
+    // It comes with the Space, is kept with it, and Appearance is about it there.
+    act_on(mut s, .PickSpace { id: second })
+    s.transition = ProfileTransition {}
+    assert s.look.color.mixed && s.look.tint == 60.0 && s.tinted() == .Space { id: second }
+    let .Ok(kept) = workspace.decode_workspace(s.browser.saved()) else { assert false; return }
+    assert decode_tint(kept.tint_of_space(second)) == .Some(s.look.worn()) && decode_tint(kept.tint_of_space(here)) == .Some(s.tint_of_profile(pid))
+    // The Profile's may change, and it doesn't follow. Blur and the rest are everybody's.
+    does(mut s, .Turn { dial: .Blur, to: 20.0, keep: true })
+    let own = s.look.worn()
     does(mut s, .Settings)
     let _ = settle_settings(mut s)
-    does(mut s, .SettingsPane(.Spaces))
-    assert tap(mut w, mut s, actions.child("delete")) && s.sheet == .Some(.DeleteSpace { id: first }) && s.browser.workspace.space_idx(first).is_some()
+    does(mut s, .Spaces(.Color(.Profile { id: pid })))
+    does(mut s, .Look(.Pick(.Ember)))
+    does(mut s, .SettingsPane(.Appearance))
+    assert s.look.worn() == own && s.tint_of(here).color.solid.swatch is .Ember && s.look.blur == 20.0
+    step(mut w, s)
+    assert drawn_text(w, settings_id().child("foot").child("reset").child("label")) == "Use Profile color"
+    assert tap(mut w, mut s, settings_id().child("foot").child("reset"))
+    assert !s.browser.workspace.has_own_tint(second) && s.look.color.solid.swatch is .Ember && s.look.blur == 20.0 && s.save_due
+}
+
+test "a colour is read back as it was, and what isn't one is none" {
+    let w = WindowColor { solid: Stop.of(.Dusk) }
+    w.mix()
+    for t in [Tint {}, Tint { color: w, part: 61.0 }] { assert decode_tint(encode_tint(t)) == .Some(t) && encode_tint(t).len() <= workspace.MAX_TINT_BYTES }
+    for text in ["", "{", "[]", "{\"opacity\":3}"] { assert decode_tint(text).is_none() }
 }
 
 test "a start without the tabs of Today has them in the archive, and keeps Pins and Favorites" {
