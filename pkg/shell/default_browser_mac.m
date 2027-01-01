@@ -226,21 +226,6 @@ void bloodscape_front_app(uint8_t *source, uint64_t cap) {
     }
 }
 
-// Brings the running Bloodscape window to the front cleanly.
-void bloodscape_activate_window(void) {
-    @autoreleasepool {
-        if (!NSApp) return;
-        [NSApp activateIgnoringOtherApps:YES];
-        NSWindow *win = [NSApp keyWindow];
-        if (!win) win = [NSApp mainWindow];
-        if (!win && [NSApp windows].count > 0) win = [NSApp windows][0];
-        if (win) {
-            if ([win isMiniaturized]) [win deminiaturize:nil];
-            [win makeKeyAndOrderFront:nil];
-        }
-    }
-}
-
 static BOOL url_matches_bundle(NSURL *handlerUrl, NSURL *bundleUrl) {
     if (!handlerUrl || !bundleUrl) return NO;
     return [handlerUrl.URLByStandardizingPath isEqual:bundleUrl.URLByStandardizingPath];
