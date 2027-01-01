@@ -1,0 +1,317 @@
+/// Changes at the edge of a shadow tree: what they restyle, and what they leave alone.
+namespace css
+
+/// A page with `n` elements beside a host, which has a slot for `s` in its shadow tree and two children.
+priv struct Hosted { d: dom.Document, e: Engine, host: base.NodeId, root: base.NodeId, slot: base.NodeId, named: base.NodeId, plain: base.NodeId }
+
+priv fn hosted(n: u32, page: str, inner: str) -> Hosted {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root, html)
+    for _ in 0..n { d.append(html, d.create_element("p")) }
+    let host = d.create_element("x-box")
+    d.append(html, host)
+    let named = d.create_element("i")
+    d.set_attr(named, base.atom.SLOT, "s")
+    d.append(host, named)
+    let plain = d.create_element("b")
+    d.append(host, plain)
+    let root = d.create_shadow(host, 0)
+    let slot = d.create_element("slot")
+    d.set_attr(slot, base.atom.NAME, "s")
+    d.append(root, slot)
+    let e = Engine.new(Media {})
+    e.discover_shadow_styles = false
+    e.explaining = true
+    let sheet = parse_sheet(inner, "")
+    sheet.in_tree(root)
+    let outer = parse_sheet(page, "")
+    outer.edition = 1
+    sheet.edition = 2
+    e.set_sheets([move outer, move sheet])
+    Hosted { d: move d, e: move e, host, root, slot, named, plain }
+}
+/// How many elements the last pass matched.
+priv fn matched(e: Engine, mut st: Styles) -> u64 {
+    let (_, tally) = e.explain(mut st)
+    let sum: u64 = 0
+    for n in tally { sum += n }
+    sum
+}
+/// Restyle, compare with a whole pass and tell how many elements that took.
+priv fn settle(mut h: Hosted, mut st: Styles) -> u64 {
+    let _ = matched(h.e, mut st)
+    h.e.restyle(mut h.d, mut st)
+    let sum = matched(h.e, mut st)
+    let fresh = h.e.style_all(mut h.d)
+    assert first_difference(h.d, st, fresh) == ""
+    h.d.changes.clear()
+    sum
+}
+
+test "a child of a host and its shadow tree restyle nobody outside, whatever a :has() asks" {
+    // The second rule looks at everything above a change on behalf of elements without a name.
+    let h = hosted(200, "p { width:1px } :not(:has(u)) { height:2px }", ":host { width:3px } ::slotted(i) { width:4px }")
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    let more = h.d.create_element("i")
+    h.d.set_attr(more, base.atom.SLOT, "s")
+    h.d.append(h.host, more)
+    assert settle(mut h, mut st) < 12
+    assert computed_text(st, more, .None, "width") == "4px"
+    let inner = h.d.create_element("div")
+    h.d.append(h.root, inner)
+    assert settle(mut h, mut st) < 12
+    h.d.nodes[h.host.ix].flags |= dom.F_HOVER
+    h.d.note_state(h.host)
+    assert settle(mut h, mut st) < 12
+}
+
+test "a class in a shadow tree that matters to siblings or to those without a name stays in the host" {
+    let h = hosted(200, ":not(:has(u)) { height:2px }", ".on + * { width:1px } .on::slotted(*) { width:2px } div:has(.on) > :first-child { height:3px }")
+    let box = h.d.create_element("div")
+    for _ in 0..2 { h.d.append(box, h.d.create_element("i")) }
+    h.d.append(h.root, box)
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    h.d.set_attr(h.slot, base.atom.CLASS, "on")
+    assert settle(mut h, mut st) < 12
+    assert computed_text(st, box, .None, "width") == "1px" && computed_text(st, h.named, .None, "width") == "2px"
+    let last = h.d.at(box).last
+    h.d.set_attr(last, base.atom.CLASS, "on")
+    assert settle(mut h, mut st) < 12
+    assert computed_text(st, h.d.at(box).first, .None, "height") == "3px"
+}
+
+test "a class around a slot matters to the children that it takes" {
+    let h = hosted(50, "", ".on slot::slotted(i) { width:5px }")
+    let wrap = h.d.create_element("div")
+    h.d.append(h.root, wrap)
+    h.d.append(wrap, h.slot)
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    h.d.set_attr(wrap, base.atom.CLASS, "on")
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, h.named, .None, "width") == "5px"
+}
+
+test "a name that half the page has is looked for around the change" {
+    // Nobody can tell where a :has() without a name asks, so the walk is over everything.
+    let h = hosted(200, ":not(:has(u)) { height:2px } .on [class] { width:1px } .on + [class] { width:2px }", "")
+    let html = h.d.at(h.host).parent
+    let n = h.d.at(html).first
+    while n.is_some() { h.d.set_attr(n, base.atom.CLASS, "x"); n = h.d.at(n).next }
+    let box = h.d.create_element("div")
+    let inside = h.d.create_element("i")
+    h.d.set_attr(inside, base.atom.CLASS, "y")
+    h.d.append(box, inside)
+    let next = h.d.create_element("i")
+    h.d.set_attr(next, base.atom.CLASS, "y")
+    let group = h.d.create_element("div")
+    h.d.append(group, box)
+    h.d.append(group, next)
+    h.d.append(html, group)
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    h.d.set_attr(box, base.atom.CLASS, "on")
+    assert settle(mut h, mut st) < 12
+    assert computed_text(st, inside, .None, "width") == "1px" && computed_text(st, next, .None, "width") == "2px"
+}
+
+test "a slot that comes, goes or gets another place restyles the children it takes" {
+    let h = hosted(50, "b { width:1px }", "slot { color:red } .in slot { color:blue } ::slotted(b) { width:5px!important } .in slot::slotted(b) { height:6px }")
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    assert computed_text(st, h.plain, .None, "width") == "1px"
+    let slot = h.d.create_element("slot")
+    h.d.append(h.root, slot)
+    assert settle(mut h, mut st) < 12
+    assert computed_text(st, h.plain, .None, "width") == "5px" && computed_text(st, h.plain, .None, "height") == "auto"
+    assert computed_text(st, h.plain, .None, "color") == "rgb(255, 0, 0)"
+    let wrap = h.d.create_element("div")
+    h.d.set_attr(wrap, base.atom.CLASS, "in")
+    h.d.append(h.root, wrap)
+    h.d.append(wrap, slot)
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, h.plain, .None, "height") == "6px" && computed_text(st, h.plain, .None, "color") == "rgb(0, 0, 255)"
+    h.d.remove(wrap)
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, h.plain, .None, "width") == "1px" && computed_text(st, h.plain, .None, "height") == "auto"
+}
+
+test "a slot of an outer host passes its children on to a slot inside" {
+    let h = hosted(20, "", "::slotted(b) { width:5px }")
+    let inner = h.d.create_element("x-in")
+    let pass = h.d.create_element("slot")
+    h.d.append(inner, pass)
+    h.d.append(h.root, inner)
+    let deep = h.d.create_shadow(inner, 0)
+    let sheet = parse_sheet("::slotted(b) { height:7px }", "")
+    sheet.in_tree(deep)
+    let own = parse_sheet("::slotted(b) { width:5px }", "")
+    own.in_tree(h.root)
+    h.e.set_sheets([move own, move sheet])
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    assert computed_text(st, h.plain, .None, "width") == "5px" && computed_text(st, h.plain, .None, "height") == "auto"
+    let slot = h.d.create_element("slot")
+    h.d.append(deep, slot)
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, h.plain, .None, "height") == "7px"
+    h.d.remove(slot)
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, h.plain, .None, "height") == "auto"
+}
+
+test "a host's state, names and surroundings reach its shadow tree" {
+    let h = hosted(50, "", ":host(:hover) slot { width:1px } :host(.on) slot { height:2px } :host-context(.dark) slot { order:3 } :host(:focus-within) slot { margin-left:4px }")
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    h.d.nodes[h.host.ix].flags |= dom.F_HOVER
+    h.d.note_state(h.host)
+    assert settle(mut h, mut st) < 12
+    assert computed_text(st, h.slot, .None, "width") == "1px"
+    h.d.set_attr(h.host, base.atom.CLASS, "on")
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, h.slot, .None, "height") == "2px"
+    let html = h.d.at(h.host).parent
+    h.d.set_attr(html, base.atom.CLASS, "dark")
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, h.slot, .None, "order") == "3"
+    h.d.nodes[h.named.ix].flags |= dom.F_FOCUS
+    h.d.note_state(h.named)
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, h.slot, .None, "margin-left") == "4px"
+    h.d.remove_attr(html, base.atom.CLASS, .None)
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, h.slot, .None, "order") == "0"
+}
+
+test "a child that has the focus takes it from one slot to another" {
+    let h = hosted(50, "", "slot:focus-within { width:5px }")
+    let old = h.d.create_element("slot")
+    h.d.append(h.root, old)
+    h.d.nodes[h.plain.ix].flags |= dom.F_FOCUS
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    assert computed_text(st, old, .None, "width") == "5px"
+    let slot = h.d.create_element("slot")
+    h.d.insert(h.root, slot, h.slot)
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, old, .None, "width") == "auto" && computed_text(st, slot, .None, "width") == "5px"
+}
+
+test "a child that has the focus shows it above the host once it has a slot" {
+    let h = hosted(50, "html:focus-within { width:5px } html:focus-within > :first-child { height:6px }", "")
+    let html = h.d.at(h.host).parent
+    h.d.nodes[h.plain.ix].flags |= dom.F_FOCUS
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    assert computed_text(st, html, .None, "width") == "auto"
+    let slot = h.d.create_element("slot")
+    h.d.append(h.root, slot)
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, html, .None, "width") == "5px" && computed_text(st, h.d.at(html).first, .None, "height") == "6px"
+    h.d.set_attr(slot, base.atom.NAME, "t")
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, html, .None, "width") == "auto"
+    h.d.set_attr(h.plain, base.atom.SLOT, "t")
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, html, .None, "width") == "5px"
+}
+
+test "an element that gets a shadow tree late loses the children that have no slot" {
+    let h = hosted(50, "b { width:1px }", "")
+    let box = h.d.create_element("x-late")
+    let child = h.d.create_element("b")
+    h.d.append(box, child)
+    let html = h.d.at(h.host).parent
+    h.d.append(html, box)
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    let root = h.d.create_shadow(box, 0)
+    let slot = h.d.create_element("slot")
+    h.d.set_attr(slot, h.d.atoms.intern("style"), "color:red")
+    h.d.append(root, slot)
+    assert settle(mut h, mut st) < 12
+    assert computed_text(st, child, .None, "color") == "rgb(255, 0, 0)"
+}
+
+test "what a slot holds is seen wherever :has-slotted asks" {
+    let h = hosted(50, ":not(:has(u)) { height:2px }", "slot:has-slotted + i { width:5px }")
+    let after = h.d.create_element("i")
+    h.d.append(h.root, after)
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    assert computed_text(st, after, .None, "width") == "5px"
+    h.d.remove(h.named)
+    let _ = settle(mut h, mut st)
+    assert computed_text(st, after, .None, "width") == "auto"
+}
+
+priv fn numbered(text: str, edition: u64, tree: base.NodeId) -> Sheet {
+    let sh = parse_sheet(text, "")
+    sh.edition = edition
+    if tree.is_some() { sh.in_tree(tree) }
+    sh
+}
+
+test "a sheet that comes or goes between others keeps layers, order and shadow sheets as they are" {
+    let h = hosted(5, "", "")
+    let none = base.NO_NODE
+    let first = numbered("@layer low, high; @layer high { b { width:1px } } b { height:1px } .x { order:1 } .x { order:2 }", 11, none)
+    let shade = numbered("::slotted(i) { width:9px } slot { width:8px } @layer low { slot { height:8px } }", 12, h.root)
+    h.e.set_sheets([first.clone(), shade.clone()])
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    // Before the sheet of the shadow tree, which gets another number.
+    let late = numbered("@layer low { b { width:2px; margin-left:2px } } b { height:3px } @layer last { b { width:4px } }", 13, none)
+    h.e.set_sheets([first.clone(), late.clone(), shade.clone()])
+    assert index_difference(h.e) == ""
+    h.e.restyle(mut h.d, mut st)
+    assert computed_text(st, h.plain, .None, "height") == "3px" && computed_text(st, h.plain, .None, "margin-left") == "2px"
+    assert computed_text(st, h.plain, .None, "width") == "4px"
+    assert computed_text(st, h.named, .None, "width") == "9px" && computed_text(st, h.slot, .None, "height") == "8px"
+    h.e.set_sheets([first.clone(), shade.clone()])
+    assert index_difference(h.e) == ""
+    // The index was kept: the filters still know the rules of the sheet that went.
+    assert h.e.stale_rules == 3
+    h.e.restyle(mut h.d, mut st)
+    assert computed_text(st, h.plain, .None, "height") == "1px" && computed_text(st, h.plain, .None, "width") == "1px"
+    assert computed_text(st, h.plain, .None, "margin-left") == "0px"
+    // It comes back before all others.
+    h.e.set_sheets([late.clone(), first.clone(), shade.clone()])
+    assert h.e.stale_rules == 3 && index_difference(h.e) == ""
+    h.e.restyle(mut h.d, mut st)
+    assert computed_text(st, h.plain, .None, "height") == "1px"
+    // Another order of the same sheets is a new start.
+    h.e.set_sheets([first.clone(), late.clone(), shade.clone()])
+    assert h.e.stale_rules == 0 && index_difference(h.e) == ""
+    h.e.restyle(mut h.d, mut st)
+    assert computed_text(st, h.plain, .None, "height") == "3px"
+}
+
+test "a sheet with a registered property, or too many that went, make a new index" {
+    let h = hosted(2, "", "")
+    let none = base.NO_NODE
+    let a = numbered("b { width:var(--n) }", 21, none)
+    h.e.set_sheets([a.clone()])
+    let st = h.e.style_all(mut h.d)
+    h.d.log_mutations = true
+    let b = numbered("@property --n { syntax:'<length>'; inherits:false; initial-value:7px }", 22, none)
+    h.e.set_sheets([a.clone(), move b])
+    assert h.e.registrations.len() == 1 && index_difference(h.e) == ""
+    h.e.restyle(mut h.d, mut st)
+    assert computed_text(st, h.plain, .None, "width") == "7px"
+    h.e.set_sheets([a.clone()])
+    assert h.e.registrations.is_empty()
+    h.e.restyle(mut h.d, mut st)
+    // The same sheet, edited again and again.
+    for k in 0..200u64 {
+        h.e.set_sheets([a.clone(), numbered("b { height:${k}px } i { order:1 }", 30 + k, none)])
+        assert h.e.stale_rules <= 65
+        h.e.restyle(mut h.d, mut st)
+        assert computed_text(st, h.plain, .None, "height") == "${k}px"
+    }
+    assert index_difference(h.e) == ""
+}

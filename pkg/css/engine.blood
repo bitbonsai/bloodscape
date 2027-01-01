@@ -42,6 +42,9 @@ pub struct Engine {
     priv cyclic: Map<str,Vec<str>> = Map.new()
     priv script_regs: Vec<Registration> = []
     priv index: Index
+    /// `index` has all sheets in it. And how many rules of sheets that went the filters still know.
+    priv indexed: bool = false
+    priv stale_rules: u64 = 0
     /// Disable when the loader already owns inline styles (including disabled sheets).
     pub discover_shadow_styles: bool = true
     priv synthetic: u64 = 0
@@ -59,6 +62,8 @@ pub struct Engine {
     priv places:Subjects = Subjects {}
     /// Some look at the places in their own list.
     priv by_list:bool = false
+    /// Some see through the edge of a shadow tree: a change on one side can matter anywhere on the other.
+    priv looks_across:bool = false
     /// Somebody will ask for `explain`.
     pub explaining:bool = false
     priv last_why:u32 = 0
@@ -120,7 +125,7 @@ priv struct Index {
 priv struct RuleKey { sheet: u32, rule: u32, block_id: u32, sel: u32, layer_id: u32, origin: u8, phases: u8, fields: u16 }
 @derive(Copy, Eq)
 priv struct Hit { encapsulation: u8 = LOCAL_TREE, r: RuleKey, spec: u32, pseudo: Pseudo, distance: u32 = std.u32.MAX }
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct Ref { projected: bool = false, subject: u64, bloom: Needs, hit: Hit, direct: bool, root_only: bool, host: bool, state: u32 }
 
 /// The sheet that holds the rules of sheet `i`: itself, unless another tree adopted the same one before.
@@ -203,7 +208,7 @@ pub fn Engine.set_sheets(mut e: Engine, move sheets: Vec<Sheet>) {
     for s in move sheets { e.sheets.push(move s) }
     let generation = e.generation
     let layers = std.mem.take(mut e.layers)
-    reindex(mut e)
+    if !extend_index(mut e,layers) { reindex(mut e) }
     e.layers_kept = same_layers(layers,e.layers)
     note_sheets(mut e)
     if e.sheets_new { e.sizes.clear(); return }
@@ -319,6 +324,187 @@ priv fn scope_reach(mut e:Engine, sel:Selector, rules:SelectorList) {
     for s in rules.items { watch_structure(mut e.watches,sel,0,subjects_of(s),false) }
 }
 
+/// Put the rules of sheet `i` into `idx`, and what they depend on into the filters of `e`, which only grow.
+priv fn index_rules(mut e:Engine, mut idx:Index, i:u64, layers:Map<str,u32>, mut queries:Map<str,bool>, mut features:Map<str,bool>, vars:bool) {
+    let origin: u8 = if i == 0 { 0 } else if i < e.author_start { 1 } else { 2 }
+    let sh = e.sheets[i]
+    let held = e.sheets[holder(e.sheets,i.to_u32(),e.author_start)]
+    // Distinct selectors can introduce identical declaration blocks
+    // (common in generated utility CSS). Share their identity within
+    // one sheet only, so URL bases and tree scopes cannot differ.
+    let blocks: Map<u64,u32> = Map.new()
+    blocks.reserve(std.num.min(held.rules.len(),4096))
+    let previous = held.rules.len()
+    let layer_id = std.u32.MAX
+    for j in 0..held.rules.len() {
+        let rule = held.rules[j]
+        if e.reader && !reader_rule(rule.block, vars) { continue }
+        // Media and feature queries cannot vary across elements. In
+        // particular, avoid parsing them for every universal selector.
+        let active = true
+        for cond in rule.conditions {
+            if cond.0 == "media" && !query_active(mut queries,e.media,cond.1,false) { active = false; break }
+            if cond.0 == "supports" && !query_active(mut features,e.media,cond.1,true) { active = false; break }
+        }
+        if !active { continue }
+        let signature = block_fingerprint(rule.block)
+        let block_id = j.to_u32()
+        if blocks.get_view(signature) is .Some(i0) {
+            if same_block(rule.block,held.rules[i0].block) { block_id = i0 }
+        } else { blocks.insert(signature,block_id) }
+        // The root of a scope is an ancestor or the element itself, like any other prefix.
+        for scope in rule.scopes {
+            for sel in scope.start.items { scope_reach(mut e,sel,rule.selectors) }
+            for sel in scope.limit.items { scope_reach(mut e,sel,rule.selectors) }
+        }
+        let phases = phases_of(rule.block)
+        let fields: u64 = 0
+        for decl in rule.block.declarations { fields += decl.fields.len() }
+        if previous == held.rules.len() || held.rules[previous].layer_name != rule.layer_name {
+            layer_id = if rule.layer_name.is_empty() { std.u32.MAX }
+                else { layers.get(layer_key(sh,i,e.author_start,rule.layer_name)) ?? std.u32.MAX }
+            previous = j
+        }
+        let conditional = false
+        let container = false
+        for cond in rule.conditions {
+            if cond.0 == "scope" || cond.0 == "container" { conditional = true }
+            if cond.0 == "container" { container = true; e.asks_containers = true }
+            if cond.0 == "starting-style" { phases |= START_RULE }
+        }
+        for k in 0..rule.selectors.items.len() {
+            let sel = rule.selectors.items[k]
+            reach_of(mut e,sel)
+            note_reads(mut e.reads,mut e.places,mut e.place_reads,mut e.place_under,mut e.by_list,mut e.looks_across,sel,rule.scopes)
+            let c = sel.parts[sel.parts.len() - 1]
+            if !(sel.pseudo is .None) { e.pseudo_rules.insert(sel.pseudo) }
+            let key = RuleKey { origin, block_id, sheet:i.to_u32(), rule:j.to_u32(), sel:k.to_u32(), layer_id,
+                // A pseudo query is resolved after its origin has a style.
+                // Exclude the pending match from the cross-node cache.
+                phases: if container && !(sel.pseudo is .None) { phases | 16 } else { phases },
+                fields:std.num.min(fields,N_LONG.to_u64()).to_u16() }
+            let root_only = false
+            let host = false
+            let state: u32 = 0
+            for t in c.tests {
+                match t.k {
+                    kw.ROOT => root_only = true
+                    kw.HOST | kw.HOST_CONTEXT => host = true
+                    kw.HOVER => state |= dom.F_HOVER
+                    kw.FOCUS | kw.FOCUS_VISIBLE => state |= dom.F_FOCUS
+                    kw.ACTIVE => state |= dom.F_ACTIVE
+                    _ => {}
+                }
+            }
+            let r = Ref { hit:Hit { r:key, spec:sel.spec, pseudo:sel.pseudo }, root_only, host, state,
+                direct:!conditional && bucket_match(sel,c), bloom:required(sel,false), subject:subject_mask(c) }
+            if crosses(c, kw.SLOTTED) || crosses(c, kw.PART) {
+                r.projected = true
+                r.bloom = Needs {}; r.subject = 0
+                idx.other.push(r)
+            } else if c.id != "" { index_named(mut idx.ids,if e.quirks { to_lower(c.id) } else { c.id.clone() }, r) }
+            else if !c.classes.is_empty() { index_named(mut idx.classes,if e.quirks { to_lower(c.classes[0]) } else { c.classes[0].clone() }, r) }
+            else if c.tag != "" {
+                idx.tags.push_entry(c.tag.clone(),r)
+                if c.foreign_tag != "" { idx.tags.push_entry(c.foreign_tag.clone(),r) }
+            }
+            else { idx.other.push(r) }
+        }
+    }
+}
+
+/// A sheet that isn't there any more.
+priv const GONE:u32 = std.u32.MAX
+/// Whether a sheet says something that holds beyond the elements it matches.
+priv fn speaks_for_all(held:Sheet) -> bool {
+    for at in held.at_rules { if at.name is "property" | "counter-style" | "view-transition" { return true } }
+    false
+}
+/// Bring the index in step with the author's sheets when most of them were there before: the references to
+/// those get their new numbers, and only new sheets are read. False when that can't be told or wouldn't pay,
+/// with nothing changed. `e.outlines` still has the sheets of the last index.
+priv fn extend_index(mut e:Engine, old_layers:Map<str,u32>) -> bool {
+    if !e.indexed || e.reader || !e.selective || e.media != e.last_media || e.sheets_new { return false }
+    let first = e.author_start.to_u64()
+    let place:Map<(u64,u32),u64> = Map.new()
+    for j in 0..e.outlines.len() { if e.outlines[j].edition != 0 { place.insert((e.outlines[j].edition,e.outlines[j].tree.ix),j) } }
+    let moved:Vec<u32> = Vec.filled(e.outlines.len(),GONE)
+    let fresh:Vec<u64> = []
+    let last:u64 = 0
+    for i in first..e.sheets.len() {
+        let found = if e.sheets[i].edition == 0 { Option<u64>.None } else { place.lookup((e.sheets[i].edition,e.sheets[i].tree.ix)) }
+        if found is .Some(j) && moved[j] == GONE {
+            // Registrations and counter styles go by the order of their sheets.
+            if j < last { return false }
+            last = j
+            moved[j] = i.to_u32()
+            continue
+        }
+        if speaks_for_all(e.sheets[holder(e.sheets,i.to_u32(),e.author_start)]) { return false }
+        fresh.push(i)
+    }
+    let stale = e.stale_rules
+    for j in 0..moved.len() {
+        if moved[j] != GONE { continue }
+        if e.outlines[j].general { return false }
+        stale += e.outlines[j].rules
+    }
+    // What the filters know of sheets that went makes them match more than they have to. Not too much of it.
+    let live:u64 = 0
+    for i in first..e.sheets.len() { live += e.sheets[holder(e.sheets,i.to_u32(),e.author_start)].rules.len() }
+    if stale > 64 + live / 4 { return false }
+    let layers = layer_ranks(e.sheets,e.author_start)
+    if !same_layers(old_layers,layers) { return false }
+    let ranks:Map<u32,u32> = Map.new()
+    for name in old_layers.keys_view() {
+        if old_layers.lookup(name) is .Some(a) && layers.lookup(name) is .Some(b) && a != b { ranks.insert(a,b) }
+    }
+    let same = ranks.is_empty()
+    for j in 0..moved.len() { if moved[j].to_u64() != first + j { same = false; break } }
+    let idx = std.mem.replace(mut e.index,empty_index())
+    if !same {
+        renumber(mut idx.ids,moved,e.author_start,ranks)
+        renumber(mut idx.classes,moved,e.author_start,ranks)
+        renumber(mut idx.tags,moved,e.author_start,ranks)
+        renumber_refs(mut idx.other,moved,e.author_start,ranks)
+    }
+    let queries:Map<str,bool> = Map.new()
+    let features:Map<str,bool> = Map.new()
+    for i in fresh { index_rules(mut e,mut idx,i,layers,mut queries,mut features,true) }
+    e.stale_rules = stale
+    e.frames.clear()
+    e.layers = move layers
+    install_index(mut e,move idx)
+    true
+}
+priv fn renumber(mut m:Map<str,Vec<Ref>>, moved:[u32], first:u32, ranks:Map<u32,u32>) {
+    let slots = m.values_view_mut()
+    for i in 0..slots.len() { renumber_refs(mut slots[i],moved,first,ranks) }
+}
+priv fn renumber_refs(mut refs:Vec<Ref>, moved:[u32], first:u32, ranks:Map<u32,u32>) {
+    let kept:u64 = 0
+    for k in 0..refs.len() {
+        let r = refs[k]
+        if r.hit.r.sheet >= first {
+            r.hit.r.sheet = moved[r.hit.r.sheet - first]
+            if r.hit.r.sheet == GONE { continue }
+        }
+        if !ranks.is_empty() && ranks.lookup(r.hit.r.layer_id) is .Some(rank) { r.hit.r.layer_id = rank }
+        refs[kept] = r
+        kept += 1
+    }
+    refs.truncate(kept)
+}
+priv fn install_index(mut e:Engine, move idx:Index) {
+    e.index = move idx
+    e.indexed = true
+    e.dirty = true
+    e.sheets_only = false
+    e.generation += 1
+    e.print_names.clear()
+    for i in 0..e.sheets.len() { e.print_names.push(i) }
+}
+
 priv fn reindex(mut e: Engine) {
     let queries:Map<str,bool> = Map.new()
     let features:Map<str,bool> = Map.new()
@@ -328,6 +514,7 @@ priv fn reindex(mut e: Engine) {
     e.reads.clear()
     e.places = Subjects {}
     e.by_list = false
+    e.looks_across = false
     e.place_reads.clear()
     e.place_under.clear()
     e.asks_containers = false
@@ -343,8 +530,6 @@ priv fn reindex(mut e: Engine) {
     let vt_rank: u32 = 0
     let vars = !e.reader || reader_vars(e)
     for i in 0..e.sheets.len() {
-        let origin: u8 = if i == 0 { 0 } else if i < e.author_start { 1 } else { 2 }
-
         let sh = e.sheets[i]
         let held = e.sheets[holder(e.sheets,i.to_u32(),e.author_start)]
         for at in held.at_rules {
@@ -384,98 +569,13 @@ priv fn reindex(mut e: Engine) {
                 install_registration(mut e.registrations, move reg)
             }
         }
-        // Distinct selectors can introduce identical declaration blocks
-        // (common in generated utility CSS). Share their identity within
-        // one sheet only, so URL bases and tree scopes cannot differ.
-        let blocks: Map<u64,u32> = Map.new()
-        blocks.reserve(std.num.min(held.rules.len(),4096))
-        let previous = held.rules.len()
-        let layer_id = std.u32.MAX
-        for j in 0..held.rules.len() {
-            let rule = held.rules[j]
-            if e.reader && !reader_rule(rule.block, vars) { continue }
-            // Media and feature queries cannot vary across elements. In
-            // particular, avoid parsing them for every universal selector.
-            let active = true
-            for cond in rule.conditions {
-                if cond.0 == "media" && !query_active(mut queries,e.media,cond.1,false) { active = false; break }
-                if cond.0 == "supports" && !query_active(mut features,e.media,cond.1,true) { active = false; break }
-            }
-            if !active { continue }
-            let signature = block_fingerprint(rule.block)
-            let block_id = j.to_u32()
-            if blocks.get_view(signature) is .Some(i0) {
-                if same_block(rule.block,held.rules[i0].block) { block_id = i0 }
-            } else { blocks.insert(signature,block_id) }
-            // The root of a scope is an ancestor or the element itself, like any other prefix.
-            for scope in rule.scopes {
-                for sel in scope.start.items { scope_reach(mut e,sel,rule.selectors) }
-                for sel in scope.limit.items { scope_reach(mut e,sel,rule.selectors) }
-            }
-            let phases = phases_of(rule.block)
-            let fields: u64 = 0
-            for decl in rule.block.declarations { fields += decl.fields.len() }
-            if previous == held.rules.len() || held.rules[previous].layer_name != rule.layer_name {
-                layer_id = if rule.layer_name.is_empty() { std.u32.MAX }
-                    else { layers.get(layer_key(sh,i,e.author_start,rule.layer_name)) ?? std.u32.MAX }
-                previous = j
-            }
-            let conditional = false
-            let container = false
-            for cond in rule.conditions {
-                if cond.0 == "scope" || cond.0 == "container" { conditional = true }
-                if cond.0 == "container" { container = true; e.asks_containers = true }
-                if cond.0 == "starting-style" { phases |= START_RULE }
-            }
-            for k in 0..rule.selectors.items.len() {
-                let sel = rule.selectors.items[k]
-                reach_of(mut e,sel)
-                note_reads(mut e.reads,mut e.places,mut e.place_reads,mut e.place_under,mut e.by_list,sel,rule.scopes)
-                let c = sel.parts[sel.parts.len() - 1]
-                if !(sel.pseudo is .None) { e.pseudo_rules.insert(sel.pseudo) }
-                let key = RuleKey { origin, block_id, sheet:i.to_u32(), rule:j.to_u32(), sel:k.to_u32(), layer_id,
-                    // A pseudo query is resolved after its origin has a style.
-                    // Exclude the pending match from the cross-node cache.
-                    phases: if container && !(sel.pseudo is .None) { phases | 16 } else { phases },
-                    fields:std.num.min(fields,N_LONG.to_u64()).to_u16() }
-                let root_only = false
-                let host = false
-                let state: u32 = 0
-                for t in c.tests {
-                    match t.k {
-                        kw.ROOT => root_only = true
-                        kw.HOST | kw.HOST_CONTEXT => host = true
-                        kw.HOVER => state |= dom.F_HOVER
-                        kw.FOCUS | kw.FOCUS_VISIBLE => state |= dom.F_FOCUS
-                        kw.ACTIVE => state |= dom.F_ACTIVE
-                        _ => {}
-                    }
-                }
-                let r = Ref { hit:Hit { r:key, spec:sel.spec, pseudo:sel.pseudo }, root_only, host, state,
-                    direct:!conditional && bucket_match(sel,c), bloom:required(sel,false), subject:subject_mask(c) }
-                if crosses(c, kw.SLOTTED) || crosses(c, kw.PART) {
-                    r.projected = true
-                    r.bloom = Needs {}; r.subject = 0
-                    idx.other.push(r)
-                } else if c.id != "" { index_named(mut idx.ids,if e.quirks { to_lower(c.id) } else { c.id.clone() }, r) }
-                else if !c.classes.is_empty() { index_named(mut idx.classes,if e.quirks { to_lower(c.classes[0]) } else { c.classes[0].clone() }, r) }
-                else if c.tag != "" {
-                    idx.tags.push_entry(c.tag.clone(),r)
-                    if c.foreign_tag != "" { idx.tags.push_entry(c.foreign_tag.clone(),r) }
-                }
-                else { idx.other.push(r) }
-            }
-        }
+        index_rules(mut e,mut idx,i,layers,mut queries,mut features,vars)
     }
     for reg in e.script_regs { install_registration(mut e.registrations, reg.clone()) }
     e.last_media = e.media
-    e.index = move idx
     e.layers = move layers
-    e.dirty = true
-    e.sheets_only = false
-    e.generation += 1
-    e.print_names.clear()
-    for i in 0..e.sheets.len() { e.print_names.push(i) }
+    e.stale_rules = 0
+    install_index(mut e,move idx)
 }
 priv fn collect(e: Engine, d: dom.Document, n: base.NodeId, refs: [Ref], tree: base.NodeId, bloom: PathFilter, subject: u64, ordinal: u32, st: Styles, mut hits: Vec<Hit>, mut left: u64, mut budget: Work) {
     let root = d.at(n).parent == d.root
