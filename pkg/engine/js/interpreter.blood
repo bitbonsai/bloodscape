@@ -777,15 +777,28 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
             }
             CALL | NEW | DIRECT | BARE_CALL | INVOKE => {
                 rt.frames[fi].pc = pc
+                let tried = false
                 if op == INVOKE {
                     c += frame.first_site
                     let o = rt.stack[base + b]
                     let param = rt.sites[c].parameter.to_u32()
-                    b = rt.sites[c].scratch.to_u32()
                     let function = if o.is_object() && rt.sites[c].slot == DATA_SLOT && rt.sites[c].holder != 0 &&
                         rt.sites[c].inherited == rt.heap[o.ix()].to_u32() && rt.sites[c].epoch == rt.epoch {
                         Value { bits: rt.heap[rt.sites[c].holder] }
                     } else { method_lookup(mut rt, c, o)? }
+                    // A formula takes its receiver and its argument from where they are. It calls nothing and ends, so it needs
+                    // no room on the stack and no fuel.
+                    if rt.sites[c].formula != NO_FORMULA {
+                        if function.ix() != rt.sites[c].formula { note_formula(mut rt, c, function) }
+                        // The cell may have become something else since it was noted.
+                        else if function.is_object() && (rt.heap[function.ix()] >> 32).to_u8() == CLASS_FUNCTION &&
+                            rt.funcs[rt.heap[function.ix() + 2].to_u32()].expression.op == FORMULA {
+                            let v = formula_call(mut rt, function, rt.heap[function.ix() + 2].to_u32(), base + b, base + param - 1, if param == 0 { 0 } else { 1 })
+                            if !v.is_empty() { rt.stack[dst] = v; continue }
+                            tried = true
+                        }
+                    }
+                    b = rt.sites[c].scratch.to_u32()
                     rt.stack[base + b] = function
                     rt.stack[base + b + 1] = o
                     c = if param == 0 { 0 } else { 1 }
@@ -808,13 +821,20 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                 let kind = if f.is_object() { (rt.heap[f.ix()] >> 32).to_u8() } else { 0 }
                 if kind == CLASS_FUNCTION {
                     let n = rt.heap[f.ix() + 2].to_u32()
-                    if op != NEW && rt.units[rt.funcs[n].unit].realm == rt.realm && (rt.funcs[n].leaf != 0 || rt.funcs[n].expression.op != 0) &&
-                        fi < 16383 && rt.top.to_u64() + rt.funcs[n].regs.to_u64() <= rt.max_stack {
-                        let from = (base + b + 2).to_u64()
-                        let v = if rt.funcs[n].leaf != 0 {
-                            leaf_value(rt.funcs[n].leaf, rt.stack[from..from + c.to_u64()])
-                        } else { inline_expr(mut rt, n, f, base + b, c) }
-                        if !v.is_empty() { record_hit(mut rt, n); rt.stack[dst] = v; continue }
+                    if op != NEW && (rt.funcs[n].leaf != 0 || rt.funcs[n].expression.op != 0) {
+                        if rt.funcs[n].expression.op == FORMULA {
+                            if !tried {
+                                let v = formula_call(mut rt, f, n, base + b + 1, base + b + 2, c)
+                                if !v.is_empty() { rt.stack[dst] = v; continue }
+                            }
+                        } else if rt.units[rt.funcs[n].unit].realm == rt.realm && fi < 16383 &&
+                            rt.top.to_u64() + rt.funcs[n].regs.to_u64() <= rt.max_stack {
+                            let from = (base + b + 2).to_u64()
+                            let v = if rt.funcs[n].leaf != 0 {
+                                leaf_value(rt.funcs[n].leaf, rt.stack[from..from + c.to_u64()])
+                            } else { inline_expr(mut rt, n, f, base + b, c) }
+                            if !v.is_empty() { record_hit(mut rt, n); rt.stack[dst] = v; continue }
+                        }
                     }
                     if op != NEW && rt.funcs[n].scalar != 0 && rt.units[rt.funcs[n].unit].realm == rt.realm {
                         let v = scalar_call(mut rt, f, n, base + b + 2, c)?

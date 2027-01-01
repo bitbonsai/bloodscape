@@ -10,7 +10,9 @@ All notable changes to Blood Browser are documented in this file.
   draws of a page in the browser use several cores, also into float textures, and so do points.
 - A WebGL canvas may use 256 MB for its buffers and textures, twice as much as before. Full-screen effects on a Retina
   screen no longer go black on every second frame.
-- Methods that only compute with properties, such as those of vector libraries, run without a call frame.
+- Methods that only compute with properties, such as those of vector libraries, run without a call frame. That includes
+  methods that assign numbers to properties or outer variables and call `Math`.
+- Made loops over typed arrays faster, and calls of inherited methods named `length`.
 - Pages load faster on macOS: certificates are read once and ahead of time, and pages of one profile pass on
   idle connections and DNS answers. Requests of a public page use the connection its document opened.
 - Reduced script memory use by allocating property-key and top-level name
