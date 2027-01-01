@@ -7,7 +7,7 @@
 <p align="center">A native browser written in <a href="https://blood-lang.org/">Blood</a>, for people and their agents.</p>
 
 <p align="center">
-  <a href="https://bloodscape.org/">Website</a> · <a href="#use-it-with-an-agent">Agent CLI &amp; MCP</a> · <a href="#build-it">Build it</a> · <a href="docs/SUPPORT.md">What works</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/benchmarks/bench5.md">Benchmarks</a>
+  <a href="https://bloodscape.org/">Website</a> · <a href="#use-it-with-an-agent">Agent CLI &amp; MCP</a> · <a href="#build-it">Build it</a> · <a href="docs/SUPPORT.md">Features</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/benchmarks/bench5.md">Benchmarks</a>
 </p>
 
 <p align="center">
@@ -24,10 +24,7 @@
 
 Bloodscape is a native macOS browser with its own engine — HTML, CSS, layout, painting, Metal GPU compositing and JavaScript are written in Blood, with no Chromium or WebKit inside. You browse in a quiet, sandboxed native window. Your agents get a fast, isolated headless browser they can drive from the `bloodscape` CLI, over MCP, or with Playwright and Puppeteer.
 
-> [!WARNING]
-> Version 0.1 is an early pre-release. Nobody outside the project has audited its security yet, so don't use it for banking, real passwords or sensitive accounts.
-
-## What works today
+## Highlights
 
 In the macOS window:
 
@@ -45,7 +42,7 @@ From the command line, on macOS and Linux:
 - An MCP server with 24 `browser_*` tools.
 - A CDP and WebDriver server for Playwright, Puppeteer and Selenium.
 
-[What works and what doesn't](docs/SUPPORT.md) has the full list.
+See [docs/SUPPORT.md](docs/SUPPORT.md) for the full feature matrix.
 
 ## How it compares with Chrome
 
@@ -59,7 +56,7 @@ An agent has to wait for its browser to start. Here is the headless engine next 
 | Memory, five pages | 149 MiB | 343 MiB |
 | Size on disk | 34.8 MB | 793 MB |
 
-Chrome is still faster on heavy JavaScript apps because Bloodscape runs JavaScript in an interpreter. [Benchmark 5](docs/benchmarks/bench5.md) has every run and the script.
+See [Benchmark 5](docs/benchmarks/bench5.md) for every run and the benchmark script.
 
 ## Use it with an agent
 
@@ -119,7 +116,7 @@ The engine build takes 5 to 20 minutes. For WebRTC calls, build the transport li
 python3 pkg/webrtc/build_lib.py
 ```
 
-On Linux there is no desktop window yet. `./install.sh build` builds the headless engine and installs it as `blood-browser`.
+On Linux, `./install.sh build` builds the headless engine and installs it as `blood-browser`.
 
 ## Contribute
 
