@@ -4,6 +4,9 @@
 /// (`doubleclick.com` -> `com.doubleclick.`). A single `longest_prefix_len`
 /// lookup matches exact hosts and all subdomains while rejecting partial-label
 /// suffixes (`notdoubleclick.com` -> `com.notdoubleclick.` has no prefix match).
+///
+/// EasyList and EasyPrivacy, 100,000 domains, come as a `DomainTable` with the same keys: compiled once, kept in
+/// a file, and searched as it is.
 namespace net
 
 /// Curated built-in ad network and tracker domains.
@@ -109,6 +112,8 @@ pub enum FilterRule {
 pub struct Blocklist {
     enabled: bool = false
     domains: trie.RadixSet
+    /// Domains of compiled lists, beside `domains`.
+    table: DomainTable = DomainTable {}
     /// Plain `@@||host^` exception rules, stored as reversed-label keys.
     exceptions: trie.RadixSet
     /// First-party hosts where blocking is disabled (shields off), stored as reversed-label keys.
@@ -151,7 +156,7 @@ pub fn Blocklist.from_lines(lines: Vec<str>) -> Blocklist {
     b
 }
 
-pub fn Blocklist.len(b: Blocklist) -> u64 { b.domains.len() }
+pub fn Blocklist.len(b: Blocklist) -> u64 { b.domains.len() + b.table.count }
 
 pub fn Blocklist.is_enabled(b: Blocklist) -> bool { b.enabled }
 
@@ -208,10 +213,10 @@ pub fn Blocklist.is_site_allowed(b: Blocklist, site_host: str) -> bool {
 
 /// Whether `host` matches a blocked domain (or any subdomain of one) and is not exempted.
 pub fn Blocklist.matches_host(b: Blocklist, host: str) -> bool {
-    if !b.enabled || b.domains.is_empty() || host.is_empty() { return false }
+    if !b.enabled || b.len() == 0 || host.is_empty() { return false }
     let .Some(key) = reverse_domain_key(host) else { return false }
     if !b.exceptions.is_empty() && b.exceptions.longest_prefix_len(key).is_some() { return false }
-    b.domains.longest_prefix_len(key).is_some()
+    b.domains.longest_prefix_len(key).is_some() || b.table.covers(key)
 }
 
 /// Whether `target_host` and `site_host` share a registrable domain (PSL same-site).
@@ -262,6 +267,199 @@ pub fn Blocklist.add_rules(mut b: Blocklist, text: str) -> u64 {
         added += b.apply_rule_line(line)
     }
     added
+}
+
+/// Take what `HostCmd.ShieldRules` brings: a compiled table, which stays as it came, or rules as text. There is one
+/// table. Another one, or a damaged one, has no effect.
+pub fn Blocklist.take_rules(mut b: Blocklist, move text: str) {
+    if !text.starts_with(TABLE_MARK) { let _ = b.add_rules(text); return }
+    if b.table.count > 0 { return }
+    let .Some(table) = DomainTable.read(move text) else { return }
+    for host in table.exceptions().lines() { let _ = b.add_exception(host) }
+    b.table = move table
+}
+
+// ---- Compiled lists
+
+/// What a compiled table starts with. The number goes up when the format does.
+priv const TABLE_MARK: str = "bloodscape-domains 1 "
+/// Domains in a block. The first of each is whole, so that a search can start there.
+priv const TABLE_BLOCK: u64 = 16
+/// A longer first line is none of ours.
+priv const TABLE_LINE: u64 = 512
+
+/// The domains of whole lists in one piece of text, to be searched without unpacking it.
+///
+/// A line: the mark, a checksum of all that follows it, the number of domains, the lengths of the exceptions and of
+/// the domains, and what the table was made from. Then the exceptions, one on a line. Then where each block starts, as
+/// four digits to the base 128. Then the domains as `reverse_domain_key` has them, in order, each as the number of
+/// bytes it shares with the one before, the number of bytes that follow, and those. No byte is above 127, so it
+/// is text, and goes where rules go.
+///
+/// A domain below another one in the table is left out. So at most one of them can be the start of a key, and it is
+/// the last that doesn't come after the key.
+pub struct DomainTable {
+    text: str = ""
+    count: u64 = 0
+    /// Where the exceptions, the index and the domains start.
+    allowed: u64 = 0
+    index: u64 = 0
+    body: u64 = 0
+}
+
+priv fn base128(t: [u8], at: u64) -> u64 {
+    (t[at].to_u64() << 21) + (t[at + 1].to_u64() << 14) + (t[at + 2].to_u64() << 7) + t[at + 3].to_u64()
+}
+
+/// Where the bytes of the domain at `at` are that it doesn't share, and how many.
+@inline
+priv fn table_rest(t: [u8], at: u64) -> (u64, u64) {
+    let n = t[at + 1].to_u64()
+    if n == 127 { (at + 3, 127 + t[at + 2].to_u64()) } else { (at + 2, n) }
+}
+
+/// Look at every length and every place in a table, so that a search can trust them. `None` if anything is off.
+/// The second value is what it was made from.
+priv fn table_layout(text: str) -> Option<(DomainTable, str)> {
+    if !text.starts_with(TABLE_MARK) { return .None }
+    let t: [u8] = text
+    let line = TABLE_MARK.len()
+    while line < t.len() && t[line] != '\n' { line += 1; if line > TABLE_LINE { return .None } }
+    if line >= t.len() { return .None }
+    let head = std.text.from_utf8_lossy(t[TABLE_MARK.len()..line])
+    let parts = head.split(" ")
+    let source = if parts.len() == 5 { base.own(parts[4]) } else { return .None }
+    if parts[0].len() != 16 { return .None }
+    let sum = TABLE_MARK.len() + 16
+    if parts[0] != std.text.fmt_hex_u64(std.hash.xxh64(t[sum..], 0), 16) { return .None }
+    let size = t.len()
+    let sizes: Vec<u64> = []
+    for i in 1..4 {
+        let n = std.num.parse_u64(parts[i]) ?? return .None
+        if n > size { return .None }
+        sizes.push(n)
+    }
+    let count = sizes[0]
+    let blocks = (count + TABLE_BLOCK - 1) / TABLE_BLOCK
+    let allowed = line + 1
+    let index = allowed + sizes[1]
+    let body = index + 4 * blocks
+    if body + sizes[2] != size { return .None }
+    let at = body
+    let before: u64 = 0
+    for i in 0..count {
+        if size - at < 3 { return .None }
+        let shared = t[at].to_u64()
+        if i % TABLE_BLOCK == 0 && (shared != 0 || base128(t, index + i / TABLE_BLOCK * 4) != at - body) { return .None }
+        let (from, n) = table_rest(t, at)
+        if shared > before || n == 0 || from > size || n > size - from { return .None }
+        before = shared + n
+        at = from + n
+    }
+    if at != size { return .None }
+    .Some((DomainTable { text: "", count, allowed, index, body }, source))
+}
+
+/// What the table in `text` was made from, if it is whole.
+pub fn domain_table_source(text: str) -> Option<str> {
+    let (_, source) = table_layout(text) ?? return .None
+    .Some(source)
+}
+
+pub fn DomainTable.read(move text: str) -> Option<DomainTable> {
+    let (table, _) = table_layout(text) ?? return .None
+    table.text = move text
+    .Some(move table)
+}
+
+/// The domains of `@@||host^` rules, one on a line.
+pub fn DomainTable.exceptions(d: DomainTable) -> str {
+    let t: [u8] = d.text
+    std.text.from_utf8_lossy(t[d.allowed..d.index])
+}
+
+/// Whether the domain with this key, or one above it, is in the table.
+pub fn DomainTable.covers(d: DomainTable, key: [u8]) -> bool {
+    if d.count == 0 { return false }
+    let t: [u8] = d.text
+    // The last block that doesn't start after the key.
+    let lo: u64 = 0
+    let hi = (d.count + TABLE_BLOCK - 1) / TABLE_BLOCK
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let (from, n) = table_rest(t, d.body + base128(t, d.index + 4 * mid))
+        if std.bytes.cmp(t[from..from + n], key) is .Greater { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 { return false }
+    let at = d.body + base128(t, d.index + 4 * (lo - 1))
+    let left = std.num.min(TABLE_BLOCK, d.count - (lo - 1) * TABLE_BLOCK)
+    // How many bytes the key shares with the domain before. One that shares more with that isn't the one.
+    let same: u64 = 0
+    while left > 0 {
+        let shared = t[at].to_u64()
+        let (from, n) = table_rest(t, at)
+        if shared <= same {
+            same = shared + std.bytes.common_prefix_len(t[from..from + n], key[shared..])
+            if same == shared + n { return true }
+            if same == key.len() || t[from + same - shared] > key[same] { return false }
+        }
+        at = from + n
+        left -= 1
+    }
+    false
+}
+
+/// Compile lists to what `DomainTable.read` takes. `source` says what they are, without a space. "" if that can't be.
+pub fn compile_domain_table(lists: Vec<str>, source: str) -> str {
+    if source.is_empty() || source.len() > 256 || source.contains(" ") || source.contains("\n") { return "" }
+    let keys: Vec<Vec<u8>> = []
+    let allowed = ""
+    for list in lists {
+        for line in list.lines() {
+            match parse_filter_rule(line) {
+                .Some(.Block(hosts)) => { for host in hosts { if reverse_domain_key(host) is .Some(k) { keys.push(k) } } }
+                .Some(.Allow(host)) => { allowed.push(host); allowed.push("\n") }
+                .None => {}
+            }
+        }
+    }
+    keys.sort_by({ a, b => std.bytes.cmp(a, b) })
+    let index = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let last: Vec<u8> = []
+    let count: u64 = 0
+    for k in keys {
+        let same = std.bytes.common_prefix_len(last, k)
+        // The same domain again, or one below it.
+        if count > 0 && same == last.len() { continue }
+        let first = count % TABLE_BLOCK == 0
+        let shared = if first { 0 } else { std.num.min(same, 127) }
+        if first {
+            let at = body.len()
+            for shift in [21u64, 14, 7, 0] { index.push_byte(((at >> shift) & 127).to_u8()) }
+        }
+        let n = k.len() - shared
+        body.push_byte(shared.to_u8())
+        if n < 127 { body.push_byte(n.to_u8()) } else { body.push_byte(127); body.push_byte((n - 127).to_u8()) }
+        body.push_bytes(k[shared..])
+        last = k.clone()
+        count += 1
+    }
+    if body.len() >> 28 != 0 { return "" }
+    let rest = std.bytes.Bytes.new()
+    rest.push_str(" $count ${allowed.len()} ${body.len()} $source\n$allowed")
+    rest.push_bytes(index.view_of())
+    rest.push_bytes(body.view_of())
+    sealed_table(rest.view_of())
+}
+
+/// The mark and the checksum in front of the rest of a table.
+priv fn sealed_table(rest: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(TABLE_MARK.len() + 16 + rest.len())
+    out.push_str(TABLE_MARK)
+    out.push_str(std.text.fmt_hex_u64(std.hash.xxh64(rest, 0), 16))
+    out.push_bytes(rest)
+    out.to_str() ?? ""
 }
 
 /// The `! Version:` of a list in Adblock's format, a time such as 202612312227. 0 for anything else, such as the page
