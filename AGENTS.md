@@ -24,6 +24,11 @@ macOS browser with its own engine, written in Blood. Fork of Blood Browser (Cont
 - Agents get separate `blood-browser` process, not Profile in window.
 - Touch ID passkeys: unit tests only, never tried on real site.
 
+### UI Lab
+
+- New files under `.rex/mockups/` can be ignored. Verify with `jj --no-pager status`; use `jj --no-pager file track --include-ignored <file>` for intended additions.
+- DevTools copies sample CSS from `#labStyles`. Index 0 points to `switch.css` and strips page typography. Verify before/after opening DevTools.
+
 ### Landing and docs
 
 - `python3 -m http.server` has no byte ranges: hero audio seek restarts at 0. Test sound with range-capable server.
@@ -40,5 +45,5 @@ macOS browser with its own engine, written in Blood. Fork of Blood Browser (Cont
 - Check landing in five setups: desktop, phone, reduced motion, no WebGL (`--disable-3d-apis`), scroll during film. Without WebGL hero covered whole page, reduced motion showed empty tab, nobody saw it.
 - `bloodscape` is on PATH only after "Install Command Line Tool" in Command Bar. Commands for visitors say so, or use `/Applications/Bloodscape.app/Contents/MacOS/blood-browser`.
 - Download buttons link to zip of one version (`releases/download/v0.1.0/…`): file name has version in it, so `releases/latest/download/…` breaks with next release. Change both on each release.
-- JavaScript colours in both DevTools demos come from `colour()` in `site.js`, not from UI Lab copy. Drop it once UI Lab has its own. Page inside hero's DevTools is copy of hero, ids included.
+- Next landing recopy: include `context-menu.js`, `lab-visuals.js` and `switch.css`. UI Lab now highlights JavaScript. Retire `colour()` in `site.js` after verifying both demos. Page inside hero's DevTools is copy of hero, ids included.
 - `docs/SUPPORT.md` "Works" and "Not yet" lists parsed by `apps/web/lib/repo.ts`: each item `- **Name.** One sentence.` on one line.

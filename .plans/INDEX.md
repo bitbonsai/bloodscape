@@ -4,6 +4,7 @@
 - [ ] Landing page: go through the content one section at a time, with `/unslop` on the whole page after each
 
 ## Planned
+- [UI Lab](../.rex/mockups/.plans/2026-12-31-ui-lab.md): View Source first, then RSS, remaining menu actions and design handoff review.
 - `apps/web/content/docs/mcp*.mdx`: use the `browser_*` tool names, as `docs/MCP.md` does
 - Landing page: try it in Safari and on a real phone, and check the sound against the film by ear
 

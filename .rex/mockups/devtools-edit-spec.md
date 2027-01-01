@@ -10,12 +10,12 @@ Preview-first live editing. DevTools stays out of the way of the rendered page w
 
 ### 1. Preview Area (Unobstructed by Default)
 - **No sticky selection overlay**: Opening DevTools starts with no element selected. No permanent outline covers the page while editing.
-- **Hover corner dot**: Hovering any page element shows a small accent dot at its bottom-right corner (higher opacity on the currently selected element, softer on others).
-- **Floating Element Info HUD**: Hovering the corner dot opens a compact HUD showing `<tag.class>`, `W×H`, font family/size, text color, background color, padding, radius, and highlights the element while inspecting.
-  - Clicking the dot selects and scrolls to that node in the DOM tree below.
+- **Browsing**: After the pointer pauses for 250 ms, a translucent blood drop fades in above and to its right. It flips near viewport edges and the DevTools panel. The drop stays still while the pointer approaches it. Hovering the drop opens the info card without outlining the element.
+- **Element info**: The card shows the tag, dimensions, font, colors, padding and corner radius.
+  - Clicking the drop selects the element and scrolls to its node in the DOM tree.
   - Clicking **Styles**, **HTML**, or **Edit Text** in the HUD jumps straight into that action.
 - **Direct canvas copy editing**: Double-clicking text on the page activates `contenteditable` in place (green outline) and syncs edits live to the DOM tree, HTML view, and Diff.
-- **Pick mode**: Toolbar `⌖ Pick` toggles crosshair inspection (`Esc` exits). Clicking empty tree space or pressing `Esc` deselects.
+- **Pick mode**: Toolbar `⌖ Pick` toggles crosshair inspection (`Esc` exits). Hover immediately outlines the element and places the drop inside its label. Hovering the label opens the same info card. Clicking the element selects it and exits Pick mode. Clicking empty tree space or pressing `Esc` deselects.
 
 ### 2. Multi-Format Color Picker (HUD + Styles Pane)
 - Opens from `Color` / `Bg` in the floating HUD (pins the HUD open while picking) and from any color swatch in the Styles pane.
