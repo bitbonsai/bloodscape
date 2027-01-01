@@ -213,25 +213,6 @@
     setTimeout(() => label.textContent = 'Copy', 1600);
   };
 
-  // Until the first release both buttons ask for an email address.
-  const notify = $('#notify'), form = notify.querySelector('form'), said = $('#notify-text');
-  for (const b of document.querySelectorAll('.notify')) b.onclick = () => notify.showModal();
-  notify.querySelector('.shut').onclick = () => notify.close();
-  notify.onpointerdown = e => { if (e.target===notify) notify.close(); };
-  form.onsubmit = async e => {
-    e.preventDefault();
-    const data = Object.fromEntries(new FormData(form)), button = form.querySelector('.btn');
-    button.disabled = true;
-    // The service answers only the address that is registered for this form.
-    const sent = await fetch(form.action, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data), signal:AbortSignal.timeout(10000)}).then(r => r.ok, () => false);
-    button.disabled = false;
-    if (!sent) { said.textContent = 'That didn’t go through. Please try again in a minute.'; return; }
-    $('#notify-title').textContent = 'You’re on the list';
-    said.textContent = `We’ll write to ${data.email} when you can download Bloodscape.`;
-    for (const el of form.querySelectorAll('.field, .fine')) el.hidden = true;
-    notify.querySelector('.shut').focus();
-  };
-
   // The same window again, with DevTools open and the headline picked.
   function inspect() {
     const lab = dev.contentWindow, doc = dev.contentDocument, study = doc?.querySelector('#devStudy');

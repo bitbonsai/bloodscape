@@ -1,4 +1,4 @@
-# Blood Browser MCP
+# Bloodscape MCP
 
 For the client registration commands see [Claude Code, Codex and
 Cursor](../apps/web/content/docs/mcp.mdx). The [server guide](../apps/web/content/docs/mcp-server.mdx)
@@ -9,14 +9,15 @@ lists arguments. Those three pages use the older tool names, which
 
 ## Choose a transport
 
-* Start `blood-browser mcp` as a child process. The only thing on stdout
+* Start `bloodscape mcp` as a child process. "Install Command Line Tool" in the
+  Command Bar puts `bloodscape` on your `PATH`. The only thing on stdout
   is newline-delimited JSON-RPC. Use `--tools browser_tabs,browser_snapshot`
   to check discovery before granting navigation, input or script execution.
   Closing stdin ends this browser. Don't wrap the command in a shell that
   writes a banner to stdout. Nothing is kept between runs unless you add
   `--profile NAME`, which saves this agent's cookies and local storage
   apart from the window's Profiles. One process at a time can use it.
-* `blood-browser serve --mcp --port 9222` (alias `mcp --http`) starts the
+* `bloodscape serve --mcp --port 9222` (alias `mcp --http`) starts the
   service in MCP mode. Use POST `/mcp`, not the CDP or render endpoints.
   It listens on this machine only and refuses any other address, with a
   token too. From another machine, forward the port over SSH. Local

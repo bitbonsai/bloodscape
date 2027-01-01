@@ -129,7 +129,7 @@ Headless engine compared with Chrome 159 on an Apple M5 Pro:
 | Screenshot of a 1,500-row table | 45 ms | 455 ms |
 | Memory, 1 page | 35 MiB | 216 MiB |
 | Memory, 5 pages | 149 MiB | 343 MiB |
-| Size on disk | 34.8 MB | 793 MB |
+| Size on disk | 41.9 MB | 793 MB |
 
 See [docs/benchmarks/bench5.md](docs/benchmarks/bench5.md) for all runs and reproduction scripts.
 

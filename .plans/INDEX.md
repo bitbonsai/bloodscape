@@ -6,10 +6,9 @@
 ## Planned
 - `apps/web/content/docs/mcp*.mdx`: use the `browser_*` tool names, as `docs/MCP.md` does
 - Landing page: try it in Safari and on a real phone, and check the sound against the film by ear
-- App, promised on the landing page and not on `main` yet: EasyList in Shields, Copy for agent in DevTools. The Lead has the list: `.rex/reports/first-release-1-january.md`
-- First GitHub release. Then put both Download buttons back (`releases/latest`), take out the `#notify` dialog and write to the list
 
 ## Recently shipped
+- Version 0.1.0 on GitHub, notarized, on 1 January 2027. The landing page has its Download buttons back
 - bloodscape.org is live since 31 December 2026, on Shibumi from `bitbonsai/bloodscape.org`. `bun run sync <landing/>` there copies the page, `bun ship` deploys it
 - Landing page: DevTools section and browser demo copied from the UI Lab at `d2e9fc1b`, with JavaScript in colour. The demo keeps the real sites
 - App: "Install Command Line Tool", and a line about it below the terminal on the landing page
