@@ -373,3 +373,155 @@ test "a premultiplied canvas is presented as drawn, also with colours above thei
     g.present(mut px)
     assert g.error == 0 && px[0] == 255 && px[1] == 128 && px[2] == 51 && px[3] == 214
 }
+
+test "tile rows of a float target are those of a serial draw" {
+    let p = Program { fragment:compile("precision highp float; void main(){gl_FragColor=vec4(gl_FragCoord.xy*1.7,-2.5,0.5);}",false)? }
+    let tri = Triangle { a:Vertex { z:0.1 }, b:Vertex { x:144.0,z:0.9 }, c:Vertex { y:144.0,z:0.6 }, det:20736.0, front:true, left:3, right:140, bottom:3, top:139 }
+    let s = State { blend:true,src:1,dst:1 }
+    let serial = Target { w:144,h:144,format:Format { store:2 },fp:Vec.filled(144*144*4,0.25) }
+    let tiled = Target { w:144,h:144,format:Format { store:2 },fp:serial.fp.clone() }
+    let m = machine(p.fragment)
+    let a: i64 = 10000000
+    let b: i64 = 10000000
+    assert rows(mut serial,s,p,mut m,tri,Textures {},mut a,0) is .Done
+    let seed = machine(p.fragment)
+    let done = provide { std.tasks.PoolTasks } { strips(mut tiled,s,p,seed,tri,Textures {},mut b) }
+    assert done is .Done && a == b && serial.samples > 0 && tiled.samples == serial.samples
+    assert tiled.fp == serial.fp && serial.fp != Vec.filled(144*144*4,0.25f32)
+}
+
+/// Points all over a 160 by 160 target and beyond it, some behind others. Some vertices take another path through the shader.
+priv fn dots_program() -> Program fails { Failed } {
+    let vertex = compile("""
+        #version 300 es
+        precision highp float;
+        out vec3 tint;
+        void main() {
+            float i = float(gl_VertexID);
+            vec2 at = fract(vec2(i*0.7548776,i*0.5698402));
+            tint = vec3(at,1.0);
+            if (gl_VertexID % 3 == 1) { for (int k = 0; k < 3; k++) tint *= 0.5; }
+            gl_Position = vec4(at*2.4-1.2,fract(i*0.61803399)*1.8-0.9,1.0);
+            gl_PointSize = 1.0+fract(i*0.137)*11.0;
+        }
+        """,true)?
+    let fragment = compile("""
+        #version 300 es
+        precision highp float;
+        in vec3 tint; out vec4 c;
+        void main() {
+            float d = length(gl_PointCoord-0.5)*2.0;
+            if (d > 1.0) discard;
+            c = vec4(tint*(1.0-d),0.5);
+        }
+        """,false)?
+    let p = Program { linked:true,vertex:move vertex,fragment:move fragment }
+    let vs: u32 = 0
+    let fs: u32 = 0
+    for v in p.vertex.vars { if v.name == "tint" { vs = v.v.at } }
+    for v in p.fragment.vars { if v.name == "tint" { fs = v.v.at } }
+    assert vs != 0 && fs != 0
+    p.vary.push(Entry { name:"tint",kind:FLOAT,n:3,count:1,loc:0,vs,fs })
+    p.components = 3
+    move p
+}
+
+priv fn dots_target(floats: bool) -> Target {
+    let t = Target { w:160,h:160,depth:Vec.filled(160*160,1.0) }
+    if floats { t.format = Format { store:2 }; t.fp = Vec.filled(160*160*4,0.0) } else { t.color = Vec.filled(160*160*4,0) }
+    move t
+}
+
+test "points are the same on several cores, and those that a pair of triangles would be" {
+    let p = dots_program()?
+    let src = Source { vao:Vao {},generic:[[0.0;4];16],whole:[false;16],mode:0,first:0,count:2600,index:0,instances:1 }
+    for depth in [false,true] {
+        for floats in [false,true] {
+            let s = State { viewport:[0,0,160,160],depth,blend:!depth,src:1,dst:1 }
+            let serial = dots_target(floats)
+            let shared = dots_target(floats)
+            let pairs = dots_target(floats)
+            let vm = machine(p.vertex)
+            let fm = machine(p.fragment)
+            let a: i64 = 600000000
+            let b: i64 = 600000000
+            let c: i64 = 600000000
+            assert draw_dots(mut serial,s,p,src,[],Textures {},vm,mut fm,mut a) == 0
+            let err = provide { std.tasks.PoolTasks } { share_dots(mut shared,s,p,src,[],Textures {},vm,mut fm,mut b) }
+            assert err == 0 && a == b && serial.samples > 10000 && shared.samples == serial.samples
+            assert shared.color == serial.color && shared.fp == serial.fp && shared.depth == serial.depth
+            for id in 0u32..src.count {
+                assert fetch(mut vm,p,src,[],id,0) && run(mut vm,p.vertex,Textures {},mut c)
+                let v = vertex(vm,p)
+                let _ = segment(mut pairs,s,p,mut fm,v,v,true,Textures {},mut c,{ mut t,s,p,mut m,tri,tex,mut fuel => rows(mut t,s,p,mut m,tri,tex,mut fuel,0) })
+            }
+            // Values that were interpolated between equal ones are off by a rounding.
+            let far: u64 = 0
+            for i in 0..160*160*4 {
+                let d = if floats { (pairs.fp[i]-serial.fp[i]).abs() > 0.002 } else { std.num.max(pairs.color[i],serial.color[i])-std.num.min(pairs.color[i],serial.color[i]) > 2 }
+                if d { far += 1 }
+            }
+            assert far == 0 && pairs.samples == serial.samples
+        }
+    }
+}
+
+test "the quick way to read a flat image gives what the filters give" {
+    for store in [0u8,1,2] {
+        for srgb in [false,true] {
+            if srgb && store != 0 { continue }
+            let l = Level { w:5,h:3,format:Format { store,srgb } }
+            for i in 0u32..60 { if store == 0 { l.rgba.push(((i*37)%256).to_u8()) } else { l.fp.push(half(i.to_f32()*0.37-9.0)) } }
+            for filter in [9728u32,9729] {
+                for wrap in [[33071u32,33648,33071],[10497,33071,33071],[33648,10497,33071]] {
+                    let with = Sampler { min:filter,mag:filter,wrap }
+                    let m = Machine { r:Vec.filled(8,splat(0.0)) }
+                    for i in 0u32..200 {
+                        let xs: [f32;4] = [0.0;4]
+                        let ys: [f32;4] = [0.0;4]
+                        for k in 0u32..4 { xs[k] = ((i*4+k)*7919%4001).to_f32()/1000.0-2.0; ys[k] = ((i*4+k)*6101%3989).to_f32()/1000.0-2.0 }
+                        m.r[0] = std.simd.f32x4.from_array(xs)
+                        m.r[1] = std.simd.f32x4.from_array(ys)
+                        assert even_lookup(mut m,l,Lookup { slot:0,at:0 },with,4)
+                        for k in 0u32..4 {
+                            let want = filtered(l,Tap { wrap,linear:filter == 9729 },[xs[k],ys[k],0.0])
+                            for c in 0u32..4 { assert m.r[4+c].lane(k.to_u64()) == want[c] }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Not while it is drawn on.
+    let m = Machine { r:Vec.filled(8,splat(0.0)) }
+    assert !even_lookup(mut m,Level { w:5,h:3 },Lookup { slot:0,at:0 },Sampler {},4)
+}
+
+test "a clear of whole rows leaves what the scissor and the masks keep" {
+    for channels in [3u32,4] {
+        for alpha in [true,false] {
+            for clip in [false,true] {
+                let s = State { clear:[1.0,0.5,0.0,0.25],clear_z:0.5,clip,scissor:[2,1,3,5] }
+                s.rgba[3] = alpha
+                let t = Target { w:7,h:8,depth_bits:32,format:Format { channels },color:Vec.filled(7*8*4,9),fp:Vec.filled(7*8*4,9.0),depth:Vec.filled(7*8,1.0) }
+                clear(mut t,s,16640)
+                for y in 0..8 { for x in 0..7 {
+                    let i = y*7+x
+                    let inside = !clip || x >= 2 && x < 5 && y >= 1 && y < 6
+                    assert t.color[i*4] == (if inside { 255u8 } else { 9u8 }) && t.fp[i*4+1] == (if inside { 0.5f32 } else { 9.0f32 })
+                    assert t.color[i*4+3] == (if inside && alpha && channels == 4 { 64u8 } else { 9u8 })
+                    assert (t.depth[i] == 0.5) == inside
+                } }
+            }
+        }
+    }
+}
+
+test "a full-screen effect on a Retina screen gets both of its float buffers" {
+    let bytes: u64 = 0
+    for _ in 0..2 { assert allocate(mut Level {},1680,1600,1,Format { store:2 },mut bytes) }
+    // What a bloom keeps besides: depth for both, and its steps from half the size down.
+    for _ in 0..2 { assert allocate(mut Level {},1680,1600,1,Format { store:3,depth:24 },mut bytes) }
+    for step in 1u32..6 { for _ in 0..3 { assert allocate(mut Level {},1680>>step,1600>>step,1,Format { store:2 },mut bytes) } }
+    assert bytes > 134217728 && !allocate(mut Level {},4096,2048,1,Format { store:2 },mut bytes)
+}
