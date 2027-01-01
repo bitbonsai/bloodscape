@@ -359,6 +359,40 @@ test "what can't be a layer, or what Metal refuses, is painted with the page" {
     }
 }
 
+/// A page with the canvas `c` as the window's GPU shows it, and as the painter does.
+priv fn gl_both(move io: net.Handle, body: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Clock, std.tasks.Tasks, compositor.Metal } {
+    let p = layer_page(move io, "<p>")
+    defer p.close()
+    let c = layer_cdp()
+    let r = receiver()
+    p.record_canvases(gl_smooth(false))
+    let _ = p.set_content("<!doctype html>${body}${GL_SCRIPT}", "https://example.test/")
+    c.frames[0].commit_ns += 1
+    let messages = gl_said(mut c, mut p)
+    receive_all(mut r, messages)
+    assert r.c.canvases.len() == 1 && gl_caught(mut p) == 0
+    let s = compositor.Screen.open()
+    defer s.close()
+    let got = on_screen(mut s, messages, 400, 300, std.perf.now_ns())
+    assert s.failed.is_empty()
+    p.host.enter(p.top)
+    p.prepare_canvases()
+    (move got, plain_shot(mut p, base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, []).px)
+}
+
+/// How many pixels are further apart than `by` in a colour, and the largest difference.
+priv fn colours_apart(got: [u8], want: [u8], by: i32) -> (u32, i32) {
+    let off: u32 = 0
+    let top: i32 = 0
+    for i in 0..want.len() / 4 {
+        let d: i32 = 0
+        for k in 0u64..3 { d = std.num.max(d, (got[i * 4 + k].to_i32() - want[i * 4 + k].to_i32()).abs()) }
+        if d > by { off += 1 }
+        top = std.num.max(top, d)
+    }
+    (off, top)
+}
+
 test "the window shows a canvas where the painter puts it, with the same pixels" {
     if !(std.os.target() is .MacOs) { return }
     provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
@@ -367,36 +401,73 @@ test "the window shows a canvas where the painter puts it, with the same pixels"
             ("border-radius:20px;border:4px solid blue;background:yellow", 300), ("transform:rotate(10deg)", 900)
             ("margin:10px;width:200px;height:200px;object-fit:contain", 900), ("width:80px;height:120px;object-fit:cover;padding:5px", 900)
         ] {
-            let p = layer_page(net.Handle.offline()?, "<p>")
-            defer p.close()
-            let c = layer_cdp()
-            let r = receiver()
-            p.record_canvases(gl_smooth(false))
-            let _ = p.set_content("<!doctype html><style>body{margin:0;background:#eee}canvas{display:block}b{display:block;width:60px;height:30px;margin-top:-20px;position:relative;background:rgba(255,0,0,.5)}</style><canvas id=c width=120 height=80 style='${style}'></canvas><b></b>${GL_SCRIPT}", "https://example.test/")
-            c.frames[0].commit_ns += 1
-            let messages: Vec<Vec<u8>> = []
-            for _ in 0..6 {
-                std.time.sleep(std.time.millis(9))
-                let _ = layer_tick(mut c, mut p, std.perf.now_ns())
-                let rx = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
-                while take_frame(mut rx) is .Some(f) { if f.kind == FRAME_LAYERS { messages.push(f.body.clone()) } }
-                c.casts[0].waiting = 0
-            }
-            receive_all(mut r, messages)
-            assert r.c.canvases.len() == 1 && gl_caught(mut p) == 0
-            let s = compositor.Screen.open()
-            defer s.close()
-            let got = on_screen(mut s, messages, 400, 300, std.perf.now_ns())
-            assert s.failed.is_empty()
-            p.host.enter(p.top)
-            p.prepare_canvases()
-            let want = plain_shot(mut p, base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, []).px
-            let off: u32 = 0
-            for i in 0..want.len() / 4 { for k in 0u64..3 { if (got[i * 4 + k].to_i32() - want[i * 4 + k].to_i32()).abs() > 6 { off += 1; break } } }
+            let (got, want) = gl_both(net.Handle.offline()?, "<style>body{margin:0;background:#eee}canvas{display:block}b{display:block;width:60px;height:30px;margin-top:-20px;position:relative;background:rgba(255,0,0,.5)}</style><canvas id=c width=120 height=80 style='${style}'></canvas><b></b>")
+            let (off, _) = colours_apart(got, want, 6)
             // Filters and edges differ by a little where it is scaled or turned.
             if off > most { dbg(style.clone()); dbg(off) }
             assert off <= most
         }
+    }
+}
+
+/// A page of many colours around a canvas in `.stage`, which is a group as on bitbonsai.com.
+priv fn gl_masked(style: str, around: str = "") -> str {
+    "<style>body{margin:0;background:linear-gradient(90deg,#102040,#d06030 50%,#e0e0c0)}.stage{isolation:isolate;position:relative;width:400px;height:300px;background:linear-gradient(#123,#a86)}.in{width:240px;height:200px;${around}}canvas{display:block;${style}}b{position:absolute;left:40px;top:60px;width:90px;height:30px;background:rgba(255,0,0,.5)}</style><div class=stage><div class=in><canvas id=c width=240 height=200></canvas></div><b></b></div>"
+}
+
+test "canvases with a blend mode and a mask are layers that look as the painter makes them" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, compositor.Metal } {
+        let right = "mask-image:linear-gradient(to right,transparent,#000 16%)"
+        let cases: Vec<(str, str)> = [
+            ("position:absolute;right:0;top:0;z-index:-1;mix-blend-mode:screen;$right", "")
+            (right.clone(), ""), ("mask-image:radial-gradient(circle at 40% 50%,#000 20%,transparent 60%);mix-blend-mode:screen", "")
+            ("mask:linear-gradient(#000,transparent) 20px 30px/100px 90px no-repeat,radial-gradient(#000,transparent) 0 0/50px 50px;mask-composite:exclude", "")
+            ("mask-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='80'%3E%3Ccircle cx='40' cy='40' r='30' fill-opacity='.7'/%3E%3C/svg%3E\");mix-blend-mode:multiply", "")
+            ("mask:linear-gradient(#000,transparent) content-box;padding:10px 5px;border:3px solid red;background:yellow;opacity:.7;mix-blend-mode:screen", "")
+            ("mix-blend-mode:screen", "$right;opacity:.8"), ("margin:30px", "overflow:hidden;border-radius:30px;mix-blend-mode:screen;$right")
+            ("transform:translate(20px,15px);$right", "mask-image:radial-gradient(#000,transparent)")
+        ]
+        for m in ["multiply", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "plus-lighter"] {
+            cases.push(("mix-blend-mode:$m;$right", ""))
+        }
+        for (style, around) in cases {
+            let (got, want) = gl_both(net.Handle.offline()?, gl_masked(style, around))
+            let (off, top) = colours_apart(got, want, 3)
+            let _ = dbg("$style | $around: $off over 3, worst $top")
+            assert off == 0
+            // The mask does something.
+            let (bare, _) = gl_both(net.Handle.offline()?, gl_masked(style.replace("mask", "no"), around.replace("mask", "no")))
+            let cut = colours_apart(got, bare, 8).0
+            if cut <= 200 { dbg(cut) }
+            assert cut > 200
+        }
+    }
+}
+
+test "frames of a masked canvas go alone, and what scrolls in before its mask stays hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = layer_page(net.Handle.offline()?, "<p>")
+        defer p.close()
+        let c = layer_cdp()
+        let r = receiver()
+        gl_start(mut c, mut p, mut r, "<canvas id=c width=100 height=60 style='width:400px;height:9000px;mix-blend-mode:screen;mask-image:linear-gradient(#000,transparent)'></canvas>")
+        assert r.c.canvases.len() == 1 && gl_caught(mut p) == 0 && !c.casts[0].layers.flat
+        let (uploads, commits) = (r.uploads, r.commits)
+        for i in 1u32..5 { let _ = p.evaluate("draw(${i}/20)")?; let _ = idle(mut c, mut p, mut r) }
+        assert r.frames == 5 && r.uploads == uploads && r.commits == commits && gl_caught(mut p) == 0
+        let .Some(g) = r.c.tree.layers.find_index({ l => l.blend is .Screen }) else { assert false; return }
+        let clip = r.c.tree.layers[g].clip ?? compositor.Round {}
+        assert r.c.tree.layers[g].isolate && clip.rect.y == 0.0 && clip.rect.h >= 300.0 && clip.rect.h < 2000.0
+        // Every row in it has a tile.
+        let high: f32 = 0.0
+        for l in r.c.tree.layers { if l.blend is .DestIn { assert l.parent == r.c.tree.layers[g].id && l.bounds.w == 400.0; high += l.bounds.h } }
+        assert high == clip.rect.h
+        let _ = p.evaluate("scrollTo(0,4000)")?
+        let _ = idle(mut c, mut p, mut r)
+        let .Some(h) = r.c.tree.layers.find_index({ l => l.blend is .Screen }) else { assert false; return }
+        let now = r.c.tree.layers[h].clip ?? compositor.Round {}
+        assert now.rect.y <= 4000.0 && now.rect.y + now.rect.h >= 4300.0
     }
 }
 

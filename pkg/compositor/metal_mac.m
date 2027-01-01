@@ -13,7 +13,7 @@
 #import <objc/runtime.h>
 
 // As in plan.blood.
-enum { FIRST_TARGET = 1025, SLOTS = FIRST_TARGET + 32, RING = 3, PIPES = 3, QUAD_BYTES = 224, CLIP_BYTES = 80, VAL_BYTES = 16 };
+enum { FIRST_TARGET = 1025, SLOTS = FIRST_TARGET + 32, RING = 3, PIPES = 4, QUAD_BYTES = 224, CLIP_BYTES = 80, VAL_BYTES = 16 };
 typedef struct { uint32_t pipe, source, quad, pad, cut[4]; } Cmd;
 typedef struct { uint32_t slot, clear, first, count; float ink[4]; } Pass;
 _Static_assert(sizeof(Cmd) == 32 && sizeof(Pass) == 32, "plan.blood");
@@ -152,16 +152,18 @@ static void settle(BloodscapeTurns *t, id<MTLCommandBuffer> cb, uint64_t turn) {
     raise_to(&t->done, turn);
 }
 
-static id<MTLRenderPipelineState> make_pipe(BloodscapeGpu *g, id<MTLLibrary> lib, NSString *name, bool over, NSError **error) {
+// What was there is multiplied with `kept`. Zero leaves the blending to the shader.
+static id<MTLRenderPipelineState> make_pipe(BloodscapeGpu *g, id<MTLLibrary> lib, NSString *name, MTLBlendFactor kept, NSError **error) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"quad_vs"];
     d.fragmentFunction = [lib newFunctionWithName:name];
     MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
     c.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    if (over) {
+    if (kept != MTLBlendFactorZero) {
         c.blendingEnabled = YES;
-        c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        // Of a mask only its alpha counts.
+        c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = kept == MTLBlendFactorSourceAlpha ? MTLBlendFactorZero : MTLBlendFactorOne;
+        c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = kept;
     }
     return [g->device newRenderPipelineStateWithDescriptor:d error:error];
 }
@@ -181,12 +183,13 @@ uint64_t bloodscape_gpu_open(const uint8_t *msl, size_t msl_len, uint8_t *why, s
             NSString *text = [[NSString alloc] initWithBytes:msl length:msl_len encoding:NSUTF8StringEncoding];
             id<MTLLibrary> lib = text ? [g->device newLibraryWithSource:text options:nil error:&error] : nil;
             if (lib) {
-                g->pipes[0] = make_pipe(g, lib, @"over_fs", true, &error);
+                g->pipes[0] = make_pipe(g, lib, @"over_fs", MTLBlendFactorOneMinusSourceAlpha, &error);
                 // Reading the pixel below takes an Apple GPU. Others blend everything as `normal`.
                 NSError *skip = nil;
-                g->pipes[1] = [g->device supportsFamily:MTLGPUFamilyApple1] ? make_pipe(g, lib, @"blend_fs", false, &skip) : g->pipes[0];
-                g->pipes[2] = make_pipe(g, lib, @"blur_fs", false, &error);
-                if (g->pipes[0] && g->pipes[1] && g->pipes[2]) return (uint64_t)(uintptr_t)CFBridgingRetain(g);
+                g->pipes[1] = [g->device supportsFamily:MTLGPUFamilyApple1] ? make_pipe(g, lib, @"blend_fs", MTLBlendFactorZero, &skip) : g->pipes[0];
+                g->pipes[2] = make_pipe(g, lib, @"blur_fs", MTLBlendFactorZero, &error);
+                g->pipes[3] = make_pipe(g, lib, @"over_fs", MTLBlendFactorSourceAlpha, &error);
+                if (g->pipes[0] && g->pipes[1] && g->pipes[2] && g->pipes[3]) return (uint64_t)(uintptr_t)CFBridgingRetain(g);
                 if (!error) error = skip;
             }
         }
