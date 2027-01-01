@@ -1,0 +1,187 @@
+/// Site Search: the sites the Command Bar searches by a shortcut (`gh`, Tab, words, Return). Nine come with the browser, and the person may
+/// change, add and delete them. Kept in `search_engines.json` beside the Profiles. There is nothing secret in it.
+namespace shell
+
+/// A site that can be searched.
+@derive(Eq)
+pub struct SearchSite {
+    pub name: str
+    /// What is typed for it, in small letters.
+    pub key: str
+    /// Where a search goes. `%s` stands for the words.
+    pub url: str
+    /// Of its chip and glow.
+    pub color: u32
+}
+
+pub struct SearchSites {
+    pub all: Vec<SearchSite> = []
+    /// The file is from a newer version, so it must stay as it is.
+    pub locked: bool = false
+}
+
+/// The colours to choose from for a site, in the order Settings shows them.
+pub const SEARCH_COLORS: [u32; 9] = [0xFF0000, 0xFF9900, 0x949598, 0x9256EF, 0x1DB954, 0x71767B, 0xFF6229, 0xFA527A, 0x34A8D1]
+
+pub const MAX_SITES: u64 = 64
+const MAX_SITE_NAME: u64 = 64
+const MAX_SITE_KEY: u64 = 32
+const MAX_SITE_URL: u64 = 1_024
+const SITES_VERSION: u64 = 1
+/// More than `MAX_SITES` of the longest take.
+const MAX_SITES_BYTES: u64 = 262_144
+
+priv fn site(name: str, key: str, url: str, color: u32) -> SearchSite { SearchSite { name: name.clone(), key: key.clone(), url: url.clone(), color } }
+
+/// The sites that come with the browser.
+pub fn built_in_sites() -> SearchSites {
+    SearchSites { all: [
+        site("YouTube", "yt", "https://www.youtube.com/results?search_query=%s", SEARCH_COLORS[0])
+        site("Amazon", "amazon", "https://www.amazon.com/s?k=%s", SEARCH_COLORS[1])
+        site("Wikipedia", "wiki", "https://en.wikipedia.org/w/index.php?search=%s", SEARCH_COLORS[2])
+        site("GitHub", "gh", "https://github.com/search?q=%s", SEARCH_COLORS[3])
+        site("Spotify", "spotify", "https://open.spotify.com/search/%s", SEARCH_COLORS[4])
+        site("X", "x", "https://x.com/search?q=%s", SEARCH_COLORS[5])
+        site("Reddit", "reddit", "https://www.reddit.com/search/?q=%s", SEARCH_COLORS[6])
+        site("Apple Music", "music", "https://music.apple.com/search?term=%s", SEARCH_COLORS[7])
+        site("Maps", "maps", "https://www.google.com/maps/search/%s", SEARCH_COLORS[8])
+    ] }
+}
+
+// ---- Reading what was typed
+
+/// `text` as the address of a search, none when it can't be one: it has to be of the web and have a `%s`, and not in its host, or the words
+/// would choose the site.
+pub fn read_template(text: str) -> Option<str> {
+    let t: str = text.trim().clone()
+    if t.len() > MAX_SITE_URL || !t.contains("%s") { return .None }
+    for c in t.chars() { if c == ' ' || is_unsafe_char(c) { return .None } }
+    let low = t.ascii_lower_str()
+    if !low.starts_with("http://") && !low.starts_with("https://") { return .None }
+    let rest: str = t[(t.find("://") ?? return .None) + 3..].clone()
+    let front: str = rest[..host_end(rest)].clone()
+    if front == "" || front.contains("%s") { return .None }
+    // As the browser would open it: no name or password, and a host it can read.
+    if read_address(t.replace("%s", "x")) is .Go { .. } { .Some(t) } else { .None }
+}
+
+/// A site from what is in the form, or what is wrong with it, for the person.
+pub fn read_site(name: str, key: str, url: str, color: u32) -> Result<SearchSite, str> {
+    let n: str = name.trim().clone()
+    let k = std.text.lower(key.trim())
+    let odd: fn(str, bool) -> bool = { text, spaces =>
+        for c in text.chars() { if is_unsafe_char(c) || (!spaces && c == ' ') { return true } }
+        false
+    }
+    // A slash goes to the Actions before anything after it is read.
+    if n == "" || k == "" || odd(n, true) || odd(k, false) || k.starts_with("/") { return .Err("Enter a site name and a shortcut without spaces. / opens Actions.") }
+    if n.len() > MAX_SITE_NAME || k.len() > MAX_SITE_KEY { return .Err("That name or shortcut is too long.") }
+    let .Some(to) = read_template(url) else { return .Err("Enter an HTTP or HTTPS URL containing %s.") }
+    .Ok(SearchSite { name: n, key: k, url: to, color: color & 0xFF_FFFF })
+}
+
+// ---- Finding one
+
+/// Its host as a person would begin to type it.
+priv fn SearchSite.host(x: SearchSite) -> str {
+    let .Some(u) = parsed(x.url.replace("%s", "x")) else { return "" }
+    if u.host.starts_with("www.") { u.host[4..].clone() } else { u.host.clone() }
+}
+
+/// The site `typed` means. A whole shortcut wins. Otherwise it is the first whose name, shortcut or host begins with it.
+pub fn SearchSites.find(s: SearchSites, typed: str) -> Option<SearchSite> {
+    let q = std.text.lower(typed.trim())
+    if q == "" { return .None }
+    for x in s.all { if x.key == q { return .Some(x.clone()) } }
+    for x in s.all { if std.text.lower(x.name).starts_with(q) || x.key.starts_with(q) || x.host().starts_with(q) { return .Some(x.clone()) } }
+    .None
+}
+
+/// Where `words` are searched on the site, none for no words and for too many.
+pub fn SearchSite.resolve(x: SearchSite, words: str) -> Option<str> {
+    let w = words.trim()
+    if w == "" || w.len() > MAX_ADDRESS { return .None }
+    let q = ""
+    std.url.encode_component(mut q, w)
+    if read_address(x.url.replace("%s", q)) is .Go { url } { .Some(url) } else { .None }
+}
+
+// ---- Changing them
+
+/// Puts `x` in the place of site `at`, or after the last one. The error is for the person.
+pub fn SearchSites.put(mut s: SearchSites, at: Option<u64>, move x: SearchSite) -> Result<(), str> {
+    for i in 0..s.all.len() { if at != .Some(i) && s.all[i].key == x.key { return .Err("That shortcut is already in use.") } }
+    if at is .Some(i) {
+        if i >= s.all.len() { return .Err("That site is gone.") }
+        s.all[i] = move x
+        return .Ok(())
+    }
+    if s.all.len() >= MAX_SITES { return .Err("There is no room for another site.") }
+    s.all.push(move x)
+    .Ok(())
+}
+
+/// Takes site `at` away. False when there is none.
+pub fn SearchSites.drop_at(mut s: SearchSites, at: u64) -> bool {
+    if at >= s.all.len() { return false }
+    let _ = try s.all.remove(at)
+    true
+}
+
+/// Adds a site, or changes site `at`, from what is in the form. The Command Bar has it at once, and `Shown.save` writes it down.
+pub fn Scene.save_site(mut s: Scene, at: Option<u64>, name: str, key: str, url: str, color: u32) -> Result<(), str> {
+    match read_site(name, key, url, color) {
+        .Err(why) => return .Err(why)
+        .Ok(x) => match s.sites.put(at, move x) { .Err(why) => return .Err(why), .Ok(_) => {} }
+    }
+    s.sites_dirty = true
+    s.save_due = true
+    .Ok(())
+}
+
+pub fn Scene.delete_site(mut s: Scene, at: u64) -> bool {
+    if !s.sites.drop_at(at) { return false }
+    s.sites_dirty = true
+    s.save_due = true
+    true
+}
+
+// ---- The file
+
+/// Where the sites are kept, "" for nowhere.
+pub fn sites_path(setup: Setup) -> str { if setup.data_dir == "" { "" } else { "${setup.data_dir}/search_engines.json" } }
+
+pub fn encode_sites(s: SearchSites) -> str {
+    let out = "{\"version\":$SITES_VERSION,\"sites\":["
+    for i in 0..s.all.len() {
+        let x: view SearchSite = s.all[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":${quoted(x.name)},\"shortcut\":${quoted(x.key)},\"url\":${quoted(x.url)},\"color\":\"${color_code(x.color)}\"}")
+    }
+    out.push("]}")
+    out
+}
+
+/// What can't be read is as it comes with the browser, and a site that can't be one is left out. The address is checked again: anyone can
+/// write in the file.
+pub fn decode_sites(text: str) -> SearchSites {
+    let v = std.json.decode_value_bytes(std.bytes.of_str(text), 8) catch { _e => return built_in_sites() }
+    if number_of(v, "version") > SITES_VERSION.to_f64() { return SearchSites { locked: true, ..built_in_sites() } }
+    let .Some(list) = v.get_view("sites") else { return built_in_sites() }
+    if !list.is_array() { return built_in_sites() }
+    let s = SearchSites {}
+    for i in 0..std.num.min(list.len(), MAX_SITES) {
+        let .Some(x) = list.at_view(i) else { continue }
+        let color = if read_hex(text_of(x, "color")) is .Some((rgb, _)) { rgb } else { SEARCH_COLORS[3] }
+        if read_site(text_of(x, "name"), text_of(x, "shortcut"), text_of(x, "url"), color) is .Ok(one) { let _ = s.put(.None, move one) }
+    }
+    s
+}
+
+fn read_sites(path: str) -> SearchSites needs { std.sys.Fs } {
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) { return built_in_sites() }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SITES_BYTES) catch { _e => return built_in_sites() }
+    decode_sites(std.text.from_utf8(std.slice.to_vec(bytes.view_range(0, bytes.len()))) catch { _e => return built_in_sites() })
+}
+
+fn write_sites(path: str, s: SearchSites) -> bool needs { std.sys.Fs } { path != "" && !s.locked && write_tabs(path, encode_sites(s)) }

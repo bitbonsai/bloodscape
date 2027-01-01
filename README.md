@@ -7,11 +7,11 @@
 <p align="center">A browser written in <a href="https://blood-lang.org/">Blood</a>, for people and their agents.</p>
 
 <p align="center">
-  <a href="#build-it">Build it</a> · <a href="docs/SUPPORT.md">What works</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/benchmarks/bench5.md">Benchmarks</a> · <a href="https://bloodscape.org/">Website</a>
+  <a href="https://bloodscape.org/">Website</a> · <a href="https://github.com/bitbonsai/bloodscape/releases/latest">Download</a> · <a href="#how-to-use-bloodscape-with-an-agent">Agent CLI &amp; MCP</a> · <a href="#how-to-build-from-source">Build from source</a> · <a href="docs/SUPPORT.md">Features</a> · <a href="docs/ARCHITECTURE.md">Architecture</a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/status-0.1%20in%20development-58000b" alt="Status: 0.1 in development">
+  <a href="https://github.com/bitbonsai/bloodscape/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.0-58000b" alt="Release v0.1.0"></a>
   <img src="https://img.shields.io/badge/macOS-15%2B%20(arm64)-000000?logo=apple&logoColor=white" alt="macOS 15 or later on Apple silicon">
   <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/written%20in-Blood-ff545b" alt="Written in Blood"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ea44f" alt="MIT license"></a>
@@ -19,50 +19,55 @@
 </p>
 
 <p align="center">
-  <img src="landing/site/window.webp" alt="The Bloodscape window with tabs in a sidebar, a website in the middle and DevTools docked on the right" width="900">
+  <img src="docs/assets/demo.webp" alt="Bloodscape desktop demo showing the sidebar with Favorites, Personal Profile and Spaces, nested folders, and an open page" width="900">
 </p>
 
-Bloodscape is a macOS browser with its own engine. The HTML, CSS, layout, painting and JavaScript are written in Blood, and there's no Chromium inside. You browse in a native window. Your agents get a separate browser they can drive from the command line, over MCP, or with Playwright and Puppeteer.
+Bloodscape is a macOS browser built on its own engine. HTML, CSS, layout, painting, Metal GPU compositing, and JavaScript are written in Blood, with no Chromium or WebKit inside. Desktop browsing runs in a sandboxed macOS window; automation runs through the `bloodscape` CLI, MCP, CDP, or WebDriver in separate headless processes.
 
-> [!WARNING]
-> Version 0.1 is in development and has no download yet. Nobody outside the project has audited its security, so don't use it for real accounts, passwords or private data.
+## How to install
 
-## What works today
+Bloodscape requires macOS 15 or later on Apple silicon.
 
-In the window, on macOS:
+1. Download `Bloodscape-0.1.0-arm64.zip` from [the latest release](https://github.com/bitbonsai/bloodscape/releases/latest).
+2. Unzip the archive and drag `Bloodscape.app` into `/Applications`.
+3. Open Bloodscape, press `⌘T` then `Tab`, and run **Install Command Line Tool** to link `bloodscape` onto your `PATH`.
 
-- Tabs in a sidebar, sorted into Spaces, with Profiles that keep logins apart. Tabs you haven't used for a while go to sleep and give back their memory.
-- Reader Mode (`Cmd+Shift+R`), find in page, zoom, downloads and PDFs.
-- Video, audio and Web Audio.
-- WebGL2 on the GPU, through Metal.
-- DevTools (`Cmd+Opt+I`) with a console, network list and element tree. You can edit a page's text and CSS in place and copy the changes as a diff.
-- Passkeys with Touch ID. These have unit tests but haven't been tried on a real site yet.
+## How to use Bloodscape with an agent
 
-From the command line, on macOS and Linux:
+Every CLI command starts its own headless engine and never reads your personal Profiles.
 
-- Screenshots, PDF, Markdown, text, links and structured data from any page.
-- A server for Playwright, Puppeteer and Selenium.
-- An MCP server with 24 browser tools.
+To fetch a page as Markdown or save a screenshot:
 
-[What works and what doesn't](docs/SUPPORT.md) has the full list.
+```sh
+bloodscape markdown https://example.com
+bloodscape screenshot https://example.com -o page.png
+```
 
-## How it compares with Chrome
+To register the MCP server (24 `browser_*` tools) in Claude Code:
 
-An agent has to wait for its browser to start. This is the engine next to Chrome 159, both without a window, on an Apple M5 Pro:
+```sh
+claude mcp add bloodscape -- bloodscape mcp
+```
 
-| | Bloodscape | Chrome 159 |
-|---|---:|---:|
-| Ready for an agent | 12 ms | 272 ms |
-| Screenshot of a 1,500-row table | 45 ms | 455 ms |
-| Memory, one page | 35 MiB | 216 MiB |
-| Memory, five pages | 149 MiB | 343 MiB |
-| Size on disk | 34.8 MB | 793 MB |
+If you have not linked `bloodscape` onto your `PATH`, point directly to the bundled binary:
 
-Chrome is still ahead on large JavaScript apps, because Bloodscape runs JavaScript in an interpreter. We haven't compared the two with their windows open. [Benchmark 5](docs/benchmarks/bench5.md) has every run and the script.
+```sh
+claude mcp add bloodscape -- /Applications/Bloodscape.app/Contents/MacOS/blood-browser mcp
+```
 
-## Build it
+To expose a CDP endpoint on `127.0.0.1:9222` for Playwright or Puppeteer:
 
-You need a Mac with Apple silicon, macOS 15 or later, Xcode's command line tools and about 20 GB of memory.
+```sh
+bloodscape serve --cdp --port 9222
+```
+
+Refer to [docs/MCP.md](docs/MCP.md), [docs/CDP.md](docs/CDP.md), [docs/WEBDRIVER.md](docs/WEBDRIVER.md), and [docs/AGENT.md](docs/AGENT.md) for all flags and protocols.
+
+## How to build from source
+
+Prerequisites on macOS: Apple silicon, macOS 15 or later, Xcode Command Line Tools, and 20 GB of free memory.
+
+1. Clone the repository and install the pinned Blood compiler:
 
 ```sh
 git clone https://github.com/bitbonsai/bloodscape.git
@@ -72,60 +77,75 @@ cd bloodscape
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-`doctor` tells you what's missing. `toolchain` installs the version of Blood this repository needs. Then build the engine and the window, and put them in an app:
+2. Build the headless engine (`5` to `20` minutes) and the desktop shell, then bundle the app:
 
 ```sh
-blood build app.main -o out/blood-browser
-blood build shell.main -o out/bloodscape
-scripts/bundle_macos.sh --shell out/bloodscape
+blood build app.main --release -o out/blood-browser
+blood build shell.main --release -o out/bloodscape
+scripts/bundle_macos.sh --shell out/bloodscape --browser out/blood-browser
 open out/Bloodscape.app
 ```
 
-The engine is the slow part, at 5 to 20 minutes.
-
-For WebRTC calls, build the transport library before the last two commands. It needs CMake, or `uvx` to run it. Without the library, pages see a browser that can't make calls.
+To include WebRTC calls, build the transport library first (requires CMake or `uvx`) and pass `--rtc-lib out/libdatachannel.dylib` to `scripts/bundle_macos.sh`:
 
 ```sh
 python3 pkg/webrtc/build_lib.py
 ```
 
-On Linux there is no window yet. `./install.sh build` builds the engine and installs it as `blood-browser`.
-
-## Use it with an agent
-
-These commands use the `blood-browser` you just built. Each one starts its own browser with its own cookies, and none of them opens your Profiles.
-
-Read a page or take a picture of it:
+To build the headless engine on Linux:
 
 ```sh
-out/blood-browser markdown https://example.com
-out/blood-browser screenshot https://example.com -o page.png
+./install.sh build
 ```
 
-Add the MCP server to Claude Code:
+## Features
 
-```sh
-claude mcp add blood-browser -- "$PWD/out/blood-browser" mcp
-```
+Desktop window (macOS):
 
-Let Playwright or Puppeteer connect to port 9222:
+- Profiles store spaces, tabs, history, permissions, favicons, and AES-256-GCM encrypted cookies in per-Profile `profile.sqlite` databases with keys in macOS Keychain. Each Profile runs its own network process.
+- Sidebar organizes Favorites, Spaces, nested folders, pinned tabs, temporary tabs, paired Split View rows (`⌘⇧D`), and automatic tab sleeping.
+- Command Bar (`⌘T`, `+ New tab`, or location bar click) switches tabs, opens URLs, runs actions (`Tab`, `/`, or `⌘⇧P`), and scopes Site Search across 9 built-in sites (`gh` + `Tab` + query).
+- Settings (`⌘,`) edits window tint, gradient, opacity, blur, grain, roundness, location bar placement, Spaces, and domain/app Routing rules (`Peek`, `Tab`, `Drop`) live.
+- Shields ships EasyList and EasyPrivacy (`102,858` domains) beside the app with 4-day HTTPS refresh and zero overhead in headless CLI runs.
+- Reader Mode (`⌘⇧R`) provides floating typography controls, inline images and links, and `AVSpeechSynthesizer` Listen readout.
+- DevTools (`⌘K` or `⌘⌥I`) provides Console, Network, and Elements with live text/CSS editing, Copy Diff, and Copy for agent (selected HTML, matched CSS rules, and diff with secrets redacted).
+- Media and web platform support includes inline PDFs, AVFoundation/VideoToolbox hardware video, Web Audio, Metal GPU WebGL2, WebRTC, and Touch ID passkeys.
 
-```sh
-out/blood-browser serve --cdp --port 9222
-```
+Command line (macOS and Linux):
 
-Anyone who can reach that port controls the browser. It listens on your own machine only, unless you change that.
+- Single-command screenshots, PDFs, Markdown, plain text, links, and structured extraction.
+- MCP server with 24 `browser_*` tools.
+- CDP and WebDriver servers for Playwright, Puppeteer, and Selenium.
 
-The guides for [MCP](docs/MCP.md), [the DevTools protocol](docs/CDP.md), [WebDriver](docs/WEBDRIVER.md) and [the terminal agent](docs/AGENT.md) cover the options.
+See [docs/SUPPORT.md](docs/SUPPORT.md) for the complete support matrix.
 
-## Contribute
+## Benchmarks
 
-[CONTRIBUTING.md](CONTRIBUTING.md) explains how to test a change and send it. Report security problems privately, as described in [SECURITY.md](SECURITY.md).
+Headless engine compared with Chrome 159 on an Apple M5 Pro:
+
+| Metric | Bloodscape | Chrome 159 |
+|---|---:|---:|
+| Startup to first command | 12 ms | 272 ms |
+| Screenshot of a 1,500-row table | 45 ms | 455 ms |
+| Memory, 1 page | 35 MiB | 216 MiB |
+| Memory, 5 pages | 149 MiB | 343 MiB |
+| Size on disk | 41.9 MB | 793 MB |
+
+See [docs/benchmarks/bench5.md](docs/benchmarks/bench5.md) for all runs and reproduction scripts.
+
+## Documentation
+
+- Reference: [Feature support](docs/SUPPORT.md) · [MCP tools](docs/MCP.md) · [CDP](docs/CDP.md) · [WebDriver](docs/WEBDRIVER.md) · [Terminal agent](docs/AGENT.md)
+- Explanation: [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/benchmarks/bench5.md) · [Roadmap](ROADMAP.md)
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and test instructions, and [SECURITY.md](SECURITY.md) for private security reporting.
 
 ## Credits
 
-The engine comes from [Blood Browser](https://github.com/context-dot-dev/blood-browser), which [Context.dev](https://context.dev) and its contributors released under the MIT License. Its own [README](docs/UPSTREAM-README.md) is kept here, and its install commands download Blood Browser, not Bloodscape. Bloodscape is an independent project and isn't affiliated with or endorsed by Context.dev.
+The browser engine derives from [Blood Browser](https://github.com/context-dot-dev/blood-browser), released under the MIT License by [Context.dev](https://context.dev) and its contributors ([upstream README](docs/UPSTREAM-README.md)). Bloodscape is an independent project and is not affiliated with or endorsed by Context.dev.
 
 ## License
 
-[MIT](LICENSE). Third-party files keep [their own terms](THIRD-PARTY.md).
+[MIT](LICENSE). Third-party components, including EasyList and EasyPrivacy, keep their own terms in [THIRD-PARTY.md](THIRD-PARTY.md).

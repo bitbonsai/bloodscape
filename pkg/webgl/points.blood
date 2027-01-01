@@ -1,0 +1,178 @@
+/// Points: squares that face the screen, with the same values all over. A page draws particles by the ten thousand with them, so
+/// vertices are shaded four at a time, and no triangle is set up for a square.
+namespace webgl
+
+/// Vertices that are shaded together, and how many of those lots are kept before they are drawn. A draw that has to be cut off
+/// should lose its last points, not the upper rows of all of them.
+priv const DOT_LOT: u32 = 1024
+priv const DOT_LOTS: u32 = 16
+/// From so many points on the work is handed out.
+priv const DOT_CROWD: u32 = 512
+
+/// On the screen: the lower left corner, the side, the depth and 1/w.
+@derive(Copy)
+priv struct Dot { x: f32, y: f32, size: f32, z: f32, w: f32 }
+priv struct DotLot { dots: Vec<Dot> = [], vary: Vec<f32> = [], used: i64 = 0, err: u32 = 0 }
+
+/// Shades vertices `from` to `to` of all instances in a row. What is outside of the clip space is left out.
+priv fn dot_lot(s: State, p: Program, src: Source, buffers: [Buffer], tex: Textures, seed: Machine, budget: i64, from: u32, to: u32) -> DotLot {
+    let out = DotLot {}
+    let m = Machine { r:seed.r.clone() }
+    let inputs: Vec<u32> = [12,13]
+    for item in p.attrs { for k in 0u32..item.n { inputs.push(item.vs+k) } }
+    let lanes: Vec<[f32;4]> = Vec.filled(inputs.len(),[0.0;4])
+    let fuel = budget
+    let at = from
+    while at < to {
+        if s.until != 0 && (at-from)%256 == 0 && std.perf.now_ns() >= s.until { out.err = 1286; break }
+        let n = std.num.min(to-at,4)
+        for lane in 0u32..n {
+            let j = (at+lane)%src.count
+            let id = if src.index != 0 { bits(buffers[src.vao.index].data,src.first.to_u64()+(j*src.index).to_u64(),src.index) } else { src.first+j }
+            if !fetch(mut m,p,src,buffers,id,(at+lane)/src.count) { out.err = 1282; return move out }
+            for k in 0..inputs.len() { lanes[k][lane] = m.r[inputs[k]].lane(0) }
+        }
+        for k in 0..inputs.len() { m.r[inputs[k]] = std.simd.f32x4.from_array(lanes[k]) }
+        if !run(mut m,p.vertex,tex,mut fuel) { out.err = 1285; break }
+        for lane in 0..n.to_u64() {
+            let v = Vertex { x:m.r[2].lane(lane),y:m.r[3].lane(lane),z:m.r[4].lane(lane),w:m.r[5].lane(lane) }
+            let seen = true
+            for plane in 0u32..6 { if distance(v,plane) < 0.0 { seen = false } }
+            if !seen { continue }
+            let c = screen(v,s)
+            // With a w of 0 or a coordinate that is no number it has no place.
+            if !c.x.is_finite() || !c.y.is_finite() { continue }
+            let wanted = m.r[11].lane(lane)
+            let size = if wanted.is_finite() { std.num.max(1.0,std.num.min(wanted,64.0)) } else { 1.0 }
+            out.dots.push(Dot { x:c.x-size*0.5,y:c.y-size*0.5,size,z:c.z,w:c.w })
+            for item in p.vary { for k in 0u32..item.n*item.count { out.vary.push(m.r[item.vs+k].lane(lane)) } }
+        }
+        at += n
+    }
+    out.used = budget-fuel
+    move out
+}
+
+/// Draws the points on the rows of `t`, which begin at `origin` of the whole target.
+priv fn dot_rows(mut t: Target, state: State, p: Program, mut m: Machine, lots: [DotLot], tex: Textures, mut fuel: i64, clip: [i32;4], origin: i32) -> DrawStop {
+    let s = state
+    s.offset = false
+    let bottom = std.num.max(clip[1],origin)
+    let top = std.num.min(clip[3],origin+t.h.to_i32())
+    let dx = std.simd.f32x4.from_array([0.5,1.5,0.5,1.5])
+    let dy = std.simd.f32x4.from_array([0.5,0.5,1.5,1.5])
+    let early = s.depth && !t.depth.is_empty() && !p.fragment.sets_depth && !(s.stencil && !t.stencil.is_empty())
+    let width = p.components.to_u64()
+    m.r[14] = splat(1.0)
+    for lot in lots {
+        for i in 0..lot.dots.len() {
+            if i%64 == 0 && s.until != 0 && std.perf.now_ns() >= s.until { return .Deadline }
+            let d = lot.dots[i]
+            // The centre of a pixel on the left or the upper edge is inside, as with a pair of triangles.
+            let left = std.num.max(clip[0],d.x.floor().to_i32())
+            let right = std.num.min(clip[2],(d.x+d.size).ceil().to_i32())
+            let low = std.num.max(bottom,d.y.floor().to_i32())
+            let high = std.num.min(top,(d.y+d.size).ceil().to_i32())
+            if left >= right || low >= high { continue }
+            let first = i*width
+            for item in p.vary { for k in 0u32..item.n*item.count { m.r[item.fs+k] = splat(lot.vary[first+(item.loc+k).to_u64()]) } }
+            let z = splat(d.z)
+            let each = splat(1.0/d.size)
+            let y = low & ~1
+            while y < high {
+                let ys = splat(y.to_f32())+dy
+                let x = left & ~1
+                while x < right {
+                    let xs = splat(x.to_f32())+dx
+                    let mask: u32 = 0
+                    for j in 0i32..4 {
+                        let px = x+j%2
+                        let py = y+j/2
+                        if px < left || px >= right || py < low || py >= high { continue }
+                        let cx = px.to_f32()+0.5
+                        let cy = py.to_f32()+0.5
+                        if cx >= d.x && cx < d.x+d.size && cy > d.y && cy <= d.y+d.size { mask |= 1u32 << j.to_u32() }
+                    }
+                    fuel -= 4
+                    if fuel < 0 { return .Fuel }
+                    let at = ((y-origin)*t.w.to_i32()+x).to_u32()
+                    if early && mask != 0 { mask = visible(t,s,mask,at,z) }
+                    if mask != 0 {
+                        m.r[6] = xs
+                        m.r[7] = ys
+                        m.r[8] = z
+                        m.r[17] = z
+                        m.r[9] = splat(d.w)
+                        m.r[10] = splat(0.0)
+                        m.r[15] = (xs-splat(d.x))*each
+                        m.r[16] = splat(1.0)-(ys-splat(d.y))*each
+                        if !run(mut m,p.fragment,tex,mut fuel) { return .Fuel }
+                        quad(mut t,s,p,m,mask,at,true)
+                    }
+                    x += 2
+                }
+                y += 2
+            }
+        }
+    }
+    .Done
+}
+
+/// All on this thread.
+priv fn draw_dots(mut t: Target, s: State, p: Program, src: Source, buffers: [Buffer], tex: Textures, vertex: Machine, mut fragment: Machine, mut fuel: i64) -> u32 {
+    let clip = clip_rect(t,s)
+    let total = src.count*src.instances
+    let at: u32 = 0
+    while at < total {
+        let lot = dot_lot(s,p,src,buffers,tex,vertex,fuel,at,std.num.min(total,at+DOT_LOT))
+        fuel -= lot.used
+        let err = lot.err
+        let lots: Vec<DotLot> = [move lot]
+        match dot_rows(mut t,s,p,mut fragment,lots,tex,mut fuel,clip,0) { .Done => {}, .Fuel => return 1285, .Deadline => return 1286 }
+        if err != 0 { return err }
+        at += DOT_LOT
+    }
+    0
+}
+
+priv fn dot_strip(t: Target, s: State, p: Program, seed: Machine, lots: [DotLot], tex: Textures, budget: i64, clip: [i32;4], y: i32) -> Strip {
+    if y >= clip[3] { return Strip { target:Target {},used:0,stop:.Done } }
+    let local = band_of(t,s,y,std.num.min(y+16,t.h.to_i32()))
+    let m = Machine { r:seed.r.clone() }
+    let left = budget
+    let stop = dot_rows(mut local,s,p,mut m,lots,tex,mut left,clip,y)
+    Strip { target:move local,used:budget-left,stop }
+}
+
+/// The same pixels, with the vertices and then the rows handed out. Each strip draws its part of all points in their order.
+priv fn share_dots(mut t: Target, s: State, p: Program, src: Source, buffers: [Buffer], tex: Textures, vertex: Machine, mut fragment: Machine, mut fuel: i64) -> u32 needs { std.tasks.Tasks } {
+    let total = src.count*src.instances
+    if total < DOT_CROWD || s.stencil { return draw_dots(mut t,s,p,src,buffers,tex,vertex,mut fragment,mut fuel) }
+    let clip = clip_rect(t,s)
+    let at: u32 = 0
+    while at < total {
+        let starts: Vec<u32> = []
+        while at < total && starts.len() < DOT_LOTS.to_u64() { starts.push(at); at += DOT_LOT }
+        let budget = fuel
+        let lots = std.tasks.par_map(starts,{ from => dot_lot(s,p,src,buffers,tex,vertex,budget,from,std.num.min(total,from+DOT_LOT)) })
+        let err: u32 = 0
+        for lot in lots { fuel -= lot.used; if err == 0 { err = lot.err } }
+        if fuel < 0 { return 1285 }
+        if err != 0 { return err }
+        let y = std.num.max(0,clip[1]) & ~15
+        while y < clip[3] {
+            let rows: Vec<i32> = []
+            for k in 0i32..STRIPS*2 { rows.push(y+16*k) }
+            let left = fuel
+            let bands = std.tasks.par_map(rows,{ from => dot_strip(t,s,p,fragment,lots,tex,left,clip,from) })
+            for band in bands {
+                fuel -= band.used
+                band_back(mut t,s,band.target,y)
+                y += 16
+            }
+            if bands.any({ band => band.stop is .Deadline }) { return 1286 }
+            if fuel < 0 || bands.any({ band => band.stop is .Fuel }) { return 1285 }
+        }
+    }
+    0
+}

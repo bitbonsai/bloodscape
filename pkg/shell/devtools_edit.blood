@@ -957,6 +957,211 @@ pub fn diff_text(lines: Vec<DiffLine>) -> str {
     move out
 }
 
+// ---- For an agent
+
+/// Of the markup, the rules and the diff that go to an agent, in bytes.
+pub const AGENT_MAX_HTML: u64 = 60_000
+pub const AGENT_MAX_CSS: u64 = 30_000
+pub const AGENT_MAX_DIFF: u64 = 30_000
+priv const REDACTED: str = "[redacted]"
+
+/// Whether a field, an attribute or a parameter with this name is likely to hold a credential.
+priv fn is_secret_name(name: str) -> bool {
+    let n = lower(name)
+    for part in ["password", "passwd", "pwd", "secret", "token", "csrf", "xsrf", "nonce", "apikey", "api-key", "api_key", "accesskey", "access-key", "access_key", "session", "signature", "credential", "authorization", "jwt", "card-number", "card_number", "cardnumber", "cc-number", "cc-csc", "one-time-code"] {
+        if n.contains(part) { return true }
+    }
+    one_of(n, " otp cvv cvc csc ssn sid auth sig passcode pin ")
+}
+
+/// A parameter of an address, where these short names are credentials too.
+priv fn is_secret_param(name: str) -> bool { is_secret_name(name) || one_of(lower(name), " key code state ") }
+
+priv fn is_token_byte(c: u8) -> bool { is_letter(c) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 }
+
+/// Whether a word has the shape of a key that a known service gives out, or of a JSON web token.
+priv fn is_credential(word: str) -> bool {
+    if word.len() < 20 { return false }
+    let digit = false
+    for i in 0..word.len() { if is_digit(word, i) { digit = true } }
+    if !digit { return false }
+    if word.starts_with("eyJ") && word.contains(".") { return true }
+    for head in ["sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "AKIA", "ASIA", "AIza"] { if word.starts_with(head) { return true } }
+    false
+}
+
+/// Takes out what is a credential wherever it stands: in an address, after `Bearer`, or by its shape.
+pub fn scrub_secrets(s: str) -> str {
+    let out = ""
+    let last = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        // A parameter of an address. In markup its `&` is written `&amp;`.
+        if c == 63 || c == 38 || c == 59 || c == 35 {
+            let eq = i + 1
+            while eq < s.len() && is_word(s.byte(eq)) { eq += 1 }
+            if eq > i + 1 && eq < s.len() && s.byte(eq) == 61 && is_secret_param(s[i + 1..eq]) {
+                let end = eq + 1
+                while end < s.len() && !is_space(s.byte(end)) && !(s.byte(end) is 34 | 35 | 38 | 39 | 41 | 60 | 62 | 96) { end += 1 }
+                if end > eq + 1 { out.push(s[last..eq + 1]); out.push(REDACTED); last = end }
+                i = end
+                continue
+            }
+            i += 1
+            continue
+        }
+        // The name and password before a host.
+        if c == 58 && i + 2 < s.len() && s.byte(i + 1) == 47 && s.byte(i + 2) == 47 {
+            let from = i + 3
+            let end = from
+            let at = 0u64
+            while end < s.len() && !is_space(s.byte(end)) && !(s.byte(end) is 34 | 35 | 39 | 41 | 47 | 60 | 62 | 63 | 96) { if s.byte(end) == 64 { at = end }; end += 1 }
+            if at > from { out.push(s[last..from]); out.push(REDACTED); last = at; i = at } else { i = from }
+            continue
+        }
+        if is_token_byte(c) && (i == 0 || !is_word(s.byte(i - 1))) {
+            let end = i
+            while end < s.len() && is_token_byte(s.byte(end)) { end += 1 }
+            if is_credential(s[i..end]) { out.push(s[last..i]); out.push(REDACTED); last = end }
+            else if lower(s[i..end]) == "bearer" && end < s.len() && s.byte(end) == 32 {
+                let from = end + 1
+                let to = from
+                while to < s.len() && (is_token_byte(s.byte(to)) || s.byte(to) is 43 | 47 | 61 | 126) { to += 1 }
+                if to - from >= 16 { out.push(s[last..from]); out.push(REDACTED); last = to; end = to }
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out.push(s[last..])
+    move out
+}
+
+/// A tag without the values that nobody should pass on, and whether its element is a field for such a value.
+priv fn redact_tag(tag: str, name: str) -> (str, bool) {
+    let attrs: Vec<(str, u64, u64)> = []
+    let i = name.len() + 1
+    while i < tag.len() {
+        let c = tag.byte(i)
+        if is_space(c) || c == 47 { i += 1; continue }
+        if c == 62 { break }
+        let from = i
+        i += 1
+        while i < tag.len() && !is_space(tag.byte(i)) && !(tag.byte(i) is 47 | 61 | 62) { i += 1 }
+        let what = lower(tag[from..i])
+        let eq = i
+        while eq < tag.len() && is_space(tag.byte(eq)) { eq += 1 }
+        if eq >= tag.len() || tag.byte(eq) != 61 { attrs.push((what, i, i)); continue }
+        i = eq + 1
+        while i < tag.len() && is_space(tag.byte(i)) { i += 1 }
+        if i >= tag.len() { break }
+        let quote = tag.byte(i)
+        if quote == 34 || quote == 39 {
+            let start = i + 1
+            i = start
+            while i < tag.len() && tag.byte(i) != quote { i += 1 }
+            attrs.push((what, start, i))
+            i += 1
+        } else {
+            let start = i
+            while i < tag.len() && !is_space(tag.byte(i)) && tag.byte(i) != 62 { i += 1 }
+            attrs.push((what, start, i))
+        }
+    }
+    let secret = false
+    for (what, from, to) in attrs {
+        let value = lower(tag[from..to])
+        if one_of(what, " name id autocomplete property itemprop aria-label placeholder ") && is_secret_name(value) { secret = true }
+        if what == "type" && name == "input" && one_of(value, " password hidden ") { secret = true }
+    }
+    let out = ""
+    let last = 0u64
+    for (what, from, to) in attrs {
+        let holds = is_secret_name(what) || what == "srcdoc" || (secret && (what == "value" || (name == "meta" && what == "content")))
+        if !holds || from == to { continue }
+        out.push(tag[last..from])
+        out.push(REDACTED)
+        last = to
+    }
+    out.push(tag[last..])
+    (out, secret)
+}
+
+/// Markup without passwords, hidden values, tokens and what is in scripts.
+pub fn redact_html(src: str) -> str {
+    let out = ""
+    for t in html_tokens(src) {
+        if t.part == .Text || t.part == .Close || t.name == "" || !is_letter(t.text.byte(1)) { out.push(t.text); continue }
+        let end = after_tag(t.text, 1)
+        let (tag, secret) = redact_tag(t.text[..end], t.name)
+        out.push(tag)
+        if end >= t.text.len() { continue }
+        let close = match try t.text.rfind("</") { .Ok(at) => if at >= end { at } else { t.text.len() }, .Err(_) => t.text.len() }
+        let inside: str = t.text[end..close].clone()
+        out.push(if inside.trim() == "" { inside } else if t.name == "script" { "/* left out */" } else if secret { REDACTED } else { inside })
+        out.push(t.text[close..])
+    }
+    move out
+}
+
+/// At most `max` bytes of `text`, to the end of a line where there is one near, with `note` in place of the rest.
+pub fn shorten(text: str, max: u64, note: str) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = text.floor_char_boundary(max)
+    let line = text[..end].rfind("\n") ?? 0
+    if line > max / 2 { end = line }
+    "${text[..end]}\n$note"
+}
+
+/// A block of code whose fence is longer than any in it, so nothing from the page can end it.
+priv fn fenced(kind: str, text: str) -> str {
+    let most = 2u64
+    let run = 0u64
+    for i in 0..text.len() {
+        run = if text.byte(i) == 96 { run + 1 } else { 0 }
+        most = std.num.max(most, run)
+    }
+    let fence = ""
+    for _ in 0..most + 1 { fence.push("`") }
+    "$fence$kind\n${text.trim_end()}\n$fence\n"
+}
+
+/// What an agent gets to know of an element.
+pub struct AgentCopy {
+    pub url: str
+    pub label: str
+    pub path: str
+    pub html: str
+    pub diff: Vec<NodeDiff> = []
+    /// Its own style and the rules that match it, as they are now.
+    pub blocks: Vec<StyleBlock> = []
+}
+
+/// A name or an address on a line of its own.
+priv fn on_line(s: str) -> str { sanitize_devtools_text(scrub_secrets(s), 2_000).replace("`", "'") }
+
+/// The element for an agent, as Markdown: where it is, its markup, its CSS, and what was changed.
+pub fn agent_text(a: AgentCopy) -> str {
+    let html = shorten(scrub_secrets(std.text.join(html_text(redact_html(a.html)), "\n")), AGENT_MAX_HTML, "<!-- shortened -->")
+    let rules: Vec<str> = []
+    for b in a.blocks {
+        if b.id == 0 && !b.decls.any({ d => d.counts() }) { continue }
+        let from = if b.source == "" { "" } else { "/* ${sanitize_devtools_text(b.source, 80).replace("*/", "")} */\n" }
+        rules.push("$from${std.text.join(rule_text(b, b.decls), "\n")}")
+    }
+    let css = shorten(scrub_secrets(spell_out(std.text.join(rules, "\n\n"))), AGENT_MAX_CSS, "/* shortened */")
+    let nodes: Vec<NodeDiff> = []
+    for n in a.diff { nodes.push(NodeDiff { label: sanitize_devtools_text(n.label, 200), before: redact_html(n.before), after: redact_html(n.after) }) }
+    let diff = shorten(scrub_secrets(spell_out(diff_text(diff_of(nodes, a.blocks)))), AGENT_MAX_DIFF, "// shortened")
+    let out = "Page: ${on_line(a.url)}\nElement: `${on_line(a.label)}`\nSelector: `${on_line(a.path)}`\n"
+    out.push("\n## HTML\n\n${fenced("html", html)}")
+    out.push("\n## CSS\n\n${if css == "" { "No CSS rules match this element.\n" } else { fenced("css", css) }}")
+    out.push("\n## Live edits\n\n${if diff == "" { "No live edits on this element.\n" } else { fenced("diff", diff) }}")
+    move out
+}
+
 // ---- What the person sees and does
 
 @derive(Copy, Eq, Show)
@@ -1042,6 +1247,7 @@ pub enum EditMsg {
     RevertNode
     RevertAll
     CopyDiff
+    CopyAgent
 }
 
 pub struct EditState {
@@ -1628,6 +1834,7 @@ fn Browser.edit_answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
             let said = eval_string_value(body) ?? ""
             if said == "" { return }
             let v = std.json.decode_value_bytes(std.bytes.of_str(said), 16) catch { _ => return }
+            if v.get_view("agent") is .Some(_) { b.edit_copy_agent(part_of(v, "agent")); return }
             b.devtools.edit.hear(v)
             b.edit_sheets(v)
             b.edit_flush()
@@ -1650,6 +1857,16 @@ fn Browser.edit_answered(mut b: Browser, ask: Ask, failed: bool, body: std.json.
         }
         _ => {}
     }
+}
+
+/// Copies the element for an agent, unless another one was selected since.
+priv fn Browser.edit_copy_agent(mut b: Browser, a: std.json.Value) {
+    let e = b.devtools.edit
+    if e.sel == 0 || number_of(a, "id").to_u64() != e.sel { return }
+    let text = agent_text(AgentCopy { url: b.page.url.clone(), label: text_of(a, "label"), path: text_of(a, "path"), html: text_of(a, "html"), diff: read_diffs(a), blocks: e.blocks.clone() })
+    b.pending_clipboard_write = .Some(text)
+    b.copied = "Copied for agent"
+    b.devtools.dirty = true
 }
 
 /// A page can't read the sheets of other sites, but the browser hands them to DevTools.
@@ -1743,6 +1960,7 @@ fn Browser.edit(mut b: Browser, move m: EditMsg) -> Option<EditFocus> {
         .RevertNode => e.revert_node()
         .RevertAll => e.revert_all()
         .CopyDiff => if e.world != 0 { diff = true }
+        .CopyAgent => if e.sel != 0 { e.out.push(asks_id("agent", e.sel)) }
     }
     let focus = std.mem.replace(mut e.focus, .None)
     b.devtools.edit = move e
@@ -1788,21 +2006,28 @@ fn draw_edit_pick(s: Scene, mut v: ui.View<Msg>, on: ui.StyleId, off: ui.StyleId
     v.button_box("dt_pick", "⌖ Pick", .Fixed(60.0), .Fixed(22.0), if s.browser.devtools.edit.picking { on } else { off }, .DevToolsEdit(.Pick))
 }
 
-/// How much was changed, and what can be done about it.
-fn draw_edit_tools(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, action: ui.StyleId) {
+/// How much was changed.
+fn draw_edit_status(s: Scene, mut v: ui.View<Msg>, t: ui.Theme) {
     let e = s.browser.devtools.edit
     let ink = edit_inks(s.theme)
     let n = e.changes()
     let status = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if n > 0 { ink.amber } else { t.muted }) })
-    let off = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(t.subtle.with_alpha(0.5)), radius: 5.0 })
     v.text("dt_status", if e.note != "" { e.note } else if n == 0 { "No temp edits" } else if n == 1 { "1 temp edit" } else { "$n temp edits" }, status)
-    if n > 0 {
+}
+
+/// What can be done about the changes, and with the selected element.
+fn draw_edit_tools(s: Scene, mut v: ui.View<Msg>, t: ui.Theme, action: ui.StyleId) {
+    let e = s.browser.devtools.edit
+    let off = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(t.subtle.with_alpha(0.5)), radius: 5.0 })
+    if e.changes() > 0 {
         v.button_box("dt_revert_all", "Revert All", .Fixed(72.0), .Fixed(22.0), action, .DevToolsEdit(.RevertAll))
         v.button_box("dt_copy_diff", "Copy Diff", .Fixed(70.0), .Fixed(22.0), action, .DevToolsEdit(.CopyDiff))
     } else {
         v.text_box("dt_revert_all_off", "Revert All", .Fixed(72.0), .Fixed(16.0), off)
         v.text_box("dt_copy_diff_off", "Copy Diff", .Fixed(70.0), .Fixed(16.0), off)
     }
+    if e.sel != 0 { v.button_box("dt_copy_agent", "Copy for agent", .Fixed(94.0), .Fixed(22.0), action, .DevToolsEdit(.CopyAgent)) }
+    else { v.text_box("dt_copy_agent_off", "Copy for agent", .Fixed(94.0), .Fixed(16.0), off) }
 }
 
 /// The tree on the left, and what can be edited of the selected element on the right. In a drawer beside the page, which is

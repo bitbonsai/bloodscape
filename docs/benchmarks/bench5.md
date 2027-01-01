@@ -23,6 +23,23 @@ Chrome ran with `--headless=new`. Each line gives the median and then every run.
 
 Screenshot times are for the whole command, at 1200 by 800, of pages served from the same Mac.
 
+## Loading live pages
+
+Measured on 30 and 31 December with a later build, `413cd44`. Each number is the median of seven loads in milliseconds, from navigation to the load event. Neither browser drew a window or used its cache, and they took turns. The single runs weren't kept.
+
+| | New tab: Bloodscape | New tab: Chrome 159 | Fresh browser: Bloodscape | Fresh browser: Chrome 159 |
+|---|---:|---:|---:|---:|
+| BBC News | **184** | 293 | 706 | **338** |
+| Wikipedia, Web browser | 158 | **156** | 199 | **162** |
+| example.com | **43** | 59 | **77** | 81 |
+| GitHub, bloodscape | 221 | **197** | 294 | **265** |
+| mauriciowolff.com | **117** | 138 | 221 | **196** |
+| MDN, HTML | 126 | **93** | 149 | **118** |
+| Hacker News | **505** | 541 | **850** | 879 |
+| mauriciowolff.com/blog | **107** | 130 | 251 | **187** |
+
+**The result depends on the browser's state.** In a new tab of a browser that was already open, Bloodscape was faster on five of the eight pages. In a browser that had just started, Chrome was faster on six. BBC News is uneven there: Bloodscape's median is 706 ms, but one run took 272. Shields were off, as they are for the commands. In the window they are on.
+
 ## With the window code
 
 These ran Bloodscape's window without showing it. Its Metal surfaces count.
@@ -33,11 +50,41 @@ These ran Bloodscape's window without showing it. Its Metal surfaces count.
 | Five tabs, all loaded | **367** (367, 355, 372) | 8 |
 | Five tabs, four asleep | **251** (251, 251, 251) | 4 |
 
-**There is no Chrome number for this table.** Headless Chrome used 218 MiB for the same tab, less than Bloodscape, but it had no window to draw. A fair comparison needs both windows on screen.
+**One tab takes less since 31 December: 147 MiB** (147, 146, 147), measured the same way with build `a0aeafa`. The window used to draw a frame every second while nothing moved, which kept memory of the graphics driver in use. The rows with five tabs are from before.
+
+**There is no Chrome number for this table**, because nothing here was on the screen. The next one has both.
+
+### Both windows on the screen
+
+Measured on 31 December with the app built at 18:23 that day. Each browser had one window of 1200 by 864 on the built-in 2x display, with mauriciowolff.com open and an empty profile. The windows took turns, and the numbers were read after 40 seconds. The Mac was in use meanwhile.
+
+| | Bloodscape | Chrome 159 |
+|---|---|---|
+| Memory, one tab (MiB) | **168** (168, 168, 171) | **297** (297, 301, 297) |
+| Processes | 4 | 7 |
+
+Chrome gives up the pixels of a window that others cover, and Bloodscape doesn't. Chrome ran with `--disable-backgrounding-occluded-windows`, so that both kept theirs.
+
+### Launch and scrolling
+
+Measured on 31 December with the window code of `233abee` and an engine built that day. Each line gives the median and then every run.
+
+| | Bloodscape |
+|---|---|
+| App launch until a page on the same Mac shows (ms) | **125** (128, 122, 125, 130, 125, 122, 120) |
+| App launch until mauriciowolff.com shows (ms) | **402** (345, 402, 396, 483, 331, 504, 471) |
+| Scrolling mauriciowolff.com/blog (frames a second) | **120** (120.0, 120.0, 119.9) |
+| Scrolling Wikipedia, Web browser (frames a second) | **118** (117.8, 117.5, 118.0) |
+| Wheel to new frame, mauriciowolff.com/blog (ms) | **6.1** (6.3, 5.9, 6.1) |
+| Wheel to new frame, Wikipedia (ms) | **6.2** (5.9, 6.2, 6.5) |
+
+A frame counts once it is ready for the display, which adds its own delay.
 
 ## Size on disk
 
 `blood-browser` (26,207,818 bytes) and the window (8,587,187 bytes) take **34.8 MB**. Chrome.app takes 793 MB.
+
+Bloodscape.app as released in version 0.1.0 takes **41.9 MB**, all files counted. That includes the lists for Shields (3.8 MB) and the library for calls (1.6 MB).
 
 ## What didn't hold
 
@@ -53,4 +100,15 @@ blood build shell.probe.main -o out/probe
 python3 bench/mac.py --probe out/probe --browser out/blood-browser
 ```
 
-It takes about 20 minutes and needs a network connection. The pages are listed in [bench/mac.py](../../bench/mac.py).
+It takes about 20 minutes and needs a network connection. The pages are listed in [bench/mac.py](../../bench/mac.py). The windows on the screen are a run of their own, which opens them behind the others:
+
+```sh
+python3 bench/mac.py --probe out/probe --browser out/blood-browser --only shown
+```
+
+The page loads have a script of their own, [bench/load.mjs](../../bench/load.mjs). `--fresh` starts a new browser for each load.
+
+```sh
+node bench/load.mjs out/blood-browser
+node bench/load.mjs out/blood-browser --fresh
+```

@@ -1,0 +1,112 @@
+namespace shell
+
+priv fn site_for(s: SearchSites, typed: str) -> str { if s.find(typed) is .Some(x) { x.name.clone() } else { "" } }
+
+priv fn site_error(r: Result<SearchSite, str>) -> str { match r { .Ok(_) => "", .Err(why) => why.clone() } }
+
+priv fn site_of(name: str, key: str, url: str) -> SearchSite {
+    match read_site(name, key, url, 0x123456) { .Ok(x) => x, .Err(why) => { assert why == ""; built_in_sites().all[0].clone() } }
+}
+
+test "nine sites come with the browser, and each can be read and searched" {
+    let s = built_in_sites()
+    let names = ""
+    for x in s.all {
+        names.push("${x.name}=${x.key} ")
+        assert read_site(x.name, x.key, x.url, x.color) is .Ok(y) && y == x
+        assert x.resolve("a") is .Some(to) && to == x.url.replace("%s", "a")
+    }
+    assert names == "YouTube=yt Amazon=amazon Wikipedia=wiki GitHub=gh Spotify=spotify X=x Reddit=reddit Apple Music=music Maps=maps "
+}
+
+test "a whole shortcut wins over the beginning of a name, a shortcut or a host" {
+    let s = built_in_sites()
+    for (typed, name) in [("gh", "GitHub"), (" GH ", "GitHub"), ("you", "YouTube"), ("yt", "YouTube"), ("git", "GitHub"), ("x", "X"), ("open.sp", "Spotify"), ("en.wiki", "Wikipedia"), ("apple", "Apple Music"), ("mu", "Apple Music"), ("map", "Maps")] { assert site_for(s, typed) == name }
+    for typed in ["", "  ", "www", "gh blood", "zz", "https://github.com/"] { assert site_for(s, typed) == "" }
+    // YouTube comes first and begins with it, but this is the whole shortcut.
+    assert s.put(.None, site_of("Yonder", "you", "https://yonder.example/?q=%s")).is_ok()
+    assert site_for(s, "you") == "Yonder" && site_for(s, "yout") == "YouTube"
+}
+
+test "words are encoded whole, wherever they go in the address" {
+    let gh = built_in_sites().all[3].clone()
+    assert gh.resolve("  cats & dogs=1?#/é%s ") == .Some("https://github.com/search?q=cats%20%26%20dogs%3D1%3F%23%2F%C3%A9%25s")
+    assert gh.resolve("").is_none() && gh.resolve("   ").is_none()
+    let twice = site_of("Twice", "tw", "http://t.example/%s/list?q=%s#x")
+    assert twice.resolve("a/b") == .Some("http://t.example/a%2Fb/list?q=a%2Fb#x")
+    let long = ""
+    for _ in 0..MAX_ADDRESS { long.push("a") }
+    assert gh.resolve(long).is_none()
+}
+
+test "only addresses of the web with words outside the host can be searched" {
+    assert read_template("  HTTPS://a.example/?q=%s ") == .Some("HTTPS://a.example/?q=%s")
+    for url in [
+        "", "https://a.example/", "a.example/?q=%s", "javascript:alert('%s')", "JavaScript://a.example/%0A%s", "data:text/html,%s", "file:///tmp/%s", "ftp://a.example/%s", "https:a.example/%s"
+        "https://%s/", "https://%s.example/", "https://a.example:%s/", "https:///%s", "https://me:pw@a.example/%s", "https://a.example/ ?q=%s", "https://a.example/\n%s", "https:///evil.example/%s"
+    ] { assert read_template(url).is_none() }
+}
+
+test "a site needs a name and a shortcut of its own without spaces" {
+    let url = "https://a.example/?q=%s"
+    for (name, key) in [("", "a"), ("A", ""), ("A", "a b"), ("A", "/"), ("A", "/a"), ("A\n", "a\tb")] { assert site_error(read_site(name, key, url, 0)).contains("without spaces") }
+    assert site_error(read_site("A", "a", "https://a.example/", 0)).contains("%s")
+    let long = ""
+    for _ in 0..65 { long.push("n") }
+    assert site_error(read_site(long, "a", url, 0)).contains("too long") && site_error(read_site("A", long, url, 0)).contains("too long")
+    let x = site_of(" Docs ", " DoC ", url)
+    assert x.name == "Docs" && x.key == "doc"
+}
+
+test "sites are added, changed and deleted, and no two have one shortcut" {
+    let s = ready()
+    let url = "https://docs.example/?q=%s"
+    assert s.save_site(.None, "Docs", "doc", url, 0x1DB954).is_ok() && s.sites.all.len() == 10 && s.sites_dirty && s.save_due
+    assert s.save_site(.None, "Other", "GH", url, 0) is .Err(why) && why.contains("already in use")
+    assert s.save_site(.Some(9), "Docs", "yt", url, 0).is_err()
+    // A site keeps its own shortcut.
+    assert s.save_site(.Some(9), "Manual", "DOC", url, 0).is_ok() && s.sites.all[9].name == "Manual" && s.sites.all.len() == 10
+    assert s.save_site(.Some(10), "Gone", "gone", url, 0).is_err()
+    // The ones that came with the browser are no different, and their shortcut is free again.
+    assert s.delete_site(3) && !s.delete_site(9) && site_for(s.sites, "gh") == ""
+    assert s.save_site(.None, "Gitea", "gh", "https://git.example/explore?q=%s", 0).is_ok()
+    does(mut s, .PaletteToggle)
+    does(mut s, .PaletteEdit(typed(s.palette.field, "gh")))
+    assert s.palette.near is .Some(x) && x.name == "Gitea"
+    while s.sites.all.len() < MAX_SITES { assert s.save_site(.None, "S", "s${s.sites.all.len()}", url, 0).is_ok() }
+    assert s.save_site(.None, "S", "more", url, 0) is .Err(why) && why.contains("no room")
+}
+
+test "the file brings back what was written, and nothing in it is taken on trust" {
+    let s = built_in_sites()
+    assert s.put(.None, site_of("Say \"hi\" \\ é", "hi", "https://a.example/?a=\"&q=%s")).is_ok() && s.drop_at(0)
+    let back = decode_sites(encode_sites(s))
+    assert back.all == s.all && !back.locked
+    // None at all is a choice too.
+    assert decode_sites(encode_sites(SearchSites {})).all.is_empty()
+    for odd in ["", "{", "[]", "null", "{\"version\":1}", "{\"sites\":7}"] { assert decode_sites(odd).all == built_in_sites().all }
+    let some = decode_sites("{\"version\":1,\"sites\":[7,{},{\"name\":\"Bad\",\"shortcut\":\"b\",\"url\":\"javascript:%s\"},{\"name\":\"A\",\"shortcut\":\"A\",\"url\":\"https://a.example/%s\",\"color\":\"#00ff00\"},{\"name\":\"B\",\"shortcut\":\"a\",\"url\":\"https://b.example/%s\"}]}")
+    assert some.all.len() == 1 && some.all[0].name == "A" && some.all[0].key == "a" && some.all[0].color == 0x00FF00
+}
+
+test "sites are kept beside the Profiles, and a newer file stays as it is" {
+    assert sites_path(Setup {}) == "" && sites_path(Setup { data_dir: "/d" }) == "/d/search_engines.json"
+    provide { std.sys.MemFs } {
+        let path = "/d/search_engines.json"
+        assert read_sites(path).all == built_in_sites().all && !write_sites("", built_in_sites())
+        let s = built_in_sites()
+        assert s.drop_at(1) && write_sites(path, s) && read_sites(path).all == s.all
+        let newer = "{\"version\":2,\"sites\":[]}"
+        assert write_tabs(path, newer)
+        let kept = read_sites(path)
+        assert kept.locked && kept.all == built_in_sites().all && !write_sites(path, kept)
+        assert std.sys.Fs.read(path)? == std.bytes.of_str(newer)
+        // The longest sites there can be still fit.
+        let full = SearchSites {}
+        let (name, tail) = ("", "")
+        for _ in 0..MAX_SITE_NAME { name.push("\"") }
+        for _ in 0..MAX_SITE_URL - 26 { tail.push("\\") }
+        for i in 0..MAX_SITES { assert full.put(.None, site_of(name, "k$i", "https://a.example/?q=%s&${tail}")).is_ok() }
+        assert encode_sites(full).len() < MAX_SITES_BYTES && write_sites(path, full) && read_sites(path).all == full.all
+    }
+}

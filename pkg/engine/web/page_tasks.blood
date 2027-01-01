@@ -69,6 +69,8 @@ pub struct Scheduler {
     priv frame_doc: u32 = 0
     priv frame_due: u64 = 0
     priv network_burst: bool = false
+    /// When the network had its turn after a long task, while a document loads: `loads_first`.
+    priv frames_from: u64 = 0
     priv data_activity: u64 = 0
     priv dom_activity: u64 = 0
     priv dom_wall: u64 = 0
@@ -110,6 +112,19 @@ priv fn frame_slot(h: Host, t: u64) -> u64 {
     // callbacks still share a deadline, just after its own performance origin.
     std.num.max(tick, std.num.max(epoch, performance_epoch(h)) + 1)
 }
+
+/// What the web calls a long task, and how long at most the network gets after one.
+priv const LONG_NS: u64 = 50_000_000
+priv const LOAD_TURN_NS: u64 = 100_000_000
+
+/// Whether an animation frame of `doc` has to wait, because something that its `load` event waits for is on its way and a
+/// long task has just ended. A page that needs longer for a frame than there is between two always has the next one due. Then
+/// each answer, and each request that follows from it, would wait for a whole frame more. After a long task the network gets
+/// as long as that took. An answer that comes is handled at once, and with `load` the wait is over.
+priv fn loads_first(h: Host, doc: u32) -> bool {
+    if doc == h.at { still_loads(h.view) } else { doc.to_u64() < h.parked.len() && still_loads(h.parked[doc].view) }
+}
+priv fn still_loads(v: View) -> bool { v.phase is .Loading | .Interactive && v.pending > 0 }
 
 /// Queue a callback; the binding allocates the handle and keeps the value alive.
 /// A zero interval means a one-shot. Animation requests in the same frame
@@ -254,8 +269,10 @@ priv fn dispatch(mut p: Page, move task: Task) -> bool {
             if p.host.o.trace_turns { mark_turn(mut p.host, if fresh { "mutation" } else { "motion" }, p.host.doc.version) }
         } else { p.host.doc.places.clear() }
     }
-    let cost = (now() - start) / 1000
+    let ended = now()
+    let cost = (ended - start) / 1000
     p.host.clock.add("script", cost)
+    if ended - start >= LONG_NS { p.host.scheduler.frames_from = ended + std.num.min(ended - start, LOAD_TURN_NS) }
     if cost >= 50_000 && p.host.platform.realm.timing.long_tasks.len() < 200 {
         let end = elapsed_ms(p.host)
         p.host.platform.realm.timing.long_tasks.push((end - cost.to_f64() / 1000.0, cost.to_f64() / 1000.0))
@@ -337,9 +354,12 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
     // of skipping straight to the next virtual deadline.
     let limit = if frozen || p.host.hurry && until <= t && t < p.host.deadline { t + 1 } else { until }
     let wake = limit
+    let from = if frozen || p.host.hurry { 0 } else { p.host.scheduler.frames_from }
+    let held = false
     for i in 0..n {
         let a: view Alarm = p.host.scheduler.alarms[i]
         if frozen && !p.host.scheduler.stepping && a.kind is .Timer | .Idle | .Animation { continue }
+        if t < from && a.kind is .Animation && a.at < from && loads_first(p.host, a.doc) { held = true; continue }
         if a.kind is .Idle && a.at > t {
             if idle == n { idle = i }
         } else if a.at < limit && (pick == n || ready_before(a, p.host.scheduler.alarms[pick], t)) {
@@ -347,6 +367,7 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
             wake = a.at
         }
     }
+    if wake > t && held { wake = std.num.min(wake, from) }
     if wake > t {
         // The caller sleeps against a real deadline. Frozen time cannot wake it.
         if idle == n { return if frozen { until } else { wake } }

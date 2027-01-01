@@ -1,11 +1,17 @@
-/// Reader Mode: the article of the page on show as plain text, drawn by the window itself.
+/// Reader Mode: the article of the page on show, with its links and pictures, drawn by the window itself. Its few controls float over it.
 ///
 /// The page gives its text to one read-only script and isn't changed, so leaving puts back exactly what was there. What
-/// comes from the page is a stranger's word: it is checked, bounded, and only ever drawn as text.
+/// comes from the page is a stranger's word: it is checked, bounded, and only ever drawn as text. Links lead to websites only.
 namespace shell
 
-/// Height of the strip with the controls, in points.
-pub const READER_BAR: f32 = 38.0
+/// How far the controls are inside the corner of the page's card, and how high they are.
+pub const READER_INSET: f32 = 12.0
+pub const READER_TOOLS: f32 = 34.0
+/// Beside the text: the article's own margin, and what a paragraph has around it for its mark while it is read aloud.
+priv const READER_EDGE: f32 = 8.0
+priv const READER_PAD: f32 = 16.0
+priv const READER_PAD_Y: f32 = 4.0
+const READER_SIDE: f32 = READER_EDGE + READER_PAD
 /// Faces for `.Serif`, registered in `Shown.open`. The system has none among its own.
 const READER_SERIF: u8 = 16
 const READER_SERIF_BOLD: u8 = 17
@@ -19,6 +25,12 @@ priv const MAX_READER_CHARS: u64 = 700_000
 priv const READER_CUT: str = "The article goes on. Leave Reader Mode to see the rest on the page."
 /// A longer text is cut at a space into several, as each is laid out as a whole.
 priv const READER_PIECE: u64 = 4_000
+/// Links of one article. The script stops at as many.
+priv const MAX_READER_LINKS: u64 = 1_500
+/// What the script puts around a link: `LINK_FROM`, its number from 1, `LINK_TEXT`, its text, `LINK_END`. It takes them out of the page's own text.
+priv const LINK_FROM: u32 = 1
+priv const LINK_TEXT: u32 = 2
+priv const LINK_END: u32 = 3
 
 @derive(Copy, Eq, Show)
 pub enum ReaderKind {
@@ -29,6 +41,8 @@ pub enum ReaderKind {
     Code
     /// A caption, or a word from the window.
     Note
+    /// Its text is what the page says instead of it.
+    Picture
 }
 
 @derive(Eq, Show)
@@ -39,6 +53,11 @@ pub struct ReaderBlock {
     /// What stands before an item, "" where it goes on.
     pub mark: str = ""
     pub text: str
+    pub links: Vec<ReaderLink> = []
+    /// Where a picture is from, and its size in points as the page has it, 0 for unknown.
+    pub url: str = ""
+    pub w: u32 = 0
+    pub h: u32 = 0
 }
 
 pub struct Article {
@@ -47,6 +66,9 @@ pub struct Article {
     pub byline: str = ""
     pub minutes: u64 = 1
     pub blocks: Vec<ReaderBlock> = []
+    /// The language it says it is in, like "en-GB", "" for none.
+    pub lang: str = ""
+    laid: ReaderLaid = ReaderLaid {}
 }
 
 @derive(Copy, Eq, Show)
@@ -80,27 +102,62 @@ fn is_unsafe_char(c: u32) -> bool {
         (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
 }
 
-/// `raw` without what doesn't belong in a text, in pieces of a bounded length. Code keeps its spaces and empty lines.
-fn reader_pieces(raw: str, code: bool) -> Vec<str> {
-    let out: Vec<str> = []
-    let now = ""
+/// A piece of a block's text with the links in it.
+struct ReaderPart { text: str, links: Vec<ReaderLink> = [] }
+
+/// The text being read, and the link that is open: where it began and its number.
+priv struct PartsReader { out: Vec<ReaderPart> = [], now: str = "", links: Vec<ReaderLink> = [], open: Option<(u64, u64)> = .None }
+
+/// The open link ends here. The spaces at its ends aren't part of it.
+priv fn PartsReader.end_link(mut p: PartsReader, urls: Vec<str>) {
+    let .Some((from, n)) = std.mem.replace(mut p.open, .None) else { return }
+    if n == 0 || n > urls.len() || urls[n - 1] == "" { return }
+    let to = p.now.len()
+    while from < to && p.now.byte(from) <= 32 { from += 1 }
+    while from < to && p.now.byte(to - 1) <= 32 { to -= 1 }
+    if from < to { p.links.push(ReaderLink { from, to, url: urls[n - 1].clone() }) }
+}
+
+/// The text so far is a piece. A link that goes on does so in the next one.
+priv fn PartsReader.cut(mut p: PartsReader, code: bool, urls: Vec<str>) {
+    let open = p.open
+    p.end_link(urls)
+    if open is .Some((_, n)) { p.open = .Some((0, n)) }
+    let links = std.mem.take(mut p.links)
+    let text = std.mem.take(mut p.now)
+    if text.trim() == "" { return }
+    // It never begins with a space, so its links stay where they are.
+    p.out.push(ReaderPart { text: if code { text } else { text.trim().clone() }, links: move links })
+}
+
+/// `raw` without what doesn't belong in a text, in pieces of a bounded length, with the links the script has marked in it. Code keeps its spaces and
+/// empty lines, and has no links.
+fn reader_parts(raw: str, code: bool, urls: Vec<str>) -> Vec<ReaderPart> {
+    let p = PartsReader {}
     let n: u64 = 0
-    let line_end = false
+    // The number of a link while it is read.
+    let number: Option<u64> = .None
     for c in raw.chars() {
-        if c == 9 { now.push(if code { "    " } else { " " }); n += 1; continue }
-        if c != 10 && is_unsafe_char(c) { continue }
-        if c == 10 && line_end && !code { continue }
-        line_end = c == 10
-        now.push_scalar(c)
-        n += 1
-        if (n >= READER_PIECE && (line_end || (c == 32 && !code))) || n >= READER_PIECE * 2 {
-            if now.trim() != "" { out.push(if code { now.clone() } else { now.trim().clone() }) }
-            now = ""
-            n = 0
+        if c == 9 && code { p.now.push("    "); n += 1; continue }
+        if !code && c == LINK_FROM { p.end_link(urls); number = .Some(0); continue }
+        if !code && c == LINK_END { p.end_link(urls); continue }
+        if number is .Some(x) {
+            if c >= '0' && c <= '9' && x <= MAX_READER_LINKS { number = .Some(x * 10 + (c - '0').to_u64()); continue }
+            number = .None
+            if c == LINK_TEXT { p.open = .Some((p.now.len(), x)); continue }
         }
+        let k: u32 = c
+        if k == 9 { k = 32 }
+        if k != 10 && is_unsafe_char(k) { continue }
+        // A mark may stand between two spaces, or at the end of a line.
+        let last: u8 = if p.now == "" { 10 } else { p.now.byte(p.now.len() - 1) }
+        if !code && ((k == 10 && last == 10) || (k == 32 && (last == 32 || last == 10))) { continue }
+        p.now.push_scalar(k)
+        n += 1
+        if (n >= READER_PIECE && (k == 10 || (k == 32 && !code))) || n >= READER_PIECE * 2 { p.cut(code, urls); n = 0 }
     }
-    if now.trim() != "" { out.push(if code { now.clone() } else { now.trim().clone() }) }
-    out
+    p.cut(code, urls)
+    move p.out
 }
 
 /// One line of at most `most` characters.
@@ -137,12 +194,25 @@ pub fn read_article(body: std.json.Value, id: u64) -> Option<Article> {
     if !(v.get_view("ok")?.as_bool() ?? false) { return .None }
     let list = v.get_view("blocks")?
     if !list.is_array() { return .None }
-    let a = Article { id, title: reader_line(v, "title", 300), byline: reader_line(v, "by", 120) }
+    let a = Article { id, title: reader_line(v, "title", 300), byline: reader_line(v, "by", 120), lang: read_lang(text_of(v, "lang")) }
+    let urls: Vec<str> = []
+    if v.get_view("links") is .Some(l) && l.is_array() {
+        for i in 0..std.num.min(l.len(), MAX_READER_LINKS) { urls.push(if l.at_view(i) is .Some(x) { validate_external_url(x.as_str_view() ?? "") ?? "" } else { "" }) }
+    }
     let cut = if v.get_view("more") is .Some(m) { m.as_bool() ?? false } else { false }
     let chars: u64 = 0
     let words: u64 = 0
+    let pictures: u64 = 0
     for i in 0..list.len() {
         let .Some(b) = list.at_view(i) else { continue }
+        if text_of(b, "k") == "i" {
+            let .Some(url) = picture_address(text_of(b, "u")) else { continue }
+            if pictures >= MAX_PICTURES || a.blocks.len() >= MAX_READER_BLOCKS { continue }
+            pictures += 1
+            let side: fn(std.json.Value, str) -> u32 = { b, k => std.f64.clamp(number_of(b, k), 0.0, 20_000.0).to_u32() }
+            a.blocks.push(ReaderBlock { kind: .Picture, text: reader_line(b, "t", 300), url, w: side(b, "w"), h: side(b, "h") })
+            continue
+        }
         let kind: ReaderKind = match text_of(b, "k") {
             "p" => .Text
             "h" => .Heading
@@ -154,20 +224,28 @@ pub fn read_article(body: std.json.Value, id: u64) -> Option<Article> {
         }
         let level = std.f64.clamp(number_of(b, "n"), 0.0, 6.0).to_u32()
         let mark = reader_line(b, "m", 8)
-        for text in reader_pieces(text_of(b, "t"), kind is .Code) {
+        for part in move reader_parts(text_of(b, "t"), kind is .Code, urls) {
+            let text = part.text.clone()
             // The title and the author stand above already.
             if kind is .Heading && text == a.title { continue }
             if kind is .Text && a.blocks.len() < 3 && a.byline != "" && (text == a.byline || text.ascii_lower_str() == "by ${a.byline.ascii_lower_str()}") { continue }
             if a.blocks.len() >= MAX_READER_BLOCKS || chars >= MAX_READER_CHARS { cut = true; break }
             chars += text.len()
             words += count_words(text)
-            a.blocks.push(ReaderBlock { kind, level, mark: std.mem.take(mut mark), text: text.clone() })
+            a.blocks.push(ReaderBlock { kind, level, mark: std.mem.take(mut mark), text, links: part.links.clone() })
         }
     }
-    if a.blocks.is_empty() { return .None }
+    if !a.blocks.any({ b => !(b.kind is .Picture) }) { return .None }
     if cut { a.blocks.push(ReaderBlock { kind: .Note, text: READER_CUT.clone() }) }
     a.minutes = std.num.max(1, (words + 115) / 230)
     .Some(move a)
+}
+
+/// `raw` if it is the name of a language, "" otherwise.
+priv fn read_lang(raw: str) -> str {
+    if raw.len() < 2 || raw.len() > 35 { return "" }
+    for i in 0..raw.len() { let c = raw.byte(i).to_u32(); if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-') { return "" } }
+    raw.clone()
 }
 
 /// Whose article it is and how long it takes. The site is the window's own word, so that a page can't pose as another.
@@ -210,6 +288,7 @@ fn Browser.article_came(mut b: Browser, id: u64, failed: bool, body: std.json.Va
         if a.title == "" { a.title = b.page.title.clone() }
         // Whatever is held down on the page is let go: its release won't reach it.
         b.act(.Blur)
+        b.want_pictures(a)
         b.page.reader = .Some(move a)
     } else { b.hint = "There is no article to read on this page." }
 }
@@ -221,7 +300,7 @@ fn same_document(a: str, b: str) -> bool { a[..a.find("#") ?? a.len()] == b[..b.
 pub fn reader_scroll(key: ui.KeyIn, mods: ui.Mods, high: f32) -> Option<f32> {
     let back = mods == ui.Mods { shift: true }
     if mods != NO_MODS && !(back && key is .Space | .Char { ch: ' ' }) { return .None }
-    let screen = std.f32.max(high - READER_BAR - 40.0, 40.0)
+    let screen = std.f32.max(high - READER_INSET - READER_TOOLS - 40.0, 40.0)
     match key {
         .Down => .Some(40.0)
         .Up => .Some(-40.0)
@@ -234,20 +313,45 @@ pub fn reader_scroll(key: ui.KeyIn, mods: ui.Mods, high: f32) -> Option<f32> {
     }
 }
 
+/// A click on a link of the article, with Shift for `peek`. It opens as one in the page does: a rule may send it elsewhere, and what stays goes to
+/// the tab, where the article shows until the next document is there.
+fn Scene.follow_reader_link(mut s: Scene, raw: str, peek: bool, mut cmds: ui.Cmds<Msg>) {
+    if s.browser.reading() == 0 { return }
+    let .Some(url) = validate_external_url(raw) else { return }
+    if peek || (!same_website(s.browser.page.url, url) && s.browser.routes.takes(url, s.browser.workspace.active_space_id ?? 0)) { s.open_link(url, peek, mut cmds); return }
+    s.leave_bar()
+    s.browser.go(url)
+    cmds.focus(s.page_id())
+}
+
+/// Whether the choices for the text are open, for the article that shows.
+pub fn Scene.type_open(s: Scene) -> bool { s.reader_type != 0 && s.reader_type == s.browser.reading() }
+
+/// Escape: the choices for the text go first, and then the article.
+fn Scene.leave_reader(mut s: Scene) { if s.type_open() { s.reader_type = 0 } else { s.browser.close_reader() } }
+
+/// Where the article is in the window.
+fn Scene.reader_rect(s: Scene) -> ui.Rect {
+    let area = s.page_rect()
+    if !s.browser.device_on() { return area }
+    let f = s.device_frame()
+    ui.Rect { x: area.x + f.x, y: area.y + f.y, w: f.w, h: f.h }
+}
+
 // ---- Drawing
 
 @derive(Copy)
-priv struct ReaderInks { paper: ui.Color, ink: ui.Color, quiet: ui.Color, line: ui.Color, fill: ui.Color }
+priv struct ReaderInks { paper: ui.Color, ink: ui.Color, quiet: ui.Color, line: ui.Color, fill: ui.Color, link: ui.Color }
 
 priv fn reader_inks(p: ReaderPaper) -> ReaderInks {
-    let of: [u32; 5] = match p {
-        .Light => [0xFFFFFF, 0x1F2328, 0x656D76, 0xDDE1E6, 0xF3F4F6]
-        .Sepia => [0xF7EFDD, 0x43331F, 0x806B4E, 0xE0D2B4, 0xEFE4CB]
-        .Dark => [0x1B1C1F, 0xD8DADF, 0x9197A1, 0x35373D, 0x27292E]
+    let of: [u32; 6] = match p {
+        .Light => [0xFFFDFA, 0x241F20, 0x6B6263, 0xE4DCD9, 0xF6F1EE, 0x803319]
+        .Sepia => [0xF7EFDD, 0x43331F, 0x7A6547, 0xE0D2B4, 0xEFE4CB, 0x8A3B12]
+        .Dark => [0x1C181E, 0xE4DBD4, 0xA39794, 0x3E343A, 0x2A2229, 0xFFD5AB]
     }
     ReaderInks {
         paper: ui.Color.from_rgb(of[0], 1.0), ink: ui.Color.from_rgb(of[1], 1.0), quiet: ui.Color.from_rgb(of[2], 1.0)
-        line: ui.Color.from_rgb(of[3], 1.0), fill: ui.Color.from_rgb(of[4], 1.0)
+        line: ui.Color.from_rgb(of[3], 1.0), fill: ui.Color.from_rgb(of[4], 1.0), link: ui.Color.from_rgb(of[5], 1.0)
     }
 }
 
@@ -273,107 +377,320 @@ fn reader_rev(id: u64, look: ReaderLook, paper: ReaderPaper) -> u64 {
     id * 1024 + look.size.to_u64() * 16 + font * 4 + on
 }
 
-fn draw_reader(s: Scene, a: Article, url: str, mut v: ui.View<Msg>) {
+/// The font of a block's text.
+fn block_font(l: ReaderLook, b: ReaderBlock) -> ui.Font {
+    match b.kind {
+        .Heading => reader_font(l, if b.level <= 2 { 1.45 } else if b.level == 3 { 1.2 } else { 1.05 }, true)
+        .Note | .Picture => reader_font(l, 0.8, false)
+        .Code => ui.Font { line_height: (l.size.to_f32() * 1.3).round(), trim_line_height: false, ..ui.Font.sized((l.size.to_f32() * 0.82).round(), ui.FACE_MONO) }
+        _ => reader_font(l, 1.0, false)
+    }
+}
+
+/// The article in a pane of `wide` points. Only the pane in focus has the controls.
+fn draw_reader(s: Scene, a: Article, url: str, wide: f32, focus: bool, mut v: ui.View<Msg>) {
     let look = s.browser.reader_look
     let paper = look.paper_on(s.theme)
     let c = reader_inks(paper)
     let sheet = v.style(ui.Style { bg: .Some(c.paper), clip_children: true })
-    v.col("reader", ui.Box { w: .Fill, h: .Fill, style: sheet }) { mut v =>
-        draw_reader_bar(look, paper, c, mut v)
+    v.stack("reader", ui.Box { w: .Fill, h: .Fill, style: sheet }) { mut v =>
         v.scroll("reader_text_${a.id}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
                 let pt = look.size.to_f32()
-                let column = ui.Box { w: .Fill, h: .Hug, max_w: pt * 36.0, gap: pt * 0.75, pad: ui.Insets { left: 24.0, right: 24.0, top: 40.0, bottom: 96.0 } }
+                // At its top nothing of it is below the controls, however narrow the pane is.
+                let column = ui.Box { w: .Fill, h: .Hug, max_w: pt * 36.0, gap: std.f32.max(0.0, pt * 0.75 - READER_PAD_Y * 2.0), pad: ui.Insets { left: READER_EDGE, right: READER_EDGE, top: READER_INSET * 2.0 + READER_TOOLS + 10.0, bottom: 96.0 } }
+                let spoken = if focus { s.spoken_block() } else { Option<u64>.None }
+                let here = std.hash.mix64(s.browser.pictures.serial * 4_096 + (if spoken is .Some(i) { i + 1 } else { 0 }))
                 // Built again only when something about it changes, not each time the page beneath sends a word.
-                v.col_rev("article", reader_rev(a.id, look, paper), column) { mut v => draw_article(a, short_place(place_of(url)), look, c, mut v) }
+                v.col_rev("article", std.hash.mix64(reader_rev(a.id, look, paper) ^ a.laid.key) ^ here, column) { mut v => draw_article(s, a, short_place(place_of(url)), wide, spoken, c, mut v) }
             }
         }
+        if focus { draw_reader_tools(s, s.reader_chrome(paper), mut v) }
     }
 }
 
-priv fn draw_article(a: Article, place: str, look: ReaderLook, c: ReaderInks, mut v: ui.View<Msg>) {
+/// What a block lies on: nothing, or the mark of the one that is read aloud.
+priv fn block_style(c: ReaderInks, spoken: bool) -> ui.Style {
+    ui.Style { bg: .Some(if spoken { ui.Color.mix_srgb(c.paper, c.link, 0.09) } else { ui.Color.clear() }), radius: 10.0, pad: ui.Insets { left: READER_PAD, right: READER_PAD, top: READER_PAD_Y, bottom: READER_PAD_Y } }
+}
+
+priv fn draw_article(s: Scene, a: Article, place: str, wide: f32, spoken: Option<u64>, c: ReaderInks, mut v: ui.View<Msg>) {
+    let look = s.browser.reader_look
     let pt = look.size.to_f32()
-    let text = v.style(ui.Style { font: reader_font(look, 1.0, false), color: .Some(c.ink) })
-    let quiet = v.style(ui.Style { font: reader_font(look, 1.0, false), color: .Some(c.quiet) })
-    let small = v.style(ui.Style { font: reader_font(look, 0.8, false), color: .Some(c.quiet) })
-    let code = v.style(ui.Style { font: ui.Font { line_height: (pt * 1.3).round(), trim_line_height: false, ..ui.Font.sized((pt * 0.82).round(), ui.FACE_MONO) }, color: .Some(c.ink) })
+    let plain = block_style(c, false)
+    let words: fn(ReaderLook, ReaderBlock, ui.Color) -> ui.Style = { look, b, ink => ui.Style { font: block_font(look, b), color: .Some(ink) } }
     let code_box = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0, clip_children: true, pad: ui.Insets.all(14.0) })
     let bar = v.style(ui.Style { bg: .Some(c.line), radius: 1.5 })
-    let title = v.style(ui.Style { font: reader_font(look, 1.9, true), color: .Some(c.ink) })
-    let head = v.style(ui.Style { font: reader_font(look, 1.45, true), color: .Some(c.ink) })
-    let head3 = v.style(ui.Style { font: reader_font(look, 1.2, true), color: .Some(c.ink) })
-    let head4 = v.style(ui.Style { font: reader_font(look, 1.05, true), color: .Some(c.ink) })
     if a.title != "" {
-        v.text_box("title", a.title, .Fill, .Hug, title)
+        v.text_box("title", a.title, .Fill, .Hug, v.style(ui.Style { font: reader_font(look, 1.9, true), color: .Some(c.ink), ..plain }))
         v.describe_heading()
     }
-    v.text_box("about", a.about(place), .Fill, .Hug, small)
-    v.rect("rule", ui.Box { h: .Fixed(1.0), style: bar })
+    v.text_box("about", a.about(place), .Fill, .Hug, v.style(ui.Style { font: reader_font(look, 0.8, false), color: .Some(c.quiet), ..plain }))
+    v.row("rule", ui.Box { style: v.style(plain) }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: bar }) }
+    // Until the lines with links are laid out for this width and look, the text is as one without them.
+    let laid = a.laid.key == lay_key(look, wide)
+    let room = reader_text_width(look, wide)
     for i in 0..a.blocks.len() {
-        let b = a.blocks[i]
+        let b: view ReaderBlock = a.blocks[i]
+        let box = block_style(c, spoken == .Some(i))
+        let linked = laid && i < a.laid.blocks.len() && !a.laid.blocks[i].is_empty()
         match b.kind {
-            .Text => v.item_styled(i, b.text, text)
-            .Note => v.item_styled(i, b.text, small)
-            .Heading => {
-                v.item_styled(i, b.text, if b.level <= 2 { head } else if b.level == 3 { head3 } else { head4 })
-                v.describe_heading()
+            .Picture => draw_picture_block(s, a.id, i, b, room, c, mut v)
+            .Text | .Note | .Heading => {
+                let ink = if b.kind is .Note { c.quiet } else { c.ink }
+                if linked { v.col_ix(i, ui.Box { style: v.style(box) }) { mut v => draw_lines(b, a.laid.blocks[i], block_font(look, b), ink, c, mut v) } } else {
+                    v.item_styled(i, b.text, v.style(ui.Style { bg: box.bg, radius: box.radius, pad: box.pad, ..words(look, b, ink) }))
+                }
+                if b.kind is .Heading { v.describe_heading() }
             }
-            .Code => v.col_ix(i, ui.Box { style: code_box }) { mut v => v.text_box("text", b.text, .Fill, .Hug, code) }
-            .Quote => v.row_ix(i, ui.Box { gap: pt * 0.8 }) { mut v =>
+            .Code => v.col_ix(i, ui.Box { style: v.style(box) }) { mut v => v.col("code", ui.Box { style: code_box }) { mut v => v.text_box("text", b.text, .Fill, .Hug, v.style(words(look, b, c.ink))) } }
+            .Quote => v.row_ix(i, ui.Box { gap: pt * 0.8, style: v.style(box) }) { mut v =>
                 v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, style: bar })
-                v.text_box("text", b.text, .Fill, .Hug, quiet)
+                if linked { draw_lines(b, a.laid.blocks[i], block_font(look, b), c.quiet, c, mut v) } else { v.text_box("text", b.text, .Fill, .Hug, v.style(words(look, b, c.quiet))) }
             }
-            .Item => v.row_ix(i, ui.Box { gap: pt * 0.4 }) { mut v =>
+            .Item => v.row_ix(i, ui.Box { gap: pt * 0.4, style: v.style(box) }) { mut v =>
                 if b.level > 0 { v.spacer("in", .Fixed(b.level.to_f32() * pt * 1.6), .Fixed(1.0)) }
-                v.text_box("mark", b.mark, .Fixed(pt * 1.6), .Hug, quiet)
-                v.text_box("text", b.text, .Fill, .Hug, text)
+                v.text_box("mark", b.mark, .Fixed(pt * 1.6), .Hug, v.style(words(look, b, c.quiet)))
+                if linked { draw_lines(b, a.laid.blocks[i], block_font(look, b), c.ink, c, mut v) } else { v.text_box("text", b.text, .Fill, .Hug, v.style(words(look, b, c.ink))) }
             }
         }
     }
 }
 
-priv fn draw_reader_bar(look: ReaderLook, paper: ReaderPaper, c: ReaderInks, mut v: ui.View<Msg>) {
-    let push = ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(c.quiet), hover_color: .Some(c.ink), radius: 5.0
-        bg: .Some(c.paper), hover_bg: .Some(c.fill), pressed_bg: .Some(c.line)
-    }
-    let off = v.style(push)
-    let on = v.style(ui.Style { color: .Some(c.ink), bg: .Some(c.fill), ..push })
-    let words = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(c.quiet) })
-    let strip = v.style(ui.Style { bg: .Some(c.paper), border_w: 1.0, border: .Some(c.line), pad: ui.Insets { left: 12.0, right: 12.0 }, clip_children: true })
-    v.row("reader_bar", ui.Box { h: .Fixed(READER_BAR), align: .Center, gap: 4.0, style: strip }) { mut v =>
-        // First, so that a narrow window doesn't cut it off.
-        v.button_box("exit", "Exit Reader", .Fixed(88.0), .Fixed(24.0), on, .ReaderClose)
-        v.spacer("gap", .Fill, .Fixed(1.0))
-        for (name, font) in [("Serif", ReaderFont.Serif), ("Sans", ReaderFont.Sans), ("Mono", ReaderFont.Mono)] {
-            v.button_box(name, name, .Fixed(58.0), .Fixed(24.0), if look.font == font { on } else { off }, .ReaderSetFont(font))
+/// A text with links, line by line. The words are painted, and over each link lies something to click.
+priv fn draw_lines(b: ReaderBlock, lines: Vec<FlowLine>, font: ui.Font, ink: ui.Color, c: ReaderInks, mut v: ui.View<Msg>) {
+    let high = font.line_height
+    let over = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.mix_srgb(c.paper, c.link, 0.18)), pressed_bg: .Some(ui.Color.mix_srgb(c.paper, c.link, 0.28)), radius: 3.0 })
+    v.col("text", ui.Box { w: .Fill, h: .Fixed(high * lines.len().to_f32()) }) { mut v =>
+        for n in 0..lines.len() {
+            let y = high * n.to_f32()
+            for p in lines[n].parts {
+                // Under the letters, a little below where they stand.
+                if p.link.is_some() { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: p.x, y: (y + high * 0.5 + font.size_pt * 0.66).round(), w: p.w, h: 1.0 }, fill: c.link.with_alpha(0.5) }) }
+                let _ = v.paint_text(b.text[p.from..p.to], ui.PaintText { at: ui.Rect { x: p.x, y, w: p.w + 40.0, h: high }, color: if p.link.is_some() { c.link } else { ink }, font })
+            }
         }
-        v.spacer("gap2", .Fixed(10.0), .Fixed(1.0))
-        v.button_box("smaller", "A−", .Fixed(30.0), .Fixed(24.0), off, .ReaderSize { larger: false })
-        v.text_box("size", "${look.size}", .Fixed(24.0), .Fixed(18.0), words)
-        v.button_box("larger", "A+", .Fixed(30.0), .Fixed(24.0), off, .ReaderSize { larger: true })
-        v.spacer("gap3", .Fixed(10.0), .Fixed(1.0))
-        for (name, p) in [("Light", ReaderPaper.Light), ("Sepia", ReaderPaper.Sepia), ("Dark", ReaderPaper.Dark)] {
-            v.button_box(name, name, .Fixed(58.0), .Fixed(24.0), if paper == p { on } else { off }, .ReaderSetPaper(p))
+        // Lines without a link have nothing over them.
+        let empty: f32 = 0.0
+        for n in 0..lines.len() {
+            let line: view FlowLine = lines[n]
+            if !line.parts.any({ p => p.link.is_some() }) { empty += high; continue }
+            if empty > 0.0 { v.spacer("to$n", .Fill, .Fixed(empty)); empty = 0.0 }
+            v.row_ix(n, ui.Box { h: .Fixed(high), align: .Center }) { mut v =>
+                let at: f32 = 0.0
+                for k in 0..line.parts.len() {
+                    let p = line.parts[k]
+                    let .Some(l) = p.link else { continue }
+                    if p.x > at { v.spacer("to$k", .Fixed(p.x - at), .Fixed(1.0)) }
+                    at = p.x + p.w
+                    let url = b.links[l].url.clone()
+                    v.rect("link$k", ui.Box { w: .Fixed(p.w), h: .Fixed(std.f32.min(high, font.size_pt * 1.35)), style: over })
+                    v.on_click(.ReaderLink { url: url.clone(), peek: false })
+                    v.describe_label(b.text[p.from..p.to])
+                    // With Shift it is a Peek, as in a page.
+                    v.on_input_masked(ui.InputMask.of(.Down).with(.Up), { move e =>
+                        match e.kind {
+                            .Down { button: .Left, .. } => if e.mods == (ui.Mods { shift: true }) { .Take } else { .Pass }
+                            .Up { button: .Left } => if e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h { .Send(.ReaderLink { url: url.clone(), peek: true }) } else { .Take }
+                            _ => .Pass
+                        }
+                    })
+                }
+            }
+        }
+    }
+    v.describe_label(b.text)
+}
+
+/// A picture as wide as the text at most. Room is kept for it while it is on its way, and one that doesn't come leaves none.
+priv fn draw_picture_block(s: Scene, article: u64, i: u64, b: ReaderBlock, room: f32, c: ReaderInks, mut v: ui.View<Msg>) {
+    let .Some(at) = s.browser.pictures.find(article, i) else { return }
+    let p: view ReaderPicture = s.browser.pictures.all[at]
+    let here = p.state is .Here && !p.image.is_none()
+    if p.state is .Missing || (!here && (b.w == 0 || b.h == 0)) { return }
+    // As large as in the page, by its own proportions.
+    let (w, h) = if here { (p.w.to_f32(), p.h.to_f32()) } else { (b.w.to_f32(), b.h.to_f32()) }
+    let wide = std.f32.min(std.f32.min(room, if b.w > 0 { b.w.to_f32() } else { w }), PICTURE_TALL * w / h)
+    let area = ui.Size { w: wide.round(), h: std.f32.max(1.0, (wide * h / w).round()) }
+    let frame = v.style(ui.Style { bg: .Some(if here { ui.Color.clear() } else { c.fill }), radius: 8.0, clip_children: true })
+    v.row_ix(i, ui.Box { justify: .Center, style: v.style(block_style(c, false)) }) { mut v =>
+        v.stack("frame", ui.Box { w: .Fixed(area.w), h: .Fixed(area.h), style: frame }) { mut v =>
+            if here { v.image_styled("picture", area, p.image, ui.StyleId.none()) } else { v.spacer("wait", .Fill, .Fill) }
+        }
+        if b.text != "" { v.describe_image(b.text) } else { v.decorative() }
+    }
+}
+
+/// How high a picture is at most.
+priv const PICTURE_TALL: f32 = 640.0
+
+priv const READER_GLASS: f32 = 0.84
+
+/// The window's glass over the article's paper, whatever the system is: dark on dark, and light on light and sepia.
+fn Scene.reader_chrome(s: Scene, paper: ReaderPaper) -> Chrome {
+    let c = s.chrome_in(if paper is .Dark { .Dark } else { .Light }).on_glass()
+    let frost: f32 = if s.look.blur > 0.0 { 1.0 } else { 0.0 }
+    // Denser than elsewhere: it lies near the card's edge, and the blur would bring in what is beside the card.
+    let a = std.f32.max(std.f32.max(c.glass.a, READER_GLASS), c.needs(.Some(reader_inks(paper).paper), false))
+    if !(frost > 0.0) { a = std.f32.max(a, GLASS_SHARP) }
+    Chrome { glass: c.glass.with_alpha(a), glass_low: c.glass_low.with_alpha(a), frost, bed: false, ..c }
+}
+
+/// The look of the controls: a small piece of glass.
+priv fn tools_glass(s: Scene, c: Chrome) -> ui.Style {
+    ui.Style { blocks_input: false, shadow_blur: 14.0, shadow_dy: 3.0, shadow_alpha: 0.16, pad: ui.Insets { left: 4.0, right: 4.0 }, ..sheet_glass(c, s.look.round(.Toast)) }
+}
+
+/// What floats in the corner over the article: Listen, the choices for the text, and the way out.
+priv fn draw_reader_tools(s: Scene, c: Chrome, mut v: ui.View<Msg>) {
+    let push = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: std.f32.max(4.0, s.look.round(.Toast) - 4.0) }
+    let off = v.style(push)
+    let on = v.style(ui.Style { bg: .Some(c.active), ..push })
+    let glass = v.style(tools_glass(s, c))
+    let pill = ui.Box { w: .Hug, h: .Fixed(READER_TOOLS), align: .Center, style: glass }
+    v.row("tools", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top: READER_INSET, right: READER_INSET } }) { mut v =>
+        if can_listen() {
+            let state = s.listening()
+            let idle = state is .Off
+            let small = if idle { c.quiet(c.ink, 0.5) } else { c.ink }
+            v.row("listen", pill) { mut v =>
+                draw_icon_button(mut v, "play", if state is .On { .Pause } else { .Play }, 28.0, 26.0, if idle { c.ink } else { c.accent }, off, match state { .Off => "Listen", .On => "Pause", .Held => "Go on reading aloud" }, .ReaderPlay, 15.0)
+                draw_icon_button(mut v, "back", .Back, 24.0, 26.0, small, off, "Paragraph before", .ReaderVoice { forward: false }, 13.0)
+                draw_icon_button(mut v, "next", .Forward, 24.0, 26.0, small, off, "Next paragraph", .ReaderVoice { forward: true }, 13.0)
+                let speed = VOICE_SPEEDS[s.voice.speed].0
+                v.button_box("speed", speed, .Fixed(42.0), .Fixed(26.0), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(c.dim), hover_color: .Some(c.ink), ..push }), .ReaderSpeed)
+                v.describe_label("Speed, $speed")
+            }
+        }
+        v.row("look", pill) { mut v =>
+            draw_icon_button(mut v, "type", .Type, 30.0, 26.0, c.ink, if s.type_open() { on } else { off }, "Text", .ReaderType)
+            draw_icon_button(mut v, "exit", .Close, 28.0, 26.0, c.ink, off, "Exit Reader Mode", .ReaderClose, 14.0)
         }
     }
 }
 
-/// Scrolls the article as a wheel over its middle would, so that both stop at the same ends.
+const TYPE_W: f32 = 232.0
+
+/// The choices for the text, below the controls. A click beside them closes them.
+fn draw_reader_type(s: Scene, mut v: ui.View<Msg>) {
+    if !s.type_open() { return }
+    let look = s.browser.reader_look
+    let paper = look.paper_on(s.theme)
+    let c = s.reader_chrome(paper)
+    let area = s.reader_rect()
+    v.stack("reader_type", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }) }) { mut v =>
+        v.key(.Escape, NO_MODS, .ReaderBack)
+        v.key(.Char { ch: 'r' }, CMD_SHIFT, .ReaderToggle)
+        v.key(.Char { ch: 'R' }, CMD_SHIFT, .ReaderToggle)
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.ReaderType)
+        let left = std.f32.max(6.0, area.x + area.w - READER_INSET - TYPE_W)
+        v.col("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top: area.y + READER_INSET + READER_TOOLS + 8.0 } }) { mut v =>
+            let panel = v.style(ui.Style { shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.24, pad: ui.Insets.all(12.0), ..sheet_glass(c, s.look.round(.Dialog)) })
+            v.col("panel", ui.Box { w: .Fixed(TYPE_W), gap: 10.0, style: panel }) { mut v =>
+                let group = v.style(ui.Style { bg: .Some(c.key), radius: c.button + 1.0, pad: ui.Insets.all(2.0) })
+                v.row("fonts", ui.Box { h: .Fixed(32.0), align: .Center, gap: 2.0, style: group }) { mut v =>
+                    for (name, font, face) in [("Serif", ReaderFont.Serif, READER_SERIF), ("Sans", ReaderFont.Sans, ui.FACE_REGULAR), ("Mono", ReaderFont.Mono, ui.FACE_MONO)] {
+                        let on = look.font == font
+                        let part = v.style(ui.Style {
+                            font: ui.Font.sized(13.0, face), text_align: .Some(.Center), color: .Some(if on { c.primary_ink } else { c.ink }), radius: c.button - 1.0, pad: ui.Insets {}
+                            bg: .Some(if on { c.primary } else { ui.Color.clear() }), hover_bg: .Some(if on { c.primary } else { c.hover }), pressed_bg: .Some(if on { c.primary } else { c.active })
+                        })
+                        v.button_box(name, name, .Fill, .Fixed(28.0), part, .ReaderSetFont(font))
+                        v.describe_radio(on)
+                    }
+                }
+                v.row("sizes", ui.Box { h: .Fixed(32.0), align: .Center, gap: 2.0, style: group }) { mut v =>
+                    let step = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: c.button - 1.0 })
+                    draw_type_choice(mut v, "smaller", "A−", "Smaller text", step, ui.Font.sized(12.0, ui.FACE_REGULAR), c.ink, .ReaderSize { larger: false })
+                    v.row("now", ui.Box { h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v => v.text("size", "${look.size} pt", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim) })) }
+                    draw_type_choice(mut v, "larger", "A+", "Larger text", step, ui.Font.sized(16.0, ui.FACE_REGULAR), c.ink, .ReaderSize { larger: true })
+                }
+                v.row("papers", ui.Box { h: .Fixed(34.0), align: .Center, gap: 6.0 }) { mut v =>
+                    for (name, p) in [("Light", ReaderPaper.Light), ("Sepia", ReaderPaper.Sepia), ("Dark", ReaderPaper.Dark)] {
+                        let (own, on) = (reader_inks(p), paper == p)
+                        let swatch = v.style(ui.Style {
+                            bg: .Some(own.paper), hover_bg: .Some(own.fill), pressed_bg: .Some(own.line), border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { c.accent } else { c.glass_line }), radius: c.button + 1.0
+                        })
+                        draw_type_choice(mut v, name, name, "$name paper", swatch, ui.Font.sized(12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), own.ink, .ReaderSetPaper(p), 34.0)
+                        v.describe_radio(on)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A button with `label` in its middle, as wide as there is room.
+priv fn draw_type_choice(mut v: ui.View<Msg>, key: str, label: str, says: str, style: ui.StyleId, font: ui.Font, ink: ui.Color, move msg: Msg, high: f32 = 28.0) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(high), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, v.style(ui.Style { font, color: .Some(ink) }))
+    }
+    v.describe_label(says)
+}
+
+/// Finds where the voice is to begin, keeps the paragraph it is at in sight, and scrolls the article as a wheel over its middle would, so that all
+/// stop at the same ends. True when the window must redraw.
 fn Shown.turn_reader(mut w: Shown) -> bool {
-    let dy = std.mem.replace(mut w.scene.reader_scroll, 0.0)
     let id = w.scene.browser.reading()
-    if dy == 0.0 || id == 0 { return false }
+    let v = w.scene.voice
+    let follow = w.scene.spoken_block().is_some() && v.seen != v.turn
+    if (w.scene.reader_scroll == 0.0 && !v.seek && !follow) || id == 0 { w.scene.reader_scroll = 0.0; return false }
     let .Some(ix) = w.runner.find_slot(.Main) else { return false }
     let .Some(slot) = w.runner.take_slot(ix) else { return false }
-    if slot.session.scene.rect_of(article_id(w.scene.page_id(), id)) is .Some(r) {
-        slot.session.scene.input_with(mut w.scene, .Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy }, draw_scene, { mut s, move m, move c => update_scene(mut s, move m, mut c); move c })
+    let scroll = w.scene.article_scroll_id()
+    let changed = false
+    if slot.session.scene.rect_of(scroll) is .Some(r) {
+        let blocks = scroll.child("middle").child("article")
+        if v.seek && w.scene.browser.page.reader is .Some(a) {
+            // The first one of which more than a third is below the top.
+            let at = v.at
+            for i in at..a.blocks.len() {
+                if slot.session.scene.rect_of(blocks.index(i)) is .Some(b) && b.y + b.h * 0.67 > r.y { at = a.spoken(i, true) ?? v.at; break }
+            }
+            w.scene.voice.at = at
+            w.scene.voice.seek = false
+            changed = true
+        }
+        if w.scene.spoken_block() is .Some(i) && w.scene.voice.seen != w.scene.voice.turn && slot.session.scene.rect_of(blocks.index(i)) is .Some(b) {
+            w.scene.voice.seen = w.scene.voice.turn
+            w.scene.reader_scroll += follow_by(b.y - r.y, b.h, r.h)
+        }
+        let dy = std.mem.replace(mut w.scene.reader_scroll, 0.0)
+        if dy != 0.0 {
+            slot.session.scene.input_with(mut w.scene, .Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy }, draw_scene, { mut s, move m, move c => update_scene(mut s, move m, mut c); move c })
+            changed = true
+        }
     }
     w.runner.restore_slot(ix, move slot)
-    true
+    changed
+}
+
+/// How far to scroll for a block of `h` points, `y` below the top of a view of `high`, to be read along with: not at all while all of it shows.
+fn follow_by(y: f32, h: f32, high: f32) -> f32 {
+    let top = READER_INSET + READER_TOOLS + 16.0
+    if y >= top && (y + h <= high - 24.0 || y <= top + 24.0) { 0.0 } else { y - top - (if h < high * 0.5 { high * 0.12 } else { 0.0 }) }
+}
+
+/// What scrolls the article on show, also in Device Mode.
+fn Scene.article_scroll_id(s: Scene) -> ui.Id {
+    let id = s.browser.reading()
+    if !s.browser.device_on() { return article_id(s.page_id(), id) }
+    s.page_id().child("device_shell").child("device_matte").child("device_row").child("device_frame").child("reader").child("reader_text_$id")
+}
+
+/// How far down the article on show is, none without one: for the probe.
+pub fn Shown.reader_at(mut w: Shown) -> Option<f32> {
+    if w.scene.browser.reading() == 0 { return .None }
+    let ix = w.runner.find_slot(.Main)?
+    let .Some(slot) = w.runner.take_slot(ix) else { return .None }
+    let y = slot.session.scene.scroll_of(w.scene.article_scroll_id())
+    w.runner.restore_slot(ix, move slot)
+    .Some(y)
 }
 
 /// Finds the article and gives it as JSON: `ok`, `title`, `by`, `more` when it was cut, and `blocks` with a kind `k`, level
-/// `n`, mark `m` and text `t`. Paragraphs score for the elements around them, by length and commas and against links, and
+/// `n`, mark `m` and text `t`, `lang`, and `links` with the addresses that the marks in the text count. A picture has `u`, `w` and `h`. Paragraphs score for the elements around them, by length and commas and against links, and
 /// the text of the best one's article is walked. It only reads: nothing in the document is set, added or marked.
-const READER_JS: str = "(function(){try{var SKIP={SCRIPT:1,STYLE:1,NOSCRIPT:1,TEMPLATE:1,BUTTON:1,SELECT:1,TEXTAREA:1,INPUT:1,SVG:1,CANVAS:1,IFRAME:1,OBJECT:1,VIDEO:1,AUDIO:1,NAV:1,ASIDE:1,FOOTER:1,FORM:1,DIALOG:1,MENU:1};var INLINE={A:1,ABBR:1,B:1,BDI:1,BDO:1,BIG:1,CITE:1,CODE:1,DATA:1,DEL:1,DFN:1,EM:1,FONT:1,I:1,IMG:1,INS:1,KBD:1,LABEL:1,MARK:1,OUTPUT:1,PICTURE:1,Q:1,RUBY:1,S:1,SAMP:1,SMALL:1,SPAN:1,STRONG:1,SUB:1,SUP:1,TIME:1,TT:1,U:1,VAR:1,WBR:1};var JUNK=/(^|[\\s_-])(comments?|shar(e|ing)|social|related|recommended|newsletter|promo|advert|ads?|breadcrumbs?|sidebar|editsection|noprint|sr-only|visually-hidden|screen-reader-text|toc|infobox|navbox|hatnote|catlinks|reflist|references|printfooter|coordinates)(?![a-z0-9])/i,ROLE=/^(navigation|complementary|search|dialog|menu|toolbar|contentinfo)/;function tag(e){return String(e.tagName||'').toUpperCase();}function clean(s){return String(s||'').replace(/\\s+/g,' ').trim();}function meta(n){var m=document.querySelector('meta[name=\"'+n+'\"],meta[property=\"'+n+'\"]');return m?clean(m.getAttribute('content')):'';}function hidden(e){if(e.hasAttribute('hidden')||e.getAttribute('aria-hidden')==='true')return true;var s=window.getComputedStyle(e);return !!s&&(s.display==='none'||s.visibility==='hidden');}function gone(e){for(var c=e;c;c=c.parentElement)if(hidden(c))return true;return false;}var points=new Map();function add(e,n){if(e&&e.nodeType===1)points.set(e,(points.get(e)||0)+n);}var all=document.querySelectorAll('p,pre,blockquote,li,td,div,section,article');for(var i=0;i<all.length&&i<8000;i++){var e=all[i],own=!/^(P|PRE|BLOCKQUOTE|LI)/.test(tag(e)),t='';if(own){for(var c=e.firstChild;c;c=c.nextSibling)if(c.nodeType===3)t+=c.nodeValue;}else t=e.textContent;t=clean(t);if(t.length<(own?80:25)||e.closest('nav,aside,footer'))continue;var linked=0,as=e.querySelectorAll('a');for(var j=0;j<as.length;j++)linked+=clean(as[j].textContent).length;var n=(1+t.split(/[,、，]/).length+Math.min(t.length/100,3))*Math.max(0,1-linked/t.length);if(own){add(e,n);add(e.parentElement,n/2);}else{add(e.parentElement,n);add(e.parentElement&&e.parentElement.parentElement,n/2);}}var best=Array.from(points.entries()).sort(function(a,b){return b[1]-a[1];}),top=null;for(var i=0;i<best.length&&i<20;i++)if(!gone(best[i][0])){top=best[i][0];break;}if(!top)return '{\"ok\":false}';var root=top.closest('[itemprop~=\"articleBody\"]')||top.closest('article')||top.closest('main,[role=\"main\"]')||top;var out=[],total=0,prose=0,more=false,buf='',lists=0,cur={k:'p',n:0,m:''};function put(k,n,m,t){if(!t)return;if(out.length>=1500||total>=600000){more=true;return;}total+=t.length;if(k==='p'||k==='q'||k==='l')prose+=t.length;out.push({k:k,n:n,m:m,t:t.slice(0,600000)});}function flush(){var t=buf.split('\\n').map(clean).filter(Boolean).join('\\n');buf='';if(t){put(cur.k,cur.n,cur.m,t);cur.m='';}}function walk(e,deep){if(deep>200)return;var num=parseInt(e.getAttribute('start')||'1',10)||1,ordered=tag(e)==='OL';for(var n=e.firstChild;n&&!more;n=n.nextSibling){if(n.nodeType===3){buf+=n.nodeValue.replace(/\\s+/g,' ');continue;}if(n.nodeType!==1)continue;var t=tag(n);if(t==='BR'){buf+='\\n';continue;}if(!n.contains(top)&&(SKIP[t]||JUNK.test((n.getAttribute('class')||'')+' '+(n.getAttribute('id')||''))||ROLE.test(n.getAttribute('role')||'')||hidden(n)))continue;if(t==='SUP'&&n.querySelector('a[href^=\"#\"]'))continue;if(INLINE[t]){walk(n,deep+1);continue;}if(t==='TD'||t==='TH'){if(clean(buf))buf+=' | ';walk(n,deep+1);continue;}flush();if(t==='PRE'){put('c',0,'',n.textContent.replace(/\\s+(?![\\s\\S])/,''));continue;}var was=cur,list=t==='UL'||t==='OL';if(/^H[1-6]/.test(t)&&t.length===2)cur={k:'h',n:+t.charAt(1),m:''};else if(t==='BLOCKQUOTE')cur={k:'q',n:0,m:''};else if(t==='LI')cur={k:'l',n:Math.max(0,Math.min(lists-1,5)),m:ordered?(num++)+'.':'•'};else if(t==='FIGCAPTION'||t==='CAPTION')cur={k:'n',n:0,m:''};if(list)lists++;walk(n,deep+1);flush();if(list)lists--;cur=was;}}walk(root,0);flush();if(prose<140)return '{\"ok\":false}';var h=root.querySelector('h1'),name=clean(document.title);if(!h){var d=document.querySelector('h1');if(d&&clean(d.textContent)&&name.indexOf(clean(d.textContent))>=0)h=d;}var title=(h&&clean(h.textContent))||meta('og:title')||name;var by=meta('author');if(!by||/^https?:/i.test(by)){var a=document.querySelector('[itemprop~=\"author\"],[rel~=\"author\"],.byline,.author');by=a?clean(a.textContent):'';}return JSON.stringify({ok:true,title:title.slice(0,300),by:by.length>120?'':by,more:more,blocks:out});}catch(x){return '{\"ok\":false}';}})()"
+const READER_JS: str = "(function(){try{var SKIP={SCRIPT:1,STYLE:1,NOSCRIPT:1,TEMPLATE:1,BUTTON:1,SELECT:1,TEXTAREA:1,INPUT:1,SVG:1,CANVAS:1,IFRAME:1,OBJECT:1,VIDEO:1,AUDIO:1,NAV:1,ASIDE:1,FOOTER:1,FORM:1,DIALOG:1,MENU:1};var INLINE={A:1,ABBR:1,B:1,BDI:1,BDO:1,BIG:1,CITE:1,CODE:1,DATA:1,DEL:1,DFN:1,EM:1,FONT:1,I:1,IMG:1,INS:1,KBD:1,LABEL:1,MARK:1,OUTPUT:1,PICTURE:1,Q:1,RUBY:1,S:1,SAMP:1,SMALL:1,SPAN:1,STRONG:1,SUB:1,SUP:1,TIME:1,TT:1,U:1,VAR:1,WBR:1};var JUNK=/(^|[\\s_-])(comments?|shar(e|ing)|social|related|recommended|newsletter|promo|advert|ads?|breadcrumbs?|sidebar|editsection|noprint|sr-only|visually-hidden|screen-reader-text|toc|infobox|navbox|hatnote|catlinks|reflist|references|printfooter|coordinates)(?![a-z0-9])/i,ROLE=/^(navigation|complementary|search|dialog|menu|toolbar|contentinfo)/;function tag(e){return String(e.tagName||'').toUpperCase();}function clean(s){return String(s||'').replace(/\\s+/g,' ').trim();}function meta(n){var m=document.querySelector('meta[name=\"'+n+'\"],meta[property=\"'+n+'\"]');return m?clean(m.getAttribute('content')):'';}function hidden(e){if(e.hasAttribute('hidden')||e.getAttribute('aria-hidden')==='true')return true;var s=window.getComputedStyle(e);return !!s&&(s.display==='none'||s.visibility==='hidden');}function gone(e){for(var c=e;c;c=c.parentElement)if(hidden(c))return true;return false;}var points=new Map();function add(e,n){if(e&&e.nodeType===1)points.set(e,(points.get(e)||0)+n);}var all=document.querySelectorAll('p,pre,blockquote,li,td,div,section,article');for(var i=0;i<all.length&&i<8000;i++){var e=all[i],own=!/^(P|PRE|BLOCKQUOTE|LI)/.test(tag(e)),t='';if(own){for(var c=e.firstChild;c;c=c.nextSibling)if(c.nodeType===3)t+=c.nodeValue;}else t=e.textContent;t=clean(t);if(t.length<(own?80:25)||e.closest('nav,aside,footer'))continue;var linked=0,as=e.querySelectorAll('a');for(var j=0;j<as.length;j++)linked+=clean(as[j].textContent).length;var n=(1+t.split(/[,、，]/).length+Math.min(t.length/100,3))*Math.max(0,1-linked/t.length);if(own){add(e,n);add(e.parentElement,n/2);}else{add(e.parentElement,n);add(e.parentElement&&e.parentElement.parentElement,n/2);}}var best=Array.from(points.entries()).sort(function(a,b){return b[1]-a[1];}),top=null;for(var i=0;i<best.length&&i<20;i++)if(!gone(best[i][0])){top=best[i][0];break;}if(!top)return '{\"ok\":false}';var root=top.closest('[itemprop~=\"articleBody\"]')||top.closest('article')||top.closest('main,[role=\"main\"]')||top;var out=[],total=0,prose=0,more=false,buf='',lists=0,cur={k:'p',n:0,m:''},links=[],room=1000000,pics=0,A=String.fromCharCode(1),B=String.fromCharCode(2),E=String.fromCharCode(3);function bare(t){return t.replace(/\\x01\\d+\\x02|\\x03/g,'');}function link(e){var h=String(e.href||''),raw=e.getAttribute('href')||'';if(!/^https?:/i.test(h)||h.length>4096||h.length>room||links.length>=1500||raw.charAt(0)==='#'||e.hasAttribute('download')||(h.indexOf('#')>=0&&h.split('#')[0]===String(location.href).split('#')[0]))return 0;room-=h.length;links.push(h);return links.length;}function whole(u){try{return u?new URL(u,document.baseURI).href:'';}catch(x){return '';}}function picture(e){var at=function(n){return e.getAttribute(n)||'';},u=String(e.currentSrc||e.src||''),lazy=whole(at('data-src')||at('data-original')||at('data-lazy-src'));if(lazy&&(!u||/^data:/i.test(u)))u=lazy;var own=u!==lazy,w=(own&&e.naturalWidth)||+at('width')||e.clientWidth||0,h=(own&&e.naturalHeight)||+at('height')||e.clientHeight||0;if(pics>=40||!/^(https?:|data:image\\/)/i.test(u)||u.length>350000||u.length>room||/\\.svg([?#]|$)/i.test(u)||/^data:image\\/svg/i.test(u)||(w&&w<120)||(h&&h<60))return;room-=u.length;pics++;flush();out.push({k:'i',n:0,m:'',t:clean(at('alt')).slice(0,300),u:u,w:w||0,h:h||0});}function put(k,n,m,t){if(!t)return;if(out.length>=1500||total>=600000){more=true;return;}total+=t.length;if(k==='p'||k==='q'||k==='l')prose+=bare(t).length;out.push({k:k,n:n,m:m,t:t.slice(0,600000)});}function flush(){var t=buf.split('\\n').map(clean).filter(function(l){return clean(bare(l));}).join('\\n');buf='';if(t){put(cur.k,cur.n,cur.m,t);cur.m='';}}function walk(e,deep){if(deep>200)return;var num=parseInt(e.getAttribute('start')||'1',10)||1,ordered=tag(e)==='OL';for(var n=e.firstChild;n&&!more;n=n.nextSibling){if(n.nodeType===3){buf+=n.nodeValue.replace(/[\\x01-\\x03]/g,'').replace(/\\s+/g,' ');continue;}if(n.nodeType!==1)continue;var t=tag(n);if(t==='BR'){buf+='\\n';continue;}if(!n.contains(top)&&(SKIP[t]||JUNK.test((n.getAttribute('class')||'')+' '+(n.getAttribute('id')||''))||ROLE.test(n.getAttribute('role')||'')||hidden(n)))continue;if(t==='SUP'&&n.querySelector('a[href^=\"#\"]'))continue;if(t==='IMG'){picture(n);continue;}if(t==='A'){var u=link(n);if(u){buf+=A+u+B;walk(n,deep+1);buf+=E;continue;}}if(INLINE[t]){walk(n,deep+1);continue;}if(t==='TD'||t==='TH'){if(clean(buf))buf+=' | ';walk(n,deep+1);continue;}flush();if(t==='PRE'){put('c',0,'',n.textContent.replace(/\\s+(?![\\s\\S])/,''));continue;}var was=cur,list=t==='UL'||t==='OL';if(/^H[1-6]/.test(t)&&t.length===2)cur={k:'h',n:+t.charAt(1),m:''};else if(t==='BLOCKQUOTE')cur={k:'q',n:0,m:''};else if(t==='LI')cur={k:'l',n:Math.max(0,Math.min(lists-1,5)),m:ordered?(num++)+'.':'•'};else if(t==='FIGCAPTION'||t==='CAPTION')cur={k:'n',n:0,m:''};if(list)lists++;walk(n,deep+1);flush();if(list)lists--;cur=was;}}walk(root,0);flush();if(prose<140)return '{\"ok\":false}';var h=root.querySelector('h1'),name=clean(document.title);if(!h){var d=document.querySelector('h1');if(d&&clean(d.textContent)&&name.indexOf(clean(d.textContent))>=0)h=d;}var title=(h&&clean(h.textContent))||meta('og:title')||name;var by=meta('author');if(!by||/^https?:/i.test(by)){var a=document.querySelector('[itemprop~=\"author\"],[rel~=\"author\"],.byline,.author');by=a?clean(a.textContent):'';}var lang=String(document.documentElement.getAttribute('lang')||'').slice(0,35);return JSON.stringify({ok:true,lang:lang,links:links,title:title.slice(0,300),by:by.length>120?'':by,more:more,blocks:out});}catch(x){return '{\"ok\":false}';}})()"

@@ -141,6 +141,16 @@ fn WindowColor.hit(w: WindowColor, x: f32, y: f32) -> Option<u64> {
     .None
 }
 
+/// The window's colour as a Profile or a Space has it.
+@derive(Copy, Eq)
+pub struct Tint {
+    pub color: WindowColor = WindowColor {}
+    /// How much of it lies over the window, in percent: `Look.tint`.
+    pub part: f32 = 24.0
+}
+
+fn Look.worn(l: Look) -> Tint { Tint { color: l.color, part: l.tint } }
+
 // ---- Directions that hold
 
 priv const TURN: f32 = 57.29578
@@ -239,16 +249,10 @@ pub fn Ramp.pixels(r: Ramp, w: f32, h: f32) -> Vec<u8> {
     out
 }
 
-/// How much of a Space's own colour the window takes on.
-priv const SPACE_TINT: f32 = 0.12
-
-/// The colours of `w` as the window has them. `c` has its own two, which are Garnet, and `space` is the colour of a Space that has one.
-pub fn WindowColor.ramp(w: WindowColor, c: Chrome, space: Option<u32>) -> Ramp {
-    let own: fn(Stop, ui.Color, Option<u32>) -> ui.Color = { p, garnet, space =>
-        let it = if p.swatch is .Garnet { garnet } else if space is .Some(rgb) { ui.Color.mix_srgb(ui.Color.from_rgb(p.rgb, 1.0), ui.Color.from_rgb(rgb, 1.0), SPACE_TINT) } else { ui.Color.from_rgb(p.rgb, 1.0) }
-        it.with_alpha(p.alpha / 100.0)
-    }
-    if !w.mixed { return Ramp { ink: [own(w.solid, c.top, space), own(w.solid, c.bottom, space), ui.Color.clear(), ui.Color.clear()] } }
+/// The colours of `w` as the window has them. `c` has its own two, which are Garnet.
+pub fn WindowColor.ramp(w: WindowColor, c: Chrome) -> Ramp {
+    let own: fn(Stop, ui.Color) -> ui.Color = { p, garnet => (if p.swatch is .Garnet { garnet } else { ui.Color.from_rgb(p.rgb, 1.0) }).with_alpha(p.alpha / 100.0) }
+    if !w.mixed { return Ramp { ink: [own(w.solid, c.top), own(w.solid, c.bottom), ui.Color.clear(), ui.Color.clear()] } }
     let (dx, dy) = ((w.stops[1].x - w.stops[0].x) * CANVAS_W, (w.stops[1].y - w.stops[0].y) * CANVAS_H)
     let long = std.f32.hypot(dx, dy)
     let r = Ramp { dx: if long > 0.0 { dx / long } else { 1.0 }, dy: if long > 0.0 { dy / long } else { 0.0 }, n: 0, ink: [ui.Color.clear(); 4] }
@@ -259,7 +263,7 @@ pub fn WindowColor.ramp(w: WindowColor, c: Chrome, space: Option<u32>) -> Ramp {
         let to = r.n
         while to > 0 && r.at[to - 1] > part { r.at[to] = r.at[to - 1]; r.ink[to] = r.ink[to - 1]; to -= 1 }
         r.at[to] = part
-        r.ink[to] = own(p, c.top, space)
+        r.ink[to] = own(p, c.top)
         r.n += 1
     }
     r
@@ -277,7 +281,7 @@ priv const WORDS_AT: [(f32, f32); 4] = [(0.1, 0.2), (0.1, 0.5), (0.1, 0.85), (0.
 /// From here on dark words can be read better than light ones.
 priv const LIGHT_FROM: f32 = 0.18
 
-fn Scene.ramp(s: Scene) -> Ramp { s.look.color.ramp(s.own_chrome(), s.space_color()) }
+fn Scene.ramp(s: Scene) -> Ramp { s.look.color.ramp(s.own_chrome()) }
 
 /// How light the window is under its words.
 fn Scene.frame_light(s: Scene) -> f32 {
@@ -377,15 +381,27 @@ fn draw_picture(mut v: ui.View<Msg>, key: str, slot: u32, w: f32, h: f32, style:
 /// The colour over the whole window, and the grain on it.
 fn draw_paint(s: Scene, mut v: ui.View<Msg>) {
     let (w, h) = s.window_size()
-    let k = s.look.tint / 100.0
-    let r = s.ramp()
-    if s.look.color.mixed && s.paint.window.is_some() {
+    // Until the GPU has what comes after it, the last one stays.
+    if s.paint.wipe >= 0.0 {
+        draw_picture(mut v, "tint", PAINT_SLOT, w, h, ui.StyleId.none())
+        draw_window_grain(s, mut v, w, h)
+        return
+    }
+    // The colour before, until the first picture on the way to the next one is there.
+    let worn = if s.turnover.wipes() { s.turnover.was } else { s.look.worn() }
+    let k = worn.part / 100.0
+    let r = worn.color.ramp(s.own_chrome())
+    if worn.color.mixed && s.paint.window.is_some() {
         draw_picture(mut v, "tint", PAINT_SLOT, w, h, v.style(ui.Style { opacity: k }))
     } else {
         // One colour, or the frame before the picture is there.
         let (from, to) = (r.color(r.part(w / 2.0, 0.0, w, h)), r.color(r.part(w / 2.0, h, w, h)))
         v.rect("tint", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: from.scale_alpha(k), to: to.scale_alpha(k), vertical: true }) }) })
     }
+    draw_window_grain(s, mut v, w, h)
+}
+
+priv fn draw_window_grain(s: Scene, mut v: ui.View<Msg>, w: f32, h: f32) {
     // The card's corners are round, so what is just inside them still shows.
     let (page, round) = (s.body(), s.look.round(.Page))
     draw_grain(s, mut v, w, h, ui.Rect { x: page.x + round, y: page.y + round, w: page.w - round * 2.0, h: page.h - round * 2.0 })
@@ -399,6 +415,8 @@ pub struct Painted {
     pub canvas: Option<Ramp> = .None
     pub hue: Option<u32> = .None
     pub grain: bool = false
+    /// How far the picture of one Profile's colour giving way to another's had come, in seconds, below 0 without one.
+    wipe: f32 = -1.0
     /// How many were uploaded since the window opened.
     pub sent: u64 = 0
     /// The window can't have pictures. It isn't asked again.
@@ -429,7 +447,16 @@ fn Scene.turn_paint(mut s: Scene, mut runner: ui.app.Runner<WindowId, Msg>) -> b
         s.paint.grain = ok
         s.paint.sent += 1
     }
-    if ok && window != s.paint.window {
+    if ok && s.turnover.wipes() {
+        if s.turnover.secs != s.paint.wipe {
+            s.turnover.paint(s.own_chrome(), s.look.worn(), s.wide, s.high)
+            ok = upload(mut runner, PAINT_SLOT, s.turnover.pixels(), PAINT_SIDE)
+            s.paint.sent += 1
+            s.paint.wipe = s.turnover.secs
+            s.paint.window = .None
+        }
+    } else if ok && (window != s.paint.window || s.paint.wipe >= 0.0) {
+        s.paint.wipe = -1.0
         if window is .Some((r, w, h)) { ok = upload(mut runner, PAINT_SLOT, r.pixels(w, h), PAINT_SIDE); s.paint.sent += 1 } else { unload(mut runner, PAINT_SLOT) }
         s.paint.window = window
     }

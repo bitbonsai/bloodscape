@@ -1,10 +1,11 @@
-"""Bloodscape against Chrome on this Mac, without showing a window. Results: docs/benchmarks/bench5.md
+"""Bloodscape against Chrome on this Mac. Only `shown` puts windows on the screen. Results: docs/benchmarks/bench5.md
 
-    python3 bench/mac.py --probe PATH --browser PATH [--chrome PATH] [--only shots,ready,headless,window]
+    python3 bench/mac.py --probe PATH --browser PATH [--chrome PATH] [--only shots,ready,headless,window,launch,tabs,scroll]
+    python3 bench/mac.py --probe PATH --browser PATH --only shown [--app /Applications/Bloodscape.app]
 
 PROBE is `blood build shell.probe.main`, BROWSER is `blood build app.main`. Memory is the physical footprint of every
 process (/usr/bin/footprint). Every number printed is the median, followed by its runs. The first run of a timing
-warms the profiles and isn't counted. Each run waits until the processor is at least 80% idle.
+warms the profiles and isn't counted. Each run waits until the processor is at least 80% idle, except for `shown`.
 """
 import argparse, functools, http.server, json, os, re, socket, statistics, subprocess, tempfile, threading, time, urllib.request
 
@@ -12,7 +13,8 @@ a = argparse.ArgumentParser()
 a.add_argument('--probe', required=True)
 a.add_argument('--browser', required=True)
 a.add_argument('--chrome', default='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
-a.add_argument('--only', default='shots,ready,headless,window')
+a.add_argument('--app', default='/Applications/Bloodscape.app')
+a.add_argument('--only', default='shots,ready,headless,window,launch,tabs,scroll')
 a = a.parse_args()
 probe, browser, parts = os.path.abspath(a.probe), os.path.abspath(a.browser), a.only.split(',')
 tmp = tempfile.mkdtemp(prefix='bloodscape-bench-')
@@ -147,11 +149,50 @@ def window(who, steps=(), wait=30):
     d = fresh()
     p = subprocess.Popen(chrome('--window-size=1200,864', SITES[0], data=d), **quiet) if who == 'Chrome' else subprocess.Popen(
         [probe, '--browser', browser, SITES[0], d + '/x.png', *steps, 'wait', '90000'],
-        env=dict(os.environ, HOME=d, TMPDIR=d, NAVITA_TABS='none', NAVITA_SIDEBAR='1'), **quiet)
+        env=dict(os.environ, HOME=d, TMPDIR=d, BLOODSCAPE_TABS='none', BLOODSCAPE_SIDEBAR='1'), **quiet)
     time.sleep(wait)
     r = look(p.pid)
     stop(p)
     return r
+
+
+def shown(who):
+    """One tab in a real window, opened behind the others and with an empty profile. macOS opens both apps, as from the Dock."""
+    d, app = fresh(), a.chrome.split('/Contents/')[0] if who == 'Chrome' else os.path.realpath(a.app)
+    def running(): return {int(x) for x in subprocess.run(['pgrep', '-f', '^' + re.escape(app) + '/Contents/MacOS/(Google Chrome|Bloodscape)( |$)'], capture_output=True, text=True).stdout.split()}
+    before = running()
+    # Chrome drops the pixels of a window that others cover. Bloodscape keeps them, so Chrome has to as well.
+    subprocess.run(['open', '-g', '-n', app] + (['--args', '--no-first-run', '--no-default-browser-check', '--use-mock-keychain',
+        '--disable-backgrounding-occluded-windows', '--user-data-dir=' + d, '--window-size=1200,864', SITES[0]] if who == 'Chrome' else
+        ['--env', 'BLOODSCAPE_DATA_DIR=' + d, '--args', SITES[0]]), check=True)
+    time.sleep(2)
+    pid, = running() - before
+    time.sleep(38)
+    try: return look(pid)
+    finally:
+        os.kill(pid, 15)
+        for _ in range(50):
+            if pid not in running(): break
+            time.sleep(.2)
+
+
+def drive(url, *steps, data=None):
+    """Runs the window's code and returns what it said, each line with the milliseconds since the start."""
+    d = data or fresh()
+    at = time.time()
+    p = subprocess.Popen([probe, '--browser', browser, url, d + '/x.png', *steps], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         text=True, env=dict(os.environ, HOME=d, TMPDIR=d, BLOODSCAPE_TABS='none', BLOODSCAPE_SIDEBAR='1'))
+    said = [((time.time() - at) * 1000, line) for line in p.stderr]
+    p.wait()
+    return said
+
+
+def launched(url):
+    settle()
+    return dict(ms=round(next(ms for ms, line in drive(url, data=home) if line.startswith('launch:'))))
+
+
+def numbers(said, pattern): return [float(x) for _, line in said for x in re.findall(pattern, line)]
 
 
 print('load', os.getloadavg(), flush=True)
@@ -166,3 +207,32 @@ if 'window' in parts:
     tabs = ['wait', '3000'] + [x for url in SITES[1:] for x in ('newtab', url, 'wait', '2500')] + ['tab', '1', 'wait', '1500']
     say('window, 5 tabs loaded | Bloodscape', [settle() or window('Bloodscape', tabs, 45) for _ in range(3)])
     say('window, 5 tabs, 4 asleep | Bloodscape', [settle() or window('Bloodscape', tabs + ['sleep', '700'], 45) for _ in range(3)])
+if 'shown' in parts:
+    rows = {who: [] for who in ('Bloodscape', 'Chrome')}
+    for _ in range(3):
+        for who in rows: rows[who].append(shown(who)); print(who, rows[who][-1], flush=True)
+    for who in rows: say('window on the screen, 1 tab | ' + who, rows[who])
+if 'launch' in parts:
+    for name, url in ('a page on this Mac', pages() + 'small.html'), (SITES[0], SITES[0]):
+        launched(url)
+        say(f'launch until {name} shows | Bloodscape', [launched(url) for _ in range(7)])
+if 'tabs' in parts:
+    rows = []
+    for _ in range(5):
+        settle()
+        said = drive(SITES[0], 'wait', '3000', 'newtab', SITES[1], 'wait', '3000', *['tab', '1', 'wait', '700', 'tab', '2', 'wait', '700'] * 3,
+                     'tab', '1', 'wait', '700', 'sleep', '700', 'tab', '2', 'wait', '1500')
+        ms = numbers(said, r'showed after ([\d.]+) ms')
+        assert len(ms) == 8, ms
+        rows.append(dict(home=statistics.median(ms[0:6:2]), blog=statistics.median(ms[1:6:2]), asleep=ms[7]))
+    say('switch to a tab (ms) | Bloodscape', rows)
+if 'scroll' in parts:
+    rows = []
+    for url in SITES[1], SITES[3]:
+        for _ in range(3):
+            settle()
+            said = drive(url, 'wait', '3000', 'stream', '120', '2000', '-12')
+            rows.append(dict(fps=numbers(said, r'fps=([\d.]+) scroll')[0], wheel_p50=numbers(said, r'wheel_to_upload_ms: n=\d+ p50=([\d.]+)')[0],
+                             wheel_p95=numbers(said, r'wheel_to_upload_ms: .* p95=([\d.]+)')[0]))
+        say('scroll ' + url + ' | Bloodscape', rows)
+        rows = []

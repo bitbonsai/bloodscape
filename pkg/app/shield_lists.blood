@@ -1,0 +1,125 @@
+/// EasyList and EasyPrivacy, which Shields use beside our own list.
+///
+/// They are files of their own: a copy in the app (`Contents/Resources/blocklists`), and a newer one in
+/// `blocklists` beside the Profiles once there was one to fetch. The browser process reads them and hands them to
+/// the network process of each Profile with Shields on, because Seatbelt keeps that from reading files. Where
+/// Shields are off, as on the command line, nobody opens them.
+///
+/// After the first document of a window a helper asks easylist.to for lists older than four days, as they say
+/// themselves (`Expires: 4 days`). There is no timer, and what it fetches counts from the next start on.
+namespace app
+
+/// The helper's first argument. Not in `--help`.
+priv const LISTS_ARG: str = "__blocklists"
+priv const FILTER_LISTS: [str; 2] = ["easylist.txt", "easyprivacy.txt"]
+priv const LIST_SOURCE: str = "https://easylist.to/easylist/"
+priv const MAX_LIST: u64 = 8_388_608
+priv const LIST_AGE_NS: i64 = 345_600_000_000_000
+
+/// The lists in the app this program belongs to, "" for a program outside of one.
+priv fn bundled_lists(program: str) -> str {
+    let end = "/Contents/MacOS/blood-browser"
+    if program.ends_with(end) { "${program[..program.len() - end.len()]}/Contents/Resources/blocklists" } else { "" }
+}
+
+priv fn fetched_lists(root: str) -> str { if root.is_empty() { "" } else { std.path.join(root, "blocklists") } }
+
+/// The newer of two copies, by what they say themselves. The time of a file in an app says when that was built.
+priv fn newer_list(ours: str, fetched: str) -> str {
+    let v = net.filter_list_version(fetched)
+    if v > 0 && v >= net.filter_list_version(ours) { fetched.clone() } else { ours.clone() }
+}
+
+/// Give a network process its rules, once, before the first page it serves.
+priv fn send_lists(mut n: NetProcess, root: str, dir: str) needs { std.sys.Fs, std.sys.Process, Sys } {
+    if n.lists { return }
+    n.lists = true
+    let ours = bundled_lists(std.sys.Process.self_path() ?? "")
+    for name in FILTER_LISTS {
+        let text = newer_list(shield_file(ours, name, MAX_LIST), shield_file(fetched_lists(root), name, MAX_LIST))
+        if !text.is_empty() { n.say(.ShieldRules(move text)) }
+    }
+    let rules = shield_file(dir, "blocklist.txt", MAX_LIST)
+    if !rules.is_empty() { n.say(.ShieldRules(move rules)) }
+}
+
+// ---- Fetching
+
+/// Whether a list from then is to be asked for again. A time that is still to come is a clock that was wrong.
+priv fn list_due(modified: i64, now: i64) -> bool { modified > now || now - modified >= LIST_AGE_NS }
+
+priv fn list_expired(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let st = std.sys.Fs.stat(path) ?? return true
+    !(st.kind is .File) || list_due(st.modified.ns, std.sys.Clock.wall().ns)
+}
+
+/// A page of context `c` has got a document. If that has Shields, it is time to look at the lists.
+priv fn want_lists(mut f: Front, c: u64) {
+    // The helper connects by itself, and whoever has a proxy may not want that.
+    if f.gui_shields && f.contexts[c].shields.enabled && f.cfg.page.proxy == "" && f.contexts[c].proxy == "" { f.lists_wanted = true }
+}
+
+/// Once in the life of this process, see whether the lists are old.
+priv fn refresh_lists(mut f: Front) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    if !f.lists_wanted || f.lists_checked { return }
+    f.lists_checked = true
+    let dir = fetched_lists(f.cfg.user_data_dir)
+    if dir.is_empty() || !FILTER_LISTS.any({ name => list_expired(std.path.join(dir, name)) }) { return }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { return }
+    let rc: i32 = 0
+    for fd in 0..3 { if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, fd.to_i32(), "/dev/null", std.os.O_RDWR, 0) } }
+    let pid = std.sys.SpawnPid { value: 0 }
+    if rc == 0 {
+        rc = std.sys.ProcSys.spawn_attrs(mut pid, std.sys.Process.self_path() ?? "", .Some(actions), .None, ["blood-browser", LISTS_ARG, dir], f.env) catch { std.os.Errno { code } => code }
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    if rc == 0 { f.lists_pid = pid.value }
+}
+
+/// The helper has ended, if it has. Nothing waits for it: whatever wakes the browser process next collects it.
+priv fn reap_lists(mut f: Front) needs { std.sys.ProcSys } {
+    if f.lists_pid <= 0 { return }
+    let st = std.sys.SpawnStatus { value: 0 }
+    if (std.sys.ProcSys.wait(f.lists_pid, mut st, 1) ?? -1) != 0 { f.lists_pid = 0 }
+}
+
+priv fn stop_lists(mut f: Front) needs { std.sys.ProcSys } {
+    if f.lists_pid <= 0 { return }
+    let _ = std.sys.ProcSys.kill(f.lists_pid, 9)
+    f.dead.push(f.lists_pid)
+    f.lists_pid = 0
+}
+
+/// The command that prints list `name` if it has changed since `since` was written, "" for never. It follows no
+/// redirect, so everything comes from easylist.to.
+priv fn list_request(name: str, since: str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/curl")
+    for a in ["-q", "-fsS", "--proto", "=https", "--connect-timeout", "10", "--max-time", "60", "--max-filesize", "$MAX_LIST"] { std.sys.arg(mut cmd, a) }
+    if !since.is_empty() { std.sys.arg(mut cmd, "-z"); std.sys.arg(mut cmd, since) }
+    std.sys.arg(mut cmd, "$LIST_SOURCE$name")
+    std.sys.timeout(mut cmd, 65_000_000_000)
+    cmd
+}
+
+/// The helper: bring the lists in `dir` up to date. A list is replaced as a whole or not at all, and one that can't
+/// be had is asked for again after the next start.
+priv fn fetch_lists(dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, Sys } {
+    // The window's pipes are none of curl's business.
+    if !close_inherited(3) || !dir.starts_with("/") { return 1 }
+    std.sys.Fs.make_dir_all(dir) ?? return 1
+    let code: u8 = 0
+    for name in FILTER_LISTS {
+        let path = std.path.join(dir, name)
+        if !list_expired(path) { continue }
+        let had = net.filter_list_version(shield_file(dir, name, MAX_LIST))
+        let out = std.sys.Process.run_status(list_request(name, if had > 0 { path } else { "" })) ?? { code = 1; continue }
+        if !(out.status is .Code { code: 0 }) { code = 1; continue }
+        // Nothing new. It is good for another four days.
+        if out.stdout.is_empty() && had > 0 { std.sys.Fs.set_times(path, .Omit, .Now) ?? { code = 1 }; continue }
+        let v = net.filter_list_version(out.stdout)
+        if out.stdout.len() > MAX_LIST || v == 0 || v < had { code = 1; continue }
+        std.sys.Fs.write_atomic(path, out.stdout) ?? { code = 1 }
+    }
+    code
+}

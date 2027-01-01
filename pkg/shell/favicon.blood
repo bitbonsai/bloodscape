@@ -44,6 +44,9 @@ pub struct SiteIcon {
     pub soft: ui.ImageId = ui.ImageId.none()
     /// It fills its corners, so they are rounded off.
     pub solid: bool = false
+    /// It has one colour without a hue on nothing, so it can be white or black, whichever is seen better. `full` is the white one then, and
+    /// `soft` the black one.
+    pub mono: bool = false
 }
 
 /// The icons the window knows, and what waits for the disk and the screen.
@@ -268,6 +271,33 @@ priv fn fills_corners(p: image.Image) -> bool {
     [0u64, w - 1, w * (h - 1), w * h - 1].all({ at => p.pixels[at * 4 + 3] > 200 })
 }
 
+/// Whether a picture is a mark in black, white or one grey, on nothing. Only what is nearly opaque says so: edges are mixed with what was
+/// behind them where the icon was made.
+fn is_mono(p: image.Image) -> bool {
+    let (low, high): (u32, u32) = (255, 0)
+    let (seen, clear): (u64, u64) = (0, 0)
+    for i in 0..p.pixels.len() / 4 {
+        let at = i * 4
+        if p.pixels[at + 3] < 16 { clear += 1 }
+        if p.pixels[at + 3] < 200 { continue }
+        let (r, g, b) = (p.pixels[at].to_u32(), p.pixels[at + 1].to_u32(), p.pixels[at + 2].to_u32())
+        let (least, most) = (std.num.min(r, std.num.min(g, b)), std.num.max(r, std.num.max(g, b)))
+        if most - least > 18 { return false }
+        low = std.num.min(low, least)
+        high = std.num.max(high, most)
+        seen += 1
+    }
+    // Something on it, and something open around it.
+    seen * 50 >= p.pixels.len() / 4 && clear * 10 >= p.pixels.len() / 4 && high >= low && high - low <= 48
+}
+
+/// The shape of `rgba` in one grey.
+priv fn in_ink(rgba: [u8], ink: u8) -> Vec<u8> {
+    let out = std.slice.to_vec(rgba)
+    for i in 0..out.len() / 4 { for k in i * 4..i * 4 + 3 { out[k] = ink } }
+    out
+}
+
 // ---- What the window knows
 
 fn SiteIcons.find(s: SiteIcons, profile: u64, origin: str) -> Option<u64> { s.all.find_index({ x => x.profile == profile && x.origin == origin }) }
@@ -288,8 +318,8 @@ priv fn SiteIcons.let_go(mut s: SiteIcons, x: SiteIcon) {
 fn SiteIcons.put(mut s: SiteIcons, profile: u64, origin: str, from: str, checked: i64, move p: image.Image) {
     let i = s.entry(profile, origin)
     s.let_go(s.all[i].clone())
-    let solid = fills_corners(p)
-    s.all[i] = SiteIcon { profile, origin: origin.clone(), from: from.clone(), checked, looked: true, w: p.w, h: p.h, solid, rgba: move p.pixels }
+    let (solid, mono) = (fills_corners(p), is_mono(p))
+    s.all[i] = SiteIcon { profile, origin: origin.clone(), from: from.clone(), checked, looked: true, w: p.w, h: p.h, solid, mono: mono && !solid, rgba: move p.pixels }
 }
 
 /// Takes what `profile.sqlite` had for `asked`. An icon that came from the page meanwhile is newer.
@@ -359,6 +389,7 @@ priv fn Browser.next_icon(mut b: Browser) {
     while !b.page.icon_tries.is_empty() {
         let url = b.page.icon_tries.remove(0) ?? return
         if !url.starts_with("data:") {
+            b.yield_picture()
             b.page.icon_url = url.clone()
             b.tell("Page.bloodscapeIcon", "{\"url\":${quoted(url)}}", .IconAsked { doc: b.page.icon_doc })
             return
@@ -404,6 +435,7 @@ fn Browser.leave_icon(mut b: Browser) {
     b.page.icon_doc += 1
     b.page.icon_tries = []
     b.page.icon_url = ""
+    b.page.picture_url = ""
     b.icons.look = true
 }
 
@@ -443,14 +475,15 @@ fn Shown.turn_icons(mut w: Shown) -> bool needs { ui.WindowHost, std.sys.Fs, std
         for x in mut w.scene.browser.icons.all {
             if x.rgba.is_empty() { continue }
             let rgba = std.mem.take(mut x.rgba)
-            x.full = sh.upload_image(rgba, x.w.to_u64(), x.h.to_u64())
-            x.soft = sh.upload_image(quieter(rgba), x.w.to_u64(), x.h.to_u64())
+            x.full = sh.upload_image(if x.mono { in_ink(rgba, 255) } else { rgba.clone() }, x.w.to_u64(), x.h.to_u64())
+            x.soft = sh.upload_image(if x.mono { in_ink(rgba, 0) } else { quieter(rgba) }, x.w.to_u64(), x.h.to_u64())
         }
     })
 }
 
-/// `icon` in a square of `box` points, `size` large. It is quiet until the pointer is on its row, or its tab shows.
-fn draw_icon(mut v: ui.View<Msg>, icon: SiteIcon, on: bool, box: f32, size: f32) {
+/// `icon` in a square of `box` points, `size` large. It is quiet until the pointer is on its row, or its tab shows. `light` when the words
+/// around it are, which is what a mark without a colour goes by.
+fn draw_icon(mut v: ui.View<Msg>, icon: SiteIcon, on: bool, box: f32, size: f32, light: bool = true) {
     let most = std.num.max(icon.w, icon.h).to_f32()
     let area = ui.Size { w: size * icon.w.to_f32() / most, h: size * icon.h.to_f32() / most }
     let round = v.style(ui.Style { radius: if icon.solid { size * 0.22 } else { 0.0 }, clip_children: icon.solid })
@@ -458,6 +491,7 @@ fn draw_icon(mut v: ui.View<Msg>, icon: SiteIcon, on: bool, box: f32, size: f32)
     let loud = v.style(ui.Style { opacity: if on { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
     v.row("mark", ui.Box { w: .Fixed(box), h: .Fixed(box), align: .Center, justify: .Center }) { mut v =>
         v.stack("icon", ui.Box { w: .Fixed(area.w), h: .Fixed(area.h), style: round }) { mut v =>
+            if icon.mono { v.image_styled("mark", area, if light { icon.full } else { icon.soft }, ui.StyleId.none()); return }
             v.image_styled("quiet", area, icon.soft, quiet)
             v.image_styled("loud", area, icon.full, loud)
         }

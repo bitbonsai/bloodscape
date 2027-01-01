@@ -1,5 +1,6 @@
-/// The Command Palette (`Cmd+K`): one field over the window that finds things to do with the page and the browser, and the open
-/// tabs, Spaces and Profiles to go to. Also what only it can do: screenshots, copies of the page, and clearing a site's data.
+/// The Command Bar (`Cmd+T`): one field over the window that opens an address or a search in a new tab, and finds the open tabs, Spaces
+/// and Profiles to go to and things to do with the page and the browser. Actions (`Cmd+Shift+P`, Tab or `/`) lists only the last. A site's
+/// shortcut and Tab search that site (`search_engines.blood`). A click on the location bar opens it for the tab on show. Also what only it can do: screenshots, copies of the page, and clearing a site's data.
 ///
 /// The list is made when it opens and when the person types. Closed, it holds nothing and draws nothing.
 namespace shell
@@ -7,18 +8,32 @@ namespace shell
 /// Lines in sight at once.
 pub const PALETTE_ROWS: u64 = 8
 priv const PALETTE_ROW: f32 = 41.0
+/// Between two lines.
+priv const PALETTE_GAP: f32 = 2.0
 priv const PALETTE_W: f32 = 560.0
-priv const PALETTE_TOP: f32 = 72.0
-priv const PALETTE_HEAD: f32 = 60.0
-priv const PALETTE_FOOT: f32 = 50.0
+priv const PALETTE_HEAD: f32 = 61.0
 priv const PALETTE_PAD: f32 = 8.0
+/// How deep the soft shadow is below the field, and at the foot while there is more: lines of `PALETTE_FADE_STEP` points.
+priv const PALETTE_FADE: u64 = 7
+priv const PALETTE_FADE_STEP: f32 = 2.0
+/// How long the lines take to their next height, and how long the light of a site's scope takes to go.
+priv const PALETTE_GROW_NS: u64 = 240_000_000
+priv const PALETTE_GLOW_NS: u64 = 2_000_000_000
+/// How far that light reaches, and in how many rings it is drawn.
+priv const PALETTE_GLOW: f32 = 60.0
+priv const PALETTE_RINGS: u64 = 15
 /// How long a toast stays.
 pub const TOAST_NS: u64 = 3_000_000_000
+/// Where words go that aren't an address, as in the UI Lab.
+priv const SEARCH_URL: str = "https://www.google.com/search?q="
 /// What is taken of a page without an article, in characters.
 priv const MAX_PAGE_TEXT: u64 = 2_000_000
 
 @derive(Copy, Eq)
 pub enum PaletteAct {
+    /// Opens the typed address in a new tab, or looks for the typed words there.
+    Visit
+    Search
     ShootView
     ShootPage
     CopyUrl
@@ -50,6 +65,8 @@ pub enum PaletteAct {
     /// The location bar in the sidebar, or above the page.
     PlaceBar { beside: bool }
     SetDefaultBrowser
+    /// Links `blood-browser` into a folder on `PATH`.
+    InstallCli
     Settings
     Tab { id: u64 }
     Space { id: u64 }
@@ -71,6 +88,14 @@ pub struct PaletteItem {
 
 pub struct PaletteState {
     pub open: bool = false
+    /// Only things to do.
+    pub actions: bool = false
+    /// Only searches of this site.
+    pub site: Option<SearchSite> = .None
+    /// The site that Tab would take.
+    pub near: Option<SearchSite> = .None
+    /// An address or a search goes to the tab on show, not to a new one: it was opened from the location bar.
+    pub here: bool = false
     pub field: ui.TextField = ui.TextField {}
     /// What matches, the best first.
     pub hits: Vec<PaletteItem> = []
@@ -79,6 +104,14 @@ pub struct PaletteState {
     pub first: u64 = 0
     /// Turns of the wheel that don't make a line yet, in points.
     wheel: f32 = 0.0
+    /// The lines are on their way from one height to the next, and how high they are now. The clock begins with the first frame.
+    pub growing: bool = false
+    high: f32 = 0.0
+    from: f32 = 0.0
+    grow_ns: u64 = 0
+    /// How much there is of the light around it, 0 for none.
+    pub glow: f32 = 0.0
+    glow_ns: u64 = 0
 }
 
 // ---- Finding
@@ -263,7 +296,7 @@ pub fn Scene.palette_items(s: Scene) -> Vec<PaletteItem> {
         action("Toggle Shields for This Site", "", "ads trackers privacy", .ShieldsSite)
         action("Toggle Shields Globally", "This Profile", "settings ads trackers privacy", .ShieldsGlobal)
         action("Show Shields Status", "", "blocked count ads trackers privacy", .ShieldsStatus)
-        action("Toggle DevTools", "Cmd+Opt+I", "inspect console network elements", .DevTools)
+        action("Toggle DevTools", "Cmd+K", "inspect console network elements", .DevTools)
         action("Toggle Mobile Device Mode", "Cmd+Shift+M", "device responsive mobile iphone ipad viewport emulator", .DeviceMode)
         action("Dock DevTools Bottom", "", "move drawer", .Dock(.Bottom))
         action("Dock DevTools Right", "", "move drawer", .Dock(.Right))
@@ -279,10 +312,11 @@ pub fn Scene.palette_items(s: Scene) -> Vec<PaletteItem> {
         }
         action("Reset Zoom", "Cmd+0", "100% actual size", .ZoomReset)
         action(if s.browser.beside.is_some() { "Close Split Pane" } else { "Split View: Open Right Pane" }, "Cmd+Shift+D", "split view side by side two pages", .Split)
-        action("New Tab", "Cmd+T", "open", .NewTab)
+        action("New Tab", "", "open empty blank", .NewTab)
         action("New Profile", "", "create add", .NewProfile)
         action("New Space", "", "create add", .NewSpace)
         action("Set as Default Browser", "", "settings default browser http https url handler system", .SetDefaultBrowser)
+        action("Install Command Line Tool", "", "cli path blood-browser mcp terminal shell", .InstallCli)
         action("Show Downloads", "", "files saved", .Downloads)
         action("Restore From Archive…", "Cmd+Shift+T", "archived tabs reopen session bring back", .Restore)
         action("New Folder", "", "create add pins", .NewFolder)
@@ -306,10 +340,123 @@ pub fn Scene.palette_items(s: Scene) -> Vec<PaletteItem> {
     out
 }
 
+/// Where the typed text leads, none for nowhere. An address the browser refuses isn't sent to the search: it may have a password in it.
+priv fn palette_goal(text: str) -> Option<(PaletteAct, str)> {
+    if read_address(text) is .Go { url } { return .Some((.Visit, url)) }
+    let words = text.trim()
+    if words == "" || words.len() > MAX_ADDRESS || typed_scheme(words.ascii_lower_str()) is "http" | "https" | "file" | "javascript" | "data" { return .None }
+    let url = SEARCH_URL.clone()
+    std.url.encode_component(mut url, words)
+    .Some((.Search, url))
+}
+
+/// Whether each typed word begins a word of `item`. Otherwise it was only found by letters here and there.
+priv fn fits_words(query: str, item: PaletteItem) -> bool {
+    let all = std.text.lower("${item.label} ${item.detail} ${item.also} ${item.kind}")
+    !std.text.lower(query.trim()).split(" ").any({ w => w != "" && exact_band_in(all, w) < 2 })
+}
+
+/// Where the typed text leads from the scope the bar is in.
+priv fn PaletteState.goal(p: PaletteState) -> Option<(PaletteAct, str)> {
+    if p.actions { return .None }
+    let .Some(x) = p.site else { return palette_goal(p.field.value) }
+    .Some((.Search, x.resolve(p.field.value)?))
+}
+
+/// The lines for what is typed. An address goes first, after a tab that shows just that. A search goes after what has the words in it, and
+/// before what only has their letters, so that Enter doesn't do something nobody asked for.
+priv fn Scene.palette_hits(s: Scene) -> Vec<PaletteItem> {
+    let text = s.palette.field.value.clone()
+    let goal = s.palette.goal()
+    if s.palette.site.is_some() { return if goal is .Some((act, _)) { [action(text.trim(), "Search →", "", act)] } else { [] } }
+    let all = s.palette_items()
+    let actions = s.palette.actions
+    if actions || text.trim() == "" {
+        all.retain { x => (x.kind == "Action") == actions }
+        return palette_find(move all, text)
+    }
+    let .Some((act, url)) = goal else { return palette_find(move all, text) }
+    let line = action(text.trim(), if act == .Visit { "Open URL →" } else { "Search →" }, "", act)
+    if act == .Search {
+        let hits = palette_find(move all, text)
+        let at = hits.find_index({ x => !fits_words(text, x) }) ?? hits.len()
+        let _ = try hits.insert(at, move line)
+        return hits
+    }
+    let out: Vec<PaletteItem> = []
+    if s.palette.here {
+        out.push(move line)
+        // Nothing is typed yet, so the other tabs follow.
+        if text == s.address() { all.retain { x => x.act is .Tab { id } && id != s.browser.tab } } else { all = palette_find(move all, text) }
+        for x in all { out.push(x.clone()) }
+        return out
+    }
+    for x in all { if x.act is .Tab { id } && s.browser.tab_item(id) is .Some(t) && t.url == url { out.push(x.clone()); break } }
+    let there: Option<PaletteAct> = if out.is_empty() { .None } else { .Some(out[0].act) }
+    out.push(move line)
+    for x in palette_find(move all, text) { if there != .Some(x.act) { out.push(x.clone()) } }
+    out
+}
+
+/// What is said when there are no lines.
+pub fn PaletteState.nothing(p: PaletteState) -> str {
+    let typed = p.field.value.trim() != ""
+    if p.site is .Some(x) { return if typed { "That is too long to search for" } else { "Enter searches ${x.name}. Esc cancels." } }
+    if p.actions { return "No matching actions" }
+    if !typed { return "Type a search term" }
+    // An address the browser refuses isn't searched, so the person should know why.
+    if palette_goal(p.field.value).is_none() && read_address(p.field.value) is .No { why } { why } else { "Nothing found" }
+}
+
+// ---- How high it is, and its light
+
+/// How high the lines are at rest.
+priv fn PaletteState.full(p: PaletteState) -> f32 {
+    let n = std.num.clamp(p.hits.len().saturating_sub(p.first), 1, PALETTE_ROWS).to_f32()
+    n * PALETTE_ROW + (n - 1.0) * PALETTE_GAP
+}
+
+priv fn PaletteState.now_high(p: PaletteState) -> f32 { if p.growing { p.high } else { p.full() } }
+
+/// Whether it needs frames. At rest it asks for none.
+pub fn PaletteState.moves(p: PaletteState) -> bool { p.growing || p.glow > 0.0 }
+
+/// Whether the next `animate` is the first of a move.
+pub fn PaletteState.begins(p: PaletteState) -> bool { (p.growing && p.grow_ns == 0) || (p.glow > 0.0 && p.glow_ns == 0) }
+
+/// Moves it on to `now_ns`. With `calm` it is there at once, and without light.
+pub fn PaletteState.animate(mut p: PaletteState, now_ns: u64, calm: bool) {
+    if calm { p.growing = false; p.glow = 0.0; return }
+    let part: fn(u64, u64, u64) -> f32 = { from, now, whole => std.f32.min(1.0, now.saturating_sub(from).to_f32() / whole.to_f32()) }
+    if p.growing {
+        if p.grow_ns == 0 { p.grow_ns = now_ns }
+        let left = 1.0 - part(p.grow_ns, now_ns, PALETTE_GROW_NS)
+        if left <= 0.0 { p.growing = false } else { p.high = p.full() + (p.from - p.full()) * left * left * left * left }
+    }
+    if p.glow > 0.0 {
+        if p.glow_ns == 0 { p.glow_ns = now_ns }
+        let left = 1.0 - part(p.glow_ns, now_ns, PALETTE_GLOW_NS)
+        p.glow = left * left
+    }
+}
+
+/// Finds what is typed, and selects the first line. `was` is how high the lines are now, 0 before there were any.
+priv fn Scene.find_hits(mut s: Scene, was: f32) {
+    s.palette.hits = s.palette_hits()
+    s.palette.near = if s.palette.actions || s.palette.site.is_some() { .None } else { s.sites.find(s.palette.field.value) }
+    s.palette.at = 0
+    s.palette.first = 0
+    s.palette.wheel = 0.0
+    s.palette.growing = was > 0.0 && was != s.palette.full()
+    s.palette.high = was
+    s.palette.from = was
+    s.palette.grow_ns = 0
+}
+
 // ---- What the person does with it
 
 priv fn palette_id() -> ui.Id { ui.key("root").child("palette") }
-priv fn palette_panel_id() -> ui.Id { palette_id().child("at").child("panel") }
+priv fn palette_panel_id() -> ui.Id { palette_id().child("at").child("glass").child("panel") }
 priv fn palette_field_id() -> ui.Id { palette_panel_id().child("search").child("query") }
 
 fn Scene.open_palette(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
@@ -319,9 +466,48 @@ fn Scene.open_palette(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     s.finding = false
     s.sheet = .None
     s.settings = SettingsState {}
-    s.palette = PaletteState { open: true, hits: s.palette_items() }
+    s.start_palette(false, .None, mut cmds)
+}
+
+/// Opens it for the tab on show, with its address selected, so that typing takes its place.
+fn Scene.open_palette_here(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    s.open_palette(mut cmds)
+    s.palette.here = true
+    s.palette.field.set(s.address())
+    s.palette.field.select_all()
+    s.find_hits(0.0)
+}
+
+/// The Command Bar with nothing typed, with only its Actions for `actions`, and with only searches of `site`.
+priv fn Scene.start_palette(mut s: Scene, actions: bool, move site: Option<SearchSite>, mut cmds: ui.Cmds<Msg>) {
+    let was = if s.palette.open { s.palette.now_high() } else { 0.0 }
+    let glow: f32 = if site.is_some() { 1.0 } else { 0.0 }
+    s.palette = PaletteState { open: true, actions, site, here: s.palette.here, glow }
+    s.find_hits(was)
+    s.browser.preconnect.cancel_address()
     cmds.focus(palette_field_id())
 }
+
+fn Scene.palette_actions(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if !s.palette.open { s.open_palette(mut cmds) }
+    if !s.palette.actions { s.start_palette(true, .None, mut cmds) }
+}
+
+/// Tab goes to the site that is typed, from an empty field to the Actions, and back from either. With other words it is one line on.
+fn Scene.palette_tab(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if !s.palette.open { return }
+    if s.palette.near is .Some(x) { s.start_palette(false, .Some(x.clone()), mut cmds); return }
+    let scoped = s.palette.actions || s.palette.site.is_some()
+    if s.palette.actions || s.palette.field.value == "" { s.start_palette(!scoped, .None, mut cmds) } else { s.palette.step(true) }
+}
+
+/// Back to everything, from the Actions or a site.
+fn Scene.palette_leave(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
+    if s.palette.open && (s.palette.actions || s.palette.site.is_some()) { s.start_palette(false, .None, mut cmds) }
+}
+
+/// Backspace with nothing left to erase.
+fn Scene.palette_back(mut s: Scene, mut cmds: ui.Cmds<Msg>) { if s.palette.field.value == "" { s.palette_leave(mut cmds) } }
 
 /// The keyboard goes back to where the person goes on.
 fn Scene.focus_page(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
@@ -332,18 +518,27 @@ fn Scene.focus_page(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
 fn Scene.close_palette(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     if !s.palette.open { return }
     s.palette = PaletteState {}
+    s.browser.preconnect.cancel_address()
     s.focus_page(mut cmds)
 }
 
 fn Scene.edit_palette(mut s: Scene, move change: ui.FieldChange) {
     if !s.palette.open { return }
     let was = s.palette.field.value.clone()
+    let high = s.palette.now_high()
     let _ = s.palette.field.apply_change(change)
     if s.palette.field.value == was { return }
-    s.palette.hits = palette_find(s.palette_items(), s.palette.field.value)
-    s.palette.at = 0
-    s.palette.first = 0
-    s.palette.wheel = 0.0
+    let text = s.palette.field.value.trim().clone()
+    if !s.palette.actions && s.palette.site.is_none() && text.starts_with("/") {
+        let rest = text[1..].trim().clone()
+        let end = rest.len()
+        s.palette.actions = true
+        s.palette.field.set(rest)
+        s.palette.field.select(end, end)
+    }
+    s.find_hits(high)
+    // As the location bar does for what is typed in it.
+    if s.palette.here && !s.palette.actions && s.palette.site.is_none() { s.browser.preconnect.on_address_input(s.palette.field.value, std.perf.now_ns()) }
 }
 
 /// One line on or back, round the ends. The selected one stays in sight.
@@ -367,15 +562,31 @@ pub fn PaletteState.roll(mut p: PaletteState, dy: f32) {
 fn Scene.run_palette(mut s: Scene, at: u64, mut cmds: ui.Cmds<Msg>) {
     if !s.palette.open || at >= s.palette.hits.len() { return }
     let act = s.palette.hits[at].act
+    let url = if s.palette.goal() is .Some((_, to)) { to } else { "" }
+    let here = s.palette.here
     s.palette = PaletteState {}
+    s.browser.preconnect.cancel_address()
     let asked = cmds.len()
-    s.perform(act, mut cmds)
+    if act is .Visit | .Search { s.visit(url, here, mut cmds) } else { s.perform(act, mut cmds) }
     // Most of them send the keyboard somewhere themselves.
     if cmds.len() == asked { s.focus_page(mut cmds) }
 }
 
+/// Opens `url` in a new tab, or in the one on show with `here`. The lone empty tab of a fresh window is a new one already.
+priv fn Scene.visit(mut s: Scene, url: str, here: bool, mut cmds: ui.Cmds<Msg>) {
+    if url == "" { return }
+    if here || s.browser.only_blank() {
+        s.browser.go(url)
+        s.leave_bar()
+        s.save_due = true
+        cmds.focus(s.page_id())
+    } else if s.browser.open_tab(url) { s.settled(mut cmds) }
+}
+
 priv fn Scene.perform(mut s: Scene, act: PaletteAct, mut cmds: ui.Cmds<Msg>) {
     match act {
+        // `run_palette` has the address.
+        .Visit | .Search => {}
         .ShootView => s.browser.shoot(false)
         .ShootPage => s.browser.shoot(true)
         .CopyUrl => s.browser.copy_url()
@@ -407,6 +618,7 @@ priv fn Scene.perform(mut s: Scene, act: PaletteAct, mut cmds: ui.Cmds<Msg>) {
         .Restore => update_scene(mut s, .Sheet(.Restore), mut cmds)
         .PlaceBar { beside } => update_scene(mut s, .PlaceBar { beside }, mut cmds)
         .SetDefaultBrowser => update_scene(mut s, .SetDefaultBrowser, mut cmds)
+        .InstallCli => { s.pending_cli_install = true }
         .Settings => update_scene(mut s, .Settings, mut cmds)
         .Tab { id } => update_scene(mut s, .PickTab { id }, mut cmds)
         .Space { id } => update_scene(mut s, .PickSpace { id }, mut cmds)
@@ -541,6 +753,7 @@ pub fn article_markdown(a: Article, url: str) -> str {
         in_list = b.kind is .Item
         match b.kind {
             .Text => out.push(b.text)
+            .Picture => out.push("![${b.text}](${b.url})")
             .Heading => {
                 for _ in 0..std.num.clamp(b.level, 1, 6) { out.push("#") }
                 out.push(" ${b.text}")
@@ -633,20 +846,20 @@ fn palette_icon(act: PaletteAct) -> icons.Icon {
         .HardReload => .Reload
         .ClearSite | .DeleteSpace => .Trash
         .Scheme => .Contrast
-        .DevTools => .Terminal
+        .DevTools | .InstallCli => .Terminal
         .Dock(_) => .Drawer
         .ShieldsSite | .ShieldsGlobal | .ShieldsStatus => .Shield
         .DeviceMode => .Phone
         .Reader => .Text
         .Sidebar | .PlaceBar { .. } => .Sidebar
-        .ZoomReset => .Search
+        .ZoomReset | .Search => .Search
         .Split | .SwapPanes => .Split
         .NewTab | .NewSpace => .Plus
         .NewProfile | .Profile { .. } => .Person
         .NewFolder => .Folder
         .Downloads => .Download
         .Restore => .Undo
-        .SetDefaultBrowser | .Tab { .. } => .Globe
+        .SetDefaultBrowser | .Visit | .Tab { .. } => .Globe
         .Space { .. } => .Layers
         .Settings => .Settings
     }
@@ -655,19 +868,49 @@ fn palette_icon(act: PaletteAct) -> icons.Icon {
 /// Whether `detail` is a shortcut, which shows as keys.
 fn is_shortcut(detail: str) -> bool { detail.starts_with("Cmd+") || detail.starts_with("Ctrl+") }
 
-/// Where it is in the window: as high as its lines, with a hairline above and below them.
+/// Where it is in the window. Its top stays while the lines come and go.
 fn Scene.palette_rect(s: Scene) -> ui.Rect {
-    let wide = s.window_size().0
-    let w = std.f32.min(PALETTE_W, std.f32.max(wide - 32.0, 200.0))
-    let rows = std.num.clamp(s.palette.hits.len().saturating_sub(s.palette.first), 1, PALETTE_ROWS)
-    ui.Rect { x: (wide - w) / 2.0, y: PALETTE_TOP, w, h: PALETTE_HEAD + PALETTE_FOOT + 2.0 + PALETTE_PAD * 2.0 + PALETTE_ROW * rows.to_f32() }
+    let (wide, tall) = s.window_size()
+    let w = std.f32.min(PALETTE_W, (wide * 0.94).round())
+    let y = std.f32.max(12.0, std.f32.min(tall / 2.0 - 169.0, tall - 450.0)).round()
+    ui.Rect { x: (wide - w) / 2.0, y, w, h: PALETTE_HEAD + PALETTE_PAD * 2.0 + s.palette.now_high() }
+}
+
+/// The light of a site's colour around the panel at `r`. Each ring begins at the panel's edge, so the light is strongest there and the panel
+/// itself stays clear. The GPU's own shadow has no colour.
+priv fn draw_glow(mut v: ui.View<Msg>, r: ui.Rect, round: f32, rgb: u32, part: f32) {
+    let n = PALETTE_RINGS.to_f32()
+    for i in 0..PALETTE_RINGS {
+        let out = PALETTE_GLOW * (i + 1).to_f32() / n
+        // It doesn't fit in a small window.
+        if out > r.x || out > r.y { break }
+        let ink = ui.Color.from_rgb(rgb, 0.25 * part * 2.0 * (n - i.to_f32() - 0.5) / (n * n))
+        v.row_at("glow", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x - out, top: r.y - out } }) { mut v =>
+            v.rect("ring", ui.Box { w: .Fixed(r.w + out * 2.0), h: .Fixed(r.h + out * 2.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: out, border: .Some(ink), radius: round + out }) })
+        }
+    }
+}
+
+/// The paint of the Actions chip: the window's own colours, dark enough for white words.
+priv fn Scene.actions_paint(s: Scene) -> ui.Gradient {
+    let r = s.ramp()
+    let on: fn(ui.Color) -> ui.Color = { c =>
+        let paint = ui.Color.mix_srgb(ui.Color.from_rgb(0x504B55, 1.0), c.with_alpha(1.0), c.a * 0.7)
+        if light_of(paint) > 0.12 { ui.Color.mix_srgb(paint, ui.Color.from_rgb(0x000000, 1.0), 0.45) } else { paint }
+    }
+    let (a, b) = (on(r.ink[0]), on(r.ink[r.n - 1]))
+    let vertical = r.dy.abs() > r.dx.abs()
+    let turned = (if vertical { r.dy } else { r.dx }) < 0.0
+    ui.Gradient { from: if turned { b } else { a }, to: if turned { a } else { b }, vertical }
 }
 
 fn draw_palette(s: Scene, mut v: ui.View<Msg>) {
     let c = s.sheet_chrome(s.browser.devtools.open || s.has_over(), true)
     let p = s.palette
     let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(c.shade) })
-    let wide = s.palette_rect().w
+    let r = s.palette_rect()
+    let wide = r.w
+    let scoped = p.actions || p.site.is_some()
     v.stack("palette", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
         // For when the keyboard isn't in the field.
         v.key(.Escape, NO_MODS, .PaletteClose)
@@ -675,72 +918,104 @@ fn draw_palette(s: Scene, mut v: ui.View<Msg>) {
         v.key(.Enter, NO_MODS, .PaletteRun)
         v.key(.Up, NO_MODS, .PaletteStep { down: false })
         v.key(.Down, NO_MODS, .PaletteStep { down: true })
+        if p.glow > 0.0 && p.site is .Some(x) { draw_glow(mut v, r, s.look.round(.Dialog), x.color, p.glow) }
         let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
         v.rect("away", ui.Box { w: .Fill, h: .Fill, style: clear })
         v.on_click(.PaletteClose)
-        let at = v.style(ui.Style { pad: ui.Insets { top: PALETTE_TOP } })
+        let at = v.style(ui.Style { pad: ui.Insets { top: r.y } })
         v.col("at", ui.Box { w: .Fill, h: .Fill, align: .Center, style: at }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed(wide), style: v.style(sheet_glass(c, s.look.round(.Dialog))) }) { mut v =>
+            v.stack("glass", ui.Box { w: .Fixed(wide), h: .Fixed(r.h), style: v.style(sheet_glass(c, s.look.round(.Dialog))) }) { mut v =>
                 v.describe_dialog()
-                let line = v.style(ui.Style { bg: .Some(c.line) })
-                let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim), clip_children: true })
-                v.row("search", ui.Box { h: .Fixed(PALETTE_HEAD), align: .Center, gap: 10.0, pad: ui.Insets { left: 18.0, right: 16.0 } }) { mut v =>
-                    draw_symbol(mut v, "icon", .Search, 20.0, 20.0, c.dim)
-                    let field = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_REGULAR), color: .Some(if p.field.value == "" { c.dim } else { c.ink }), caret_ink: .Some(c.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, right: 2.0 } })
-                    v.text_field("query", "Search actions, tabs, Spaces and Profiles", p.field, ui.FieldSpec { h: .Fixed(38.0), style: field }, { move c => .PaletteEdit(c) })
-                    v.on_key(.Enter, NO_MODS, .PaletteRun)
-                    v.on_key(.Escape, NO_MODS, .PaletteClose)
-                    v.on_key(.Up, NO_MODS, .PaletteStep { down: false })
-                    v.on_key(.Down, NO_MODS, .PaletteStep { down: true })
-                    // The keyboard stays in the field.
-                    v.on_key(.Tab, NO_MODS, .PaletteStep { down: true })
-                    v.on_key(.Tab, ui.Mods { shift: true }, .PaletteStep { down: false })
-                    draw_keycaps(mut v, c, "Esc")
-                }
-                v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
-                let label = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c.ink), clip_children: true })
-                let label_hit = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c.accent), clip_children: true })
-                let side = ui.Insets { left: 11.0, right: 11.0 }
-                let off = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), radius: c.row, pad: side })
-                let on = v.style(ui.Style { bg: .Some(c.active), radius: c.row, pad: side })
-                v.col("list", ui.Box { pad: ui.Insets.all(PALETTE_PAD) }) { mut v =>
-                    if p.hits.is_empty() { v.row("none", ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, style: off }) { mut v => v.text("words", "Nothing found", quiet) } }
-                    for i in p.first..std.num.min(p.hits.len(), p.first + PALETTE_ROWS) {
-                        let x = p.hits[i]
-                        v.row_at("hit", i - p.first, ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, gap: 12.0, style: if i == p.at { on } else { off } }) { mut v =>
-                            v.on_click(.PalettePick { at: i })
-                            draw_symbol(mut v, "icon", palette_icon(x.act), 18.0, ICON, c.dim)
-                            let keys = is_shortcut(x.detail)
-                            let more = if keys { "" } else { one_line(x.detail, mut v, 12.0, ui.FACE_REGULAR, 190.0) }
-                            let taken = if keys { keycaps(x.detail).len().to_f32() * 25.0 } else if more == "" { 0.0 } else { v.measure_text(more, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 12.0 }
-                            // Tabs, Spaces and Profiles say what they are. Everything else is something to do.
-                            let kind = if x.kind == "Action" { "" } else { x.kind.clone() }
-                            let room = std.f32.max(60.0, wide - 16.0 - 22.0 - 30.0 - taken - (if kind == "" { 0.0 } else { 56.0 }))
-                            let name = one_line(x.label, mut v, 14.0, ui.FACE_REGULAR, room)
-                            if x.highlights.is_empty() || name != x.label {
-                                v.text_box("label", name, .Fill, .Fixed(20.0), label)
-                            } else {
-                                let runs = palette_highlight_runs(name, x.highlights)
-                                v.row("label", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v =>
-                                    for r in 0..runs.len() { v.text("s$r", runs[r].1, if runs[r].0 { label_hit } else { label }) }
-                                }
-                            }
-                            if more != "" { v.text("detail", more, quiet) }
-                            if kind != "" { v.text("kind", kind, quiet) }
-                            if keys { draw_keycaps(mut v, c, x.detail) }
+                // Below the lines, from edge to edge.
+                v.col("shade", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.spacer("head", .Fill, .Fixed(PALETTE_HEAD))
+                    let steps = PALETTE_FADE.to_f32()
+                    for i in 0..PALETTE_FADE {
+                        let left = 1.0 - i.to_f32() / steps
+                        draw_faded(mut v, "under$i", c.fold.scale_alpha(left * left), PALETTE_FADE_STEP)
+                    }
+                    v.spacer("between", .Fill, .Fill)
+                    if p.first + PALETTE_ROWS < p.hits.len() {
+                        for i in 0..PALETTE_FADE {
+                            let left = (i + 1).to_f32() / steps
+                            draw_faded(mut v, "more$i", c.fold.scale_alpha(left * left), PALETTE_FADE_STEP)
                         }
                     }
                 }
-                v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.PaletteWheel { dy }) } else { .Pass } }
-                v.rect("foot_line", ui.Box { h: .Fixed(1.0), style: line })
-                v.row("foot", ui.Box { h: .Fixed(PALETTE_FOOT), align: .Center, gap: 8.0, pad: ui.Insets { left: 19.0, right: 10.0 } }) { mut v =>
-                    v.text_box("space", if s.browser.space() is .Some(k) { k.name.clone() } else { "" }, .Fill, .Fixed(16.0), quiet)
-                    draw_push(mut v, c, "settings", "Settings", "⌘,", .Plain, .Settings)
-                    draw_push(mut v, c, "run", "Run", "↵", .Plain, .PaletteRun)
+                v.col("panel", ui.Box { w: .Fill }) { mut v =>
+                    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.dim), clip_children: true })
+                    v.row("search", ui.Box { h: .Fixed(PALETTE_HEAD), align: .Center, gap: 13.0, pad: ui.Insets { left: 18.0, right: 18.0 } }) { mut v =>
+                        draw_symbol(mut v, "icon", .Search, 20.0, 20.0, c.dim)
+                        if scoped {
+                            let inset = ui.Insets { left: 9.0, right: 9.0 }
+                            let chip = if p.site is .Some(x) { ui.Style { bg: .Some(ui.Color.from_rgb(x.color, 1.0)), radius: 10.0, pad: inset } } else { ui.Style { gradient: .Some(s.actions_paint()), radius: 10.0, pad: inset } }
+                            v.row("scope", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: v.style(chip) }) { mut v =>
+                                v.on_click(.PaletteLeave)
+                                let name = if p.site is .Some(x) { one_line(x.name, mut v, 13.0, ui.FACE_SEMIBOLD, wide * 0.5 - 18.0) } else { "Actions" }
+                                v.text("words", name, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)) }))
+                            }
+                        }
+                        let field = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_REGULAR), color: .Some(if p.field.value == "" { c.dim } else { c.ink }), caret_ink: .Some(c.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, right: 2.0 } })
+                        v.text_field("query", if scoped { "Search…" } else { "Search or enter URL…" }, p.field, ui.FieldSpec { h: .Fixed(38.0), style: field }, { move c => .PaletteEdit(c) })
+                        v.on_key(.Enter, NO_MODS, .PaletteRun)
+                        v.on_key(.Escape, NO_MODS, .PaletteClose)
+                        v.on_key(.Up, NO_MODS, .PaletteStep { down: false })
+                        v.on_key(.Down, NO_MODS, .PaletteStep { down: true })
+                        // The keyboard stays in the field.
+                        v.on_key(.Tab, NO_MODS, .PaletteTab)
+                        if scoped && p.field.value == "" { v.on_key(.Backspace, NO_MODS, .PaletteBack) }
+                        v.on_key(.Tab, ui.Mods { shift: true }, .PaletteStep { down: false })
+                        let hint = if p.near is .Some(x) { "Tab ⇥ ${x.name}" } else if !scoped && p.field.value == "" { "Tab ⇥ Actions" } else { "" }
+                        if hint != "" { v.text("hint", one_line(hint, mut v, 12.0, ui.FACE_REGULAR, wide * 0.42), quiet) }
+                    }
+                    let label = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c.ink), clip_children: true })
+                    let label_hit = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c.accent), clip_children: true })
+                    let side = ui.Insets { left: 11.0, right: 11.0 }
+                    let off = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), radius: c.row, pad: side })
+                    let on = v.style(ui.Style { bg: .Some(c.active), radius: c.row, pad: side })
+                    let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: side })
+                    v.col("list", ui.Box { gap: PALETTE_GAP, pad: ui.Insets.all(PALETTE_PAD) }) { mut v =>
+                        if p.hits.is_empty() { v.row("none", ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, justify: if p.site.is_some() { .Center } else { .Start }, style: bare }) { mut v => v.text("words", one_line(p.nothing(), mut v, 12.0, ui.FACE_REGULAR, wide - 38.0), quiet) } }
+                        for i in p.first..std.num.min(p.hits.len(), p.first + PALETTE_ROWS) { draw_hit(s, mut v, c, i, wide, if i == p.at { on } else { off }, label, label_hit, quiet) }
+                    }
+                    v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.PaletteWheel { dy }) } else { .Pass } }
                 }
             }
         }
     }
+}
+
+/// Line `i`: its icon, what it is, and at its end its shortcut or what Enter does.
+priv fn draw_hit(s: Scene, mut v: ui.View<Msg>, c: Chrome, i: u64, wide: f32, style: ui.StyleId, label: ui.StyleId, label_hit: ui.StyleId, quiet: ui.StyleId) {
+    let p: view PaletteState = s.palette
+    let x: view PaletteItem = p.hits[i]
+    v.row_at("hit", i - p.first, ui.Box { h: .Fixed(PALETTE_ROW), align: .Center, gap: 12.0, style }) { mut v =>
+        v.on_click(.PalettePick { at: i })
+        let tab: Option<workspace.TabItem> = if x.act is .Tab { id } { s.browser.tab_item(id) } else { .None }
+        if tab is .Some(t) {
+            v.row("icon", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0) }) { mut v => draw_mark(s, mut v, t, true, false, 18.0, ICON, 11.0, 4.0, light_of(c.ink) > 0.5) }
+        } else { draw_symbol(mut v, "icon", palette_icon(x.act), 18.0, ICON, c.dim) }
+        let keys = is_shortcut(x.detail)
+        let more = if keys { "" } else { one_line(if tab.is_some() { "Switch to tab →" } else { x.detail.clone() }, mut v, 12.0, ui.FACE_REGULAR, 190.0) }
+        let taken = if keys { keycaps(x.detail).len().to_f32() * 25.0 } else if more == "" { 0.0 } else { v.measure_text(more, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 12.0 }
+        // Spaces and Profiles say what they are. Everything else is something to do.
+        let kind = if x.kind is "Action" | "Tab" { "" } else { x.kind.clone() }
+        let room = std.f32.max(60.0, wide - 16.0 - 22.0 - 30.0 - taken - (if kind == "" { 0.0 } else { 56.0 }))
+        let name = one_line(x.label, mut v, 14.0, ui.FACE_REGULAR, room)
+        if x.highlights.is_empty() || name != x.label {
+            v.text_box("label", name, .Fill, .Fixed(20.0), label)
+        } else {
+            let runs = palette_highlight_runs(name, x.highlights)
+            v.row("label", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v =>
+                for r in 0..runs.len() { v.text("s$r", runs[r].1, if runs[r].0 { label_hit } else { label }) }
+            }
+        }
+        if more != "" { v.text("detail", more, quiet) }
+        if kind != "" { v.text("kind", kind, quiet) }
+        if keys { draw_keycaps(mut v, c, x.detail) }
+    }
+    // Only when it changes something, so a pointer that moves along a line costs no frame.
+    v.on_input_masked(ui.InputMask.of(.Move), { move e => if e.kind is .Move && i != s.palette.at { .Send(.PaletteOver { at: i }) } else { .Pass } })
 }
 
 /// What was just done, at the foot of the page.

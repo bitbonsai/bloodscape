@@ -157,6 +157,9 @@ pub struct SettingsState {
     pub field: ui.TextField = ui.TextField {}
     pub routing: RoutingPane = RoutingPane {}
     pub lab: ColorLab = ColorLab {}
+    pub spaces: SpacesPane = SpacesPane {}
+    /// Whose colour Appearance was asked for in Spaces & Profiles, where it goes back to. It has nothing but the colour then.
+    pub tinting: Option<TintOf> = .None
     pub slide: DockSlide = DockSlide { spring: SIDE_SPRING, part: 0.0 }
 }
 
@@ -180,7 +183,7 @@ pub fn settings_find(query: str) -> Vec<SettingsItem> {
     let route: fn(str, SettingsPane, str) -> SettingsItem = { label, pane, also => SettingsItem { label: label.clone(), pane: .Some(pane), on: "Routing", also: also.clone() } }
     let all: Vec<SettingsItem> = [
         SettingsItem { label: "Appearance", pane: .Some(.Appearance), also: "theme look window color gradient tint opacity glass transparency blur grain noise location address bar sidebar width roundness corners radius" }
-        SettingsItem { label: "Spaces & Profiles", pane: .Some(.Spaces), also: "tabs startup restore review archive delete" }
+        SettingsItem { label: "Spaces & Profiles", pane: .Some(.Spaces), also: "tabs startup restore review archive delete new create rename icon emoji logins cookies" }
         SettingsItem { label: "Routing", pane: .Some(.Routing), also: "rules open links external source domain app peek drop" }
         look("Window color", "solid gradient palette theme swatch picker alpha hex")
         look("Tint opacity", "glass transparency shade dark light")
@@ -191,9 +194,11 @@ pub fn settings_find(query: str) -> Vec<SettingsItem> {
         look("Roundness", "radius round corners page buttons")
         look("Reset appearance", "default restore")
         space("Restore tabs on startup", "session reopen launch start")
-        space("Switch Space", "current active")
+        space("New Space", "create add name icon")
+        space("New Profile", "create add logins cookies")
+        space("Use Profile color", "window color tint reset override inherit")
         space("Review tabs", "archive restore reopen session")
-        space("Delete space", "remove close")
+        space("Delete Space", "remove close")
         route("New rule", .Rule, "domain host website source app slack mail")
         route("External websites", .Routing, "default peek links")
         route("Links from apps", .Routing, "default drop slack mail messages")
@@ -235,6 +240,7 @@ fn Scene.open_settings(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
 fn Scene.close_settings(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     if !s.settings.open || s.settings.leaving() { return }
     if s.look_dirty { s.save_due = true }
+    let _ = s.end_tinting()
     s.settings.slide.begin(.Closed)
     if !(s.wide > 0.0) { s.settings = SettingsState {} }
     s.focus_page(mut cmds)
@@ -248,9 +254,13 @@ pub fn Scene.step_settings(mut s: Scene, now_ns: u64) {
 fn Scene.show_settings_pane(mut s: Scene, pane: SettingsPane, mut cmds: ui.Cmds<Msg>) {
     if !s.settings.open { return }
     if pane is .Rule && !(s.settings.pane is .Rule) { s.settings.routing.draft = s.new_rule() }
+    let _ = s.end_tinting()
+    s.tip = Tip {}
     s.settings.pane = pane
     s.settings.routing.menu = .None
     s.settings.lab = ColorLab {}
+    s.settings.spaces = SpacesPane {}
+    if pane is .Spaces { s.pending_profiles = true }
     cmds.focus(if pane is .Home { settings_field_id() } else { settings_back_id() })
 }
 
@@ -258,7 +268,9 @@ fn Scene.show_settings_pane(mut s: Scene, pane: SettingsPane, mut cmds: ui.Cmds<
 fn Scene.leave_settings_pane(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
     if !(s.settings.routing.menu is .None) { s.settings.routing.menu = .None; return }
     if s.settings.lab.open { s.edit_look(.Picker { open: false }, mut cmds); return }
+    if s.settings.pane is .Spaces && s.settings.spaces.step_back() { return }
     match s.settings.pane {
+        .Appearance => s.show_settings_pane(if s.settings.tinting.is_some() { .Spaces } else { .Home }, mut cmds)
         .Home => s.close_settings(mut cmds)
         .Rule => s.show_settings_pane(.Routing, mut cmds)
         _ => s.show_settings_pane(.Home, mut cmds)
@@ -274,13 +286,22 @@ fn Scene.set_look(mut s: Scene, look: Look, keep: bool) {
     if look != before {
         s.look = look
         s.look_dirty = true
+        if look.worn() != before.worn() { s.note_tint() }
         if look.sidebar != before.sidebar || look.bar_in_side != before.bar_in_side { s.fit_pages() }
     }
     if keep && s.look_dirty { s.save_due = true }
 }
 
-/// The look as it was at first. What a start does with tabs isn't part of it.
+/// Appearance shows the window's own colour again. Always true.
+fn Scene.end_tinting(mut s: Scene) -> bool {
+    if std.mem.replace(mut s.settings.tinting, .None).is_some() { s.wear_tint() }
+    true
+}
+
+/// The look as it was at first. What a start does with tabs isn't part of it. A Space with a colour of its own only loses that.
 fn Scene.reset_look(mut s: Scene) {
+    if s.tinted() is .Space { id } { s.inherit_tint(id); return }
+    if s.settings.tinting.is_some() { s.settings.lab = ColorLab {}; let t = Tint {}; s.set_look(Look { color: t.color, tint: t.part, ..s.look }, true); return }
     if s.look.bar_in_side { s.leave_bar() }
     s.settings.lab = ColorLab {}
     s.set_look(Look { restore: s.look.restore }, true)
@@ -316,7 +337,7 @@ fn draw_settings(s: Scene, mut v: ui.View<Msg>) {
             v.col("drawer", ui.Box { w: .Fixed(wide), h: .Fill, style: glass }) { mut v =>
                 v.describe_label("Settings")
                 v.row("head", ui.Box { h: .Fixed(54.0), align: .Center, gap: 8.0, pad: edge }) { mut v =>
-                    if !(s.settings.pane is .Home) { draw_icon_button(mut v, "back", .Back, 28.0, 30.0, c.ink, ink.row, if s.settings.pane is .Rule { "Back to Routing" } else { "Back to Settings" }, .SettingsPane(if s.settings.pane is .Rule { .Routing } else { .Home })) }
+                    if !(s.settings.pane is .Home) { draw_icon_button(mut v, "back", .Back, 28.0, 30.0, c.ink, ink.row, if s.settings.pane is .Rule { "Back to Routing" } else if s.settings.tinting.is_some() { "Back to Spaces & Profiles" } else { "Back to Settings" }, if s.settings.tinting.is_some() { .SettingsPane(.Spaces) } else { .SettingsPane(if s.settings.pane is .Rule { .Routing } else { .Home }) }) }
                     v.text_box("title", if s.settings.pane is .Rule { if s.settings.routing.draft.at.is_some() { "Edit rule" } else { "New rule" } } else { s.settings.pane.title() }, .Fill, .Fixed(22.0), title)
                     v.describe_heading()
                     v.row("esc", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets { left: 5.0, right: 5.0 }, style: ink.row }) { mut v =>
@@ -335,7 +356,7 @@ fn draw_settings(s: Scene, mut v: ui.View<Msg>) {
                 }
                 v.rect("foot_line", ui.Box { h: .Fixed(1.0), style: line })
                 v.row("foot", ui.Box { h: .Fixed(54.0), align: .Center, gap: 10.0, pad: edge }) { mut v =>
-                    if s.settings.pane is .Appearance { draw_push(mut v, c, "reset", "Reset appearance", "", .Plain, .ResetLook) }
+                    if s.settings.pane is .Appearance { draw_push(mut v, c, "reset", if s.tinted() is .Space { .. } { "Use Profile color" } else if s.settings.tinting.is_some() { "Reset color" } else { "Reset appearance" }, "", .Plain, .ResetLook) }
                     v.text_box("status", if s.settings.pane is .Rule { "Save the rule to keep it" } else if look_path(s.setup) == "" { if s.settings.pane is .Appearance { "" } else { "Changes last until the window closes" } } else { "Changes are saved" }, .Fill, .Fixed(16.0), ink.quiet)
                     draw_push(mut v, c, "done", "Done", "", .Plain, .SettingsClose)
                 }
@@ -343,6 +364,9 @@ fn draw_settings(s: Scene, mut v: ui.View<Msg>) {
         }
     }
 }
+
+/// The credit that the licence of the lists asks for: THIRD-PARTY.md.
+priv const LISTS_CREDIT: str = "Shields use EasyList and EasyPrivacy by The EasyList authors (https://easylist.to/), under CC BY-SA 3.0."
 
 priv fn draw_settings_home(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks) {
     let hits = settings_find(s.settings.field.value)
@@ -372,6 +396,7 @@ priv fn draw_settings_home(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: Settin
                 }
             }
         }
+        if std.os.target() is .MacOs { v.text("credit", LISTS_CREDIT, ink.quiet) }
     }
 }
 
@@ -386,36 +411,6 @@ priv fn draw_check(mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, key: str, 
     }
     v.describe_label(label)
     v.describe_switch(on)
-}
-
-priv fn draw_spaces_pane(s: Scene, mut v: ui.View<Msg>, c: Chrome, ink: SettingsInks, wide: f32) {
-    let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c.ink), clip_children: true })
-    let whose = if s.browser.active_profile() is .Some(p) { p.name.clone() } else { "" }
-    v.scroll("spaces", ui.Box { h: .Fill }) { mut v =>
-        v.col("all", ui.Box { pad: ui.Insets { left: SETTINGS_PAD, right: SETTINGS_PAD, top: 10.0, bottom: 20.0 } }) { mut v =>
-            draw_check(mut v, c, ink, "restore", "Restore tabs on startup", s.look.restore, .RestoreTabs)
-            v.text("about", "When this is off, a start puts open tabs in the archive. Pins and Favorites stay.", ink.quiet)
-            v.spacer("gap", .Fill, .Fixed(16.0))
-            v.text_box("whose", one_line("Spaces in $whose", mut v, 13.0, ui.FACE_SEMIBOLD, wide), .Fill, .Fixed(28.0), head)
-            for x in s.browser.workspace.spaces {
-                if x.profile_id != s.browser.active_profile_id() { continue }
-                let here = s.browser.workspace.active_space_id == .Some(x.id)
-                let badge = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(x.color, 1.0)), radius: 5.0 })
-                v.row_at("space", x.id, ui.Box { h: .Fixed(42.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 10.0, right: 10.0 }, style: ink.row }) { mut v =>
-                    v.on_click(.PickSpace { id: x.id })
-                    v.rect("badge", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: badge })
-                    v.text_box("name", one_line(x.name, mut v, 14.0, ui.FACE_REGULAR, wide - 72.0), .Fill, .Fixed(20.0), ink.label)
-                    if here { draw_symbol(mut v, "here", .Check, 16.0, ICON_SMALL, c.accent) }
-                }
-                v.describe_label(if here { "${x.name}, current Space" } else { x.name })
-            }
-            v.spacer("low", .Fill, .Fixed(16.0))
-            v.row("actions", ui.Box { h: .Fixed(34.0), gap: 8.0 }) { mut v =>
-                draw_push(mut v, c, "review", "Review tabs", "", .Plain, .Sheet(.Restore))
-                draw_push(mut v, c, "delete", "Delete space…", "", .Danger, .AskDeleteSpace)
-            }
-        }
-    }
 }
 
 // ---- Routing
