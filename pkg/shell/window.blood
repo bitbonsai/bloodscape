@@ -183,6 +183,8 @@ pub enum Msg {
     /// Tab in it, and Backspace with nothing left to erase.
     PaletteTab
     PaletteBack
+    /// A click on the chip of the Actions or of a site.
+    PaletteLeave
     PaletteClose
     PaletteEdit(ui.FieldChange)
     PaletteStep { down: bool }
@@ -190,6 +192,11 @@ pub enum Msg {
     /// Enter, and a click on a line.
     PaletteRun
     PalettePick { at: u64 }
+    /// The pointer is on line `at`.
+    PaletteOver { at: u64 }
+    /// A click on the location bar: the Command Bar with the page's address, for this tab.
+    PaletteHere
+    PaletteAnim
     /// Time to look which tabs may sleep.
     Tick
     /// Incoming external URL wake notification (`kAEGetURL` or single-instance handoff socket).
@@ -230,6 +237,9 @@ pub struct Scene {
     pub find: FindState = FindState {}
     pub finding: bool = false
     pub palette: PaletteState = PaletteState {}
+    /// What Site Search knows. Kept in `search_engines.json`.
+    pub sites: SearchSites = built_in_sites()
+    sites_dirty: bool = false
     pub sheet: Option<Sheet> = .None
     pub settings: SettingsState = SettingsState {}
     /// Kept in `window.json`.
@@ -758,7 +768,7 @@ fn draw_bar(s: Scene, mut v: ui.View<Msg>) {
             if centred && ending > leading { draw_grip(mut v, "even", .Fixed(even - 2.0), .Fixed(28.0)) }
             let shown = end_of_place(words, mut v, 13.0, ui.FACE_REGULAR, std.f32.max(0.0, room))
             v.row("where", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: if narrow { .Start } else { .Center }, gap: 7.0, pad: ui.Insets { left: inset, right: inset }, style: push }) { mut v =>
-                v.on_click(.Locate)
+                v.on_click(.PaletteHere)
                 if lock { draw_symbol(mut v, "lock", .Lock, 14.0, ICON_SMALL, c.dim) }
                 v.text("place", shown, if place == "" { quiet } else { whose })
                 // Only in the room the site leaves.
@@ -1142,6 +1152,7 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     if s.browser.devtools.slide.active { sh.every("devtools_anim", std.time.millis(8), .DevToolsAnim) }
     if s.side.active { sh.every("sidebar_anim", std.time.millis(8), .SidebarAnim) }
     if s.settings.slide.active { sh.every("settings_anim", std.time.millis(8), .SettingsAnim) }
+    if s.palette.growing { sh.every("palette_grow", std.time.millis(8), .PaletteAnim) } else if s.palette.glow > 0.0 { sh.every("palette_glow", std.time.millis(16), .PaletteAnim) }
     if s.nav_swipe.needs_tick() || s.space_swipe.needs_tick() { sh.every("gesture_anim", std.time.millis(8), .GestureAnim) }
     if s.voice.wake >= 0 { sh.fd(s.voice.wake, .Wake) }
     if s.browser.beside is .Some(p) { declare_beside(p.show, mut sh) }
@@ -1190,7 +1201,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Close => { s.closing = true; cmds.quit() }
         // `Shown.turn` does what is due.
-        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim | .SettingsAnim | .GestureAnim | .ExternalWake => {}
+        .Wake | .Retry | .Frame | .ProfileAnim | .DevToolsAnim | .SidebarAnim | .SettingsAnim | .GestureAnim | .PaletteAnim | .ExternalWake => {}
         .ExternalUrl { url, source } => { let _ = s.open_from_app(url, source, mut cmds) }
         .Link { url, peek } => s.open_link(url, peek, mut cmds)
         .OpenRoute { url, route } => s.open_route(url, route, mut cmds)
@@ -1515,10 +1526,13 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .PaletteToggle => if s.palette.open { s.close_palette(mut cmds) } else { s.open_palette(mut cmds) }
         .PaletteActions => s.palette_actions(mut cmds)
         .PaletteTab => s.palette_tab(mut cmds)
-        .PaletteBack => if s.palette.actions && s.palette.field.value == "" { s.start_palette(false, mut cmds) }
+        .PaletteBack => s.palette_back(mut cmds)
+        .PaletteLeave => s.palette_leave(mut cmds)
         .PaletteClose => s.close_palette(mut cmds)
         .PaletteEdit(change) => s.edit_palette(change)
         .PaletteStep { down } => s.palette.step(down)
+        .PaletteOver { at } => if at < s.palette.hits.len() { s.palette.at = at }
+        .PaletteHere => s.open_palette_here(mut cmds)
         .PaletteWheel { dy } => s.palette.roll(dy)
         .PaletteRun => s.run_palette(s.palette.at, mut cmds)
         .PalettePick { at } => s.run_palette(at, mut cmds)
@@ -1768,6 +1782,7 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     if presets_file != "" { scene.browser.device.custom_presets = load_custom_presets(presets_file) }
     scene.look = look
     scene.browser.routes = read_routes(routes_path(scene.setup))
+    scene.sites = read_sites(sites_path(scene.setup))
     take_window_edge()
     if scene.setup.data_dir != "" {
         match workspace.ProfileDiskStore.open(scene.setup.data_dir) {
@@ -1868,6 +1883,7 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
     }
     if std.mem.replace(mut w.scene.look_dirty, false) { let _ = write_look(look_path(w.scene.setup), w.scene.look) }
     if std.mem.replace(mut w.scene.routes_dirty, false) { let _ = write_routes(routes_path(w.scene.setup), w.scene.browser.kept_routes()) }
+    if std.mem.replace(mut w.scene.sites_dirty, false) { let _ = write_sites(sites_path(w.scene.setup), w.scene.sites) }
     flush_profile_db_saves(mut w.scene)
     if std.mem.replace(mut w.scene.profile_store, .None) is .Some(store) {
         w.scene.browser.note_tab()
@@ -1962,6 +1978,11 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     }
     if w.scene.settings.slide.active {
         w.scene.step_settings(std.perf.now_ns())
+        w.runner.invalidate(.Main)
+    }
+    if w.scene.palette.moves() {
+        let calm = w.scene.palette.begins() && less_motion()
+        w.scene.palette.animate(std.perf.now_ns(), calm)
         w.runner.invalidate(.Main)
     }
     if w.scene.nav_swipe.needs_tick() || w.scene.space_swipe.needs_tick() {
