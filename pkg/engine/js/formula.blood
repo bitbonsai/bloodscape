@@ -1,0 +1,362 @@
+namespace js
+
+/// Small functions that only compute a number: straight code that reads plain properties of `this` and of its arguments, and adds,
+/// subtracts, multiplies or divides. Libraries for vectors consist of them, and call them millions of times.
+///
+/// Like `scalar.blood` this is a compact copy beside the real code, for a call that needs no frame. It writes nothing. So whatever
+/// isn't as usual (a getter, a string, a new shape, a missing argument) ends it with EMPTY, and the function itself runs from its
+/// start.
+///
+/// The copy is a list of words in `rt.code`:
+///
+///     counts     objects, objects that are `this` or an argument, fields, tables in use: a byte each
+///     sources    for each of those objects the number of its argument, or NIL for `this`
+///     fields     for each property that is read: its site, then its object and, from bit 8, the object it is itself plus one
+///     tables     FORMULA_FORMS times: a shape for each object, then object << 16 | offset for each field
+///     steps      operation, destination, two operands: a byte each
+///
+/// A table holds where the fields are when the objects have those shapes. The inline caches of the sites say so (`learn_formula`),
+/// once the function itself has run. Then a call compares each shape once, and reads the fields without looking at a site.
+priv const FORMULA_REGS: u32 = 16
+priv const FORMULA_OBJECTS: u64 = 8
+priv const FORMULA_FIELDS: u64 = 32
+priv const FORMULA_FORMS: u32 = 3
+/// Calls more than not that didn't fit, after which the copy isn't tried any more. The first ones never do: the sites are empty.
+priv const FORMULA_MISSES: u8 = 32
+
+// The first 16 are +, -, * and /, plus 4 when the left operand is a field, plus 8 when the right one is.
+priv const FO_LEFT: u32 = 4
+priv const FO_RIGHT: u32 = 8
+priv const FO_FIELD: u32 = 16
+priv const FO_OBJECT: u32 = 17
+priv const FO_ARG: u32 = 18
+/// These have a second word.
+priv const FO_CONST: u32 = 19
+priv const FO_INT: u32 = 20
+priv const FO_NEG: u32 = 21
+priv const FO_MOV: u32 = 22
+priv const FO_RET: u32 = 23
+
+/// What a register of the function holds, while its copy is made.
+@derive(Copy)
+priv enum Held { Nothing, Number, Argument(u32), Field(u32), Object(u32) }
+priv struct FormulaDraft {
+    held: [Held; 16] = [.Nothing; 16]
+    /// Arguments that are objects, NIL for `this`, and then how many objects there are with those from fields.
+    sources: Vec<u32> = []
+    nested: Vec<u32> = []
+    fields: Vec<(u32, u32)> = []
+    steps: Vec<u32> = []
+}
+
+/// The register as an operand: its number and whether it is a field.
+priv fn formula_operand(mut d: FormulaDraft, r: u32) -> Option<(u32, bool)> {
+    if r >= FORMULA_REGS { return .None }
+    match d.held[r] {
+        .Number => .Some((r, false))
+        .Field(f) => .Some((f, true))
+        .Argument(i) => {
+            d.steps.push(FO_ARG | (r << 8) | (i << 16))
+            d.held[r] = .Number
+            .Some((r, false))
+        }
+        _ => .None
+    }
+}
+
+/// The register as an object that a property is read of. Those of arguments are numbered first, so `nested` ones count from
+/// FORMULA_OBJECTS until all are known.
+priv fn formula_object(mut d: FormulaDraft, r: u32) -> Option<u32> {
+    if r >= FORMULA_REGS { return .None }
+    let k = match d.held[r] {
+        .Object(k) => return .Some(k)
+        .Argument(i) => { d.sources.push(i); d.sources.len().to_u32() - 1 }
+        .Field(f) => {
+            // Another register may have had the same field already: then it is the same object.
+            let known = d.nested.index_of(f) ?? d.nested.len()
+            let k = FORMULA_OBJECTS.to_u32() + known.to_u32()
+            if known == d.nested.len() {
+                d.nested.push(f)
+                d.steps.push(FO_OBJECT | (k << 8) | (f << 16))
+            }
+            k
+        }
+        _ => return .None
+    }
+    if d.sources.len() + d.nested.len() > FORMULA_OBJECTS { return .None }
+    d.held[r] = .Object(k)
+    .Some(k)
+}
+
+/// Puts the copy of a function behind its code. False when it isn't one of these.
+priv fn formula_copy(mut b: Builder, prefix: u32, arrow: bool) -> bool {
+    if b.high > FORMULA_REGS { return false }
+    let d = FormulaDraft {}
+    // An arrow's register for `this` isn't its `this`.
+    if !arrow { d.held[2] = .Argument(NIL) }
+    for i in 0u32..prefix { d.held[5 + i] = .Argument(i) }
+    let i = prefix.to_u64()
+    let done = false
+    while i < b.code.len() && !done {
+        if d.steps.len() > 64 { return false }
+        let ins = b.code[i]
+        i += 1
+        let op = ins & 127
+        let a = (ins >> 8) & 255
+        let x = (ins >> 16) & 255
+        let y = ins >> 24
+        if ins & 128 != 0 {
+            if i + 3 > b.code.len() { return false }
+            a = b.code[i]
+            x = b.code[i+1]
+            y = b.code[i+2]
+            i += 3
+        }
+        if a >= FORMULA_REGS { return false }
+        if op == GET {
+            let .Some(o) = formula_object(mut d, x) else { return false }
+            if d.fields.len() == FORMULA_FIELDS { return false }
+            d.held[a] = .Field(d.fields.len().to_u32())
+            d.fields.push((b.site_base + y, o))
+        } else if op == MOV {
+            if x >= FORMULA_REGS { return false }
+            let from = d.held[x]
+            if from is .Nothing { return false }
+            if from is .Number { d.steps.push(FO_MOV | (a << 8) | (x << 16)) }
+            d.held[a] = from
+        } else if op == LOAD {
+            let k = x | (y << 8)
+            if !formula_constant(b, k) { return false }
+            d.steps.push(FO_CONST | (a << 8))
+            d.steps.push(k)
+            d.held[a] = .Number
+        } else if op == UN && y == 0 {
+            let .Some(from) = formula_operand(mut d, x) else { return false }
+            if from.1 { d.steps.push(FO_FIELD | (a << 8) | (from.0 << 16)) }
+            d.steps.push(FO_NEG | (a << 8) | ((if from.1 { a } else { from.0 }) << 16))
+            d.held[a] = .Number
+        } else if op >= BIN && op < BIN + 4 {
+            let .Some(left) = formula_operand(mut d, x) else { return false }
+            // Register 0 is the completion of a script, which a function has no use for.
+            let right: (u32, bool) = (0, false)
+            if y >= 0x8000_0000 { return false }
+            else if y >= RHS_CONST {
+                if !formula_constant(b, y & ~RHS_CONST) { return false }
+                d.steps.push(FO_CONST)
+                d.steps.push(y & ~RHS_CONST)
+            } else if y >= 128 { d.steps.push(FO_INT); d.steps.push(y - 128) }
+            else if formula_operand(mut d, y) is .Some(r) { right = r }
+            else { return false }
+            d.steps.push((op - BIN + (if left.1 { FO_LEFT } else { 0 }) + (if right.1 { FO_RIGHT } else { 0 })) | (a << 8) | (left.0 << 16) | (right.0 << 24))
+            d.held[a] = .Number
+        } else if op == RET {
+            let .Some(from) = formula_operand(mut d, a) else { return false }
+            if from.1 { d.steps.push(FO_FIELD | (from.0 << 16)) }
+            d.steps.push(FO_RET | ((if from.1 { 0 } else { from.0 }) << 8))
+            done = true
+        } else { return false }
+    }
+    // A sum of arguments is `numeric_leaf`.
+    if !done || d.fields.is_empty() { return false }
+    let given = d.sources.len().to_u32()
+    let objects = given + d.nested.len().to_u32()
+    let fields = d.fields.len().to_u32()
+    b.code.push(objects | (given << 8) | (fields << 16))
+    for s in d.sources { b.code.push(s) }
+    for f in 0u32..fields {
+        let (site, of) = d.fields[f]
+        let k = d.nested.index_of(f) ?? NIL.to_u64()
+        let is = if k == NIL.to_u64() { 0 } else { given + k.to_u32() + 1 }
+        b.code.push(site)
+        b.code.push(formula_number(of, given) | (is << 8))
+    }
+    for _ in 0..FORMULA_FORMS * (objects + fields) { b.code.push(0) }
+    let k: u64 = 0
+    while k < d.steps.len() {
+        let w = d.steps[k]
+        let op = w & 255
+        b.code.push(if op == FO_OBJECT { (w & 0xFFFF_00FF) | (formula_number((w >> 8) & 255, given) << 8) } else { w })
+        k += 1
+        if op == FO_CONST || op == FO_INT { b.code.push(d.steps[k]); k += 1 }
+    }
+    true
+}
+priv fn formula_constant(b: Builder, k: u32) -> bool { k >= b.const_base && k - b.const_base < b.values.len() && b.values[k - b.const_base].is_number() }
+priv fn formula_number(k: u32, given: u32) -> u32 { if k >= FORMULA_OBJECTS.to_u32() { k - FORMULA_OBJECTS.to_u32() + given } else { k } }
+
+/// `args` has the callee, its receiver and the arguments. EMPTY: run the function itself.
+@inline(never)
+priv fn formula_call(mut rt: Runtime, number: u32, args: u32, argc: u32) -> Value {
+    let start = rt.funcs[number].formula
+    let head = rt.code[start]
+    let given = (head >> 8) & 255
+    let objects: [u32; 8] = [0; 8]
+    let size = (head & 255) + ((head >> 16) & 255)
+    let tables = start + 1 + given + ((head >> 16) & 255) * 2
+    let table = tables
+    let same = head >> 24 != 0
+    for k in 0u32..given {
+        let from = rt.code[start + 1 + k]
+        if from != NIL && from >= argc { return EMPTY }
+        let v = rt.stack[if from == NIL { args + 1 } else { args + 2 + from }]
+        if !v.is_object() { return formula_miss(mut rt, number) }
+        objects[k & 7] = v.ix()
+        same = same && rt.heap[v.ix()].to_u32() == rt.code[table + k]
+    }
+    if !same {
+        table = other_table(mut rt, start, tables, objects)
+        if table == 0 { return formula_miss(mut rt, number) }
+    }
+    let from = args.to_u64() + 2
+    let v = formula_run(rt, table, head & 255, tables + FORMULA_FORMS * size, mut objects, rt.stack[from..from + argc.to_u64()])
+    if v.is_empty() { return formula_miss(mut rt, number) }
+    if rt.funcs[number].misses != 0 { rt.funcs[number].misses -= 1 }
+    v
+}
+
+/// The table for the shapes of these objects, not the first one, or a new one. 0 when there is no room for it.
+@inline(never)
+priv fn other_table(mut rt: Runtime, start: u32, tables: u32, objects: [u32; 8]) -> u32 {
+    let head = rt.code[start]
+    let given = (head >> 8) & 255
+    let size = (head & 255) + ((head >> 16) & 255)
+    for i in 1u32..std.num.max(head >> 24, 1) {
+        let same = true
+        for k in 0..given { if rt.code[tables + i * size + k] != rt.shape_of(objects[k]) { same = false } }
+        if same { return tables + i * size }
+    }
+    if learn_formula(mut rt, start, objects) { tables + (head >> 24) * size } else { 0 }
+}
+
+@inline(never)
+priv fn formula_miss(mut rt: Runtime, number: u32) -> Value {
+    rt.funcs[number].misses += 1
+    if rt.funcs[number].misses == FORMULA_MISSES { rt.funcs[number].expression.op = 0 }
+    EMPTY
+}
+
+/// Fills the next table for the shapes of these objects, if there is room and the sites have seen them all.
+@inline(never)
+priv fn learn_formula(mut rt: Runtime, start: u32, given: [u32; 8]) -> bool {
+    let head = rt.code[start]
+    let used = head >> 24
+    if used == FORMULA_FORMS { return false }
+    let count = head & 255
+    let sources = (head >> 8) & 255
+    let fields = (head >> 16) & 255
+    let table = start + 1 + sources + fields * 2 + used * (count + fields)
+    let objects = given
+    for k in 0..sources { rt.code[table + k] = rt.shape_of(objects[k]) }
+    for f in 0..fields {
+        let site = rt.code[start + 1 + sources + f * 2]
+        let what = rt.code[start + 2 + sources + f * 2]
+        let o = objects[what & 255]
+        let offset = own_offset(rt.sites[site], rt.shape_of(o))
+        // Few objects have so many properties that some aren't in the cell.
+        if offset == 0 || offset > 65535 { return false }
+        rt.code[table + count + f] = ((what & 255) << 16) | offset
+        let is = what >> 8
+        if is != 0 {
+            let v = rt.val(o + offset)
+            if !v.is_object() { return false }
+            objects[is - 1] = v.ix()
+            rt.code[table + is - 1] = rt.shape_of(v.ix())
+        }
+    }
+    rt.code[start] = head + (1 << 24)
+    true
+}
+
+/// Where a shape that the site has seen keeps its own data property, or 0. Addresses in prototypes aren't offsets.
+priv fn own_offset(site: Site, shape: u32) -> u32 {
+    // Places that are empty have a zero.
+    if shape == 0 { return 0 }
+    if site.shapes[0] == shape { return site.own_offset }
+    for i in 1u32..4 {
+        if site.shapes[i] == shape { return if site.watched & (1u8 << i.to_u8()) == 0 { site.slots[i] } else { 0 } }
+    }
+    0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn formula_field(rt: Runtime, fields: [u32], objects: [u32; 8], f: u32) -> Value {
+    let at = fields[f]
+    Value { bits: rt.heap[objects[(at >> 16) & 7] + (at & 65535)] }
+}
+
+@inline
+@overflow(wrap)
+priv fn formula_run(rt: Runtime, table: u32, count: u32, steps: u32, mut objects: [u32; 8], args: [Value]) -> Value {
+    let fields = rt.code[(table + count).to_u64()..steps.to_u64()]
+    let numbers: [f64; 16] = [0.0; 16]
+    let pc = steps
+    loop {
+        let ins = rt.code[pc]
+        pc += 1
+        let a = (ins >> 8) & 15
+        let b = (ins >> 16) & 255
+        let c = ins >> 24
+        // An arm for each form: one jump that is always the same at the same step, and nothing else to guess.
+        match ins & 255 {
+            0 => numbers[a] = numbers[b & 15] + numbers[c & 15]
+            1 => numbers[a] = numbers[b & 15] - numbers[c & 15]
+            2 => numbers[a] = numbers[b & 15] * numbers[c & 15]
+            3 => numbers[a] = numbers[b & 15] / numbers[c & 15]
+            4 | 5 | 6 | 7 => {
+                let x = formula_field(rt, fields, objects, b)
+                if !x.is_number() { return EMPTY }
+                numbers[a] = formula_sum(ins & 3, x.as_num(), numbers[c & 15])
+            }
+            8 | 9 | 10 | 11 => {
+                let y = formula_field(rt, fields, objects, c)
+                if !y.is_number() { return EMPTY }
+                numbers[a] = formula_sum(ins & 3, numbers[b & 15], y.as_num())
+            }
+            13 => {
+                let x = formula_field(rt, fields, objects, b)
+                let y = formula_field(rt, fields, objects, c)
+                if !x.is_number() || !y.is_number() { return EMPTY }
+                numbers[a] = x.as_num() - y.as_num()
+            }
+            14 => {
+                let x = formula_field(rt, fields, objects, b)
+                let y = formula_field(rt, fields, objects, c)
+                if !x.is_number() || !y.is_number() { return EMPTY }
+                numbers[a] = x.as_num() * y.as_num()
+            }
+            12 | 15 => {
+                let x = formula_field(rt, fields, objects, b)
+                let y = formula_field(rt, fields, objects, c)
+                if !x.is_number() || !y.is_number() { return EMPTY }
+                numbers[a] = formula_sum(ins & 3, x.as_num(), y.as_num())
+            }
+            FO_RET => return Value.num(numbers[a])
+            FO_FIELD => {
+                let v = formula_field(rt, fields, objects, b)
+                if !v.is_number() { return EMPTY }
+                numbers[a] = v.as_num()
+            }
+            FO_OBJECT => {
+                let v = formula_field(rt, fields, objects, b)
+                if !v.is_object() || rt.heap[v.ix()].to_u32() != rt.code[table + a] { return EMPTY }
+                objects[a & 7] = v.ix()
+            }
+            FO_ARG => {
+                if b.to_u64() >= args.len() || !args[b].is_number() { return EMPTY }
+                numbers[a] = args[b].as_num()
+            }
+            FO_CONST => { numbers[a] = rt.consts[rt.code[pc]].as_num(); pc += 1 }
+            FO_INT => { numbers[a] = rt.code[pc].to_f64(); pc += 1 }
+            FO_NEG => numbers[a] = -numbers[b & 15]
+            _ => numbers[a] = numbers[b & 15]
+        }
+    }
+    EMPTY
+}
+@inline(always)
+priv fn formula_sum(op: u32, x: f64, y: f64) -> f64 {
+    if op == 0 { return x + y }
+    if op == 1 { return x - y }
+    if op == 2 { x * y } else { x / y }
+}

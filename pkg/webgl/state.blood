@@ -159,8 +159,7 @@ priv fn uniform_size(name: str) -> u32 {
 }
 
 priv const DRAW_ALLOWANCE: u64 = 2400000000
-/// Samples times instructions from which a triangle is worth handing out: 128 by 64 of the shortest shader that
-/// `execute_with_pool` queues.
+/// Samples times instructions from which a triangle is worth handing out.
 priv const PARALLEL_WORK: u64 = 786432
 @derive(Copy)
 priv struct DrawArgs { indexed: bool, instanced: bool, u: [u32;12] }
@@ -172,20 +171,19 @@ priv fn draw_call(mut g: Context, name: str, a: Args, schedule: (mut Context, mo
 }
 
 priv fn serial_draw(mut g: Context, move args: DrawArgs) -> Reply {
-    draw_using(mut g,args,{ mut t,s,p,mut m,tri,tex,mut fuel =>
-        rows(mut t,s,p,mut m,tri,tex,mut fuel,0)
-    })
+    draw_using(mut g,args,1,{ mut t,s,p,mut m,tri,tex,mut fuel => rows(mut t,s,p,mut m,tri,tex,mut fuel,0) },draw_dots)
 }
 
 priv fn draw_with_tasks(mut g: Context, args: DrawArgs) -> Reply needs { std.tasks.Tasks } {
-    draw_using(mut g,args,{ mut t,s,p,mut m,tri,tex,mut fuel =>
-        // Each strip gets its rows of the byte color attachment and of the depth.
+    // The instruction budget stands for time on one core.
+    draw_using(mut g,args,STRIPS.to_i64(),{ mut t,s,p,mut m,tri,tex,mut fuel =>
+        // Each strip gets its rows of the colour attachment and of the depth.
         let w = (tri.right-tri.left).to_u64()
         let h = (tri.top-tri.bottom).to_u64()
         if w >= 32 && h >= 32 && w*h*p.fragment.code.len() >= PARALLEL_WORK {
             strips(mut t,s,p,m,tri,tex,mut fuel)
         } else { rows(mut t,s,p,mut m,tri,tex,mut fuel,0) }
-    })
+    },{ mut t,s,p,src,buffers,tex,vm,mut fm,mut fuel => share_dots(mut t,s,p,src,buffers,tex,vm,mut fm,mut fuel) })
 }
 
 /// What the arguments of a draw name, or the error they are. Fills in the program's uniform blocks.
@@ -206,8 +204,9 @@ priv fn source_of(mut g: Context, args: DrawArgs) -> Result<Source,u32> {
     .Ok(Source { vao:g.vaos[g.vao],generic:g.generic,whole:g.whole,mode:u[0],index:size,first,count,instances })
 }
 
-priv fn draw_using(mut g: Context, args: DrawArgs,
-    shade: (mut Target,State,Program,mut Machine,Triangle,Textures,mut i64) -> DrawStop) -> Reply {
+priv fn draw_using(mut g: Context, args: DrawArgs, hands: i64,
+    shade: (mut Target,State,Program,mut Machine,Triangle,Textures,mut i64) -> DrawStop,
+    dots: (mut Target,State,Program,Source,[Buffer],Textures,Machine,mut Machine,mut i64) -> u32) -> Reply {
     let u = args.u
     let src = match source_of(mut g,args) { .Ok(s) => s, .Err(code) => return error(mut g,code) }
     let count = src.count
@@ -218,7 +217,7 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
     let generous = g.spent < DRAW_ALLOWANCE
     let stop = began+(if generous { 1200000000u64 } else { 350000000u64 })
     g.state.until = if g.deadline_ns == 0 { stop } else { std.num.min(stop,g.deadline_ns) }
-    g.fuel = if generous { 600000000 } else { 150000000 }
+    g.fuel = hands*(if generous { 600000000i64 } else { 150000000i64 })
     g.draw_cut_off = false
     g.generous_draw_limit = generous
     let stream = g.streams[g.feedback]
@@ -229,7 +228,7 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
         if n > 4000000 || n*g.programs[g.program].out_words.to_u64() > 4194304 { return error(mut g,1285) }
     }
     let before = g.target.samples
-    let err = draw(mut g.target,g.state,g.programs[g.program],src,g.buffers,g.tex,mut output,mut g.fuel,shade)
+    let err = draw(mut g.target,g.state,g.programs[g.program],src,g.buffers,g.tex,mut output,mut g.fuel,shade,dots)
     let ended = std.perf.now_ns()
     g.spent += ended-began
     // OUT_OF_MEMORY also reports genuine allocation and object-count limits.
@@ -325,9 +324,9 @@ pub fn execute_with_pool(mut g: Context, name: str, a: Args, pool: Pool) -> Repl
 }
 
 priv fn pooled_draw(mut context: Context, pool: Pool, move args: DrawArgs) -> Reply {
-    if !context.state.stencil && !context.target.color.is_empty() &&
-        context.target.w >= 128 && context.target.w <= 4096 && context.target.h >= 64 &&
-        context.programs[context.program].fragment.code.len() >= 96 {
+    let t: view Target = context.target
+    if !context.state.stencil && !(t.color.is_empty() && t.fp.is_empty()) && t.w >= 128 && t.w <= 4096 && t.h >= 64 &&
+        t.w.to_u64()*t.h.to_u64()*context.programs[context.program].fragment.code.len() >= PARALLEL_WORK {
         submit(mut context,pool,move args)
     } else { serial_draw(mut context,move args) }
 }
