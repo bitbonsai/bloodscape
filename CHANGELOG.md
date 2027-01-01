@@ -8,6 +8,8 @@ All notable changes to Blood Browser are documented in this file.
 
 - WebGL framebuffers are drawn by the GPU in the macOS window and with `--gpu`. Bloom, blur, shadows and other effects of
   three.js pages no longer run on the CPU.
+- WebGL canvases with a `mask-image`, or inside an element with one, are drawn by the GPU in the macOS window, also together
+  with `mix-blend-mode`.
 - Pages with web components and many style sheets restyle less. A change in a shadow tree stays inside its host, names
   that selectors look for are looked up around the change, and a new style sheet no longer has all others indexed again.
 - Pages that draw with WebGL load faster. After a long task the network goes before the next animation frame until `load`, large

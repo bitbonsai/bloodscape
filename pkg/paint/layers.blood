@@ -66,6 +66,8 @@ pub struct LayerNode {
     pub blend: u8 = 0
     pub isolate: bool = false
     pub backface_hidden: bool = false
+    /// Index in `LayerPlan.slices` of the group's mask, which comes last in it. Where that has no pixels nothing shows.
+    pub mask: u32 = NONE
     /// What it depicts depends on a matrix worked out from more than its own `transform`, so an animation of that
     /// alone can't stand in for it.
     pub nested_space: bool = false
@@ -82,6 +84,8 @@ pub struct LayerSlice {
     pub base: bool = false
     /// The whole group in one: it has a mask, a clip path or a filter only the painter knows.
     pub whole: bool = false
+    /// The group's `mask-image`: black, with as much alpha as shows of what is below it in the group.
+    pub mask: bool = false
     /// Where something is painted, in page coordinates before the group's own transform.
     pub bounds: base.Rect = EMPTY
     pub rects: Vec<base.Rect> = []
@@ -138,6 +142,8 @@ priv const MAX_NODES: u64 = 160
 priv const MAX_PORTS: u64 = 32
 /// Slices remember this many places where they have something. The rest are joined.
 priv const MAX_RECTS: u64 = 64
+/// `LayerSlice.order` of a mask.
+priv const MASK_ORDER: u32 = 0xFFFF_FFF0
 
 @derive(Copy)
 priv struct Bar {
@@ -166,6 +172,8 @@ priv struct Cutter {
     /// By item.
     raised: Vec<bool>
     whole: Vec<bool>
+    /// The compositor lays its mask over it.
+    masked: Vec<bool>
     /// Has a box in it that stays with the window.
     pinned_inside: Vec<bool>
     fixed: Vec<bool>
@@ -415,12 +423,13 @@ priv fn cut(v: View, range: base.Size, ports: [u32], moving: [LayerMotion], move
     let c = Cutter {
         plan: LayerPlan { place: Vec.filled(n * 3, NONE), how: Vec.filled(n, Placed.Parts), hidden: move hidden }
         range, port: v.tree.viewport
-        raised: Vec.filled(n, false), whole: Vec.filled(n, false), pinned_inside: Vec.filled(n, false), fixed: Vec.filled(n, false)
+        raised: Vec.filled(n, false), whole: Vec.filled(n, false), masked: Vec.filled(n, false), pinned_inside: Vec.filled(n, false), fixed: Vec.filled(n, false)
         pins: Vec.filled(n, Option<LayerPin>.None), motion: Vec.filled(n, NONE), sweeps: Vec.filled(n, EMPTY)
     }
     if find_pins(v, mut c) is .Some(why) { return refuse(why) }
     find_motion(v, mut c, moving)
     find_canvases(v, mut c, live)
+    find_masks(v, mut c)
     if choose(v, mut c, few) is .Some(why) { return refuse(why) }
     find_ports(v, mut c, ports)
     // The page.
@@ -506,6 +515,42 @@ priv fn find_canvases(v: View, mut c: Cutter, live: [LiveCanvas]) {
     }
 }
 
+/// Blend modes that mix the channels. The compositor has none of them.
+priv fn mixes_channels(blend: u8) -> bool { blend is 12 | 13 | 14 | 15 }
+
+/// Finds the masks the compositor lays over their group: those around a live canvas with nothing else that only the
+/// painter can do. Any other masked group is one picture with its mask in it, which takes half the memory.
+priv fn find_masks(v: View, mut c: Cutter) {
+    if c.live.is_empty() { return }
+    let n = v.scene.items.len()
+    // Has a live canvas that nothing up to here keeps from being a layer.
+    let open: Vec<bool> = Vec.filled(n, false)
+    let pinned: Vec<bool> = Vec.filled(n, false)
+    for x in c.live { open[x.item] = true }
+    let i = n
+    while i > 1 {
+        i -= 1
+        for k in v.scene.items[i].kids {
+            if open[k] { open[i] = true }
+            if c.fixed[k] || pinned[k] { pinned[i] = true }
+        }
+        if !open[i] { continue }
+        let s = style(v, v.scene.items[i].box)
+        open[i] = s.clip_path.is_empty() && only_blur(s.filters).is_some() && !mixes_channels(s.blend)
+        if !open[i] || !has_mask(s) { continue }
+        // Masks come after filters, and the compositor would blur what is masked already.
+        open[i] = s.filters.is_empty() && s.backdrop_filters.is_empty() && !pinned[i] && takes_part(v, i.to_u32())
+            && !(v.tree.boxes[v.scene.items[i].box].kind is .Inline) && s.mask_layers.all({ l => mask_in_box(l) })
+        c.masked[i] = open[i]
+    }
+}
+
+/// Whether a mask layer shows nothing outside the border box. An SVG `<mask>` has a region of its own.
+priv fn mask_in_box(l: css.BgLayer) -> bool {
+    if l.image is .Url(u) && u.starts_with("#") { return false }
+    !(l.clip is .Text)
+}
+
 /// Decides which items become groups.
 priv fn choose(v: View, mut c: Cutter, few: bool) -> Option<str> {
     let n = v.scene.items.len()
@@ -529,8 +574,8 @@ priv fn choose(v: View, mut c: Cutter, few: bool) -> Option<str> {
             if !baked[i] && text_style(v, b).visibility is .Visible && backdrop_effect(s.backdrop_filters).is_none() {
                 return .Some("a backdrop filter only the painter knows")
             }
-            c.whole[i] = has_mask(s) || !s.clip_path.is_empty() || blur.is_none()
-            odd = c.whole[i] && !s.backdrop_filters.is_empty() || s.blend is 12 | 13 | 14 | 15 || !takes_part(v, ix)
+            c.whole[i] = has_mask(s) && !c.masked[i] || !s.clip_path.is_empty() || blur.is_none()
+            odd = c.whole[i] && !s.backdrop_filters.is_empty() || mixes_channels(s.blend) || !takes_part(v, ix)
             let held = c.fixed[i] || c.pins[i].is_some()
             if baked[i] {
                 if held { return .Some("a pinned box is inside an effect") }
@@ -854,7 +899,7 @@ priv fn emit_group(v: View, mut c: Cutter, ix: u32, base_box: u32, around: Frame
         rect: r, radii: [shape.rx[0], shape.rx[1], shape.rx[2], shape.rx[3]]
         matrix, origin: base.Point { x: r.x + v.css.resolve(s.transform_origin.0, r.w), y: r.y + v.css.resolve(s.transform_origin.1, r.h) }
         opacity: if changes { clamp3(s.opacity, 0.0, 1.0) } else { 1.0 }, blur, backdrop, backdrop_matrix, blend: s.blend
-        isolate: s.isolate || v.scene.items[ix].blend_backdrop
+        isolate: s.isolate || v.scene.items[ix].blend_backdrop || c.masked[ix]
         backface_hidden: hides_back(v.css, bx.style), nested_space: deep.is_some()
     })
     let within = Frame { node: me, moved: !inner, carry: if inner { pin } else { .None } }
@@ -865,7 +910,14 @@ priv fn emit_group(v: View, mut c: Cutter, ix: u32, base_box: u32, around: Frame
     if c.whole[ix] {
         add_rect(mut c.plan.slices[at], grow(own_reach(v, ix), filter_reach(s)))
     } else if !place_body(v, mut c, mut g, ix) { return false }
-    emit(v, mut c, g, within)
+    if !emit(v, mut c, g, within) { return false }
+    if c.masked[ix] {
+        let at = c.plan.slices.len().to_u32()
+        c.plan.slices.push(LayerSlice { item: ix, node, pseudo: bx.pseudo, order: MASK_ORDER, mask: true, bounds: r, rects: [r] })
+        let _ = push_node(mut c, LayerNode { kind: .Slice, parent: me, slice: at, node, pseudo: bx.pseudo, part: MASK_ORDER })
+        c.plan.nodes[me].mask = at
+    }
+    true
 }
 
 /// Puts the boxes that stay with the window where a page that isn't scrolled has them, before any sticking.
@@ -971,6 +1023,13 @@ priv fn takes(p: Painter, ix: u32, part: u64) -> bool {
 priv fn paint_group(mut p: Painter, mut db: fonts.FontDb, v: View, sl: LayerSlice) {
     let ix = sl.item
     let b = v.scene.items[ix].box
+    if sl.mask {
+        if positioned_clip(mut p, v, b) && p.cull.is_empty() { return }
+        // The mask cuts the black as it would cut what the group shows.
+        p.c.fill_rect(grow(sl.bounds, 1.0), base.BLACK)
+        mask_box(mut p, mut db, v, b, style(v, b), border_box(v, b))
+        return
+    }
     if !sl.whole {
         if positioned_clip(mut p, v, b) && p.cull.is_empty() { return }
         paint_item_body(mut p, mut db, v, ix, b, false)

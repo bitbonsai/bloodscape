@@ -23,7 +23,7 @@ priv fn put_node(mut pg: Page, mut c: raster.Canvas, mut cache: Cache, plan: Lay
             let b = plan.slices[n.slice].bounds
             let clip = ltrb(b.x.floor(), b.y.floor(), b.right().ceil(), b.bottom().ceil())
             let bm = render_layer_tile(mut cache, pg.t, pg.d, pg.s, mut pg.db, pg.im, Options { clip }, plan, n.slice, false, { _, _, mut _out => () })
-            c.image(bm, rect(0.0, 0.0, clip.w, clip.h), clip, .Nearest, 1.0, .SrcOver)
+            c.image(bm, rect(0.0, 0.0, clip.w, clip.h), clip, .Nearest, 1.0, if plan.slices[n.slice].mask { .DstIn } else { .SrcOver })
         }
         .Clip => {
             let shape = RBox { r: n.rect, rx: n.radii, ry: n.radii }
@@ -34,6 +34,7 @@ priv fn put_node(mut pg: Page, mut c: raster.Canvas, mut cache: Cache, plan: Lay
         .Group => {
             if n.matrix is .Some(m) { c.concat(css.flat_matrix(m)) }
             let fs: Vec<raster.Filter> = if n.blur > 0.0 { [.Blur { x: n.blur, y: n.blur }] } else { [] }
+            if n.mask != NONE { c.clip_rect(plan.slices[n.mask].bounds) }
             c.push_layer(n.opacity, blend_mode(n.blend), move fs)
             while next < plan.nodes.len() && plan.nodes[next].parent == i.to_u32() { next = put_node(mut pg, mut c, mut cache, plan, next, scroll) }
             c.pop_layer()
@@ -43,10 +44,10 @@ priv fn put_node(mut pg: Page, mut c: raster.Canvas, mut cache: Cache, plan: Lay
     next
 }
 
-priv fn planned(pg: Page, few: bool = false) -> LayerPlan {
+priv fn planned(pg: Page, few: bool = false, live: [LiveCanvas] = []) -> LayerPlan {
     let cache = Cache.new()
     let range = base.Size { w: max2(pg.t.page.w - pg.t.viewport.w, 0.0), h: max2(pg.t.page.h - pg.t.viewport.h, 0.0) }
-    plan_layers(mut cache, pg.t, pg.d, pg.s, pg.im, 1.0, range, [], [], [], few, [])
+    plan_layers(mut cache, pg.t, pg.d, pg.s, pg.im, 1.0, range, [], [], [], few, live)
 }
 
 priv fn alike(a: raster.Bitmap, b: raster.Bitmap, by: i32) -> bool {
@@ -272,5 +273,66 @@ test "backdrop filters compose blur and color matrices, and leave unsupported on
     for fs in odd {
         pg.s.pool[glass].backdrop_filters = fs.clone()
         assert !planned(pg).ok && !planned(pg, true).ok
+    }
+}
+
+/// Fades from left to right.
+priv fn fading() -> css.BgLayer {
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div{mask-image:linear-gradient(to right,transparent,#000 60%)}", "")])
+    let d = dom.Document.new()
+    let n = d.create_element("div")
+    d.append(d.root, n)
+    let st = e.style_all(mut d)
+    st.pool[st.of_node[n.ix]].mask_layers[0].clone()
+}
+
+test "a masked group around a live canvas keeps its mask apart, and looks the same put together" {
+    let pg = page(100.0, 100.0)
+    let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 100.0, 100.0), rgb(40, 90, 200))
+    let card = add_box(mut pg, body, "div", rect(10.0, 10.0, 70.0, 60.0), rgb(250, 120, 30))
+    pg.s.pool[card].mask_layers = [fading()]
+    pg.s.pool[card].blend = 2
+    pg.s.pool[card].opacity = 0.8
+    let canvas = add_box(mut pg, card, "canvas", rect(10.0, 10.0, 30.0, 30.0), base.TRANSPARENT)
+    pg.t.boxes[canvas].kind = .Replaced
+    let over = add_box(mut pg, card, "div", rect(20.0, 20.0, 30.0, 30.0), rgb(20, 220, 90))
+    pg.s.pool[over].position = .Relative
+    let live = [LiveCanvas { node: pg.t.boxes[canvas].node.ix, w: 30, h: 30 }]
+    let p = planned(pg, false, live)
+    assert p.ok && p.canvases == [live[0].node]
+    let g = p.nodes[group_of(pg, p, card) ?? 0]
+    assert g.mask != NONE && g.isolate && g.blend == 2 && g.opacity == 0.8 && p.slices[g.mask].mask && p.slices[g.mask].bounds == g.rect
+    // Over all else in the group.
+    assert p.nodes[p.nodes.len() - 1].slice == g.mask && p.nodes.any({ n => n.kind is .Canvas })
+    assert alike(assembled(mut pg, p, base.Point { x: 0.0, y: 0.0 }), shot(mut pg), 2)
+    // Its tile changes with the mask and with nothing else.
+    let cache = Cache.new()
+    let o = Options { clip: g.rect }
+    let was = tile_mark(mut pg, mut cache, p, o, g.mask)
+    pg.s.pool[over].background = rgb(1, 2, 3)
+    assert tile_mark(mut pg, mut cache, p, o, g.mask) == was
+    pg.s.pool[card].mask_layers[0].x = .Px(20.0)
+    assert tile_mark(mut pg, mut cache, p, o, g.mask) != was
+    // Without a canvas to draw it's one picture.
+    let plain = planned(pg)
+    assert plain.ok && !plain.slices.any({ s => s.mask }) && plain.slices.any({ s => s.whole })
+}
+
+test "a mask with an effect the compositor would do in the wrong order stays with the painter" {
+    for way in 0u32..4 {
+        let pg = page(100.0, 100.0)
+        let body = add_box(mut pg, 1, "body", rect(0.0, 0.0, 100.0, 100.0), base.WHITE)
+        let canvas = add_box(mut pg, body, "canvas", rect(10.0, 10.0, 30.0, 30.0), base.TRANSPARENT)
+        pg.t.boxes[canvas].kind = .Replaced
+        pg.s.pool[canvas].mask_layers = [fading()]
+        match way {
+            0 => pg.s.pool[canvas].filters.push(.Blur(2.0))
+            1 => pg.s.pool[canvas].clip_path = "circle(10px)"
+            2 => pg.s.pool[canvas].mask_layers[0].image = .Url("#m")
+            _ => pg.s.pool[canvas].blend = 14
+        }
+        let p = planned(pg, false, [LiveCanvas { node: pg.t.boxes[canvas].node.ix, w: 30, h: 30 }])
+        assert p.ok && p.canvases.is_empty() && !p.slices.any({ s => s.mask })
     }
 }
