@@ -172,6 +172,8 @@ pub struct LayerClock {
     floor: u64 = 0
     sent_at: u64 = 0
     trim_at: u64 = 0
+    /// Epoch reserved for the next cast while this pane is out of sight.
+    parked: Option<u32> = .None
     /// Where the page was scrolled to in it.
     sent_y: f64 = 0.0
     /// Since when the textures are ahead of the tree, 0 when they fit it.
@@ -284,7 +286,7 @@ fn feed_layers(mut s: compositor.Screen, mut k: LayerClock, begin: Option<u32>, 
     for n in notes {
         // A drop after its tree changes nothing. One before it takes pixels away from the tree that shows.
         let holes = n.drops.any({ id => s.state.tree.layers.any({ l => if l.content is .Texture { id: t, .. } { t == id } else { false } }) })
-        if s.receive(n.bytes[5..]) is .Err(_) { k.fence(); fed.broken = true; fed.unbind = true; break }
+        if s.receive(n.bytes[5..], true) is .Err(_) { k.fence(); fed.broken = true; fed.unbind = true; break }
         if n.clears {
             k.fence()
             if k.stale == 0 { k.stale = now + LAYER_STALE }
@@ -292,6 +294,7 @@ fn feed_layers(mut s: compositor.Screen, mut k: LayerClock, begin: Option<u32>, 
         if n.commits { k.batch = 0 } else if (n.uploads || holes) && k.batch == 0 { k.batch = now }
         if n.commits && n.ack != 0 { fed.acks.push(n.ack) }
     }
+    if !notes.is_empty() { s.gpu.finish_uploads() }
     // Frames of canvases are answered when the GPU has got to them.
     for a in s.paid() { fed.acks.push(a) }
     fed.failed = std.mem.take(mut s.failed)
@@ -330,14 +333,40 @@ fn rest_layers(mut s: compositor.Screen, mut k: LayerClock, again: bool, now: u6
         s.state.dirty = true
         soon = true
     }
+    if k.trim_at != 0 && now >= k.trim_at {
+        k.trim_at = 0
+        s.gpu.trim()
+    }
     if s.owes() { return now + 1_000_000 }
     let next: u64 = if k.batch != 0 { k.batch + LAYER_BATCH + 1 }
         else if soon || s.state.moving || (s.state.dirty && s.state.ready) { std.num.max(k.sent_at + LAYER_FRAME, now + 500_000) } else { 0 }
-    if k.stale == 0 { next } else if next == 0 { k.stale } else { std.num.min(next, k.stale) }
+    if k.stale != 0 && (next == 0 || k.stale < next) { next = k.stale }
+    if k.trim_at != 0 && (next == 0 || k.trim_at < next) { next = k.trim_at }
+    next
+}
+
+/// The epoch fences off late uploads. A tab change while hidden starts its own cast.
+fn Scene.rest_cast(mut s: Scene) -> bool {
+    if !s.occluded && s.layer_clock.parked.is_none() { return false }
+    if s.layer_clock.parked != .Some(s.browser.epoch) { s.layer_clock.parked = .None }
+    if s.browser.gone != "" || !s.browser.layer_cast || !(s.browser.page.state is .Live) || s.browser.page.session == "" || s.browser.page.pdf.is_some() { return false }
+    if !s.occluded || s.evict_at != 0 || !(s.window() is .Main) || s.browser.calls.any({ c => c.busy || c.mic || c.camera }) ||
+        !s.browser.audio.outs.is_empty() || !s.browser.audio.notes.is_empty() || !s.browser.media_notes.is_empty() ||
+        s.browser.players.any({ p => p.last.playing != 0 || p.player.rate > 0.0 }) {
+        if s.layer_clock.parked.is_some() { s.layer_clock.parked = .None; s.browser.start_cast() }
+        return false
+    }
+    if s.layer_clock.parked.is_some() { return false }
+    s.browser.tell("Page.bloodscapeTrimMemory", "{}", .Nothing)
+    s.browser.drop_layers()
+    s.layer_clock.parked = .Some(s.browser.epoch)
+    s.layer_clock.trim_at = 0
+    true
 }
 
 /// Feeds the compositor, draws what is due and shows what the GPU has finished. True when the window must redraw.
 fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compositor.Metal, media.AV, Calls, ui.WindowHost, ui.MacUnsafeHost } {
+    let evict = w.scene.rest_cast()
     let .Some(s) = std.mem.replace(mut w.scene.browser.screen, .None) else { return false }
     let changed = false
     let k = w.scene.layer_clock
@@ -389,10 +418,7 @@ fn Shown.turn_layers(mut w: Shown, mut took: Option<f64>) -> bool needs { compos
     s.state.finished.clear()
     w.scene.layer_at = rest_layers(mut s, mut k, again, now)
     if wake != 0 && (w.scene.layer_at == 0 || wake < w.scene.layer_at) { w.scene.layer_at = wake }
-    if w.scene.layer_at == 0 && k.trim_at != 0 && now >= k.trim_at {
-        s.gpu.trim()
-        k.trim_at = 0
-    }
+    if evict { s.gpu.trim_all() }
     w.scene.layer_clock = k
     w.scene.browser.screen = .Some(move s)
     for a in fed.acks { w.scene.browser.shown(a) }

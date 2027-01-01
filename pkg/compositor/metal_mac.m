@@ -91,7 +91,8 @@ _Static_assert(sizeof(GlRender) == 20 && sizeof(GlTarget) == 48 && sizeof(GlPass
     id<MTLTexture> frames[RING];
     uint64_t turn[RING];
     uint64_t next;
-    id<MTLCommandBuffer> last;
+    id<MTLCommandBuffer> last, uploads;
+    id<MTLBlitCommandEncoder> blit;
     BloodscapeTurns *turns;
     NSMutableDictionary<NSNumber *, BloodscapeCanvas *> *canvases;
     uint64_t gl_next;
@@ -265,21 +266,35 @@ uint64_t bloodscape_gpu_beside(uint64_t handle) {
     }
 }
 
+// A batch retains each staging buffer and the exact texture it writes, even if a later note replaces its slot.
+void bloodscape_gpu_finish_uploads(uint64_t handle) {
+    @autoreleasepool {
+        BloodscapeGpu *g = gpu_of(handle);
+        if (!g || !g->blit) return;
+        [g->blit endEncoding];
+        g->blit = nil;
+        [g->uploads commit];
+        g->uploads = nil;
+    }
+}
+
 // Copies pixels into a texture after the frames already sent, which still show the old ones.
-uint64_t bloodscape_gpu_upload(uint64_t handle, uint32_t slot, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *px, size_t len) {
+uint64_t bloodscape_gpu_upload(uint64_t handle, uint32_t slot, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *px, size_t len, uint32_t batch) {
     if (!handle || slot == 0 || slot >= FIRST_TARGET || !px || w == 0 || h == 0 || w > 16384 || h > 16384 || len != (size_t)w * h * 4) return 0;
     @autoreleasepool {
         BloodscapeGpu *g = gpu_of(handle);
         id<MTLTexture> t = g->slots[slot];
         if (!t || x > t.width || y > t.height || w > t.width - x || h > t.height - y) return 0;
         id<MTLBuffer> b = [g->device newBufferWithBytes:px length:len options:MTLResourceStorageModeShared];
-        id<MTLCommandBuffer> cb = [g->queue commandBuffer];
-        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
-        if (!b || !e) return 0;
-        [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:(NSUInteger)w * 4 sourceBytesPerImage:len sourceSize:MTLSizeMake(w, h, 1)
+        if (!b) return 0;
+        if (!g->blit) {
+            g->uploads = [g->queue commandBuffer];
+            g->blit = [g->uploads blitCommandEncoder];
+            if (!g->blit) { g->uploads = nil; return 0; }
+        }
+        [g->blit copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:(NSUInteger)w * 4 sourceBytesPerImage:len sourceSize:MTLSizeMake(w, h, 1)
                 toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x, y, 0)];
-        [e endEncoding];
-        [cb commit];
+        if (!batch) bloodscape_gpu_finish_uploads(handle);
         if (len >= 1048576) maybe_purge_malloc(g, false);
         return 1;
     }
@@ -420,20 +435,22 @@ uint64_t bloodscape_gpu_wait(uint64_t handle) {
     }
 }
 
-// Keep the newest frame and any surface the window still shows.
-void bloodscape_gpu_trim(uint64_t handle) {
+// After unbinding, even in-flight frames can go: command buffers and loans own their references.
+void bloodscape_gpu_trim(uint64_t handle, uint32_t all) {
     @autoreleasepool {
         BloodscapeGpu *g = gpu_of(handle);
-        if (!g || atomic_load(&g->turns->done) != g->next - 1) return;
+        if (!g || (!all && atomic_load(&g->turns->done) != g->next - 1)) return;
         g->last = nil;
-        int keep = newest(g);
+        if (all) g->gl_last = nil;
+        int keep = all ? -1 : newest(g);
         for (int i = 0; i < RING; i++) {
-            if (i == keep || !g->surfaces[i] || IOSurfaceIsInUse(g->surfaces[i])) continue;
+            if (i == keep || !g->surfaces[i] || (!all && IOSurfaceIsInUse(g->surfaces[i]))) continue;
             g->frames[i] = nil;
             CFRelease(g->surfaces[i]);
             g->surfaces[i] = NULL;
             g->turn[i] = 0;
         }
+        maybe_purge_malloc(g, true);
     }
 }
 
