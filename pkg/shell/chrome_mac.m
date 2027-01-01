@@ -8,14 +8,20 @@
 static BOOL never(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
 static NSEvent *g_down;
 
+static NSView *ours_in(NSWindow *win) {
+    Class view = NSClassFromString(@"UiMetalView");
+    if (view) for (NSView *v in win.contentView.subviews) if ([v isKindOfClass:view]) return v;
+    return nil;
+}
+
+// How high the line with the buttons of a window is, 0 for as high as pkg/ui makes it: what each window was given, and what the next one gets.
+static const char g_head;
+static double g_next_head;
+
 // macOS 26 rounds a window by what is at its top: 26 points with a toolbar, 16 without. pkg/ui needs one to open a window that is glass, but not
 // after that. The window's buttons are held where it had put them, which macOS would undo if they were only moved.
 static BOOL tighten(NSWindow *win) {
-    Class view = NSClassFromString(@"UiMetalView");
-    if (!view || !win.toolbar) return NO;
-    BOOL ours = NO;
-    for (NSView *v in win.contentView.subviews) ours |= [v isKindOfClass:view];
-    if (!ours) return NO;
+    if (!win.toolbar || !ours_in(win)) return NO;
     NSPoint at[3];
     [win layoutIfNeeded];
     for (NSUInteger i = 0; i < 3; i++) {
@@ -23,6 +29,13 @@ static BOOL tighten(NSWindow *win) {
         if (!bar) return NO;
         CGFloat y = NSMidY(b.frame);
         at[i] = NSMakePoint(NSMidX(b.frame), bar.flipped ? y : NSHeight(bar.bounds) - y);
+    }
+    NSNumber *given = objc_getAssociatedObject(win, &g_head);
+    CGFloat head = given ? given.doubleValue : g_next_head;
+    if (head > 0) {
+        // As far from the left as from the top.
+        CGFloat left = at[0].x - head / 2;
+        for (NSUInteger i = 0; i < 3; i++) at[i] = NSMakePoint(at[i].x - left, head / 2);
     }
     // pkg/ui's glass is that of a sidebar, which hides most of the desktop on a dark system and all of it on a light one. Only this one and
     // HUDWindow show its colours on both, and on this one words can still be read over a white desktop. pkg/ui keeps the rest: it blurs what is
@@ -45,6 +58,43 @@ static BOOL tighten(NSWindow *win) {
     }
     [win layoutIfNeeded];
     return YES;
+}
+
+static id g_seen;
+
+// Tightens each new window. Its first update comes before it is on the screen. Once none is left nothing listens any more.
+static void watch_windows(void) {
+    if (g_seen) return;
+    g_seen = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidUpdateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        if (!g_seen || !tighten(n.object)) return;
+        for (NSWindow *win in NSApp.windows) if (win.toolbar && ours_in(win)) return;
+        [NSNotificationCenter.defaultCenter removeObserver:g_seen];
+        g_seen = nil;
+    }];
+}
+
+// The windows from here on have a line `head` points high at their top.
+void bloodscape_await_window(double head) {
+    @autoreleasepool {
+        for (NSWindow *win in NSApp.windows)
+            if (ours_in(win) && !objc_getAssociatedObject(win, &g_head)) objc_setAssociatedObject(win, &g_head, @(g_next_head), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        g_next_head = head;
+        watch_windows();
+    }
+}
+
+// Brings the window that pkg/ui knows as `host` to the front.
+void bloodscape_front_window(uint64_t host) {
+    @autoreleasepool {
+        for (NSWindow *win in NSApp.windows) {
+            NSView *v = ours_in(win);
+            if (!v || [[v valueForKey:@"shellHandle"] unsignedLongLongValue] != host) continue;
+            if (win.miniaturized) [win deminiaturize:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+            [win makeKeyAndOrderFront:nil];
+            return;
+        }
+    }
 }
 
 // While the person drags the window's edge, macOS stays in a loop of its own until the button is up, and nothing else of the app runs: the page
@@ -170,12 +220,7 @@ void bloodscape_take_window_edge(void) {
             [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
                 if (n.object == NSApp || n.object == g_edge.win) end_edge();
             }];
-        // The first comes before the window is on the screen. Once it is done nothing listens any more.
-        __block id seen = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidUpdateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-            if (!seen || !tighten(n.object)) return;
-            [NSNotificationCenter.defaultCenter removeObserver:seen];
-            seen = nil;
-        }];
+        watch_windows();
     });
 }
 

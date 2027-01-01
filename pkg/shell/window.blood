@@ -15,7 +15,7 @@ pub const START_H: f32 = 864.0
 /// The least the window may be.
 pub const MIN_W: f32 = 544.0
 pub const MIN_H: f32 = 280.0
-/// The page's picture among the window's textures, two for each pane, the last of which is a Peek or a Drop. Only a tab on show has one, and a Profile or Space switch leaves
+/// The page's picture among the window's textures, two for each pane, the last of which is a Peek, or a Drop in its own window. Only a tab on show has one, and a Profile or Space switch leaves
 /// the outgoing page in the slot it was in while the incoming one takes the other, so no pixels are copied.
 const PAGE_SLOTS: [u32; 6] = [1, 3, 5, 7, 9, 11]
 
@@ -24,7 +24,7 @@ const PAGE_SLOTS: [u32; 6] = [1, 3, 5, 7, 9, 11]
 pub struct HeldPage { pub slot: u32, pub w: f32, pub h: f32 }
 
 @derive(Copy, Eq)
-pub enum WindowId { Main }
+pub enum WindowId { Main, Drop { id: u64 } }
 
 pub enum Msg {
     Did(Act)
@@ -211,8 +211,10 @@ pub enum Msg {
     /// A link in a page that is the window's to open, and one that waited for its Profile.
     Link { url: str, peek: bool }
     OpenRoute { url: str, route: Route }
-    /// The Peek or Drop, and the rules for links in Settings.
+    /// The Peek, a Drop, a Drop that becomes a tab, and the rules for links in Settings.
     Over(OverMsg)
+    Drop { id: u64, what: DropMsg }
+    KeepDrop { id: u64, profile: u64, space: u64 }
     Routing(RoutingMsg)
     /// Request macOS to register Bloodscape.app as the default `http`/`https` browser.
     SetDefaultBrowser
@@ -278,8 +280,11 @@ pub struct Scene {
     pub device_name: ui.TextField = ui.TextField {}
     /// Set when `Cmd+V` or context-menu Paste targets the page; fulfilled in `Shown.turn`.
     pub pending_paste: bool = false
-    /// It is for the page of the Peek or Drop.
+    /// It is for the page of the Peek, or of this Drop, 0 for none.
     paste_over: bool = false
+    paste_drop: u64 = 0
+    /// A Drop that is to become a tab, with the Profile and the Space for it: `Shown.turn_drops`.
+    pending_keep: Option<(u64, u64, u64)> = .None
     /// How far a key scrolls the article, for `Shown.turn_reader`.
     pub reader_scroll: f32 = 0.0
     /// The article whose choices for the text are open, 0 for none: `Scene.type_open`.
@@ -418,7 +423,7 @@ fn Scene.page_rect(s: Scene) -> ui.Rect { s.pane_part(s.body()) }
 /// What the page is told of `page_rect` once the sidebar stands still. Where it begins is the layout's business, which gives the page
 /// its events from there.
 fn Scene.page_view(s: Scene) -> View {
-    if s.browser.in_over() && s.browser.over is .Some(o) { return s.over_view(o.mode) }
+    if s.browser.in_over() && s.browser.over is .Some(o) { return s.over_view(o) }
     s.view_beside(if s.sidebar { s.side_w() } else { 0.0 })
 }
 
@@ -1074,6 +1079,9 @@ fn draw_modal_keys(s: Scene, mut v: ui.View<Msg>) {
     if s.palette.open { v.key(.Char { ch: ',' }, CMD, .Settings) }
 }
 
+/// What window `id` shows.
+pub fn draw_window(id: WindowId, s: Scene, mut v: ui.View<Msg>) { match id { .Main => draw_scene(s, mut v), .Drop { id } => draw_drop(s, id, mut v) } }
+
 pub fn draw_scene(s: Scene, mut v: ui.View<Msg>) {
     // The glass is behind the window, so all of its background is a hole there, and the window's colours lie over it, thinly. One surface from
     // edge to edge: only the page's card is solid. Without glass they lie over the system's own.
@@ -1151,6 +1159,9 @@ pub fn declare_window(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
     let kind = ui.app.WindowKind.Standard { initial_size: ui.Size.new(START_W, START_H), min: .Some(ui.Size.new(MIN_W, MIN_H)), toolbar: .Unified { sidebar_w: if s.on_glass() { ALL_GLASS } else { 0.0 } }, tabbed: true }
     sh.window_with(.Main, s.title(), ui.app.WindowSpec { kind, theme: ui_theme(s.theme), capacity: NODES })
     sh.on_change({ info => .Changed(info) })
+    // Without the main window there is no app. Alone it closes by itself, which is faster.
+    if !s.browser.drops.is_empty() { sh.on_close(.Close) }
+    declare_drops(s, mut sh)
     if s.wake >= 0 { sh.fd(s.wake, .Wake) }
     if s.url_wake >= 0 { sh.fd(s.url_wake, .ExternalWake) }
     if s.handoff_fd >= 0 { sh.fd(s.handoff_fd, .ExternalWake) }
@@ -1226,6 +1237,8 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Link { url, peek } => s.open_link(url, peek, mut cmds)
         .OpenRoute { url, route } => s.open_route(url, route, mut cmds)
         .Over(m) => s.over_did(move m, mut cmds)
+        .Drop { id, what } => s.drop_did(id, move what, mut cmds)
+        .KeepDrop { id, profile, space } => s.keep_drop(id, profile, space, mut cmds)
         .Routing(m) => s.edit_routing(move m, mut cmds)
         .SetDefaultBrowser => { s.pending_default_browser = true }
         .DevicesAnswer { ask, answer } => if s.answer_prompt(ask, answer, std.perf.now_ns()) { cmds.focus(s.page_id()) }
@@ -1289,7 +1302,7 @@ pub fn update_scene(mut s: Scene, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .NewTab => { let _ = s.browser.open_tab(BLANK); s.settled(mut cmds) }
         .CloseTab { id } => s.drop_tab(id, mut cmds)
         // A Peek is what the person looks at, whatever is below it.
-        .CloseThis => if s.browser.over is .Some(o) && o.mode is .Peek { s.close_over(mut cmds) } else { s.drop_tab(s.browser.tab, mut cmds) }
+        .CloseThis => if s.has_over() { s.close_over(mut cmds) } else { s.drop_tab(s.browser.tab, mut cmds) }
         .PickTab { id } => s.show_tab(id, mut cmds)
         .PickNth { n } => s.show_tab(s.browser.nth_tab(n), mut cmds)
         .Step { forward } => s.show_tab(s.browser.next_tab(forward), mut cmds)
@@ -1695,8 +1708,8 @@ fn Scene.settled(mut s: Scene, mut cmds: ui.Cmds<Msg>) {
         if ended && !s.editing && !s.finding { s.focus_page(mut cmds) }
         return
     }
-    // A Peek was about the page before. A Drop is on its own.
-    if s.browser.over is .Some(o) && o.mode is .Peek { s.browser.drop_over() }
+    // A Peek was about the page before.
+    s.browser.drop_over()
     s.leave_bar()
     if s.browser.is_empty() { locate(mut s, mut cmds) } else { cmds.focus(s.page_id()) }
 }
@@ -1724,7 +1737,7 @@ pub linear struct Shown {
     /// The PDF on show.
     pub reader: Option<PdfReader> = .None
     /// Those of the other panes, and the pane `reader` is of: `Shown.reader_of`.
-    other_readers: [Option<PdfReader>; 3] = [.None, .None, .None]
+    other_readers: [Option<PdfReader>; 11] = [.None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None]
     reader_pane: u64 = 0
     /// The tabs as they were last written.
     saved: str = ""
@@ -1901,8 +1914,8 @@ pub fn Shown.open(move runner: ui.app.Runner<WindowId, Msg>, program: str, url: 
     Shown { runner: move runner, scene: move scene, child: move child }
 }
 
-priv fn clear_page_slot(mut runner: ui.app.Runner<WindowId, Msg>, at: u32) needs { ui.WindowHost } {
-    let _ = runner.with_window(.Main, { mut sh => if ui.ExternalSlot.new(at) is .Some(slot) { sh.clear_external(slot) } })
+priv fn clear_page_slot(mut runner: ui.app.Runner<WindowId, Msg>, id: WindowId, at: u32) needs { ui.WindowHost } {
+    let _ = runner.with_window(id, { mut sh => if ui.ExternalSlot.new(at) is .Some(slot) { sh.clear_external(slot) } })
 }
 
 /// Whether a `.Note` from the child process requires an immediate window redraw on its own.
@@ -1942,7 +1955,7 @@ priv fn Shown.save(mut w: Shown) needs { std.sys.Fs, std.sys.Random, crypto.Cryp
 /// One turn: wait for something, handle it, and pass on what came of it. False when the window is done.
 /// `took` is the scroll position and acknowledgement of a picture that went to the window in this turn.
 pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFoundation, NativeContextMenu, DefaultBrowserHost, ReaderVoiceHost, MacXattr, compositor.Metal, media.AV, Speakers, Calls, pdf.Native, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.sys.Random, crypto.Crypto, workspace.ProfileKeyHost } {
-    let open = w.runner.next(mut w.scene, declare_window, { _id, s, mut v => draw_scene(s, mut v) }, update_scene)
+    let open = w.runner.next(mut w.scene, declare_window, draw_window, update_scene)
     took = .None
     let changed = false
     // While the button is still down.
@@ -1971,7 +1984,6 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
             changed = true
         }
     }
-    if ext_activate { activate_window() }
     if std.mem.replace(mut w.scene.pending_default_browser, false) {
         let res = request_default_browser()
         w.scene.browser.say(default_browser_toast(res))
@@ -2007,6 +2019,9 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         changed = true
     }
     if w.turn_routes() { changed = true }
+    // The window of a new Drop comes to the front by itself, and is what the person wants to see then.
+    if ext_activate && !w.scene.browser.drops.any({ x => x is .Some(o) && o.win is .Some(x) && x.opens.is_none() }) { front_window(w.runner.window_handle(.Main)) }
+    if w.turn_drops() { changed = true }
     if std.mem.replace(mut w.scene.pending_profile_seed, .None) is .Some(seed_pid) {
         seed_profile_from_disk(mut w.scene, seed_pid)
     }
@@ -2073,6 +2088,7 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     let was_load = w.scene.browser.is_loading()
     let was_reading = w.scene.browser.reading()
     let was_over = w.scene.over_words()
+    let was_drops = w.scene.drop_words()
     for n in move notes {
         if note_needs_redraw(n) { changed = true }
         w.scene.browser.hear(move n)
@@ -2098,8 +2114,9 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         let clip: Option<str> = .None
         let _ = w.runner.with_window(.Main, { mut sh => clip = sh.clipboard_read() })
         let over = std.mem.replace(mut w.scene.paste_over, false)
+        let drop = std.mem.replace(mut w.scene.paste_drop, 0)
         if clip is .Some(text) && text != "" {
-            if over { w.scene.browser.at_over({ mut b => b.paste_text(text) }) } else { w.scene.browser.paste_text(text) }
+            if drop != 0 { if w.scene.browser.drop_ix(drop) is .Some(i) { w.scene.browser.at_drop(i, { mut b => b.paste_text(text) }) } } else if over { w.scene.browser.at_over({ mut b => b.paste_text(text) }) } else { w.scene.browser.paste_text(text) }
         }
     }
     if !w.scene.browser.pending_quarantine.is_empty() {
@@ -2160,12 +2177,13 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
     if w.scene.browser.gone != "" {
         w.scene.browser.unsplit()
         w.scene.browser.drop_over()
+        while !w.scene.browser.drops.is_empty() { w.scene.browser.close_drop(0) }
         w.free_panes()
         w.reader_of(w.scene.pane)
         w.scene.shown = .None
         w.scene.page_slot_live = false
         w.scene.load = LoadBar {}
-        clear_page_slot(mut w.runner, w.scene.page_slot())
+        clear_page_slot(mut w.runner, .Main, w.scene.page_slot())
         if w.child.process.status() is .Some(status) { w.scene.browser.gone = ending(status) }
         w.child.disconnect()
         w.close_pdf()
@@ -2211,6 +2229,13 @@ pub fn Shown.turn(mut w: Shown, mut took: Option<f64>) -> bool needs { CoreFound
         if w.scene.browser.in_over() && w.turn_page(mut other) { changed = true }
         w.scene.trade_over()
     }
+    w.each_drop({ mut w =>
+        let other: Option<f64> = .None
+        let id = w.scene.window()
+        if w.turn_page(mut other) { w.runner.invalidate(id) }
+    })
+    if w.scene.drop_words() != was_drops { for x in w.scene.browser.drops { if x is .Some(o) && o.win is .Some(d) { w.runner.invalidate(.Drop { id: d.id }) } } }
+    w.turn_drop_paint()
     // The article may have gone in this turn, and then the voice stops in it too.
     if w.hear_voice() { changed = true }
     if w.turn_reader() { changed = true }
@@ -2294,7 +2319,7 @@ priv fn Shown.turn_page(mut w: Shown, mut took: Option<f64>) -> bool needs { Mac
     if std.mem.replace(mut w.scene.browser.stale, false) {
         w.scene.shown = .None
         w.scene.page_slot_live = false
-        clear_page_slot(mut w.runner, w.scene.page_slot())
+        clear_page_slot(mut w.runner, w.scene.window(), w.scene.page_slot())
         if w.reader is .Some(_) && std.mem.replace(mut w.reader, .None) is .Some(r) { r.viewer.repaint(); w.reader = .Some(move r) }
         changed = true
     }
@@ -2302,7 +2327,7 @@ priv fn Shown.turn_page(mut w: Shown, mut took: Option<f64>) -> bool needs { Mac
     if w.scene.wide > 0.0 && (!w.scene.side.active || w.scene.browser.in_over()) && w.scene.browser.view != w.scene.page_view() { w.scene.browser.resize(w.scene.page_view()) }
     if std.mem.replace(mut w.scene.browser.picture, .None) is .Some(p) {
         let ok = false
-        let _ = w.runner.with_window(.Main, { mut sh =>
+        let _ = w.runner.with_window(w.scene.window(), { mut sh =>
             if ui.ExternalSlot.new(w.scene.page_slot()) is .Some(slot) { ok = sh.upload_external(slot, p.rgba, p.w, p.h, .Rgba8) }
         })
         if ok {
@@ -2334,6 +2359,7 @@ pub fn Shown.close(move w: Shown) -> bool needs { DefaultBrowserHost, ReaderVoic
     w.scene.browser.close_calls()
     w.scene.browser.unsplit()
     w.scene.browser.drop_over()
+    while !w.scene.browser.drops.is_empty() { w.scene.browser.close_drop(0) }
     w.free_panes()
     w.reader_of(w.scene.pane)
     w.scene.browser.audio.close()

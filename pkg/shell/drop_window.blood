@@ -1,0 +1,514 @@
+/// Drop: a link from another app in a small window of its own, tinted like the Profile it is for. "Open in" moves the living page into a
+/// Space, and closing the window ends it.
+///
+/// Each Drop is an `Over`, like a Peek: a page with a compositor of its own and a tab number that `workspace` knows nothing of. They wait in
+/// `Browser.drops`. When something is due in one it changes places with the Peek for a moment (`swap_drop`), and from there on everything is
+/// as with that. A window has texture slots of its own, so all Drops use those of `OVER_PANE`.
+namespace shell
+
+/// How large it is where the screen has room, and the least it may be made.
+pub const DROP_W: f32 = 960.0
+pub const DROP_H: f32 = 600.0
+priv const DROP_MIN_W: f32 = 420.0
+priv const DROP_MIN_H: f32 = 260.0
+/// The line above the page, and the frame around it. With the window's corners of 16 points that leaves 10 for the page's.
+const DROP_HEAD: f32 = 40.0
+const DROP_PAD: f32 = 6.0
+/// How far right and down of the one before the next one opens.
+const DROP_STEP: f32 = 22.0
+/// Each has a page process and a compositor, and `pkg/ui` has room for 16 windows.
+pub const MAX_DROPS: u64 = 8
+/// The pieces in the line above the page.
+priv const DROP_LINE: f32 = 28.0
+priv const PICK_W: f32 = 240.0
+priv const PICK_ROW: f32 = 34.0
+priv const PICK_LABEL: f32 = 28.0
+/// Room for the parts of the window, with a long list of Spaces.
+priv const DROP_NODES: u64 = 2_048
+
+/// The window of a Drop.
+pub struct DropWin {
+    /// Never used twice.
+    pub id: u64
+    pub w: f32 = DROP_W
+    pub h: f32 = DROP_H
+    pub scale: f32 = 1.0
+    /// Where it opens and how large, once that is known. It isn't there before.
+    pub opens: Option<ui.Rect> = .None
+    /// How many steps it is away from the place of the first one.
+    step: u64 = 0
+    /// Whether it has the keyboard, none before it is on the screen.
+    focused: Option<bool> = .None
+    /// The line of the list of Spaces that Return goes to, none while the list is closed.
+    pub pick: Option<u64> = .None
+    /// What the person has to know, in the place of the host.
+    pub note: str = ""
+    /// The pictures of its gradient and its grain that its slots have.
+    painted: Option<(Ramp, f32, f32)> = .None
+    grain: bool = false
+    /// No screen said where it has room, so the system finds a place.
+    adrift: bool = false
+}
+
+pub enum DropMsg {
+    Page(OverMsg)
+    Changed(ui.WindowInfo)
+    /// Escape: the list of Spaces first, and then the window.
+    Escape
+    /// The list of Spaces opens, and closes again.
+    Pick
+    PickStep { down: bool }
+    PickRun
+    Keep { profile: u64, space: u64 }
+    Back
+    Forward
+    Reload
+}
+
+/// What its page is told of its size.
+fn DropWin.view(w: DropWin) -> View { view_of(w.w - DROP_PAD * 2.0, w.h - DROP_PAD, DROP_HEAD, w.scale) }
+
+/// Where a Drop goes in the `area` of a screen that no bar takes, from its top left corner: in the middle, with a quarter of the room that is
+/// left above it, and `step` steps further right and down.
+pub fn drop_place(area: ui.Rect, step: u64) -> ui.Rect {
+    let (w, h) = (std.f32.min(DROP_W, area.w).floor(), std.f32.min(DROP_H, area.h).floor())
+    let far = step.to_f32() * DROP_STEP
+    let x = std.f32.min(((area.w - w) / 2.0).floor() + far, (area.w - w).floor())
+    let y = std.f32.min(((area.h - h) / 4.0).floor() + far, (area.h - h).floor())
+    ui.Rect { x: area.x + x, y: area.y + y, w, h }
+}
+
+// ---- Which one
+
+/// The place in `drops` of the one in window `id`.
+fn Browser.drop_ix(b: Browser, id: u64) -> Option<u64> { b.drops.find_index({ x => x is .Some(o) && o.win is .Some(w) && w.id == id }) }
+
+/// That of the one with the page of `tab`, and with that of `session`.
+fn Browser.drop_with(b: Browser, tab: u64) -> Option<u64> { if tab == 0 { .None } else { b.drops.find_index({ x => tab_on(x) == tab }) } }
+fn Browser.drop_says(b: Browser, session: str) -> Option<u64> { b.drops.find_index({ x => speaks_for(x, session) }) }
+
+/// Puts Drop `i` where the Peek is, and the Peek in its place. Twice, and all is as before.
+fn Browser.swap_drop(mut b: Browser, i: u64) { std.mem.swap(mut b.over, mut b.drops[i]) }
+
+/// As `Browser.at_over`, for the page of Drop `i`.
+fn Browser.at_drop(mut b: Browser, i: u64, run: (mut Browser) -> ()) {
+    b.swap_drop(i)
+    b.at_over(run)
+    b.swap_drop(i)
+}
+
+/// As `Browser.at_over`, for the card or the Drop with the page of `tab`.
+fn Browser.at_card(mut b: Browser, tab: u64, run: (mut Browser) -> ()) {
+    if b.over_other() == tab { b.at_over(run) } else if b.drop_with(tab) is .Some(i) { b.at_drop(i, run) }
+}
+
+fn Browser.with_win(mut b: Browser, i: u64, run: (mut DropWin) -> ()) {
+    let .Some(o) = std.mem.replace(mut b.drops[i], .None) else { return }
+    if std.mem.replace(mut o.win, .None) is .Some(w) {
+        run(mut w)
+        o.win = .Some(move w)
+    }
+    b.drops[i] = .Some(move o)
+}
+
+/// The window that shows the page that has its turn.
+fn Scene.window(s: Scene) -> WindowId { if s.browser.in_over() && s.browser.over is .Some(o) && o.win is .Some(w) { .Drop { id: w.id } } else { .Main } }
+
+/// Does `run` for each Drop as if its page was the one in focus.
+fn Shown.each_drop(mut w: Shown, run: (mut Shown) -> ()) {
+    for i in 0..w.scene.browser.drops.len() {
+        w.scene.browser.swap_drop(i)
+        w.scene.trade_over()
+        if w.scene.browser.in_over() { run(mut w) }
+        w.scene.trade_over()
+        w.scene.browser.swap_drop(i)
+    }
+}
+
+// ---- Opening, keeping, closing
+
+/// Opens `url` in a window of its own, with a page in the Profile of `r`, or without one when it is only `tried`.
+fn Scene.open_drop(mut s: Scene, url: str, r: Route, tried: bool, mut cmds: ui.Cmds<Msg>) {
+    // One preview is enough.
+    if s.browser.drops.find_index({ x => x is .Some(o) && o.pane.is_none() }) is .Some(i) { s.browser.close_drop(i) }
+    if s.browser.drops.len() >= MAX_DROPS && !s.browser.lay_drop_aside() { s.open_route(url, Route { mode: .Tab, ..r }, mut cmds); return }
+    s.browser.drop_ids += 1
+    let win = DropWin { id: s.browser.drop_ids, scale: s.scale, step: s.browser.free_step() }
+    if tried {
+        s.browser.drops.push(.Some(Over { profile: r.profile, space: r.space, mode: .Drop, url: url.clone(), win: .Some(move win) }))
+        return
+    }
+    s.seed_card(r.profile)
+    let (view, pane, i) = (win.view(), s.browser.free_pane(), s.browser.drops.len())
+    s.browser.drops.push(.None)
+    s.browser.swap_drop(i)
+    s.browser.open_over(url, r, view, pane, .Some(move win))
+    s.browser.swap_drop(i)
+}
+
+/// The smallest number of steps that no Drop is away by.
+priv fn Browser.free_step(b: Browser) -> u64 {
+    for n in 0..b.drops.len() { if !b.drops.any({ x => x is .Some(o) && o.win is .Some(w) && w.step == n }) { return n } }
+    b.drops.len()
+}
+
+/// A number for the page's pictures and its PDF that no other pane has, and none that is still to be freed.
+priv fn Browser.free_pane(b: Browser) -> u64 {
+    let n = OVER_PANE + 1
+    while b.drops.any({ x => x is .Some(o) && o.pane is .Some(p) && p.show.pane == n }) || b.retired.any({ p => p.show.pane == n }) { n += 1 }
+    n
+}
+
+/// Makes room for another one: the page of the oldest becomes a tab of its Space, as it is. False when that is full.
+priv fn Browser.lay_drop_aside(mut b: Browser) -> bool {
+    let .Some(o) = b.drops[0] else { return false }
+    let to = b.space_left(o.profile, o.space)
+    if to == 0 { b.close_drop(0); return true }
+    if b.keep_drop(0, to).is_none() { return false }
+    b.say("The oldest Drop is among your tabs now.")
+    true
+}
+
+/// Its page goes at once, and the window in the next turn, when nothing declares it any more.
+fn Browser.close_drop(mut b: Browser, i: u64) {
+    b.swap_drop(i)
+    b.drop_over()
+    b.swap_drop(i)
+    b.drops.retain { x => x.is_some() }
+}
+
+/// Closes the card or the Drop with the page of `tab`.
+fn Browser.close_card(mut b: Browser, tab: u64) { if b.over_other() == tab { b.drop_over() } else if b.drop_with(tab) is .Some(i) { b.close_drop(i) } }
+
+/// Makes the page of Drop `i` a warm tab of `space`, as it is. None when there is no room, and then it stays.
+priv fn Browser.keep_drop(mut b: Browser, i: u64, space: u64) -> Option<u64> {
+    b.swap_drop(i)
+    let made = b.keep_over(space)
+    b.swap_drop(i)
+    b.drops.retain { x => x.is_some() }
+    made
+}
+
+/// "Open in": Drop `id` becomes a tab of `space`. A page can't leave the cookies it was made with, so in another Profile its address is opened
+/// anew. `cmds` are the main window's.
+fn Scene.keep_drop(mut s: Scene, id: u64, profile: u64, space: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.browser.drop_ix(id) else { return }
+    let .Some(o) = s.browser.drops[i] else { return }
+    let to = s.browser.space_left(profile, space)
+    if s.browser.workspace.space_idx(to) is .Some(at) && s.browser.workspace.spaces[at].tab_count() >= workspace.MAX_TABS_PER_SPACE {
+        s.browser.with_win(i, { mut w => w.note = FULL_SPACE })
+        return
+    }
+    if o.pane.is_none() || to == 0 || profile != o.profile {
+        let url = if o.pane is .Some(p) && p.held.page.landed && p.held.page.url != "" { p.held.page.url.clone() } else { o.url.clone() }
+        s.browser.close_drop(i)
+        s.open_route(url, s.tab_route(profile, to), mut cmds)
+        return
+    }
+    let blank = s.blank_in(to)
+    if s.browser.keep_drop(i, to) is .Some(tab) { s.show_kept(to, tab, blank, mut cmds) } else { s.browser.with_win(i, { mut w => w.note = FULL_SPACE }) }
+}
+
+/// Whether the page that opened something is on the card or in a Drop. Neither has room for a second page, and says so.
+fn Browser.card_opened(mut b: Browser, opener: str) -> bool {
+    let by: fn(Option<Over>, str) -> bool = { x, opener => x is .Some(o) && o.pane is .Some(p) && (if opener == "" { o.gesture } else { opener == p.held.page.target }) }
+    if by(b.over, opener) { b.say("Open the preview in a tab to use its pop-up windows."); return true }
+    let i = b.drops.find_index({ x => by(x, opener) }) ?? return false
+    b.with_win(i, { mut w => w.note = "Open this page in a Space to use its pop-up windows." })
+    true
+}
+
+fn Scene.drop_did(mut s: Scene, id: u64, move m: DropMsg, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.browser.drop_ix(id) else { return }
+    let .Some(o) = s.browser.drops[i] else { return }
+    let .Some(w) = o.win else { return }
+    match move m {
+        .Changed(info) => {
+            let was = w.focused
+            s.browser.with_win(i, { mut w => w.w = info.w; w.h = info.h; w.scale = info.scale; w.focused = .Some(info.focused) })
+            if was == .Some(true) && !info.focused { s.browser.at_drop(i, { mut b => b.act(.Blur) }) }
+            if was.is_none() { cmds.focus(drop_page_id()) }
+        }
+        .Escape => if w.pick.is_some() { s.end_pick(i, mut cmds) } else { s.browser.close_drop(i) }
+        .Pick => {
+            if w.pick.is_some() { s.end_pick(i, mut cmds); return }
+            let here = o.space
+            let at = s.find_places("").find_index({ x => x.space == here }) ?? 0
+            s.browser.with_win(i, { mut w => w.pick = .Some(at) })
+            cmds.focus(drop_page_id())
+        }
+        .PickStep { down } => {
+            let n = s.find_places("").len()
+            if w.pick is .Some(at) && n > 0 { s.browser.with_win(i, { mut w => w.pick = .Some((at + (if down { 1 } else { n - 1 })) % n) }) }
+        }
+        .PickRun => {
+            let all = s.find_places("")
+            if w.pick is .Some(at) && at < all.len() { s.drop_did(id, .Keep { profile: all[at].profile, space: all[at].space }, mut cmds) }
+        }
+        // The main window does that: what comes of it is about its focus.
+        .Keep { profile, space } => { s.end_pick(i, mut cmds); s.pending_keep = .Some((id, profile, space)) }
+        .Back => s.browser.at_drop(i, { mut b => if b.can_back() { b.back() } })
+        .Forward => s.browser.at_drop(i, { mut b => if b.can_forward() { b.forward() } })
+        .Reload => s.browser.at_drop(i, { mut b => if b.can_reload() { b.reload(false) } })
+        .Page(x) => match move x {
+            .Close => s.browser.close_drop(i)
+            .Keep => s.drop_did(id, .Keep { profile: o.profile, space: o.space }, mut cmds)
+            .Did(a) => {
+                if a is .Press { .. } && w.note != "" { s.browser.with_win(i, { mut w => w.note = "" }) }
+                s.browser.at_drop(i, { mut b => b.act(a) })
+            }
+            .Keys(.Copy) => s.browser.at_drop(i, { mut b => b.copy_selection() })
+            .Keys(.Cut) => s.browser.at_drop(i, { mut b => b.cut_selection() })
+            .Keys(.SelectAll) => s.browser.at_drop(i, { mut b => b.select_all() })
+            .Keys(.Paste) => { s.pending_paste = true; s.paste_over = false; s.paste_drop = id }
+        }
+    }
+}
+
+priv fn Scene.end_pick(mut s: Scene, i: u64, mut cmds: ui.Cmds<Msg>) {
+    s.browser.with_win(i, { mut w => w.pick = .None })
+    cmds.focus(drop_page_id())
+}
+
+/// Letters that mean something there with Cmd.
+priv const DROP_KEYS: [u32; 5] = ['q', 'w', 'r', '[', ']']
+
+/// What a key means to the window of Drop `id`, none for one the page gets.
+fn drop_key(id: u64, key: ui.KeyIn, mods: ui.Mods, picking: bool) -> Option<Msg> {
+    if mods == NO_MODS {
+        if key is .Escape { return .Some(.Drop { id, what: .Escape }) }
+        if picking {
+            return match key {
+                .Down => .Some(.Drop { id, what: .PickStep { down: true } })
+                .Up => .Some(.Drop { id, what: .PickStep { down: false } })
+                .Enter => .Some(.Drop { id, what: .PickRun })
+                _ => .None
+            }
+        }
+    }
+    if mods != CMD { return .None }
+    match key {
+        .Char { ch: 'q' } => .Some(.Close)
+        .Char { ch: 'w' } => .Some(.Drop { id, what: .Page(.Close) })
+        .Char { ch: 'r' } => .Some(.Drop { id, what: .Reload })
+        .Char { ch: '[' } | .Left => .Some(.Drop { id, what: .Back })
+        .Char { ch: ']' } | .Right => .Some(.Drop { id, what: .Forward })
+        _ => .None
+    }
+}
+
+// ---- Drawing
+
+priv fn drop_all_id() -> ui.Id { ui.key("drop").child("all") }
+fn drop_page_id() -> ui.Id { drop_all_id().child("body").child("page") }
+fn drop_line_id() -> ui.Id { drop_all_id().child("line") }
+fn drop_list_id() -> ui.Id { ui.key("drop").child("picker").child("at").child("panel") }
+
+/// The colour that Drop `o` has: that of the window while its Space shows.
+fn Scene.drop_tint(s: Scene, o: Over) -> Tint { if s.browser.workspace.has_own_tint(o.space) { s.tint_of(o.space) } else { s.tint_of_profile(o.profile) } }
+
+/// What the window of Drop `id` shows.
+pub fn draw_drop(s: Scene, id: u64, mut v: ui.View<Msg>) {
+    let .Some(i) = s.browser.drop_ix(id) else { return }
+    let .Some(o) = s.browser.drops[i] else { return }
+    let .Some(w) = o.win else { return }
+    let t = s.drop_tint(o)
+    // Nothing blurs here but `pkg/ui` itself.
+    let c = Chrome { bed: false, frost: 1.0, ..s.chrome_with(t, w.w, w.h) }
+    let back = v.style(if s.on_glass() { ui.Style { vibrancy: true } } else { ui.Style { bg: .Some(c.bottom), gradient: .Some(ui.Gradient { from: c.top, to: c.bottom, vertical: true }) } })
+    v.stack("drop", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
+        draw_tint(s, mut v, t, w.painted.is_some(), w.w, w.h)
+        let page = ui.Rect { x: DROP_PAD, y: DROP_HEAD, w: std.f32.max(0.0, w.w - DROP_PAD * 2.0), h: std.f32.max(0.0, w.h - DROP_HEAD - DROP_PAD) }
+        if w.grain { draw_grain(s, mut v, w.w, w.h, ui.Rect { x: page.x + 10.0, y: page.y + 10.0, w: page.w - 20.0, h: page.h - 20.0 }, s.light_with(t, w.w, w.h)) }
+        // Below everything, so it only gets what nothing above it wants.
+        draw_grip(mut v, "grip", .Fill, .Fill)
+        v.col("all", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: DROP_PAD, right: DROP_PAD, bottom: DROP_PAD } }) { mut v =>
+            draw_drop_line(s, o, w, c, mut v)
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                let paper = v.style(ui.Style { bg: .Some(palette_of(s.theme).bg), radius: WINDOW_CORNER - DROP_PAD, clip_children: true })
+                if o.pane is .Some(p) { draw_over_page(s, p, id, w.pick.is_some(), paper, mut v) } else { draw_tried(s, o, page.w, paper, mut v) }
+            }
+        }
+        if w.pick is .Some(at) { draw_drop_list(s, o, w, t, c, at, mut v) }
+        v.key(.Escape, NO_MODS, .Drop { id, what: .Escape })
+        for ch in DROP_KEYS { if drop_key(id, .Char { ch }, CMD, false) is .Some(m) { v.key(.Char { ch }, CMD, move m) } }
+    }
+}
+
+/// The Space and the host, and the button that moves the page there with the arrow to the other Spaces. At its left are the window's own buttons.
+priv fn draw_drop_line(s: Scene, o: Over, w: DropWin, c: Chrome, mut v: ui.View<Msg>) {
+    let id = w.id
+    let (profile, space) = (o.profile, o.space)
+    let place = s.find_places("").find_index({ x => x.space == space })
+    let (name, icon) = if place is .Some(i) { let x = s.find_places("")[i]; (x.name.clone(), x.icon.clone()) } else { ("this Space", "layers") }
+    let room = std.f32.max(0.0, w.w - DROP_PAD * 2.0)
+    let lead = LIGHTS - DROP_PAD
+    let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let words = v.style(ui.Style { font, color: .Some(c.ink), clip_children: true })
+    let most = std.f32.max(40.0, room * 0.4 - DROP_LINE)
+    let label = one_line("Open in $name", mut v, 12.0, ui.FACE_REGULAR, most - 22.0)
+    let open_w = std.f32.min(most, v.measure_text(label, font).ceil() + 22.0)
+    let bar_w = std.f32.max(0.0, room - lead - open_w - DROP_LINE - 1.0 - DROP_PAD)
+    v.row("line", ui.Box { w: .Fill, h: .Fixed(DROP_HEAD), align: .Center }) { mut v =>
+        draw_grip(mut v, "lights", .Fixed(lead), .Fill)
+        v.row("bar", ui.Box { w: .Fixed(bar_w), h: .Fixed(DROP_LINE), align: .Center, style: v.style(ui.Style { bg: .Some(c.hover), radius: 10.0, clip_children: true }) }) { mut v =>
+            // The host is in the middle of all of it, so what is at its left is at its right too.
+            let side: f32 = if w.note == "" && w.w >= 580.0 { (bar_w / 4.0).floor() } else { 0.0 }
+            if side > 0.0 {
+                v.row("where", ui.Box { w: .Fixed(side), h: .Fill, align: .Center, pad: ui.Insets { left: 4.0 } }) { mut v =>
+                    let short = one_line(name, mut v, 12.0, ui.FACE_REGULAR, side - 40.0)
+                    v.row("space", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, gap: 5.0, pad: ui.Insets { left: 7.0, right: 7.0 }, style: v.style(ui.Style { bg: .Some(c.hover), radius: 7.0 }) }) { mut v =>
+                        draw_own_icon(mut v, "icon", icon, name, 12.0, 12.0, c.ink)
+                        v.text("name", short, words)
+                    }
+                    v.describe_label("For ${s.place_name(profile, space)}")
+                }
+            }
+            let mid = std.f32.max(0.0, bar_w - side * 2.0)
+            let text = if w.note != "" { one_line(w.note, mut v, 12.0, ui.FACE_REGULAR, mid - 16.0) } else { end_of_place(over_place(o), mut v, 12.0, ui.FACE_REGULAR, mid - 16.0) }
+            v.text_box("host", text, .Fixed(mid), .Fixed(16.0), v.style(ui.Style { font, color: .Some(c.ink), text_align: .Some(.Center), clip_children: true }))
+        }
+        v.spacer("gap", .Fixed(DROP_PAD), .Fixed(1.0))
+        v.row("open", ui.Box { w: .Fixed(open_w + DROP_LINE + 1.0), h: .Fixed(DROP_LINE), align: .Center, style: v.style(ui.Style { bg: .Some(c.active), radius: 10.0, clip_children: true }) }) { mut v =>
+            let push = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active) })
+            v.row("keep", ui.Box { w: .Fixed(open_w), h: .Fill, align: .Center, justify: .Center, style: push }) { mut v =>
+                v.on_click(.Drop { id, what: .Keep { profile, space } })
+                v.text("label", label, words)
+            }
+            v.describe_label("Open in $name")
+            v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: v.style(ui.Style { bg: .Some(c.line) }) })
+            draw_icon_button(mut v, "pick", if w.pick.is_some() { .Up } else { .Down }, DROP_LINE, DROP_LINE, c.ink, push, "Open in another Space", .Drop { id, what: .Pick }, 12.0)
+        }
+    }
+}
+
+/// How high the list of Spaces is in a window `high` points high.
+priv fn pick_height(all: [Place], several: bool, high: f32) -> f32 {
+    let heads: u64 = 0
+    for i in 0..all.len() { if several && (i == 0 || all[i - 1].profile != all[i].profile) { heads += 1 } }
+    let most = std.f32.min(420.0, std.f32.max(PICK_ROW * 2.0, high - DROP_HEAD - DROP_PAD * 2.0))
+    std.f32.min(all.len().to_f32() * PICK_ROW + heads.to_f32() * PICK_LABEL + 12.0, most)
+}
+
+/// The Spaces to open it in, by their Profiles, with the one it is for checked.
+priv fn draw_drop_list(s: Scene, o: Over, w: DropWin, t: Tint, c: Chrome, at: u64, mut v: ui.View<Msg>) {
+    let id = w.id
+    let all = s.find_places("")
+    let several = s.profile_chips().len() > 1
+    let wide = std.f32.min(PICK_W, w.w - DROP_PAD * 2.0)
+    let high = pick_height(all, several, w.h)
+    // Nobody knows what colours the page has under it.
+    let solid = std.f32.max(c.glass.a, c.needs(.None, false))
+    let glass = Chrome { glass: c.glass.with_alpha(solid), glass_low: c.glass_low.with_alpha(solid), ..c }
+    let label = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c.dim), clip_children: true })
+    let words = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.ink), clip_children: true })
+    v.stack("picker", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }) }) { mut v =>
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.Drop { id, what: .Pick })
+        v.col("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: w.w - DROP_PAD - wide, top: DROP_HEAD } }) { mut v =>
+            let panel = ui.Style { shadow_blur: 36.0, shadow_dy: 12.0, shadow_alpha: 0.27, pad: ui.Insets.all(6.0), ..sheet_glass(glass, 14.0) }
+            v.col("panel", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(panel) }) { mut v =>
+                v.describe_label("Open in another Space")
+                v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                    for i in 0..all.len() {
+                        let x = all[i]
+                        if several && (i == 0 || all[i - 1].profile != x.profile) {
+                            v.row_at("whose", x.profile, ui.Box { h: .Fixed(PICK_LABEL), align: .Center, gap: 7.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0 } }) { mut v =>
+                                let dot = s.tint_of_profile(x.profile).color.ramp(s.own_chrome())
+                                v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { radius: 4.5, border_w: 1.0, border: .Some(c.line), gradient: .Some(ui.Gradient { from: dot.ink[0].with_alpha(1.0), to: dot.ink[dot.n - 1].with_alpha(1.0), vertical: false }) }) })
+                                v.text_box("name", one_line(x.whose, mut v, 11.0, ui.FACE_REGULAR, wide - 60.0), .Fill, .Fixed(14.0), label)
+                            }
+                            v.describe_heading()
+                        }
+                        let here = x.space == o.space
+                        let row = ui.Style { bg: .Some(if i == at { c.hover } else { ui.Color.clear() }), hover_bg: .Some(c.hover), pressed_bg: .Some(c.active), radius: 8.0 }
+                        v.row_at("place", x.space, ui.Box { h: .Fixed(PICK_ROW), align: .Center, gap: 9.0, pad: ui.Insets { left: 10.0, right: 10.0 }, style: v.style(if here && i == at { picked_in(t.color, t.color.ramp(s.own_chrome()), c, row) } else { row }) }) { mut v =>
+                            v.on_click(.Drop { id, what: .Keep { profile: x.profile, space: x.space } })
+                            draw_own_icon(mut v, "icon", x.icon, x.name, 16.0, 16.0, c.ink)
+                            v.text_box("name", one_line(x.name, mut v, 13.0, ui.FACE_REGULAR, wide - 86.0), .Fill, .Fixed(18.0), words)
+                            if here { draw_symbol(mut v, "here", .Check, 14.0, ICON_SMALL, c.accent) }
+                        }
+                        v.describe_label("${x.whose} / ${x.name}")
+                        v.describe_radio(here)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What there is to read in all of them, so that they are drawn again when it has changed.
+fn Scene.drop_words(s: Scene) -> str {
+    let out = ""
+    for x in s.browser.drops { if x is .Some(o) && o.win is .Some(w) { out.push("${w.id} ${s.words_on(o)} ${w.note}\n") } }
+    out
+}
+
+/// Their windows, and the timers of their pages. Without a Drop there is neither.
+fn declare_drops(s: Scene, mut sh: ui.app.Shell<WindowId, Msg>) {
+    for x in s.browser.drops {
+        let .Some(o) = x else { continue }
+        let .Some(w) = o.win else { continue }
+        let .Some(r) = w.opens else { continue }
+        let id = w.id
+        let title = if o.pane is .Some(p) && p.held.page.title != "" { p.held.page.title.clone() } else { over_place(o) }
+        let least = ui.Size.new(std.f32.min(DROP_MIN_W, r.w), std.f32.min(DROP_MIN_H, r.h))
+        // Only macOS says where its screens are. See `declare_window` for the toolbar.
+        let at: Option<ui.app.Point> = if std.os.target() is .MacOs && !w.adrift { .Some(ui.app.Point { x: r.x, y: r.y }) } else { .None }
+        let kind = ui.app.WindowKind.Standard { initial_size: ui.Size.new(r.w, r.h), initial_origin: at, min: .Some(least), toolbar: if s.on_glass() { .Unified { sidebar_w: ALL_GLASS } } else { .None } }
+        sh.window_with(.Drop { id }, title, ui.app.WindowSpec { kind, theme: ui_theme(s.theme), capacity: DROP_NODES })
+        sh.on_change({ info => .Drop { id, what: .Changed(info) } })
+        sh.on_close(.Drop { id, what: .Page(.Close) })
+        declare_page(o, "drop$id", mut sh)
+    }
+}
+
+// ---- What needs the windows and the GPU
+
+/// Opens the windows of new Drops on the screen where the pointer is, and moves a page that is kept. True when the main window must redraw.
+fn Shown.turn_drops(mut w: Shown) -> bool needs { DefaultBrowserHost, ui.WindowHost } {
+    let changed = false
+    if std.mem.replace(mut w.scene.pending_keep, .None) is .Some((id, profile, space)) {
+        let _ = w.runner.send(mut w.scene, .Main, .KeepDrop { id, profile, space }, update_scene)
+        if w.scene.browser.drop_ix(id).is_none() { front_window(w.runner.window_handle(.Main)) } else { w.runner.invalidate(.Drop { id }) }
+        changed = true
+    }
+    for i in 0..w.scene.browser.drops.len() {
+        let .Some(o) = w.scene.browser.drops[i] else { continue }
+        let .Some(win) = o.win else { continue }
+        if win.opens.is_some() { continue }
+        let screen: Option<ui.DisplayMetrics> = .None
+        let _ = w.runner.with_window(.Main, { mut sh => screen = sh.display_at_pointer() })
+        let (r, adrift) = if screen is .Some(m) && std.os.target() is .MacOs { (from_below(m.visible_rect(), win.step), false) } else { (ui.Rect { x: 0.0, y: 0.0, w: DROP_W, h: DROP_H }, true) }
+        w.scene.browser.with_win(i, { mut x => x.opens = .Some(r); x.adrift = adrift; x.w = r.w; x.h = r.h })
+        if w.scene.on_glass() { await_window(DROP_HEAD) }
+        w.runner.wake_now()
+        changed = true
+    }
+    changed
+}
+
+/// `drop_place` on a Mac, where screens are measured from below.
+priv fn from_below(seen: ui.Rect, step: u64) -> ui.Rect {
+    let r = drop_place(ui.Rect { x: 0.0, y: 0.0, w: seen.w, h: seen.h }, step)
+    ui.Rect { x: seen.x + r.x, y: seen.y + seen.h - r.y - r.h, ..r }
+}
+
+/// Has the slots of each Drop hold the pictures of its gradient and of the grain.
+fn Shown.turn_drop_paint(mut w: Shown) needs { ui.WindowHost } {
+    for i in 0..w.scene.browser.drops.len() {
+        let .Some(o) = w.scene.browser.drops[i] else { continue }
+        let .Some(win) = o.win else { continue }
+        let id = win.id
+        if !w.runner.is_open(.Drop { id }) { continue }
+        let t = w.scene.drop_tint(o)
+        let want: Option<(Ramp, f32, f32)> = if t.color.mixed { .Some((t.color.ramp(w.scene.own_chrome()), win.w, win.h)) } else { .None }
+        let grain = w.scene.look.grain > 0.0
+        if want == win.painted && (win.grain || !grain) { continue }
+        let (had, ok) = (win.grain, true)
+        if want != win.painted && want is .Some((r, x, y)) { ok = upload(mut w.runner, .Drop { id }, PAINT_SLOT, r.pixels(x, y), PAINT_SIDE) }
+        if grain && !had { had = upload(mut w.runner, .Drop { id }, GRAIN_SLOT, grain_pixels(), GRAIN_SIDE) }
+        w.scene.browser.with_win(i, { mut x => x.painted = if ok { want } else { .None }; x.grain = had })
+        if ok { w.runner.invalidate(.Drop { id }) }
+    }
+}

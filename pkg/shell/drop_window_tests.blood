@@ -1,0 +1,361 @@
+namespace shell
+
+priv fn drop_count(s: Scene) -> u64 { s.browser.drops.len() }
+priv fn drop_id(s: Scene, i: u64) -> u64 { if i < s.browser.drops.len() && s.browser.drops[i] is .Some(o) && o.win is .Some(w) { w.id } else { 0 } }
+priv fn drop_tab(s: Scene, i: u64) -> u64 { if i < s.browser.drops.len() && s.browser.drops[i] is .Some(o) { o.tab } else { 99 } }
+priv fn drop_session(s: Scene, i: u64) -> str { if s.browser.drops[i] is .Some(o) && o.pane is .Some(p) { p.held.page.session.clone() } else { "" } }
+priv fn drop_url(s: Scene, i: u64) -> str { if s.browser.drops[i] is .Some(o) && o.pane is .Some(p) { p.held.page.url.clone() } else { "" } }
+priv fn drop_pane(s: Scene, i: u64) -> u64 { if s.browser.drops[i] is .Some(o) && o.pane is .Some(p) { p.show.pane } else { 0 } }
+priv fn drop_epoch(s: Scene, i: u64) -> u32 { if s.browser.drops[i] is .Some(o) && o.pane is .Some(p) { p.epoch } else { 0 } }
+priv fn drop_notes(s: Scene, i: u64) -> u64 { if s.browser.drops[i] is .Some(o) && o.pane is .Some(p) { p.layer_notes.len() } else { 99 } }
+priv fn drop_note(s: Scene, i: u64) -> str { if s.browser.drops[i] is .Some(o) && o.win is .Some(w) { w.note.clone() } else { "" } }
+priv fn drop_pick(s: Scene, i: u64) -> Option<u64> { if s.browser.drops[i] is .Some(o) && o.win is .Some(w) { w.pick } else { .None } }
+priv fn drop_steps(s: Scene) -> Vec<u64> { [w.step for x in s.browser.drops if x is .Some(o) && o.win is .Some(w)] }
+
+priv fn in_drop(mut s: Scene, i: u64, move what: DropMsg) { act_on(mut s, .Drop { id: drop_id(s, i), what: move what }) }
+
+/// As `serve_panes`, for the Drops too, whose windows are there then.
+priv fn serve_drops(mut s: Scene) -> u64 {
+    for i in 0..s.browser.drops.len() {
+        s.browser.swap_drop(i)
+        s.trade_over()
+        if s.browser.in_over() && std.mem.replace(mut s.browser.wants_screen, false) { s.browser.screen = no_gpu() }
+        s.trade_over()
+        s.browser.swap_drop(i)
+        s.browser.with_win(i, { mut w => w.opens = .Some(ui.Rect { x: 0.0, y: 0.0, w: w.w, h: w.h }) })
+    }
+    serve_panes(mut s)
+}
+
+/// "Open in" from Drop `i`, as `Shown.turn_drops` passes it on: in its own Space for 0. Gives what has the keyboard in the main window after it.
+priv fn keep_in(mut s: Scene, i: u64, profile: u64, space: u64) -> Option<ui.Id> {
+    in_drop(mut s, i, if space == 0 { .Page(.Keep) } else { .Keep { profile, space } })
+    let .Some((id, profile, space)) = std.mem.replace(mut s.pending_keep, .None) else { return .None }
+    focus_after(mut s, .KeepDrop { id, profile, space })
+}
+
+priv fn from_app(mut s: Scene, url: str) { act_on(mut s, .ExternalUrl { url: url.clone(), source: "Mail" }) }
+
+/// Drop `i` has a page that shows `url`, which is the `n`th page that was made.
+priv fn drop_lands(mut f: Fake, mut s: Scene, n: u64, url: str) {
+    let _ = serve_drops(mut s)
+    let _ = f.serve(mut s)
+    lands(mut s, n, url, "Page $n")
+    let _ = f.serve(mut s)
+}
+
+test "a Drop is 960 by 600 in the middle of the screen with a quarter of the rest above it, and the next ones step down and right" {
+    let area = ui.Rect { x: 0.0, y: 25.0, w: 1440.0, h: 800.0 }
+    assert drop_place(area, 0) == ui.Rect { x: 240.0, y: 75.0, w: 960.0, h: 600.0 }
+    assert drop_place(area, 1) == ui.Rect { x: 262.0, y: 97.0, w: 960.0, h: 600.0 } && drop_place(area, 3) == ui.Rect { x: 306.0, y: 141.0, w: 960.0, h: 600.0 }
+    // A small screen makes it smaller, and no step leads out of any.
+    assert drop_place(ui.Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }, 2) == ui.Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }
+    for (w, h) in [(1440.0f32, 800.0f32), (1000.0, 620.0), (640.0, 400.0), (3008.0, 1600.0)] { for n in 0u64..40 {
+        let r = drop_place(ui.Rect { x: -500.0, y: 30.0, w, h }, n)
+        assert r.x >= -500.0 && r.y >= 30.0 && r.x + r.w <= w - 500.0 && r.y + r.h <= h + 30.0
+    } }
+    // A Mac counts from below, also on a screen beside the first.
+    assert from_below(ui.Rect { x: 1440.0, y: 80.0, w: 1440.0, h: 800.0 }, 0) == ui.Rect { x: 1680.0, y: 230.0, w: 960.0, h: 600.0 }
+    assert from_below(ui.Rect { x: 1440.0, y: 80.0, w: 1440.0, h: 800.0 }, 1) == ui.Rect { x: 1702.0, y: 208.0, w: 960.0, h: 600.0 }
+}
+
+test "a link from an app opens in a window of its own, and the main one stays as it is" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    let (tab, view, epoch, rect) = (s.browser.tab, s.browser.view, s.browser.epoch, s.page_rect())
+    assert focus_after(mut s, .ExternalUrl { url: "https://news.test/a", source: "Mail" }).is_none()
+    assert drop_count(s) == 1 && s.browser.over.is_none() && s.browser.tab == tab && s.browser.order().len() == 1 && s.browser.held.is_empty() && s.senders == ["Mail"]
+    assert s.browser.workspace.tab_idx(drop_tab(s, 0)).is_none() && !s.has_over() && !s.has_glass() && s.window() == .Main
+    assert serve_drops(mut s) == 0
+    let out = f.serve(mut s)
+    // All of the window but the line at the top and the frame.
+    assert told(out, "S1", "\"url\":\"https://news.test/a\"") == 1 && told(out, "S1", "\"bloodscapeLayers\":true") == 1 && told(out, "S1", "\"width\":948,\"height\":554") == 1
+    assert out.contains("\"newWindow\":true") && told(out, "S0", "setDeviceMetricsOverride") == 0 && !out.contains("bloodscapeTrimMemory")
+    assert s.browser.view == view && s.page_rect() == rect && s.browser.epoch == epoch && s.layers_live && s.browser.page.target == "T0"
+    lands(mut s, 1, "https://news.test/a", "News")
+    assert drop_url(s, 0) == "https://news.test/a" && s.browser.page.url == "https://t0.test/" && s.title() == "Tab 0" && s.bar.value == "https://t0.test/"
+    // Its layers are its own.
+    s.browser.hear(layer_note("S1", drop_epoch(s, 0)))
+    s.browser.hear(layer_note("S1", drop_epoch(s, 0) + 7))
+    assert s.browser.layer_notes.is_empty() && drop_notes(s, 0) == 1 && drop_pane(s, 0) > OVER_PANE
+    // Nothing of it is in what is saved.
+    assert !s.browser.saved().contains("news.test")
+}
+
+test "several Drops live side by side, each with its own page, and a Peek with them" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    for (n, url) in [(1u64, "https://a.test/"), (2, "https://b.test/"), (3, "https://c.test/")] { from_app(mut s, url); drop_lands(mut f, mut s, n, url) }
+    act_on(mut s, .Link { url: "https://peek.test/", peek: true })
+    assert drop_count(s) == 3 && over_mode(s) == .Some(.Peek) && drop_steps(s) == [0, 1, 2]
+    assert drop_pane(s, 0) != drop_pane(s, 1) && drop_pane(s, 1) != drop_pane(s, 2) && drop_pane(s, 0) != drop_pane(s, 2)
+    let _ = serve_over(mut s)
+    let _ = f.serve(mut s)
+    for n in 0u64..3 { s.browser.hear(layer_note("S${n + 1}", drop_epoch(s, n))) }
+    for n in 0u64..3 { assert drop_notes(s, n) == 1 && drop_session(s, n) == "S${n + 1}" }
+    // What is done in one is done there alone.
+    in_drop(mut s, 1, .Page(.Did(.Press { x: 5.0, y: 6.0, mods: 0, button: .Left, clicks: 1 })))
+    let out = f.serve(mut s)
+    assert told(out, "S2", "Input.dispatchMouseEvent") == 1 && told(out, "S1", "Input.") == 0 && told(out, "S3", "Input.") == 0 && told(out, "S0", "Input.") == 0 && told(out, "S4", "Input.") == 0 && !s.browser.gesture
+    // The one in the middle goes, whole. The next takes its place on the screen.
+    in_drop(mut s, 1, .Escape)
+    assert told(f.serve(mut s), "T2", "Target.closeTarget") == 1 && drop_count(s) == 2 && drop_session(s, 1) == "S3" && over_mode(s) == .Some(.Peek) && s.browser.retired.len() == 1
+    from_app(mut s, "https://d.test/")
+    assert drop_steps(s) == [0, 2, 1]
+    // The page of the one that went isn't freed yet, so its pictures aren't the new one's.
+    assert drop_pane(s, 2) != s.browser.retired[0].show.pane
+}
+
+test "a Drop ends with its page and its compositor, whoever closes it, and has no timer at rest" {
+    for how in 0u64..4 {
+        let f = Fake {}
+        let s = one_pane(mut f)
+        let still = s.browser.retired.len()
+        from_app(mut s, "https://news.test/")
+        drop_lands(mut f, mut s, 1, "https://news.test/")
+        let sh = ui.app.Shell.new<WindowId, Msg>()
+        declare_window(s, mut sh)
+        // Only the clock that every window has for tabs that fall asleep.
+        assert sh.items.len() == 2 && sh.items[1].id == .Drop { id: drop_id(s, 0) } && sh.items[1].close_msg.is_some() && sh.items[0].close_msg.is_some() && sh.everies.len() == 1 && sh.ats.is_empty()
+        match how {
+            0 => in_drop(mut s, 0, .Escape)
+            1 => in_drop(mut s, 0, .Page(.Close))
+            2 => s.browser.target_gone("T1")
+            _ => { if drop_key(drop_id(s, 0), .Char { ch: 'w' }, CMD, false) is .Some(m) { act_on(mut s, move m) } }
+        }
+        let out = f.serve(mut s)
+        if how != 2 { assert told(out, "T1", "Target.closeTarget") == 1 }
+        assert told(out, "T0", "Target.closeTarget") == 0 && s.browser.order().len() == 1 && s.browser.page.target == "T0" && drop_count(s) == 0
+        assert s.browser.retired.len() == still + 1 && s.browser.retired[0].screen.is_some() && s.browser.retired[0].window != 0 && !s.browser.waits.any({ w => w.tab != s.browser.tab && w.tab != 0 })
+        let after = ui.app.Shell.new<WindowId, Msg>()
+        declare_window(s, mut after)
+        assert after.items.len() == 1 && after.items[0].close_msg.is_none() && after.everies.len() == 1 && after.ats.is_empty()
+    }
+    // Also before its page is there.
+    let f = Fake {}
+    let s = one_pane(mut f)
+    from_app(mut s, "https://news.test/")
+    in_drop(mut s, 0, .Escape)
+    let out = f.serve(mut s)
+    assert told(out, "T1", "Target.closeTarget") == 1 && !out.contains("news.test") && s.browser.creating == 0
+}
+
+test "Open in hands the living page of a Drop to a new tab, without loading it again" {
+    for ready in [true, false] {
+        let f = Fake {}
+        let s = one_pane(mut f)
+        let first = s.browser.tab
+        from_app(mut s, "https://news.test/a")
+        if ready { drop_lands(mut f, mut s, 1, "https://news.test/b") }
+        act_on(mut s, .Link { url: "https://peek.test/", peek: true })
+        assert keep_in(mut s, 0, 0, 0) == .Some(s.page_id())
+        assert drop_count(s) == 0 && s.browser.order() == [first, s.browser.tab] && s.browser.tab != first && tier(s, s.browser.tab) is .Active && tier(s, first) is .Warm && s.save_due
+        // The Peek was about the page before.
+        assert s.browser.over.is_none() && s.browser.retired.len() == 2
+        let out = f.serve(mut s)
+        assert told(out, "T1", "closeTarget") == 0 && s.browser.page.target == "T1" && s.browser.page.session == "S1"
+        if ready { assert told(out, "S1", "Page.navigate\"") == 0 && s.bar.value == "https://news.test/b" && s.title() == "Page 1" } else { assert told(out, "S1", "\"url\":\"https://news.test/a\"") == 1 }
+    }
+}
+
+test "a Drop for another Profile has its cookies from the start, and becomes a tab of any Space there as it is" {
+    for other in [false, true] {
+        let f = Fake {}
+        let (s, pid, sid) = with_work(mut f)
+        let more = s.browser.workspace.create_space(pid, "Research", "book", 0xF97316) ?? 0
+        s.browser.routes.rules = [RouteRule { domain: "*.slack.com", profile: pid, space: sid, mode: .Drop }]
+        from_app(mut s, "https://team.slack.com/x")
+        assert s.card_seeds == [pid] && s.browser.active_profile_id() != pid && s.browser.profile_of(drop_tab(s, 0)) == pid
+        let _ = serve_drops(mut s)
+        let out = f.serve(mut s)
+        assert out.contains("\"bloodscapeProfileId\":\"$pid\"") && place_in(out, "createBrowserContext") < place_in(out, "createTarget") && out.contains("\"browserContextId\":\"C")
+        lands(mut s, 1, "https://team.slack.com/x", "Slack")
+        let _ = f.serve(mut s)
+        let _ = keep_in(mut s, 0, pid, if other { more } else { sid })
+        assert s.browser.active_profile_id() == pid && s.browser.workspace.active_space_id == .Some(if other { more } else { sid }) && s.browser.order() == [s.browser.tab] && drop_count(s) == 0
+        let after = f.serve(mut s)
+        assert !after.contains("createTarget") && !after.contains("closeTarget") && s.browser.page.target == "T1"
+    }
+}
+
+test "in another Profile the address of a Drop is opened anew, and nothing of the page goes along" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    from_app(mut s, "https://news.test/a")
+    drop_lands(mut f, mut s, 1, "https://news.test/b")
+    let _ = keep_in(mut s, 0, pid, sid)
+    assert drop_count(s) == 0 && s.browser.active_profile_id() == pid && s.browser.asked == "https://news.test/b"
+    let out = f.serve(mut s)
+    assert told(out, "T1", "closeTarget") == 1 && out.contains("createBrowserContext") && s.browser.page.target == "T2"
+}
+
+test "a full Space keeps the Drop, which says so, and a ninth Drop makes a tab of the first" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    from_app(mut s, "https://news.test/a")
+    drop_lands(mut f, mut s, 1, "https://news.test/a")
+    for _ in 0..workspace.MAX_TABS_PER_SPACE { let _ = s.browser.workspace.create_tab(sid, "https://x.test/", "", false) }
+    let _ = keep_in(mut s, 0, pid, sid)
+    assert drop_count(s) == 1 && drop_note(s, 0) == FULL_SPACE && drop_session(s, 0) == "S1" && s.browser.active_profile_id() != pid
+    // The next click there takes the note away.
+    in_drop(mut s, 0, .Page(.Did(.Press { x: 5.0, y: 6.0, mods: 0, button: .Left, clicks: 1 })))
+    assert drop_note(s, 0) == ""
+    for n in 1..MAX_DROPS { from_app(mut s, "https://n$n.test/") }
+    assert drop_count(s) == MAX_DROPS && s.browser.order().len() == 1
+    from_app(mut s, "https://last.test/")
+    let order = s.browser.order()
+    assert drop_count(s) == MAX_DROPS && order.len() == 2 && tier(s, order[1]) is .Warm && s.browser.tab == order[0] && s.browser.toast != ""
+    assert s.browser.held.any({ h => h.tab == order[1] && h.page.session == "S1" })
+}
+
+test "a pop-up of a page in a Drop doesn't open, and its links for new windows open there" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    from_app(mut s, "https://news.test/")
+    drop_lands(mut f, mut s, 1, "https://news.test/")
+    in_drop(mut s, 0, .Page(.Did(.Press { x: 5.0, y: 6.0, mods: 0, button: .Left, clicks: 1 })))
+    let _ = says_link(mut s, "S1", "1https://more.test/")
+    in_drop(mut s, 0, .Page(.Did(.Release { x: 5.0, y: 6.0, mods: 0, button: .Left })))
+    assert told(f.serve(mut s), "S1", "\"url\":\"https://more.test/\"") == 1 && s.browser.pending_link.is_none()
+    hears(mut s, new_page("T9", ",\"openerId\":\"T1\""))
+    assert told(f.serve(mut s), "T9", "Target.closeTarget") == 1 && s.browser.order().len() == 1 && drop_note(s, 0) != "" && s.browser.toast == ""
+}
+
+test "its window tells the page its size and takes the keyboard once, and both follow the system's colours" {
+    let f = Fake {}
+    let s = one_pane(mut f)
+    from_app(mut s, "https://news.test/")
+    drop_lands(mut f, mut s, 1, "https://news.test/")
+    let id = drop_id(s, 0)
+    let info = ui.WindowInfo { w: 800.0, h: 500.0, scale: 2.0, focused: true }
+    assert focus_after(mut s, .Drop { id, what: .Changed(info) }) == .Some(drop_page_id()) && focus_after(mut s, .Drop { id, what: .Changed(info) }).is_none()
+    s.browser.swap_drop(0)
+    s.trade_over()
+    assert s.window() == .Drop { id } && s.page_view() == View { w: 788, h: 454, scale: 2.0 }
+    s.trade_over()
+    s.browser.swap_drop(0)
+    assert s.window() == .Main
+    let dark = s.theme is .Light
+    let _ = s.set_theme(if dark { .Dark } else { .Light })
+    let out = f.serve(mut s)
+    assert told(out, "S0", "setEmulatedMedia") == 1 && told(out, "S1", "setEmulatedMedia") == 1
+    // One that isn't there any more is no trouble.
+    in_drop(mut s, 0, .Escape)
+    act_on(mut s, .Drop { id, what: .Pick })
+    act_on(mut s, .KeepDrop { id, profile: 1, space: 1 })
+    assert drop_count(s) == 0 && s.browser.order().len() == 1
+}
+
+// ---- What it shows
+
+priv fn step_drop(mut w: ui.Scene<Msg>, s: Scene) {
+    let id = drop_id(s, 0)
+    let sh = ui.FakeShell {}
+    for _ in 0u64..3 { w.invalidate(); let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_drop(s, id, mut v) }) }
+}
+
+priv fn put_in_drop(mut w: ui.Scene<Msg>, mut s: Scene, e: ui.Input) {
+    let id = drop_id(s, 0)
+    w.input_with(mut s, e, { s, mut v => draw_drop(s, id, mut v) }, { mut s, move m, move c => update_scene(mut s, move m, mut c); move c })
+}
+
+priv fn tap_drop(mut w: ui.Scene<Msg>, mut s: Scene, id: ui.Id) -> bool {
+    step_drop(mut w, s)
+    let .Some(r) = w.rect_of(id) else { return false }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    put_in_drop(mut w, mut s, .Down { x, y })
+    put_in_drop(mut w, mut s, .Up { x, y })
+    step_drop(mut w, s)
+    true
+}
+
+test "the buttons, the list, the page and the empty part of the line each do what they are for" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    from_app(mut s, "https://news.test/")
+    drop_lands(mut f, mut s, 1, "https://news.test/")
+    let w = ui.Scene.open<Msg>(2_048, 960.0, 600.0)
+    defer w.close()
+    let (home, here) = (s.browser.active_profile_id(), s.browser.workspace.active_space_id ?? 0)
+    assert tap_drop(mut w, mut s, drop_page_id()) && w.focused() == drop_page_id()
+    let out = f.serve(mut s)
+    assert told(out, "S1", "mousePressed") == 1 && told(out, "S1", "mouseReleased") == 1 && told(out, "S0", "Input.") == 0
+    assert tap_drop(mut w, mut s, drop_line_id().child("bar")) && s.grip == 1
+    s.grip = 0
+    assert tap_drop(mut w, mut s, drop_line_id().child("open").child("pick")) && drop_pick(s, 0) == .Some(0)
+    // Beside the list a click only closes it.
+    put_in_drop(mut w, mut s, .Down { x: 100.0, y: 300.0 })
+    put_in_drop(mut w, mut s, .Up { x: 100.0, y: 300.0 })
+    assert drop_pick(s, 0).is_none() && told(f.serve(mut s), "S1", "mousePressed") == 0 && drop_count(s) == 1
+    assert tap_drop(mut w, mut s, drop_line_id().child("open").child("pick")) && tap_drop(mut w, mut s, drop_list_id().child("list").child("place").index(sid))
+    assert s.pending_keep == .Some((drop_id(s, 0), pid, sid)) && drop_pick(s, 0).is_none()
+    s.pending_keep = .None
+    assert tap_drop(mut w, mut s, drop_line_id().child("open").child("keep")) && s.pending_keep == .Some((drop_id(s, 0), home, here))
+    put_in_drop(mut w, mut s, .Key { key: .Escape })
+    assert drop_count(s) == 0
+}
+
+test "the line has the Space, the host and the button, in every width" {
+    for wide in [960.0f32, 560.0, 420.0] {
+        let f = Fake {}
+        let (s, pid, sid) = with_work(mut f)
+        s.browser.routes.rules = [RouteRule { source: "Mail", profile: pid, space: sid, mode: .Drop }]
+        from_app(mut s, "https://a.very.long.name.of.a.host.that.goes.on.and.on.for.ever.news.example/a")
+        in_drop(mut s, 0, .Changed(ui.WindowInfo { w: wide, h: 600.0, scale: 2.0, focused: true }))
+        let w = ui.Scene.open<Msg>(2_048, wide, 600.0)
+        defer w.close()
+        step_drop(mut w, s)
+        assert w.rect_of(drop_page_id()) == .Some(ui.Rect { x: 6.0, y: 40.0, w: wide - 12.0, h: 554.0 })
+        let (.Some(host), .Some(open), .Some(pick)) = (w.rect_of(drop_line_id().child("bar").child("host")), w.rect_of(drop_line_id().child("open")), w.rect_of(drop_line_id().child("open").child("pick"))) else { assert false; return }
+        assert host.x >= 80.0 && host.w > 40.0 && host.x + host.w < open.x && open.x + open.w <= wide - 5.9 && open.w <= wide * 0.4 + 2.0 && pick.w == 28.0
+        assert w.rect_of(drop_line_id().child("bar").child("where").child("space")).is_some() == (wide >= 580.0)
+        assert w.rect_of(drop_list_id()).is_none()
+    }
+}
+
+test "the arrow opens the Spaces by their Profiles with the right one checked, for the pointer and for keys" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    s.browser.routes.rules = [RouteRule { source: "Mail", profile: pid, space: sid, mode: .Drop }]
+    from_app(mut s, "https://news.test/")
+    let (id, here) = (drop_id(s, 0), s.browser.workspace.active_space_id ?? 0)
+    act_on(mut s, .Drop { id, what: .Pick })
+    assert drop_pick(s, 0) == .Some(1)
+    let w = ui.Scene.open<Msg>(2_048, 960.0, 600.0)
+    defer w.close()
+    step_drop(mut w, s)
+    let list = drop_list_id().child("list")
+    let .Some(r) = w.rect_of(drop_list_id()) else { assert false; return }
+    assert r == ui.Rect { x: 714.0, y: 40.0, w: 240.0, h: 2.0 * 34.0 + 2.0 * 28.0 + 12.0 }
+    assert w.rect_of(list.child("whose").index(pid)).is_some() && w.rect_of(list.child("place").index(sid).child("here")).is_some() && w.rect_of(list.child("place").index(here)).is_some() && w.rect_of(list.child("place").index(here).child("here")).is_none()
+    // Up, and around the end.
+    for (key, at) in [(ui.KeyIn.Up, 0u64), (.Up, 1), (.Down, 0)] {
+        let .Some(m) = drop_key(id, key, NO_MODS, true) else { assert false; return }
+        act_on(mut s, move m)
+        assert drop_pick(s, 0) == .Some(at)
+    }
+    assert drop_key(id, .Up, NO_MODS, false).is_none() && drop_key(id, .Char { ch: 't' }, CMD, false).is_none()
+    act_on(mut s, .Drop { id, what: .PickRun })
+    assert s.pending_keep == .Some((id, s.browser.active_profile_id(), here)) && drop_pick(s, 0).is_none() && drop_count(s) == 1
+    // Escape is for the list first.
+    act_on(mut s, .Drop { id, what: .Pick })
+    act_on(mut s, .Drop { id, what: .Escape })
+    assert drop_pick(s, 0).is_none() && drop_count(s) == 1
+    act_on(mut s, .Drop { id, what: .Escape })
+    assert drop_count(s) == 0
+}
+
+test "a Drop has the colour of its own Profile, whatever the main window has" {
+    let f = Fake {}
+    let (s, pid, sid) = with_work(mut f)
+    let lagoon = Tint { color: WindowColor { solid: Stop.of(.Lagoon) }, part: 60.0 }
+    let _ = s.browser.workspace.set_profile_tint(pid, encode_tint(lagoon))
+    s.browser.routes.rules = [RouteRule { source: "Mail", profile: pid, space: sid, mode: .Drop }]
+    from_app(mut s, "https://news.test/")
+    let .Some(o) = s.browser.drops[0] else { assert false; return }
+    assert s.drop_tint(o) == lagoon && s.look.worn() != lagoon
+    let ember = Tint { color: WindowColor { solid: Stop.of(.Ember) }, part: 30.0 }
+    let _ = s.browser.workspace.set_space_tint(sid, encode_tint(ember))
+    assert s.drop_tint(o) == ember
+    assert s.chrome_with(s.look.worn(), 1200.0, 864.0) == s.chrome()
+}
