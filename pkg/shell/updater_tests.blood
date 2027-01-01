@@ -1,0 +1,262 @@
+namespace shell
+
+/// The seed 01 02 … 20 makes this key. `FIXED_SIG` is what `scripts/make_appcast.py` signs `FIXED` with.
+const TEST_PUBKEY: str = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+const FIXED: str = "a release of Bloodscape"
+const FIXED_SIG: str = "VbTzh3w/0FaRZr73EFYAJW9qosSqPozxfynfOFC3B+AK4x1YzlFJRADZv4ejJVgCv8kwcLATrtCVFkPyPuhYDg=="
+const FIXED_SHA: str = "0b18c01d29095305ed0601a2e52bf71ee55043a10ee97b58f76448fce5e2613d"
+const ZIP_URL: str = "https://github.com/bitbonsai/bloodscape/releases/download/v0.1.1/Bloodscape-0.1.1-arm64.zip"
+
+priv fn test_seed() -> [u8; 32] {
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = (i + 1).to_u8() }
+    seed
+}
+
+priv fn fixed() -> Release { Release { version: "0.1.1", url: ZIP_URL, signature: FIXED_SIG, length: FIXED.len(), sha256: FIXED_SHA } }
+
+priv fn enclosure(more: str) -> str { "<enclosure url=\"$ZIP_URL\" length=\"1234\" type=\"application/octet-stream\" sparkle:edSignature=\"c2ln\" $more/>" }
+
+priv fn feed(items: str) -> str { "<?xml version=\"1.0\"?>\n<rss version=\"2.0\" xmlns:sparkle=\"http://www.andymatuschak.org/xml-namespaces/sparkle\"><channel><title>Bloodscape</title>$items</channel></rss>" }
+
+priv fn feed_item(version: str, more: str = "") -> str { "<item><title>x</title><sparkle:shortVersionString>$version</sparkle:shortVersionString>${enclosure(more)}</item>" }
+
+priv fn offered(mut s: Scene, version: str) {
+    s.updater.work = .Check
+    assert !s.hear_update(std.json.encode(UpdateReport { kind: "offer", current: "0.1.0", release: Release { version: version.clone(), ..fixed() } }))
+}
+
+test "versions compare by number, and what isn't a release is never newer" {
+    let all = ["0.1.0", "0.1.1", "0.1.2", "0.2.0", "0.10.0", "1.0.0"]
+    for i in 0..all.len() { for j in 0..all.len() { assert semver_gt(all[i], all[j]) == (i > j) } }
+    // The first release called itself 0.1.
+    assert version_of("0.1") == version_of("0.1.0") && semver_gt("0.1.1", "0.1") && !semver_gt("0.1", "0.1.0")
+    for bad in ["", "1.", ".1", "1.2.3.4", "1.2.3-beta", "v1.2.3", "+1.2.3", "1.2.x", "9999999999.0.0"] { assert version_of(bad).is_none() && !semver_gt(bad, "0.0.1") && !semver_gt("9.0.0", bad) }
+}
+
+test "an appcast is read with its versions, signatures and notes" {
+    let text = feed("<item><title>Bloodscape 0.1.1</title><sparkle:shortVersionString> 0.1.1 </sparkle:shortVersionString><description><![CDATA[<h2>New</h2><p>Tabs &amp; more</p>]]></description>${enclosure("sparkle:os=\"macos\" sparkle:arch=\"arm64\" bloodscape:sha256=\"ab\"")}</item>")
+    let .Some(all) = read_appcast(text) else { assert false; return }
+    assert all == [Release { version: "0.1.1", url: ZIP_URL, signature: "c2ln", length: 1234, sha256: "ab", notes: "New Tabs & more" }]
+    // The version may be in the enclosure, names may have no prefix, and quotes may be single ones with a > in them.
+    let .Some(other) = read_appcast(feed("<item><enclosure title='a > b' url='$ZIP_URL?a=1&amp;b=.zip'\n sparkle:shortVersionString='0.2.0' os='macos' arch='arm64' length='9' sparkle:edSignature='eA=='></enclosure></item>")) else { assert false; return }
+    assert other.len() == 1 && other[0].version == "0.2.0" && other[0].url == "$ZIP_URL?a=1&b=.zip" && other[0].length == 9
+    let long = plain_notes("é".repeat(300))
+    assert long.len() < 210 && long.ends_with("…")
+}
+
+test "releases that this app can't install are left out" {
+    let bad = [
+        feed_item("0.3.0", "sparkle:os=\"windows\""), feed_item("0.3.0", "arch=\"x86_64\""), feed_item("0.3.0-beta"), feed_item("")
+        feed_item("0.3.0").replace("https://", "http://"), feed_item("0.3.0").replace("github.com", "example.com"), feed_item("0.3.0").replace(".zip", ".dmg")
+        feed_item("0.3.0").replace("\"1234\"", "\"0\""), feed_item("0.3.0").replace("\"1234\"", "\"${MAX_ARCHIVE + 1}\""), feed_item("0.3.0").replace("\"1234\"", "\"x\"")
+        feed_item("0.3.0").replace("sparkle:edSignature=\"c2ln\"", ""), "<!-- ${feed_item("0.3.0")} -->", "<item><title>0.3.0</title></item>"
+    ]
+    for x in bad { assert read_appcast(feed(x)) is .Some(all) && all.is_empty() }
+    // The one for this Mac counts, also beside others.
+    let both = feed_item("0.3.0", "sparkle:os=\"windows\"").replace("</item>", "${enclosure("sparkle:os=\"macos\"")}</item>")
+    assert read_appcast(feed(both)) is .Some(all) && all.len() == 1
+    for none in ["", "<html><body>Sign in</body></html>", "{}"] { assert read_appcast(none).is_none() }
+    // Cut off anywhere, it is never more than it was.
+    let whole = feed(feed_item("0.3.0"))
+    for n in 0..whole.len() { if read_appcast(whole[..n]) is .Some(all) { assert all.len() <= 1 } }
+}
+
+test "only the newest release above the version that runs is offered" {
+    let .Some(all) = read_appcast(feed("${feed_item("0.1.1")}${feed_item("0.2.0")}${feed_item("0.1.9")}")) else { assert false; return }
+    assert newest_release(all, "0.1.0") is .Some(r) && r.version == "0.2.0"
+    assert newest_release(all, "0.1") is .Some(r) && r.version == "0.2.0"
+    for now in ["0.2.0", "0.2.1", "1.0.0", "what"] { assert newest_release(all, now).is_none() }
+}
+
+test "archives come over HTTPS from our own hosts, also after a redirect" {
+    for ok in [ZIP_URL, "https://bloodscape.org/a.zip", "https://objects.githubusercontent.com/a?b=c", "https://release-assets.githubusercontent.com/a"] { assert update_url_ok(ok) }
+    let bad = [
+        "http://github.com/a.zip", "HTTPS://github.com/a.zip", "https://github.com", "https://github.com:443/a.zip", "https://github.com@evil.test/a.zip", "https://evil.test/github.com/a.zip"
+        "https://github.com.evil.test/a.zip", "https://x.github.com/a.zip", "https://github.com\\@evil.test/a.zip", "https://github.com /a.zip", "https://github.com/a\n.zip", "file:///etc/passwd", "-o/tmp/x", ""
+    ]
+    for x in bad { assert !update_url_ok(x) }
+    assert next_hop("200 ") == .Some("")
+    assert next_hop("302 https://release-assets.githubusercontent.com/a?x=1") == .Some("https://release-assets.githubusercontent.com/a?x=1")
+    for x in ["302 http://github.com/a.zip", "302 https://evil.test/a.zip", "302 ", "404 ", "000 ", "", "200x"] { assert next_hop(x).is_none() }
+}
+
+test "an archive is taken only with a good signature from our key" {
+    let bytes = std.bytes.of_str(FIXED)
+    // From the Python script, and from here.
+    assert archive_trouble(bytes, fixed(), TEST_PUBKEY) == ""
+    let own = std.enc.base64_str(std.crypto.ed25519_sign_slice(test_seed(), bytes), .Standard)
+    assert own == FIXED_SIG && std.enc.hex_str(std.crypto.ed25519_public_slice(test_seed())) == TEST_PUBKEY
+    assert archive_trouble(bytes, Release { sha256: "", ..fixed() }, TEST_PUBKEY) == ""
+    // One byte of the archive, of the signature, and of the key. Without the checksum, so that the signature is what refuses.
+    let changed = std.bytes.of_str(FIXED)
+    changed[0] = 'A'
+    assert archive_trouble(changed, Release { sha256: "", ..fixed() }, TEST_PUBKEY).contains("signature")
+    assert archive_trouble(changed, fixed(), TEST_PUBKEY).contains("checksum")
+    assert archive_trouble(bytes, Release { signature: FIXED_SIG.replace("VbTz", "VbTy"), ..fixed() }, TEST_PUBKEY).contains("signature")
+    for sig in ["", "c2ln", "???"] { assert archive_trouble(bytes, Release { signature: sig.clone(), ..fixed() }, TEST_PUBKEY).contains("signature") }
+    assert archive_trouble(bytes, fixed(), TEST_PUBKEY.replace("79b5", "79b6")) != ""
+    assert archive_trouble(bytes, Release { length: 22, ..fixed() }, TEST_PUBKEY).contains("size")
+    // Without a key nothing passes.
+    for key in ["", "00", "0".repeat(64), "zz".repeat(32)] { assert archive_trouble(bytes, fixed(), key).contains("no update key") }
+}
+
+test "the window looks by itself once in 24 hours, and a test never does" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = update_state_path(Setup { data_dir: tmp.path().clone() })
+        let now: i64 = 1_800_000_000
+        assert file.ends_with("/update_state.json") && read_last_check(file) == 0 && update_due(read_last_check(file), now)
+        assert write_last_check(file, now) && read_last_check(file) == now
+        assert !update_due(read_last_check(file), now) && !update_due(read_last_check(file), now + 86_399) && update_due(read_last_check(file), now + 86_400)
+        // A clock that was wrong doesn't stop it for good, nor does a broken file.
+        assert update_due(now + 10, now)
+        std.sys.Fs.write_atomic(file, std.bytes.of_str("{\"last_check\":"))?
+        assert read_last_check(file) == 0
+        assert update_state_path(Setup {}) == "" && !write_last_check("", now)
+    }
+    let real = Setup { data_dir: "/data" }
+    assert checks_by_itself(real, .None, TEST_PUBKEY) && checks_by_itself(real, .Some("0"), TEST_PUBKEY)
+    assert !checks_by_itself(real, .Some("1"), TEST_PUBKEY) && !checks_by_itself(real, .None, "0".repeat(64))
+    assert !checks_by_itself(Setup { use_keychain: false, ..real }, .None, TEST_PUBKEY) && !checks_by_itself(Setup {}, .None, TEST_PUBKEY)
+}
+
+test "an app that can't be replaced isn't" {
+    assert app_of("/Applications/Bloodscape.app/Contents/MacOS/Bloodscape") == .Some("/Applications/Bloodscape.app")
+    for x in ["/usr/local/bin/bloodscape", "/x/Contents/MacOS/Bloodscape", "/Applications/Bloodscape.app/Contents/MacOS/blood-browser", ""] { assert app_of(x).is_none() }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = tmp.join("Bloodscape.app")?
+        assert target_trouble(app).contains("can't be written")
+        std.sys.Fs.make_dir_all(app)?
+        assert target_trouble(app) == ""
+        let moved = tmp.join("AppTranslocation/1/d/Bloodscape.app")?
+        std.sys.Fs.make_dir_all(moved)?
+        assert target_trouble(moved).contains("Move Bloodscape to Applications")
+        assert target_trouble("/System/Library/CoreServices/Finder.app").contains("can't be written")
+    }
+}
+
+test "the apps trade places, and a swap that fails leaves the old one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (app, new, old) = (tmp.join("Bloodscape.app")?, tmp.join("s/new")?, tmp.join("s/old.app")?)
+        for (dir, text) in [(app.clone(), "1"), (new.clone(), "2")] { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic("$dir/v", std.bytes.of_str(text))? }
+        // There is nothing at that place to put in.
+        assert swap_apps(app, tmp.join("s/none")?, old) == .Kept && std.sys.Fs.read_text("$app/v")? == "1" && !std.sys.Fs.exists(old)?
+        assert swap_apps(app, new, old) == .Done && std.sys.Fs.read_text("$app/v")? == "2" && std.sys.Fs.read_text("$old/v")? == "1"
+        assert swap_apps(tmp.join("none")?, new, old) == .Kept
+    }
+}
+
+test "only an app that Apple says is ours passes" {
+    let ours = "Executable=/x\nIdentifier=org.bloodscape.Bloodscape\nFormat=app bundle\nTeamIdentifier=HX4V85BM62\n"
+    assert signed_by_us(ours)
+    for x in ["", ours.replace("HX4V85BM62", "not set"), ours.replace("HX4V85BM62", "HX4V85BM62X"), ours.replace("org.bloodscape.Bloodscape", "org.bloodscape.Bloodscape.browser"), ours.replace("TeamIdentifier", "XTeamIdentifier")] { assert !signed_by_us(x) }
+}
+
+@target(os: "macos")
+test "an archive that isn't signed is never unpacked, and one with a foreign app in it is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodscape-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = tmp.join("Bloodscape.app")?
+        std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+        std.sys.Fs.write_atomic("$app/Contents/Info.plist", std.bytes.of_str("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.bloodscape.Bloodscape</string><key>CFBundleExecutable</key><string>Bloodscape</string><key>CFBundleShortVersionString</key><string>0.1.1</string></dict></plist>"))?
+        std.sys.Fs.write_atomic("$app/Contents/MacOS/Bloodscape", std.bytes.of_str("#!/bin/sh\n"))?
+        assert went_well(tool("/bin/chmod", ["755", "$app/Contents/MacOS/Bloodscape"], 10)) && app_version(app) == "0.1.1"
+        // Signed, but by nobody.
+        assert went_well(tool("/usr/bin/codesign", ["--force", "--sign", "-", app.clone()], 60))
+        let dir = tmp.join("stage")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert went_well(tool("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.clone(), "$dir/update.zip"], 60))
+        let bytes = std.sys.Fs.read("$dir/update.zip")?
+        let good = Release { version: "0.1.1", url: ZIP_URL, signature: std.enc.base64_str(std.crypto.ed25519_sign_slice(test_seed(), bytes), .Standard), length: bytes.len() }
+        assert unpack_update(dir, Release { signature: FIXED_SIG, ..good.clone() }, TEST_PUBKEY).contains("signature is wrong") && !std.sys.Fs.exists("$dir/new")?
+        assert unpack_update(dir, good, UPDATE_ED25519_PUBKEY_HEX) != "" && !std.sys.Fs.exists("$dir/new")?
+        assert unpack_update(dir, good, TEST_PUBKEY).contains("isn't signed by Bloodscape") && std.sys.Fs.exists("$dir/new/Bloodscape.app")?
+    }
+}
+
+test "the helper hears and answers on one socket" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let (fd, pid) = start_helper(["/bin/cat"])?
+        assert std.os.Libc.write(fd, b"go\n")? == 3
+        let buf: [u8; 16] = [0; 16]
+        let n: i64 = 0
+        for _ in 0..400 {
+            n = std.os.Libc.read(fd, mut buf) ?? -1
+            if n > 0 { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert n == 3 && std.bytes.eq(buf[0..3], b"go\n")
+        // It ends with our end of the socket.
+        shut(fd)
+        let st = std.sys.SpawnStatus { value: 0 }
+        assert std.sys.ProcSys.wait(pid, mut st, 0)? == pid && st.value == 0
+    }
+}
+
+test "Check for Updates is in the Command Bar and asks for a check, which nothing starts here" {
+    let s = at("https://a.example/")
+    for query in ["check for updates", "update", "upgrade"] {
+        let hits = palette_find(s.palette_items(), query)
+        assert !hits.is_empty() && hits[0].act == .CheckUpdates
+    }
+    assert !s.updater.on && !s.updater.starts && s.updater.fd < 0
+    picks(mut s, "check for updates")
+    assert !s.palette.open && s.updater.want == .Check && !s.updater.quiet && s.browser.toast.contains("Checking")
+}
+
+test "a check that nobody asked for only speaks up for an update" {
+    let s = at("https://a.example/")
+    for line in [std.json.encode(UpdateReport { kind: "latest", current: "0.1.0" }), std.json.encode(failed("Couldn't check for updates")), "", "{"] {
+        s.updater.work = .Check
+        s.updater.quiet = true
+        assert !s.hear_update(line) && s.browser.toast == "" && s.updater.offer.is_none() && s.updater.work == .Rest
+        s.updater.work = .Check
+        s.updater.quiet = false
+        assert !s.hear_update(line) && s.browser.toast != ""
+        s.browser.toast = ""
+    }
+    s.updater.quiet = true
+    offered(mut s, "0.1.1")
+    assert s.updater.offer is .Some(r) && r.version == "0.1.1" && s.has_glass()
+    // A check can't make the window end, whatever it says.
+    s.updater.work = .Check
+    assert !s.hear_update(std.json.encode(UpdateReport { kind: "ready" }))
+}
+
+test "the offer can be taken or put off, and comes back after a failure" {
+    let s = windowed()
+    offered(mut s, "0.1.1")
+    let w = ui.Scene.open<Msg>(6_144, s.wide, s.high)
+    defer w.close()
+    let row = page_id().child("update_overlay").child("update")
+    s.glass.live = true
+    step(mut w, s)
+    let (.Some(glass), .Some(bed)) = (w.rect_of(row), w.rect_of(ui.key("root").child("bed_update").child("bed"))) else { assert false; return }
+    assert as_one(glass, bed) && glass.w < s.page_rect().w
+    assert tap(mut w, mut s, row.child("later")) && s.updater.offer.is_none()
+    step(mut w, s)
+    assert w.rect_of(row).is_none()
+    offered(mut s, "0.1.1")
+    step(mut w, s)
+    assert tap(mut w, mut s, row.child("now")) && s.updater.want == .Install
+    // While it downloads there is nothing to press.
+    s.updater.want = .Rest
+    s.updater.work = .Install
+    step(mut w, s)
+    assert w.rect_of(row).is_some() && w.rect_of(row.child("now")).is_none()
+    does(mut s, .Update(.Later))
+    does(mut s, .Update(.Install))
+    does(mut s, .Update(.Check))
+    assert s.updater.offer.is_some() && s.updater.want == .Rest
+    assert !s.hear_update(std.json.encode(failed("The update's signature is wrong")))
+    assert s.browser.toast == "The update's signature is wrong" && s.updater.offer.is_some() && s.updater.work == .Rest && !s.closing
+    s.updater.work = .Install
+    assert s.hear_update(std.json.encode(UpdateReport { kind: "ready" }))
+}

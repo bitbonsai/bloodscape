@@ -1,0 +1,618 @@
+/// Updates of the installed app: "Check for Updates" in the Command Bar, and one look a day after the window opens.
+///
+/// A helper does the work, which is this program again with `UPDATE_ARG`. It asks for `appcast.xml`, or downloads, verifies and unpacks a
+/// release beside the installed app. The window hears from it through a socket, so nothing waits for it and there is no timer. A release that
+/// passed every check stays where it is until the window says "go" and has ended. Only then do the apps trade places. A helper that
+/// loses its window before that removes what it made, so the installed app is either the old one or the new one.
+///
+/// What counts is the Ed25519 signature of the archive and Apple's of the app in it. The feed itself isn't signed, so nothing it says is
+/// believed: the app inside has to have the version that was offered, or an old release could be offered as a new one.
+namespace shell
+
+/// The public half of the key that `scripts/make_appcast.py` signs with, which prints it. All zeros is no key, and then there are no updates.
+pub const UPDATE_ED25519_PUBKEY_HEX: str = "0000000000000000000000000000000000000000000000000000000000000000"
+pub const UPDATE_FEED: str = "https://bloodscape.org/appcast.xml"
+/// The helper's first argument.
+pub const UPDATE_ARG: str = "__update"
+pub const UPDATE_EVERY_SECS: i64 = 86_400
+pub const MAX_ARCHIVE: u64 = 157_286_400
+priv const MAX_FEED: u64 = 1_048_576
+/// The most the window takes from its helper.
+priv const MAX_REPORT: u64 = 65_536
+priv const MAX_NOTES: u64 = 200
+/// GitHub sends a download on to one of the last two.
+priv const UPDATE_HOSTS: [str; 4] = ["bloodscape.org", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]
+priv const MAX_HOPS: u64 = 5
+priv const APP_NAME: str = "Bloodscape.app"
+priv const APP_PROGRAM: str = "/Contents/MacOS/Bloodscape"
+priv const APP_ID: str = "org.bloodscape.Bloodscape"
+priv const APP_TEAM: str = "HX4V85BM62"
+/// The version of a program that isn't in an app.
+priv const NO_VERSION: str = "0.1.0"
+
+/// A release as the feed has it.
+@derive(Eq, std.Json)
+pub struct Release {
+    pub version: str = ""
+    pub url: str = ""
+    /// Of the archive, in Base64.
+    pub signature: str = ""
+    pub length: u64 = 0
+    /// Of the archive too, in hex, "" when the feed has none.
+    pub sha256: str = ""
+    /// The first words of the release notes.
+    pub notes: str = ""
+}
+
+// ---- Versions and addresses
+
+/// "1.2.3" as numbers. "0.1" is 0.1.0, and anything with more to it isn't a release.
+pub fn version_of(text: str) -> Option<[u64; 3]> {
+    let parts = text.split(".")
+    if parts.len() > 3 { return .None }
+    let out: [u64; 3] = [0; 3]
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if p == "" || p.len() > 9 { return .None }
+        for j in 0..p.len() { if p.byte(j) < '0' || p.byte(j) > '9' { return .None } }
+        out[i] = std.num.parse_u64(p) ?? return .None
+    }
+    .Some(out)
+}
+
+/// Whether `a` is newer than `b`. False when either isn't a version.
+pub fn semver_gt(a: str, b: str) -> bool {
+    let .Some(x) = version_of(a) else { return false }
+    let .Some(y) = version_of(b) else { return false }
+    for i in 0..3 { if x[i] != y[i] { return x[i] > y[i] } }
+    false
+}
+
+/// Whether an archive may come from `url`. The host has to be one of ours to the letter, so a user name or a port doesn't pass.
+pub fn update_url_ok(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() > 4_096 { return false }
+    for i in 0..url.len() { let b = url.byte(i); if b <= 32 || b >= 127 || b == '\\' { return false } }
+    let rest = url[8..].clone()
+    let end = rest.find("/") ?? return false
+    UPDATE_HOSTS.any({ h => h == rest[..end] })
+}
+
+// ---- The feed
+
+/// The value of attribute `name` in `tag`, which is what is between < and >.
+priv fn attr_of(tag: str, name: str) -> str {
+    let i: u64 = 0
+    let n = tag.len()
+    // The tag's own name.
+    while i < n && tag.byte(i) > 32 { i += 1 }
+    while i < n {
+        while i < n && (tag.byte(i) <= 32 || tag.byte(i) == '/') { i += 1 }
+        let from = i
+        while i < n && tag.byte(i) != '=' && tag.byte(i) > 32 { i += 1 }
+        let key = tag[from..i].clone()
+        while i < n && tag.byte(i) <= 32 { i += 1 }
+        if i >= n || tag.byte(i) != '=' { continue }
+        i += 1
+        while i < n && tag.byte(i) <= 32 { i += 1 }
+        if i >= n { return "" }
+        let quote = tag.byte(i)
+        if quote != '"' && quote != '\'' { return "" }
+        let start = i + 1
+        i = start
+        while i < n && tag.byte(i) != quote { i += 1 }
+        if i >= n { return "" }
+        if key == name { return unescaped(tag[start..i].clone()) }
+        i += 1
+    }
+    ""
+}
+
+priv fn unescaped(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// Where the tag that begins at `at` ends. A > in quotes is part of a value.
+priv fn tag_end(text: str, at: u64) -> Option<u64> {
+    let quote: u8 = 0
+    for i in at..text.len() {
+        let b = text.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } } else if b == '"' || b == '\'' { quote = b } else if b == '>' { return .Some(i) }
+    }
+    .None
+}
+
+/// Where `text` goes on after the next `end`.
+priv fn past(text: str, end: str, at: u64) -> u64 { match try text.find_from(end, at) { .Ok(i) => i + end.len(), .Err(_) => text.len() } }
+
+/// Release notes as one short line without markup.
+priv fn plain_notes(html: str) -> str {
+    let words = ""
+    let inside = false
+    for part in html.replace("<", "\0<").replace(">", ">\0").split("\0") {
+        if part.starts_with("<") { inside = !part.ends_with(">"); words.push(" "); continue }
+        if !inside { words.push(part) }
+    }
+    let line = std.text.join(unescaped(words).split_whitespace(), " ")
+    if line.len() <= MAX_NOTES { return line }
+    "${line[..line.floor_char_boundary(MAX_NOTES)].trim()}…"
+}
+
+/// What of an `<enclosure>` we can install, without the version when only the item has it.
+priv fn release_in(tag: str) -> Option<Release> {
+    let os = attr_of(tag, "sparkle:os")
+    if os == "" { os = attr_of(tag, "os") }
+    let arch = attr_of(tag, "sparkle:arch")
+    if arch == "" { arch = attr_of(tag, "arch") }
+    if !(os is "" | "macos") || !(arch is "" | "arm64") { return .None }
+    let url = attr_of(tag, "url")
+    let signature = attr_of(tag, "sparkle:edSignature")
+    let length = std.num.parse_u64(attr_of(tag, "length")) ?? return .None
+    if !update_url_ok(url) || !url.ends_with(".zip") || signature == "" || length == 0 || length > MAX_ARCHIVE { return .None }
+    .Some(Release { version: attr_of(tag, "sparkle:shortVersionString"), url, signature, length, sha256: attr_of(tag, "bloodscape:sha256") })
+}
+
+/// The releases in an appcast that this app could install, whatever their version. None when `text` isn't an appcast.
+pub fn read_appcast(text: str) -> Option<Vec<Release>> {
+    let out: Vec<Release> = []
+    let is_feed = false
+    let item: Option<Release> = .None
+    let (version, notes, words) = ("", "", "")
+    let at: u64 = 0
+    loop {
+        let lt = text.find_from("<", at) ?? break
+        words.push(unescaped(text[at..lt].clone()))
+        // Comments and the like have rules of their own for where they end.
+        if text[lt..].starts_with("<!--") { at = past(text, "-->", lt); continue }
+        if text[lt..].starts_with("<![CDATA[") {
+            let end = text.find_from("]]>", lt) ?? break
+            words.push(text[lt + 9..end])
+            at = end + 3
+            continue
+        }
+        if text[lt..].starts_with("<?") { at = past(text, "?>", lt); continue }
+        let .Some(gt) = tag_end(text, lt) else { break }
+        let tag = text[lt + 1..gt].clone()
+        at = gt + 1
+        let name = (if tag.split_whitespace().is_empty() { "" } else { tag.split_whitespace()[0].clone() })
+        if name.ends_with("/") { name = name[..name.len() - 1].clone() }
+        match name {
+            "rss" => is_feed = true
+            "item" => { item = .None; version = ""; notes = "" }
+            "enclosure" => if item.is_none() { item = release_in(tag) }
+            "/sparkle:shortVersionString" => version = words.trim().clone()
+            "/description" => notes = plain_notes(words)
+            "/item" => if std.mem.replace(mut item, .None) is .Some(r) {
+                if r.version == "" { r.version = version.clone() }
+                r.notes = notes.clone()
+                if version_of(r.version).is_some() { out.push(move r) }
+            }
+            _ => {}
+        }
+        words = ""
+    }
+    if is_feed { .Some(move out) } else { .None }
+}
+
+/// The newest of `all`, if it is newer than `current`.
+pub fn newest_release(all: [Release], current: str) -> Option<Release> {
+    let best: Option<Release> = .None
+    for r in all {
+        let than = if best is .Some(b) { b.version.clone() } else { current.clone() }
+        if semver_gt(r.version, than) { best = .Some(r.clone()) }
+    }
+    best
+}
+
+// ---- Once a day
+
+@derive(std.Json)
+priv struct UpdateState { last_check: i64 }
+
+fn update_state_path(setup: Setup) -> str { if setup.data_dir == "" { "" } else { "${setup.data_dir}/update_state.json" } }
+
+/// When the feed was last read, in Unix seconds, 0 for never.
+pub fn read_last_check(path: str) -> i64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return 0
+    let st: UpdateState = std.json.decode(text) ?? return 0
+    st.last_check
+}
+
+pub fn write_last_check(path: str, now: i64) -> bool needs { std.sys.Fs } {
+    path != "" && (try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(UpdateState { last_check: now })))).is_ok()
+}
+
+/// A time that is still to come is from a clock that was wrong.
+pub fn update_due(last: i64, now: i64) -> bool { last <= 0 || last > now || now - last >= UPDATE_EVERY_SECS }
+
+/// Whether this window may look by itself. One with a data directory of its own is a test, and never does.
+pub fn checks_by_itself(setup: Setup, no_auto: Option<str>, key: str) -> bool {
+    setup.data_dir != "" && setup.use_keychain && no_auto != .Some("1") && has_key(key)
+}
+
+// ---- Verifying
+
+priv fn has_key(hex: str) -> bool { key_of(hex).is_some() }
+
+priv fn key_of(hex: str) -> Option<[u8; 32]> {
+    let bytes = std.enc.hex_decode_vec(hex) ?? return .None
+    if bytes.len() != 32 || !bytes.any({ b => b != 0 }) { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = bytes[i] }
+    .Some(key)
+}
+
+/// Why `bytes` isn't the archive of `r` as the owner of `key` signed it, "" when it is.
+pub fn archive_trouble(bytes: [u8], r: Release, key: str) -> str {
+    let .Some(public) = key_of(key) else { return "This build has no update key" }
+    if bytes.len != r.length || bytes.len > MAX_ARCHIVE { return "The update has the wrong size" }
+    if r.sha256 != "" && std.text.lower(r.sha256) != std.enc.hex_str(std.crypto.sha256(bytes)) { return "The update is damaged: its checksum is wrong" }
+    let sig = std.enc.base64_decode_vec(std.bytes.of_str(r.signature), .Standard) ?? return "The update's signature can't be read"
+    if sig.len() != 64 || !(std.crypto.ed25519_verify_bytes(public, bytes, sig) is .Valid) { return "The update's signature is wrong" }
+    ""
+}
+
+/// The app that `program` is the window of.
+pub fn app_of(program: str) -> Option<str> {
+    if !program.ends_with(".app$APP_PROGRAM") { return .None }
+    .Some(program[..program.len() - APP_PROGRAM.len()].clone())
+}
+
+/// Why the app at `app` can't be replaced, "" when it can.
+pub fn target_trouble(app: str) -> str needs { std.os.Libc } {
+    // macOS runs an app that was never moved from a folder that is gone when the app ends.
+    if app.contains("/AppTranslocation/") { return "Move Bloodscape to Applications first, then update it" }
+    let dir = std.path.parent(app) ?? return "Couldn't find where Bloodscape is installed"
+    let name = std.path.file_name(app) ?? return "Couldn't find where Bloodscape is installed"
+    if !may(dir, ".", W_OK) || !may(dir, name, W_OK) { return "Bloodscape can't be updated: $dir can't be written to" }
+    ""
+}
+
+priv fn tool(program: str, args: [str], secs: u64) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, secs * 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) ?? return .None
+    .Some(move out)
+}
+
+priv fn went_well(out: Option<std.sys.Output>) -> bool { if out is .Some(o) { o.status is .Code { code: 0 } } else { false } }
+
+priv fn app_version(app: str) -> str needs { std.sys.Process } {
+    let out = tool("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$app/Contents/Info.plist"], 10)
+    if went_well(out) && out is .Some(o) { o.stdout.trim().clone() } else { "" }
+}
+
+/// Whether `codesign -dv` says that an app is ours.
+pub fn signed_by_us(text: str) -> bool {
+    let lines = text.lines()
+    lines.any({ l => l == "Identifier=$APP_ID" }) && lines.any({ l => l == "TeamIdentifier=$APP_TEAM" })
+}
+
+/// Why the app at `app` isn't version `version` of ours, "" when it is.
+fn bundle_trouble(app: str, version: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let st = std.sys.Fs.lstat(app) ?? return "The update has no $APP_NAME in it"
+    if !(st.kind is .Dir) { return "The update has no $APP_NAME in it" }
+    // Apple vouches for the team here. What -dv prints below is only what the signature says of itself.
+    let ours = "=anchor apple generic and identifier \"$APP_ID\" and certificate leaf[subject.OU] = \"$APP_TEAM\""
+    if !went_well(tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", ours, app.clone()], 120)) { return "The update isn't signed by Bloodscape" }
+    let said = tool("/usr/bin/codesign", ["-dv", app.clone()], 30)
+    if !went_well(said) || !(said is .Some(o) && signed_by_us(o.stderr)) { return "The update isn't signed by Bloodscape" }
+    let got = version_of(app_version(app))
+    if got.is_none() || got != version_of(version) { return "The update isn't the version it says" }
+    ""
+}
+
+// ---- The helper
+
+/// One line from the helper to the window.
+@derive(std.Json)
+pub struct UpdateReport {
+    /// "latest", "offer", "ready" or "failed".
+    pub kind: str
+    /// The version that runs, for "latest".
+    pub current: str = ""
+    pub why: str = ""
+    pub release: Release = Release {}
+}
+
+priv fn failed(why: str) -> UpdateReport { UpdateReport { kind: "failed", why: why.clone() } }
+
+/// What every request has: no `.curlrc`, only HTTPS, no patterns in the address, and an end.
+priv fn curl_args(max: u64, secs: u64) -> Vec<str> {
+    ["-q", "-sS", "-g", "--proto", "=https", "--connect-timeout", "10", "--max-time", "$secs", "--max-filesize", "$max"]
+}
+
+priv fn look_for_update(current: str) -> UpdateReport needs { std.sys.Process } {
+    let args = curl_args(MAX_FEED, 30)
+    for a in ["-f", UPDATE_FEED] { args.push(a.clone()) }
+    let out = tool("/usr/bin/curl", args, 35)
+    if !went_well(out) { return failed("Couldn't check for updates") }
+    let text = if out is .Some(o) { o.stdout.clone() } else { "" }
+    let .Some(all) = read_appcast(text) else { return failed("Couldn't read the list of updates") }
+    match newest_release(all, current) {
+        .Some(release) => UpdateReport { kind: "offer", current: current.clone(), release }
+        .None => UpdateReport { kind: "latest", current: current.clone() }
+    }
+}
+
+/// What curl said of a request: where it leads, none when that is an address we don't go to. "" is the file itself.
+pub fn next_hop(said: str) -> Option<str> {
+    let parts = said.trim().split(" ")
+    match parts[0] {
+        "200" => .Some("")
+        "301" | "302" | "303" | "307" | "308" => if parts.len() == 2 && update_url_ok(parts[1]) { .Some(parts[1].clone()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Downloads `url` to `path`. Each redirect is looked at before it is followed.
+priv fn download(url: str, path: str) -> bool needs { std.sys.Process } {
+    let at = url.clone()
+    for _ in 0..MAX_HOPS {
+        if !update_url_ok(at) { return false }
+        let args = curl_args(MAX_ARCHIVE, 1_800)
+        for a in ["-o", path.clone(), "-w", "%{http_code} %{redirect_url}", at.clone()] { args.push(a.clone()) }
+        let out = tool("/usr/bin/curl", args, 1_810)
+        if !went_well(out) { return false }
+        let .Some(to) = next_hop(if out is .Some(o) { o.stdout.clone() } else { "" }) else { return false }
+        if to == "" { return true }
+        at = to
+    }
+    false
+}
+
+/// Verifies `$dir/update.zip` and unpacks it to `$dir/new`. Nothing of it is unpacked before its signature is right.
+fn unpack_update(dir: str, r: Release, key: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let zip = "$dir/update.zip"
+    {
+        let bytes = std.sys.Fs.read_regular_bounded(zip, MAX_ARCHIVE) ?? return "The update has the wrong size"
+        let why = archive_trouble(bytes.view_of(), r, key)
+        if why != "" { return why }
+    }
+    if !went_well(tool("/usr/bin/ditto", ["-x", "-k", zip, "$dir/new"], 300)) { return "The update couldn't be unpacked" }
+    bundle_trouble("$dir/new/$APP_NAME", r.version)
+}
+
+/// Gets `r` ready in `dir`, which is beside the installed app, so that it only has to be renamed later. Says why it couldn't.
+priv fn prepare_update(dir: str, r: Release, current: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !has_key(UPDATE_ED25519_PUBKEY_HEX) { return "This build has no update key" }
+    if !semver_gt(r.version, current) { return "Bloodscape $current is up to date" }
+    (try std.sys.Fs.create_dir_mode(dir, 448)).ok() ?? return "Couldn't make a folder for the update"
+    if !download(r.url, "$dir/update.zip") { return "Couldn't download the update" }
+    unpack_update(dir, r, UPDATE_ED25519_PUBKEY_HEX)
+}
+
+@derive(Eq, Show)
+pub enum Swapped {
+    Done
+    /// The old app is where it was.
+    Kept
+    /// There is no app in its place. The old one is at the backup's.
+    Lost
+}
+
+/// Puts the app at `new` in the place of `app`, which goes to `old`.
+pub fn swap_apps(app: str, new: str, old: str) -> Swapped needs { std.sys.Fs } {
+    if (try std.sys.Fs.rename(app, old)).is_err() { return .Kept }
+    if (try std.sys.Fs.rename(new, app)).is_ok() { return .Done }
+    if (try std.sys.Fs.rename(old, app)).is_ok() { .Kept } else { .Lost }
+}
+
+priv fn report(r: UpdateReport) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out("${std.json.encode(r)}\n")).is_ok() }
+
+/// Installs `r` over `app` once window `pid` wants it and has ended.
+priv fn install_update(app: str, r: Release, pid: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let why = target_trouble(app)
+    if why != "" { let _ = report(failed(why)); return 1 }
+    let dir = "${std.path.parent(app) ?? ""}/.bloodscape-update-${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}"
+    let trouble = prepare_update(dir, r, app_version(app))
+    let told = report(if trouble == "" { UpdateReport { kind: "ready" } } else { failed(trouble) })
+    // The window answers only what is ready. Its end of the socket closes when it ends, however it does.
+    let heard = std.bytes.Bytes.new()
+    if told && trouble == "" { while (std.sys.Stdio.read_in(mut heard) ?? 0) > 0 {} }
+    if (heard.to_str() ?? "") != "go\n" { let _ = try std.sys.Fs.remove_tree(dir); return 1 }
+    // Its files are closed by now, so this is only for macOS to see that it is gone.
+    for _ in 0..100 {
+        if (try std.sys.Process.kill(pid, 0)).is_err() { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let done = swap_apps(app, "$dir/new/$APP_NAME", "$dir/old.app")
+    if done is .Lost { return 1 }
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = tool("/usr/bin/open", ["-a", app.clone()], 30)
+    if done is .Done { 0 } else { 1 }
+}
+
+/// This program as the helper: `check`, or `install PID RELEASE`.
+pub fn run_updater(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    std.sys.Process.ignore_sigpipe()
+    if !(std.os.target() is .MacOs) || args.is_empty() { return 2 }
+    let .Some(app) = app_of(std.os.self_path() ?? "") else { return 2 }
+    if args[0] == "check" && args.len() == 1 {
+        let current = app_version(app)
+        return if report(look_for_update(if version_of(current).is_some() { current } else { NO_VERSION })) { 0 } else { 1 }
+    }
+    if args[0] != "install" || args.len() != 3 { return 2 }
+    let pid = std.num.parse_u64(args[1]) ?? return 2
+    let r: Release = std.json.decode(args[2]) ?? return 2
+    install_update(app, r, pid)
+}
+
+// ---- The window's side
+
+pub enum UpdateMsg { Check, Install, Later }
+
+@derive(Copy, Eq)
+pub enum UpdateWork { Rest, Check, Install }
+
+pub struct UpdaterState {
+    /// Only the real window sets it. In tests and the probe nothing starts a helper.
+    pub on: bool = false
+    /// The look of this start is still to come.
+    pub starts: bool = false
+    /// What `Shown.turn_updates` has to start, and what the helper does now.
+    pub want: UpdateWork = .Rest
+    pub work: UpdateWork = .Rest
+    /// Nobody asked for the check, so only an update is worth a word.
+    pub quiet: bool = false
+    pub offer: Option<Release> = .None
+    /// Our end of the helper's socket, -1 without one.
+    pub fd: i32 = -1
+    pid: i32 = 0
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Scene.update_did(mut s: Scene, move m: UpdateMsg) {
+    match move m {
+        .Later => if !(s.updater.work is .Install) { s.updater.offer = .None }
+        .Install => if s.updater.offer.is_some() && !(s.updater.work is .Install) { s.updater.want = .Install }
+        .Check => {
+            if s.updater.work is .Install { s.browser.say("An update is on its way"); return }
+            s.updater.quiet = false
+            if s.updater.work is .Rest { s.updater.want = .Check }
+            s.browser.say("Checking for updates…")
+        }
+    }
+}
+
+/// What the helper said. True when a release is ready and the window should end for it.
+pub fn Scene.hear_update(mut s: Scene, line: str) -> bool {
+    let was = s.updater.work
+    let r: UpdateReport = std.json.decode(line) ?? failed(if was is .Install { "The update stopped early" } else { "Couldn't check for updates" })
+    s.updater.work = .Rest
+    if was is .Install && r.kind == "ready" { return true }
+    if was is .Check && r.kind == "offer" { s.updater.offer = .Some(r.release.clone()); s.browser.toast = ""; return false }
+    if was is .Check && s.updater.quiet { return false }
+    s.browser.say(if r.kind == "latest" { "Bloodscape ${r.current} is up to date" } else if r.why != "" { r.why.clone() } else { "Couldn't update Bloodscape" })
+    false
+}
+
+/// Starts `argv` with a socket as its input and output: our end of it, and the process.
+priv fn start_helper(argv: Vec<str>) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let (a, b) = std.os.unix_pair()?
+    let (ours, theirs) = (std.os.into_raw(move a), std.os.into_raw(move b))
+    defer shut(theirs)
+    errdefer shut(ours)
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let rc = std.sys.ProcSys.actions_init(mut actions)
+    if rc != 0 { fail std.os.Errno { code: rc } }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    rc = std.sys.ProcSys.attrs_init(mut attrs)
+    if rc != 0 { fail std.os.Errno { code: rc } }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    // POSIX_SPAWN_SETPGROUP, so that it outlives us in a terminal too. On macOS also POSIX_SPAWN_CLOEXEC_DEFAULT: it gets no other
+    // descriptor of ours, such as the lock that the next window needs.
+    let flags: i16 = if std.os.target() is .MacOs { 0x4002 } else { 2 }
+    rc = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+    if rc == 0 { rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0) }
+    for fd in 0..2 { if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, theirs, fd.to_i32()) } }
+    if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    if rc == 0 { rc = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, std.sys.inherited_env())? }
+    if rc != 0 { fail std.os.Errno { code: rc } }
+    std.os.fcntl_nonblocking(ours, true)?
+    (ours, pid.value)
+}
+
+/// Starts what is due, and hears the helper. True when the window must redraw.
+fn Shown.turn_updates(mut w: Shown) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+    if !w.scene.updater.starts && w.scene.updater.want is .Rest && w.scene.updater.fd < 0 && w.scene.updater.pid == 0 { return false }
+    let file = update_state_path(w.scene.setup)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if std.mem.replace(mut w.scene.updater.starts, false) && checks_by_itself(w.scene.setup, std.sys.Env.var("BLOODSCAPE_NO_AUTO_UPDATE"), UPDATE_ED25519_PUBKEY_HEX) &&
+        app_of(std.os.self_path() ?? "").is_some() && update_due(read_last_check(file), now) {
+        w.scene.updater.quiet = true
+        w.scene.updater.want = .Check
+    }
+    // It ends right after its last word. Whatever wakes the window next collects it.
+    if w.scene.updater.pid != 0 && w.scene.updater.fd < 0 {
+        let st = std.sys.SpawnStatus { value: 0 }
+        if (std.sys.ProcSys.wait(w.scene.updater.pid, mut st, std.sys.WNOHANG) ?? -1) != 0 { w.scene.updater.pid = 0 }
+    }
+    if !(w.scene.updater.want is .Rest) && w.scene.updater.work is .Rest {
+        let want = std.mem.replace(mut w.scene.updater.want, .Rest)
+        let own = std.os.self_path() ?? ""
+        let why = if !w.scene.updater.on || app_of(own).is_none() { "Only the installed Bloodscape app can update itself" } else if !has_key(UPDATE_ED25519_PUBKEY_HEX) { "This build has no update key" } else { "" }
+        if why != "" { w.scene.browser.say(why); return true }
+        let argv: Vec<str> = [own.clone(), UPDATE_ARG, "check"]
+        if want is .Install && w.scene.updater.offer is .Some(r) { argv = [own, UPDATE_ARG, "install", "${std.os.current_pid()}", std.json.encode(r)] }
+        let (fd, pid) = start_helper(argv) catch { std.os.Errno { .. } => { w.scene.browser.say("Couldn't start the updater"); return true } }
+        w.scene.updater.fd = fd
+        w.scene.updater.pid = pid
+        w.scene.updater.work = want
+        w.scene.updater.heard.clear()
+        return true
+    }
+    if w.scene.updater.fd < 0 { return false }
+    let buf: [u8; 4096] = [0; 4096]
+    let over = false
+    loop {
+        let n = std.os.Libc.read(w.scene.updater.fd, mut buf) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; over = code != std.os.EAGAIN; break } }
+        if n <= 0 { over = true; break }
+        w.scene.updater.heard.push_bytes(buf[0..n.to_u64()])
+        if w.scene.updater.heard.len() > MAX_REPORT { over = true; break }
+    }
+    let text = w.scene.updater.heard.to_str() ?? ""
+    if !over && !text.ends_with("\n") { return false }
+    let checked = w.scene.updater.work is .Check
+    if w.scene.hear_update(text) {
+        // This end stays open until we are gone, which is what the helper waits for.
+        if (std.os.Libc.write(w.scene.updater.fd, b"go\n") ?? 0) == 3 { w.scene.closing = true; return true }
+        w.scene.browser.say("The update stopped early")
+    }
+    if checked && (text.contains("\"kind\":\"offer\"") || text.contains("\"kind\":\"latest\"")) { let _ = write_last_check(file, now) }
+    shut(w.scene.updater.fd)
+    w.scene.updater.fd = -1
+    true
+}
+
+// ---- The offer
+
+const UPDATE_NOW_W: f32 = 126.0
+const UPDATE_LATER_W: f32 = 54.0
+const UPDATE_GAP: f32 = 8.0
+
+/// What the offer says, as much of it as the pane has room for, and how wide the offer is.
+priv fn update_words(s: Scene, r: Release, mut v: ui.View<Msg>) -> (str, f32) {
+    let busy = s.updater.work is .Install
+    let more = if busy { 0.0 } else { UPDATE_NOW_W + UPDATE_LATER_W + UPDATE_GAP * 2.0 }
+    let area = s.page_rect()
+    let over = s.drawer_over(area)
+    let room = std.f32.max(40.0, area.w - over.left - over.right - more - TOAST_PAD * 2.0 - 16.0)
+    let words = one_line(if busy { "Downloading Bloodscape ${r.version}…" } else { "Bloodscape ${r.version} available" }, mut v, 13.0, ui.FACE_REGULAR, room)
+    (words, toast_width(mut v, words) + more)
+}
+
+/// How far above the foot of the page it is: the other toasts come first.
+priv fn update_up(s: Scene) -> f32 {
+    let line = TOAST_H + 8.0
+    (if s.browser.toast != "" { line } else { 0.0 }) + (if s.browser.active_download.is_some() { line } else { 0.0 })
+}
+
+fn draw_update_bed(s: Scene, c: Chrome, mut v: ui.View<Msg>) {
+    let .Some(r) = s.updater.offer else { return }
+    let (_, w) = update_words(s, r, mut v)
+    draw_bed(s, mut v, "bed_update", s.toast_rect(w, update_up(s)), round(s.look.round(.Toast)), .Some(c.clone()))
+}
+
+fn draw_update_offer(s: Scene, over: ui.Insets, mut v: ui.View<Msg>) {
+    let .Some(r) = s.updater.offer else { return }
+    let c = s.sheet_chrome(false)
+    let (words, w) = update_words(s, r, mut v)
+    let text = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.ink) })
+    let strong = ui.Color.mix_srgb(c.primary, c.primary_ink, 0.14)
+    let now = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), color: .Some(c.primary_ink), bg: .Some(c.primary), hover_bg: .Some(strong), pressed_bg: .Some(strong), radius: c.button })
+    let later = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(c.dim), hover_color: .Some(c.ink), bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), radius: c.button })
+    v.col("update_overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: over.bottom + TOAST_GAP + update_up(s), ..over } }) { mut v =>
+        v.row("update", ui.Box { w: .Fixed(w), h: .Fixed(TOAST_H), align: .Center, justify: .Center, gap: UPDATE_GAP, style: v.style(toast_glass(c, s.look.round(.Toast))) }) { mut v =>
+            v.text("words", words, text)
+            v.describe_label(if r.notes == "" { words } else { "$words. ${r.notes}" })
+            if !(s.updater.work is .Install) {
+                v.button_box("now", "Update & Restart", .Fixed(UPDATE_NOW_W), .Fixed(26.0), now, .Update(.Install))
+                v.button_box("later", "Later", .Fixed(UPDATE_LATER_W), .Fixed(26.0), later, .Update(.Later))
+            }
+        }
+    }
+}
