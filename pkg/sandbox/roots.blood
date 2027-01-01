@@ -1,9 +1,14 @@
 /// The machine's trusted certificates for processes that may not ask macOS for them.
 ///
 /// Asking takes the Keychain services, which a network process must not reach, and about 130 ms. So the
-/// parent asks once, on a thread, when the first network process wants them. Three descriptors are handed
-/// down: a pipe to ask, a pipe whose end of file says the answer is there, and the answer, read-only,
-/// in a file that has no name any more. Nothing a network process does with them changes what another reads.
+/// parent asks once, on a thread, when the first network process wants them, or a moment after the start.
+/// Three descriptors are handed down: a pipe to ask, a pipe whose end of file says the answer is there, and
+/// the answer, read-only, in a file that has no name any more. Nothing a network process does with them
+/// changes what another reads.
+///
+/// The answer is kept for the next start, in the user's temporary folder. No locked process can write there,
+/// and the helper that indexes fonts can't either. It counts only while every file that macOS keeps trust in
+/// is the same one, unchanged (`trust_key`), and for a day at most. Whatever is odd about it, macOS is asked.
 namespace sandbox
 
 /// Where the parent keeps the children's ends, so that whoever starts a process needs no more state.
@@ -101,7 +106,8 @@ priv fn private_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys 
 @derive(Copy)
 priv struct Desk { asked: i32, gate: i32, file: i32 }
 
-priv fn open_desk(folder: str) -> Option<Desk> needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs } {
+/// With it, whose files this process makes.
+priv fn open_desk(folder: str) -> Option<(Desk, Option<u32>)> needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs } {
     let (nonce, stamp) = std.sys.Fs.temp_seed("bloodscape-roots")
     let path = std.os.temp_name(folder, "bloodscape-roots", nonce, stamp)
     let file = std.sys.Fs.open(path, .CreateNew) ?? return .None
@@ -112,6 +118,7 @@ priv fn open_desk(folder: str) -> Option<Desk> needs { std.os.Libc, std.sys.Proc
     } }
     // From here on only descriptors lead to it.
     let gone = (try std.sys.Fs.remove(path)).is_ok()
+    let uid = owner(file)
     let answer = std.os.into_raw(move file)
     if !keep(std.os.into_raw(move reader), KEEP + 2) || !gone { return .None }
     let ask = private_pipe() ?? return .None
@@ -119,34 +126,152 @@ priv fn open_desk(folder: str) -> Option<Desk> needs { std.os.Libc, std.sys.Proc
     // A process that asks more often than anybody listens must not hang on it.
     std.os.fcntl_nonblocking(ask.write, true) ?? return .None
     if !keep(ask.write, KEEP) || !keep(gate.read, KEEP + 1) { return .None }
-    .Some(Desk { asked: ask.read, gate: gate.write, file: answer })
+    .Some((Desk { asked: ask.read, gate: gate.write, file: answer }, uid))
 }
 
-/// The parent's thread: wait until somebody asks, then ask macOS once.
-priv fn attend(d: Desk, done: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.TlsRoots } {
-    if wait_byte(d.asked) && !done.load(.Acquire) {
+// ---- The answer of an earlier start
+
+priv const KEPT: str = "bloodscape-roots.cache"
+priv const KEPT_MAGIC: u32 = 0x5254_4b31
+/// The mark, when macOS was asked, and the key.
+priv const KEPT_HEAD: u64 = 44
+/// Some 150 certificates take 200 KB.
+priv const KEPT_MAX: u64 = 8_388_608
+/// For what `trust_key` may not know of.
+priv const KEPT_NS: i64 = 86_400_000_000_000
+/// A start that is this old is no short command's, so the certificates will be wanted.
+priv const SOON_MS: i32 = 250
+
+/// One file as text: another file, or a change to it, gives another text. `None` when that can't be said.
+priv fn file_mark(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        // What a link leads to could change unseen.
+        .Ok(s) => if s.kind is .Symlink { .None } else { .Some("$path ${s.dev} ${s.inode} ${s.len} ${s.mode} ${s.modified.ns} ${s.changed.ns}\n") }
+        .Err(e) => if e.kind is .NotFound { .Some("$path -\n") } else { .None }
+    }
+}
+
+/// What the answer depends on: the certificates that come with macOS, those in the user's and the machine's
+/// keychains, and the settings that trust or refuse one. macOS 26 has the settings in a folder of `trustd`, where
+/// their state can be seen but not their text; before, they were in /Library. `None`: nothing may be kept.
+priv fn trust_key(home: str, uid: u32) -> Option<[u8; 32]> needs { std.sys.Fs, Os } {
+    if !(std.os.target() is .MacOs) || !nameable(home) { return .None }
+    let raw = [0u8; 16]
+    if Os.mbr_uid_to_uuid(uid, mut raw) != 0 { return .None }
+    let hex = std.text.ascii_upper_str(std.enc.hex_str(raw))
+    let id = "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..]}"
+    let paths: Vec<str> = [
+        "/System/Library/CoreServices/SystemVersion.plist"
+        "/System/Library/Keychains/SystemRootCertificates.keychain"
+        "/System/Library/Keychains/SystemTrustSettings.plist"
+        "/System/Library/Security/Certificates.bundle/Contents/Resources/AssetVersion.plist"
+        "/System/Library/AssetsV2/com_apple_MobileAsset_PKITrustStore/purpose_auto"
+        "/private/var/protected/trustd/private"
+        "/private/var/protected/trustd/private/Admin.plist"
+        "/private/var/protected/trustd/private/$id/TrustSettings.plist"
+        "/Library/Security/Trust Settings"
+        "/Library/Security/Trust Settings/Admin.plist"
+        "/Library/Security/Trust Settings/$id.plist"
+        "/Library/Keychains/System.keychain"
+        "/Library/Preferences/com.apple.security.plist"
+        "$home/Library/Preferences/com.apple.security.plist"
+    ]
+    let folder = "$home/Library/Keychains"
+    match try std.sys.Fs.list(folder) {
+        .Ok(entries) => for e in entries { if e.name.ends_with(".keychain-db") || e.name.ends_with(".keychain") { paths.push("$folder/${e.name}") } }
+        .Err(e) => if !(e.kind is .NotFound) { return .None }
+    }
+    let text = "$uid\n"
+    for p in paths { text.push(file_mark(p) ?? return .None) }
+    .Some(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+/// An answer as it is kept: the mark, when it was given, the key, the answer, and a sum over all that.
+priv fn seal_kept(answer: [u8], key: [u8; 32], now: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(KEPT_MAGIC)
+    b.push_u64_le(now.to_u64())
+    b.push_bytes(key)
+    b.push_bytes(answer)
+    let sum = std.crypto.sha256(b.view_range(0, b.len()))
+    b.push_bytes(sum)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The answer in `b`, if it is whole, holds certificates, and was given for `key` within the last day.
+priv fn open_kept(b: [u8], key: [u8; 32], now: i64) -> Option<Vec<u8>> {
+    if b.len() < KEPT_HEAD + 32 || std.bytes.load_u32_le(b, 0) != KEPT_MAGIC || now < 0 { return .None }
+    let made = std.bytes.load_u64_le(b, 4)
+    let end = b.len() - 32
+    if made > now.to_u64() || now.to_u64() - made >= KEPT_NS.to_u64() { return .None }
+    if !std.bytes.eq(b[12..KEPT_HEAD], key) || !std.bytes.eq(b[end..], std.crypto.sha256(b[..end])) { return .None }
+    let answer = std.slice.to_vec(b[KEPT_HEAD..end])
+    if unpack(answer) is .Some(.Der { certs, .. }) && !certs.is_empty() { .Some(move answer) } else { .None }
+}
+
+/// The file must be this user's alone: no link, one name, and nobody else may read or write it.
+priv fn read_kept(path: str, uid: u32, key: [u8; 32], now: i64) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let s = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(s.kind is .File) || s.nlink != 1 || (s.mode & 0o777) != 0o600 || owner(fd) != .Some(uid) { return .None }
+    let all = std.sys.Fs.read_regular_bounded_fd(fd, KEPT_MAX) ?? return .None
+    open_kept(all.view_range(0, all.len()), key, now)
+}
+
+/// Put a new file in the place of the old one. When that fails, the next start asks macOS.
+priv fn write_kept(path: str, answer: [u8], key: [u8; 32], now: i64) needs { std.sys.Fs } {
+    let f = std.sys.AtomicFile.create(path, 0o600) ?? return
+    f.write_all(seal_kept(answer, key, now)) catch { std.sys.IoError { .. } => { f.abort(); return } }
+    f.commit() ?? ()
+}
+
+priv fn owner(fd: std.os.Fd) -> Option<u32> needs { std.os.Libc } { .Some(std.sys.stat_uid(fd.fstat() ?? return .None)) }
+
+// ---- The parent's thread
+
+/// Hand the answer of an earlier start down. Or wait until somebody asks, but not for long, then ask macOS once.
+priv fn attend(d: Desk, path: str, home: str, uid: Option<u32>, done: std.sync.Atomic<bool>)
+    needs { std.os.Libc, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, Os } {
+    // Before macOS is asked: a change in the meantime makes the answer one for a key that is over.
+    let key: Option<[u8; 32]> = if uid is .Some(u) { trust_key(home, u) } else { .None }
+    let now = std.sys.Clock.wall().ns
+    let kept: Option<Vec<u8>> = if uid is .Some(u) && key is .Some(k) { read_kept(path, u, k, now) } else { .None }
+    let fresh: Vec<u8> = []
+    if kept is .Some(answer) { let _ = put_all(d.file, answer) } else if wait_asked(d.asked) && !done.load(.Acquire) {
         // When this fails the file stays empty, and network processes trust nobody.
         let source: Option<std.sys.RootSource> = (try std.sys.TlsRoots.system_roots()).ok()
         if move source is .Some(roots) {
             match move roots {
-                .Der { certs, ca_only, denied } => { let _ = put_all(d.file, pack(certs, denied, ca_only)) }
+                .Der { certs, ca_only, denied } => { fresh = pack(certs, denied, ca_only); let _ = put_all(d.file, fresh) }
                 .Pem { .. } => {}
             }
         }
     }
     std.sys.close_raw(d.file)
     std.sys.close_raw(d.gate)
+    // Nobody waits for this.
+    if !fresh.is_empty() && key is .Some(k) { write_kept(path, fresh, k, now) }
+}
+
+/// Until somebody asks or `SOON_MS` are over. False when nobody can ask any more.
+priv fn wait_asked(fd: i32) -> bool needs { std.os.Libc } {
+    let bell = std.os.poll_batch(fd, std.os.POLLIN)
+    if (std.os.Libc.poll(mut bell, std.ffi.CNfds.from_u64(1), SOON_MS) ?? 1) == 0 { return true }
+    wait_byte(fd)
 }
 
 /// Run `body`, a parent of network processes, with the certificates at hand for them. `None`, without
-/// running it, when the descriptors can't be prepared. `folder` holds a file for a moment.
+/// running it, when the descriptors can't be prepared. `folder` holds a file for a moment, and the answer for
+/// the next start. `home` is where the user's keychains are.
 @inline
-pub fn with_roots<R>(folder: str, body: () -> R) -> Option<R>
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.TlsRoots, std.tasks.Tasks } {
-    let desk = open_desk(folder) ?? return .None
+pub fn with_roots<R>(folder: str, home: str, body: () -> R) -> Option<R>
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.TlsRoots, std.tasks.Tasks, Os } {
+    let (desk, uid) = open_desk(folder) ?? return .None
+    let path = std.path.join(folder, KEPT)
     let done = std.sync.Atomic.new(false)
     let r = scope {
-        let t = fork { attend(desk, done) }
+        let t = fork { attend(desk, path, home, uid, done) }
         let r = body()
         done.store(true, .Release)
         let _ = put_all(KEEP, [0u8])

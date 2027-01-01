@@ -1,10 +1,11 @@
 /// What the pages of one profile share in its network process, besides cookies: the machine's trusted
-/// certificates, names that have been looked up, and connections that no page is using.
+/// certificates, names that have been looked up, connections that no page is using, and TLS sessions.
 ///
 /// There is one network process for a profile, and all of this is in its memory only, so nothing goes from
 /// one profile to another. Within a profile a connection stays with the site in the address bar it was
 /// opened under, like an answer in the cache: a server must not see by its connections that the same person
-/// is on two sites, and no site can measure where else somebody has been.
+/// is on two sites, and no site can measure where else somebody has been. The same goes for a session that a
+/// new connection takes up: the server recognizes it.
 ///
 /// A page's thread owns the connections it uses. One that has been idle for a moment, or is left when the
 /// page ends, waits here for whoever needs it next.
@@ -80,6 +81,58 @@ pub fn Desk.sweep(mut d: Desk, now: u64) -> Option<u64> needs { std.sys.Net } {
     next
 }
 
+/// Under which site connection `c` may take sessions up and leave them. "" is for none.
+priv fn Io.session_site(io: Io, c: u64) -> str {
+    if io.conns[c].mixed { return "" }
+    if !io.conns[c].site.is_empty() { return io.conns[c].site.clone() }
+    if io.conns[c].group == NONE { return "" }
+    // Nothing has gone over it yet. It is for those who wait.
+    let site = ""
+    for j in io.groups[io.conns[c].group.to_u64()].waiting {
+        let one = io.top_site(j)
+        if one.is_empty() || (!site.is_empty() && one != site) { return "" }
+        site = move one
+    }
+    site
+}
+
+/// Before the handshake of `c`: give this thread's client the session to take up, if there is one.
+pub fn Io.session_take(mut io: Io, c: u64) {
+    if !io.shares() { return }
+    let site = io.session_site(c)
+    io.conns[c].session_place = if site.is_empty() { "" } else { "$site ${io.conns[c].host}:${io.conns[c].port}" }
+    if site.is_empty() { return }
+    let now = io.unix
+    io.desk[0].with_mutex({ mut d => d.sessions.lend(io.conns[c].session_place, mut io.roots[0], now) })
+}
+
+/// Afterwards, and whenever `c` has received something: nothing stays with this thread's client, which serves all sites.
+pub fn Io.session_keep(mut io: Io, c: u64) {
+    if !io.shares() || !io.roots[0].has_sessions() { return }
+    if io.conns[c].session_place.is_empty() || io.conns[c].mixed { io.roots[0].forget_sessions(); return }
+    io.desk[0].with_mutex({ mut d => d.sessions.collect(io.conns[c].session_place, mut io.roots[0]) })
+}
+
+/// How long the first address has to itself. RFC 8305 §5 advises 250 ms and no less than 100.
+priv const STAGGER_NS: u64 = 100_000_000
+/// The same where IPv6 has just been seen to hang.
+priv const STAGGER_SLOW_NS: u64 = 25_000_000
+/// For how long that is believed: the network may be another one by then.
+priv const SLOW6_NS: u64 = 600_000_000_000
+
+pub fn Desk.head_start(d: Desk, now: u64) -> u64 { if now < d.slow6_until { STAGGER_SLOW_NS } else { STAGGER_NS } }
+
+/// A connection is there. `six`: over IPv6. `hung`: over IPv4, while an IPv6 address that began earlier hadn't answered.
+pub fn Desk.dialed(mut d: Desk, six: bool, hung: bool, now: u64) {
+    if six { d.slow6_until = 0 } else if hung { d.slow6_until = now + SLOW6_NS }
+}
+
+pub fn Io.head_start(io: Io) -> u64 {
+    if !io.shares() { return STAGGER_NS }
+    let now = io.now
+    io.desk[0].with_mutex({ d => d.head_start(now) })
+}
+
 /// Names and their addresses, until their time is over.
 pub struct Names { list: Map<str, DnsEntry> }
 
@@ -93,9 +146,11 @@ pub fn Names.put(mut n: Names, host: str, e: DnsEntry) {
     n.list.insert(net.own(host), e.clone())
 }
 
-/// Forget names and connections, as when somebody clears what the browser knows.
+/// Forget names, connections and sessions, as when somebody clears what the browser knows.
 pub fn Desk.forget(mut d: Desk) needs { std.sys.Net } {
     d.names = Names { list: Map.new() }
+    d.slow6_until = 0
+    d.sessions.clear()
     Vec.drain_with(std.mem.replace(mut d.spare, Vec.new_linear<Spare>()), { move s => s.discard() })
 }
 
@@ -133,7 +188,7 @@ priv fn Desk.take_spare(mut d: Desk, w: Wanted, now: u64) -> Vec<Spare> needs { 
 
 /// Whether this is a page of a browser, with connections like any other page's. A worker (`Link.keep`) gets
 /// jobs of different sessions one after the other, and those share nothing.
-priv fn Io.shares(io: Io) -> bool {
+pub fn Io.shares(io: Io) -> bool {
     if io.desk.is_empty_linear() || io.link.is_empty_linear() || io.link[0].keep { return false }
     let c: view Config = io.config
     !c.insecure && c.proxy.is_none() && !c.split_proxy && c.ca_files.is_empty() && c.host_rules == ""
