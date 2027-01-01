@@ -941,7 +941,7 @@ priv fn Context.touch_render(mut g: Context, i: u32) {
 }
 /// What the window has to know of it.
 priv fn bare_render(r: Renderbuffer) -> Renderbuffer {
-    Renderbuffer { format:r.format,samples:r.samples,version:r.version,target:Target { w:r.target.w,h:r.target.h,format:r.target.format,depth_bits:r.target.depth_bits } }
+    Renderbuffer { format:r.format,samples:r.samples,version:r.version,target:Level { w:r.target.w,h:r.target.h,format:r.target.format } }
 }
 /// Before somebody here reads a picture, or changes it: first what was logged for it is drawn. `reads`: it stays as it is.
 fn Context.ask(mut g: Context, u: Used, reads: bool, schedule: (mut Context, move DrawArgs) -> Reply) {
@@ -1350,17 +1350,23 @@ priv fn alone(t: Texture) -> bool { t.target != 34067 && t.levels.len() == 1 && 
 /// Whether all that the window would get is what it makes a blank one of.
 priv fn blank_texture(t: Texture) -> bool {
     let faces = faces_of(t)
-    if t.chain == 0 || t.chain*t.levels[t.base_level*faces].d*faces > LOG_BLANK { return false }
+    if t.chain == 0 || t.target == 32879 || first_level(t).format.store == 4 || t.chain*first_level(t).d*faces > LOG_BLANK { return false }
     for i in 0..t.chain*faces {
         let l: view Level = t.levels[t.base_level*faces+i]
+        if (l.format.channels < 4) != (first_level(t).format.channels < 4) { return false }
+        if l.deferred { continue }
         let n = l.w.to_u64()*l.h.to_u64()*l.d.to_u64()
         if l.format.store == 3 { if l.depth.len() != n || !l.depth.all({ z => z == 0.0 }) { return false } }
         else if l.format.store == 0 {
             if l.rgba.len() != n*4 { return false }
             let want: u32 = if l.format.channels < 4 { 0xff000000 } else { 0 }
             for k in 0..n { if std.bytes.load_u32_le(l.rgba,k*4) != want { return false } }
+        } else if l.format.store == 2 {
+            if l.rgba.len() != n*8 { return false }
+            let want: u64 = if l.format.channels < 4 { 0x3c00000000000000 } else { 0 }
+            for k in 0..n { if std.bytes.load_u64_le(l.rgba,k*8) != want { return false } }
         } else {
-            if l.fp.len() != n*4 || l.format.store == 4 { return false }
+            if l.fp.len() != n*4 { return false }
             let alpha: f32 = if l.format.channels < 4 { 1.0 } else { 0.0 }
             for k in 0..n { if l.fp[k*4] != 0.0 || l.fp[k*4+1] != 0.0 || l.fp[k*4+2] != 0.0 || l.fp[k*4+3] != alpha { return false } }
         }
@@ -1374,7 +1380,7 @@ priv fn Context.in_window(g: Context, u: Used) -> Option<Slot> {
 }
 pub fn Context.gpu_render(g: Context, id: u32, version: u64) -> GpuRender {
     let r = g.render_at(id,version)
-    let t: view Target = r.target
+    let t: view Level = r.target
     let depth = r.format is 33189 | 33190 | 36012 | 35056 | 36013 | 34041 | 6402
     GpuRender { w:t.w,h:t.h,format:if depth { if r.format is 35056 | 36013 | 34041 { 7 } else { 4 } } else { gpu_format(t.format) },samples:gpu_samples(r),opaque:!depth && t.format.channels < 4 }
 }
@@ -1404,20 +1410,34 @@ pub fn Context.gpu_texture(g: Context, id: u32, version: u64) -> GpuTexture {
 pub fn Context.gpu_layers(g: Context, id: u32, version: u64, level: u32, z: u32, n: u32) -> Option<[u8]> from { g } {
     let t = g.texture_at(id,version)
     let (key,at) = layer_place(t,level,z)
-    if t.levels[key].format.store != 0 { return .None }
-    let size = t.levels[key].w.to_u64()*t.levels[key].h.to_u64()*4
-    .Some(t.levels[key].rgba.view_of()[at.to_u64()*size..(at+n).to_u64()*size])
+    let l: view Level = t.levels[key]
+    if l.deferred || (l.format.store != 0 && l.format.store != 2) { return .None }
+    let size = l.w.to_u64()*l.h.to_u64()*l.format.pixel_bytes()
+    .Some(l.rgba.view_of()[at.to_u64()*size..(at+n).to_u64()*size])
 }
 pub fn Context.gpu_converted(g: Context, id: u32, version: u64, level: u32, z: u32, n: u32) -> Vec<u8> {
     let t = g.texture_at(id,version)
     let (key,at) = layer_place(t,level,z)
     let l: view Level = t.levels[key]
-    let size = l.w.to_u64()*l.h.to_u64()*(if l.format.store == 3 { 1u64 } else { 4u64 })
-    let from: [f32] = if l.format.store == 3 { l.depth } else { l.fp }
-    let out = std.bytes.Bytes.with_capacity(size*n.to_u64()*4)
-    for x in from[at.to_u64()*size..(at+n).to_u64()*size] {
-        if l.format.store == 2 { out.push_u16_le(x.to_f16().to_bits()) } else { out.push_u32_le(x.to_bits()) }
+    let size = l.w.to_u64()*l.h.to_u64()*texel_bytes(gpu_format(l.format))
+    // Mixed mip chains need blank bytes for untouched levels. Metal takes depth without the stencil.
+    if l.deferred {
+        let out: Vec<u8> = Vec.filled(size*n.to_u64(),0)
+        if l.format.channels < 4 && l.format.store != 3 {
+            for i in 0..l.w.to_u64()*l.h.to_u64()*n.to_u64() {
+                match l.format.store {
+                    0 => out[i*4+3] = 255
+                    2 => put_half(mut out[..],i*4+3,1.0)
+                    _ => std.bytes.store_u32_le_slice(mut out[..],i*16+12,if l.format.store == 4 { 1 } else { 0x3f800000 })
+                }
+            }
+        }
+        return move out
     }
+    if l.format.store == 0 || l.format.store == 2 { return l.rgba.slice(at.to_u64()*size,(at+n).to_u64()*size) }
+    let from: [f32] = if l.format.store == 3 { l.depth } else { l.fp }
+    let out = std.bytes.Bytes.with_capacity(size*n.to_u64())
+    for x in from[at.to_u64()*size/4..(at+n).to_u64()*size/4] { out.push_u32_le(x.to_bits()) }
     out.into_vec()
 }
 /// Where layer `z` of a level is: the index of the level's picture, and the layer in that.
@@ -1554,7 +1574,10 @@ pub fn Context.gpu_frame(mut g: Context) -> Option<GpuFrame> {
         let filled = m.fills && (m.of.render || alone(g.texture_at(m.of.id,m.of.version)))
         if filled { blank.push(m.of); continue }
         if had.is_some() || g.drawn_by(m.of,g.log.sent,g.log.done) || (!m.of.render && g.bare(m.of)) { g.settle(); return .None }
-        if !m.of.render && g.drawn(m.of) && blank_texture(g.texture_at(m.of.id,m.of.version)) { blank.push(m.of) }
+        if !m.of.render {
+            let t = g.texture_at(m.of.id,m.of.version)
+            if (g.drawn(m.of) || first_level(t).deferred) && blank_texture(t) { blank.push(m.of) }
+        }
     }
     g.log.pass += 1
     if out.fresh {
@@ -1646,7 +1669,9 @@ pub fn Context.gpu_frame(mut g: Context) -> Option<GpuFrame> {
 /// Whether only the size of a texture is left here.
 priv fn Context.bare(g: Context, u: Used) -> bool {
     let t = g.texture_at(u.id,u.version)
-    !t.levels.is_empty() && first_level(t).w != 0 && level_bytes(first_level(t)) == 0
+    if t.chain == 0 { return false }
+    let l: view Level = first_level(t)
+    !l.deferred && l.rgba.is_empty() && l.fp.is_empty() && l.depth.is_empty()
 }
 priv fn Context.gpu_target(mut g: Context, on: Surface, deep: bool, blank: [Used], loaded: [Used], mut needs: Vec<GpuNeed>) -> Option<GpuTarget> {
     let t = GpuTarget { render:on.color.render,slot:0,layer:gpu_layer(on.frame.color) }

@@ -1,8 +1,6 @@
 namespace webgl
 
-/// What the buffers, textures and renderbuffers of a context may take together. Texels of half floats take 16 bytes here, twice of
-/// what they take on a GPU: a full-screen effect that needs two of them, with its steps at half the size, comes to 150 MB on a
-/// Retina screen. Without room for the second one every other frame of it is black.
+/// Buffers, textures and renderbuffers share this limit, including storage reserved for CPU replay.
 priv const GL_MEMORY: u64 = 268_435_456
 
 /// JS owns the wrappers. All GL-side names index the corresponding private
@@ -149,8 +147,9 @@ priv struct State {
 priv struct Target {
     w: u32 = 0
     h: u32 = 0
+    /// RGBA bytes or packed little-endian halves, as in Level.rgba.
     color: Vec<u8> = []
-    /// Instead of `color` for formats that aren't bytes.
+    /// Full floats or integer bits.
     fp: Vec<f32> = []
     depth: Vec<f32> = []
     stencil: Vec<u8> = []
@@ -221,6 +220,18 @@ priv fn clip_rect(t: Target, s: State) -> [i32;4] {
         std.num.min(t.w.to_i64(),a[0].to_i64()+a[2].to_i64()).to_i32(),
         std.num.min(t.h.to_i64(),a[1].to_i64()+a[3].to_i64()).to_i32()]
 }
+@inline
+fn Target.channel(t: Target, i: u32) -> f32 {
+    if t.format.store == 2 { return half_at(t.color,i.to_u64()) }
+    if !t.fp.is_empty() { return t.fp[i] }
+    if t.format.srgb && i%4 < 3 { LINEAR[t.color[i]] } else { t.color[i].to_f32()/255.0 }
+}
+@inline
+fn Target.write_channel(mut t: Target, i: u32, x: f32) {
+    if t.format.store == 2 { put_half(mut t.color[..],i.to_u64(),x) }
+    else if !t.fp.is_empty() { t.fp[i] = x }
+    else { t.color[i] = byte(if t.format.srgb && i%4 < 3 { to_srgb(x) } else { x }) }
+}
 priv fn clear(mut t: Target, s: State, mask: u32) {
     let r = clip_rect(t,s)
     if r[0] >= r[2] || r[1] >= r[3] { return }
@@ -229,6 +240,7 @@ priv fn clear(mut t: Target, s: State, mask: u32) {
     let rgba = [byte(c[0]),byte(c[1]),byte(c[2]),byte(c[3])]
     let channels = if t.opaque { 3 } else { t.format.channels }
     let color = (mask & 16384) != 0 && !t.color.is_empty()
+    let stride = t.format.pixel_bytes()
     let floats = (mask & 16384) != 0 && !t.fp.is_empty()
     let far = depth_kept(s.clear_z,t.depth_bits)
     let depth = (mask & 256) != 0 && s.write_z && !t.depth.is_empty()
@@ -242,7 +254,7 @@ priv fn clear(mut t: Target, s: State, mask: u32) {
         let row = y.to_u64()*t.w.to_u64()+left
         if depth { std.slice.fill(mut t.depth[row..row+wide],far) }
         if whole && row != first {
-            if color { std.slice.copy_within(mut t.color[..],row*4,first*4,wide*4) }
+            if color { std.slice.copy_within(mut t.color[..],row*stride,first*stride,wide*stride) }
             if floats { std.slice.copy_within(mut t.fp[..],row*4,first*4,wide*4) }
             if !stencil { continue }
         }
@@ -252,11 +264,13 @@ priv fn clear(mut t: Target, s: State, mask: u32) {
                 let mask = s.front.write.to_u8()
                 t.stencil[at] = (s.clear_s.to_u8() & mask) | (t.stencil[at] & ~mask)
             }
-            if color {
+            if color && t.format.store == 2 {
+                for j in 0u32..channels { if s.rgba[j] { put_half(mut t.color[..],(at*4+j).to_u64(),s.clear[j]) } }
+            } else if color {
                 for j in 0u32..channels { if s.rgba[j] { t.color[at*4+j] = rgba[j] } }
             }
             if floats {
-                for j in 0u32..channels { if s.rgba[j] { t.fp[at*4+j] = if t.format.store == 2 { half(s.clear[j]) } else { s.clear[j] } } }
+                for j in 0u32..channels { if s.rgba[j] { t.fp[at*4+j] = s.clear[j] } }
             }
         }
     }
@@ -322,15 +336,14 @@ priv fn pixel(mut t: Target, s: State, at: u32, depth: f32, front: bool, rgba: [
     if s.depth && !t.depth.is_empty() && s.write_z { t.depth[at] = z }
     t.samples = t.samples.wrapping_add(1)
     let i = at*4
-    let floats = !t.fp.is_empty()
-    if t.color.is_empty() && !floats { return }
+    if t.color.is_empty() && t.fp.is_empty() { return }
     let channels = if t.opaque { 3 } else { t.format.channels }
     let src = rgba
-    if !floats { for j in 0..4 { src[j] = clamp(src[j]) } }
+    if t.format.store == 0 { for j in 0..4 { src[j] = clamp(src[j]) } }
     let blend = s.blend && t.format.store != 4
     let dst: [f32;4] = [0.0;4]
     if blend {
-        for j in 0u32..4 { dst[j] = if floats { t.fp[i+j] } else if t.format.srgb && j < 3 { LINEAR[t.color[i+j]] } else { t.color[i+j].to_f32() / 255.0 } }
+        for j in 0u32..4 { dst[j] = t.channel(i+j) }
     }
     for j in 0u32..channels {
         if !s.rgba[j] { continue }
@@ -347,7 +360,6 @@ priv fn pixel(mut t: Target, s: State, at: u32, depth: f32, front: bool, rgba: [
                 _ => a+b
             }
         }
-        if floats { t.fp[i+j] = if t.format.store == 2 { half(x) } else { x } }
-        else { t.color[i+j] = byte(if t.format.srgb && j < 3 { to_srgb(x) } else { x }) }
+        t.write_channel(i+j,x)
     }
 }

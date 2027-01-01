@@ -20,7 +20,7 @@ priv struct Frame {
 priv struct Renderbuffer {
     format: u32 = 32854
     samples: u32 = 0
-    target: Target = Target {}
+    target: Level = Level {}
     /// As those of a texture.
     version: u64 = 0
     used_in: u64 = 0
@@ -36,9 +36,7 @@ priv struct Frames {
     read: u32 = 0
     draw: u32 = 0
 }
-priv fn rb_size(r: Renderbuffer) -> u64 {
-    r.target.color.len()+4*(r.target.fp.len()+r.target.depth.len())+r.target.stencil.len()
-}
+priv fn rb_size(r: Renderbuffer) -> u64 { level_bytes(r.target) }
 priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
     let i = g.frames.render
     if a.u[0] != 36161 { return error(mut g,1280) }
@@ -54,23 +52,14 @@ priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
     let kept = if format == 36168 { Format { store:3,channels:0,stencil:true } } else {
         format_of(if format == 34041 { 35056 } else { format },0) ?? return error(mut g,1280)
     }
-    let color = kept.store != 3
-    if color && (kept.store == 1 || kept.store == 2) && !g.float_color { return error(mut g,1280) }
-    if used+n*(if kept.store == 0 || kept.store == 3 { 5u64 } else { 16u64 }) > GL_MEMORY { return error(mut g,1285) }
+    if (kept.store == 1 || kept.store == 2) && !g.float_color { return error(mut g,1280) }
+    let need = n*kept.pixel_bytes()
+    if used+need > GL_MEMORY { return error(mut g,1285) }
     g.release(false,i)
-    let used = g.bytes-rb_size(g.frames.rb[i])
-    let t = Target { w,h,format:if color { kept } else { Format {} } }
-    if kept.depth != 0 { t.depth = Vec.filled(n,1.0); t.depth_bits = kept.depth }
-    if kept.stencil { t.stencil = Vec.filled(n,0) }
-    if color && kept.store == 0 {
-        t.color = Vec.filled(n*4,0)
-        if kept.channels < 4 { for j in 0..n { t.color[j*4+3] = 255 } }
-    } else if color {
-        t.fp = Vec.filled(n*4,0.0)
-        if kept.channels < 4 { for j in 0..n { t.fp[j*4+3] = if kept.store == 4 { as_bits(1) } else { 1.0 } } }
-    }
+    let t = Level { w,h,format:kept,deferred:true }
+    if !g.log.on { materialize(mut t,true) }
     g.frames.rb[i] = Renderbuffer { format,samples,target:move t,version:g.stamp(),asked:g.frames.rb[i].asked }
-    g.bytes = used+rb_size(g.frames.rb[i])
+    g.bytes = used+need
     .Void
 }
 
@@ -89,9 +78,9 @@ priv fn dimensions(g: Context, a: Attachment, plane: u32) -> (u32,u32) {
         return (l.w,l.h)
     }
     if a.kind == RENDERBUFFER && a.id < g.frames.rb.len() {
-        let t: view Target = g.frames.rb[a.id].target
-        if (plane == 0 && t.color.is_empty() && t.fp.is_empty()) || (plane == 1 && t.depth.is_empty()) ||
-            (plane == 2 && t.stencil.is_empty()) { return (0,0) }
+        let t: view Level = g.frames.rb[a.id].target
+        if (plane == 0 && t.format.store == 3) || (plane == 1 && t.format.depth == 0) ||
+            (plane == 2 && !t.format.stencil) { return (0,0) }
         return (t.w,t.h)
     }
     (0,0)
@@ -117,56 +106,43 @@ priv fn target_in(mut g: Context, id: u32) -> Target {
     if id == 0 { return std.mem.replace(mut g.target,Target {}) }
     target_of(mut g,g.frames.fb[id])
 }
+priv fn take_plane(mut t: Target, mut l: Level, a: Attachment, plane: u32) {
+    materialize(mut l,a.kind == RENDERBUFFER)
+    t.w = l.w
+    t.h = l.h
+    let n = l.w.to_u64()*l.h.to_u64()
+    if plane == 0 {
+        t.format = l.format
+        n *= if l.format.store == 2 { 8u64 } else { 4u64 }
+    }
+    let at = n*a.layer.to_u64()
+    let one = l.d == 1
+    if plane == 1 {
+        t.depth_bits = l.format.depth
+        t.depth = if one { std.mem.take(mut l.depth) } else { l.depth.slice(at,at+n) }
+    } else if plane == 2 {
+        t.stencil = if one { std.mem.take(mut l.stencil) } else { l.stencil.slice(at,at+n) }
+    } else if l.format.store == 0 || l.format.store == 2 {
+        t.color = if one { std.mem.take(mut l.rgba) } else { l.rgba.slice(at,at+n) }
+    } else {
+        t.fp = if one { std.mem.take(mut l.fp) } else { l.fp.slice(at,at+n) }
+    }
+}
 priv fn target_of(mut g: Context, f: Frame) -> Target {
     let t = Target {}
-    if f.color.id != 0 {
-        let sz = dimensions(g,f.color,0)
-        t.w = sz.0
-        t.h = sz.1
-        if f.color.kind == TEXTURE {
-            t.format = g.tex.textures[f.color.id].levels[f.color.key].format
-            let n = t.w.to_u64()*t.h.to_u64()*4
-            let at = n*f.color.layer.to_u64()
-            let one = g.tex.textures[f.color.id].levels[f.color.key].d == 1
-            if t.format.store == 0 {
-                t.color = if one { std.mem.take(mut g.tex.textures[f.color.id].levels[f.color.key].rgba) }
-                    else { g.tex.textures[f.color.id].levels[f.color.key].rgba.slice(at,at+n) }
-            } else {
-                t.fp = if one { std.mem.take(mut g.tex.textures[f.color.id].levels[f.color.key].fp) }
-                    else { g.tex.textures[f.color.id].levels[f.color.key].fp.slice(at,at+n) }
-            }
-        } else {
-            t.format = g.frames.rb[f.color.id].target.format
-            t.color = std.mem.take(mut g.frames.rb[f.color.id].target.color)
-            t.fp = std.mem.take(mut g.frames.rb[f.color.id].target.fp)
-        }
-    }
-    for plane in 1u32..3 {
-        let a = if plane == 1 { f.depth } else { f.stencil }
+    let planes = [f.color,f.depth,f.stencil]
+    for plane in 0u32..3 {
+        let a = planes[plane]
         if a.id == 0 { continue }
-        let sz = dimensions(g,a,plane)
-        t.w = sz.0
-        t.h = sz.1
-        if a.kind == TEXTURE {
-            let one = g.tex.textures[a.id].levels[a.key].d == 1
-            let n = t.w.to_u64()*t.h.to_u64()
-            let at = n*a.layer.to_u64()
-            if plane == 1 {
-                t.depth_bits = g.tex.textures[a.id].levels[a.key].format.depth
-                t.depth = if one { std.mem.take(mut g.tex.textures[a.id].levels[a.key].depth) } else { g.tex.textures[a.id].levels[a.key].depth.slice(at,at+n) }
-            } else {
-                t.stencil = if one { std.mem.take(mut g.tex.textures[a.id].levels[a.key].stencil) } else { g.tex.textures[a.id].levels[a.key].stencil.slice(at,at+n) }
-            }
-        } else if plane == 1 {
-            t.depth_bits = g.frames.rb[a.id].target.depth_bits
-            t.depth = std.mem.take(mut g.frames.rb[a.id].target.depth)
-        } else { t.stencil = std.mem.take(mut g.frames.rb[a.id].target.stencil) }
+        if a.kind == TEXTURE { take_plane(mut t,mut g.tex.textures[a.id].levels[a.key],a,plane) }
+        else { take_plane(mut t,mut g.frames.rb[a.id].target,a,plane) }
     }
     move t
 }
 priv fn color_back(mut l: Level, at: u64, move bytes: Vec<u8>, move fp: Vec<f32>) {
     if l.d == 1 { l.rgba = move bytes; l.fp = move fp; return }
-    if l.format.store == 0 { let _ = std.slice.copy_bytes(mut l.rgba[at..at+bytes.len()],bytes) }
+    let at = if l.format.store == 2 { at*2 } else { at }
+    if l.format.store == 0 || l.format.store == 2 { let _ = std.slice.copy_bytes(mut l.rgba[at..at+bytes.len()],bytes) }
     else { let _ = std.slice.copy_from(mut l.fp[at..at+fp.len()],fp) }
 }
 priv fn depth_back(mut l: Level, at: u64, move z: Vec<f32>) {
@@ -185,7 +161,7 @@ priv fn target_back(mut g: Context, f: Frame, move t: Target) {
         if f.color.kind == TEXTURE {
             color_back(mut g.tex.textures[f.color.id].levels[f.color.key],n*4*f.color.layer.to_u64(),std.mem.take(mut t.color),std.mem.take(mut t.fp))
         } else {
-            g.frames.rb[f.color.id].target.color = std.mem.take(mut t.color)
+            g.frames.rb[f.color.id].target.rgba = std.mem.take(mut t.color)
             g.frames.rb[f.color.id].target.fp = std.mem.take(mut t.fp)
         }
     }
@@ -206,9 +182,7 @@ priv fn color_at(t: Target, x: i32, y: i32) -> [f32;4] {
     let py = std.num.max(0i32,std.num.min(t.h.to_i32()-1,y)).to_u32()
     let i = (py*t.w+px)*4
     let c = [0.0f32;4]
-    for j in 0u32..4 {
-        c[j] = if !t.fp.is_empty() { t.fp[i+j] } else if t.format.srgb && j < 3 { LINEAR[t.color[i+j]] } else { t.color[i+j].to_f32()/255.0 }
-    }
+    for j in 0u32..4 { c[j] = t.channel(i+j) }
     c
 }
 priv fn blit(mut g: Context, a: Args) -> Reply {
@@ -239,7 +213,8 @@ priv fn copy_planes(s: Target, mut t: Target, state: State, b: Blit) {
     let dx = x1.to_f32()-x0.to_f32()
     let dy = y1.to_f32()-y0.to_f32()
     let has = (!s.color.is_empty() || !s.fp.is_empty()) && (!t.color.is_empty() || !t.fp.is_empty())
-    let same = !s.color.is_empty() && !t.color.is_empty() && s.format.srgb == t.format.srgb
+    let same = !s.color.is_empty() && !t.color.is_empty() && s.format.store == t.format.store && s.format.srgb == t.format.srgb
+    let stride: u32 = if t.format.store == 2 { 2 } else { 1 }
     let smooth = b.linear && s.format.store != 4 && ((b.src[2]-b.src[0]).abs() != dx.abs() || (b.src[3]-b.src[1]).abs() != dy.abs())
     if dx != 0.0 && dy != 0.0 {
         let scale_x = (b.src[2]-b.src[0])/dx
@@ -256,8 +231,9 @@ priv fn copy_planes(s: Target, mut t: Target, state: State, b: Blit) {
                     let i = fy.to_u32()*s.w+fx.to_u32()
                     let j = y.to_u32()*t.w+x.to_u32()
                     if (mask & 16384) != 0 && has {
-                        if same && !smooth { for k in 0u32..t.format.channels { t.color[4*j+k] = s.color[4*i+k] } }
-                        else {
+                        if same && !smooth {
+                            for k in 0u32..t.format.channels*stride { t.color[4*j*stride+k] = s.color[4*i*stride+k] }
+                        } else {
                             let c = color_at(s,fx.to_i32(),fy.to_i32())
                             if smooth {
                                 let u = fx-0.5
@@ -267,10 +243,7 @@ priv fn copy_planes(s: Target, mut t: Target, state: State, b: Blit) {
                                 let low = blend4(color_at(s,x0,y0),color_at(s,x0+1,y0),u-u.floor())
                                 c = blend4(low,blend4(color_at(s,x0,y0+1),color_at(s,x0+1,y0+1),u-u.floor()),v-v.floor())
                             }
-                            for k in 0u32..t.format.channels {
-                                if !t.fp.is_empty() { t.fp[4*j+k] = if t.format.store == 2 { half(c[k]) } else { c[k] } }
-                                else { t.color[4*j+k] = byte(if t.format.srgb && k < 3 { to_srgb(c[k]) } else { c[k] }) }
-                            }
+                            for k in 0u32..t.format.channels { t.write_channel(4*j+k,c[k]) }
                         }
                         if t.opaque && !t.color.is_empty() { t.color[4*j+3] = 255 }
                         t.dirty = true
@@ -332,11 +305,11 @@ priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
             36163 => rb.target.h
             36164 => rb.format
             36011 => rb.samples
-            36176 | 36177 | 36178 | 36179 => if (rb.target.color.is_empty() && rb.target.fp.is_empty()) || a.u[1]-36176 >= rb.target.format.channels { 0 } else {
+            36176 | 36177 | 36178 | 36179 => if rb.target.w == 0 || rb.target.h == 0 || rb.target.format.store == 3 || a.u[1]-36176 >= rb.target.format.channels { 0 } else {
                 match rb.target.format.store { 0 => 8, 2 => 16, _ => 32 }
             }
-            36180 => if rb.target.depth.is_empty() { 0 } else { rb.target.depth_bits }
-            36181 => if rb.target.stencil.is_empty() { 0 } else { 8 }
+            36180 => rb.target.format.depth
+            36181 => if rb.target.format.stencil { 8 } else { 0 }
             _ => 0
         }
         return .Int(n.to_i32())
