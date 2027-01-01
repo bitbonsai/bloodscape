@@ -198,15 +198,15 @@ pub fn Io.random4(mut io: Io) -> [u8; 4] needs { std.sys.Random } {
 }
 
 /// Start the I/O thread, run `body` with the page's end of it, and join. `body` must close the
-/// handle, which the compiler checks.
-pub fn with_io<R>(config: net.Config, body: (move net.Handle) -> R) -> R
+/// handle, which the compiler checks. `link` leads to the network process, if that has the network.
+pub fn with_io<R>(config: net.Config, body: (move net.Handle) -> R, move link: Option<std.os.Fd> = .None) -> R
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.tasks.Tasks, std.sys.Process } {
-    with_io_prepared(config, { => () }, { move io, move empty => body(move io) })
+    with_io_prepared(config, { => () }, { move io, move empty => body(move io) }, move link)
 }
 
 /// Run independent page setup on the main thread while the poller boots.
 /// The job still receives only the ordinary linear handle, after boot.
-pub fn with_io_prepared<T:std.Storable,R>(config: net.Config, prepare: () -> T, body: (move net.Handle,move T) -> R) -> R
+pub fn with_io_prepared<T:std.Storable,R>(config: net.Config, prepare: () -> T, body: (move net.Handle,move T) -> R, move link: Option<std.os.Fd> = .None) -> R
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.tasks.Tasks, std.sys.Process } {
     let settings = host_paths(config)
     let cmds: std.sync.Channel<net.Cmd> = std.sync.Channel.unbounded()
@@ -214,8 +214,16 @@ pub fn with_io_prepared<T:std.Storable,R>(config: net.Config, prepare: () -> T, 
     let evs_in = evs.sink()
     let boot: std.sync.Channel<net.Boot> = std.sync.Channel.unbounded()
     let tx = cmds.sink()
+    // The thread can't capture what it is to own.
+    let links: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+    if move link is .Some(fd) {
+        match move links.send(move fd) {
+            .Ok(_) => {}
+            .Err(e) => match move e { .Full { item } | .Closed { item } => keep_open(.Some(move item)) }
+        }
+    }
     let r = scope {
-        let t = fork { run(settings, cmds, evs_in, boot) }
+        let t = fork { run(settings, cmds, evs_in, boot, match move links.try_recv() { .Ok(fd) => .Some(move fd), .Err(_) => .None }) }
         let prepared = prepare()
         // `run` always sends this, whatever went wrong.
         let b = match move (try boot.recv()) { .Ok(b) => b, .Err(_) => net.Boot.disabled(0.0, [0u8; 32]) }
@@ -230,32 +238,38 @@ pub fn with_io_prepared<T:std.Storable,R>(config: net.Config, prepare: () -> T, 
     }
     evs_in.release()
     cmds.release()
+    std.sync.Channel.close_drain(move links, { move fd => keep_open(.Some(move fd)) })
     std.sync.Channel.close_drain(move boot, { move b => b.release() })
     r
 }
 
 /// The thread's body: answer commands until `Quit`.
-pub fn run(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>)
+pub fn run(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move link: Option<std.os.Fd> = .None)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
-    let _ = run_cycle(config, cmds, events, boot, .None)
+    let _ = run_cycle(config, cmds, events, boot, .None, move link)
 }
 
 /// A long-lived thread can run consecutive jobs, never a shared Io.
 /// Report failed boot or poller shutdown to the process supervisor.
-/// `bell` is for a page that waits on a poller of its own.
-pub fn run_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move bell: Option<net.Bell>) -> bool
+/// `bell` is for a page that waits on a poller of its own. `link` stays open: the process has one for all its pages.
+pub fn run_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move bell: Option<net.Bell>, move link: Option<std.os.Fd>) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
-    match move (try io_open(config, events, boot)) {
+    match move (try io_open(config, events, boot, false, link.is_some())) {
         .Ok(io) => {
             let left = io
             net.drop_bell(std.mem.replace(mut left.bell, move bell))
-            if config.link >= 0 && !left.link_open(Link.new(std.os.from_raw(config.link), false)) { left.link_break() }
+            if move link is .Some(fd) { if !left.link_open(Link.new(move fd, false)) { left.link_break() } }
             io_loop(mut left, cmds)
             let stopped = left.quit && left.link_over()
             left.close()
             stopped
         }
-        .Err(e) => { refuse_all(cmds, events, bell, "$e"); net.drop_bell(move bell); false }
+        .Err(e) => {
+            keep_open(move link)
+            refuse_all(cmds, events, bell, "$e")
+            net.drop_bell(move bell)
+            false
+        }
     }
 }
 
@@ -275,7 +289,7 @@ priv fn send_boot(boot: std.sync.Channel<net.Boot>, move w: std.sys.Waker, ms: f
     }
 }
 
-priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, served: bool = false) -> Io
+priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, served: bool = false, linked: bool = false) -> Io
     needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let rng = Entropy { pool: [], at: 0 }
     let seed: [u8; 32] = [0u8; 32]
@@ -287,7 +301,7 @@ priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.
         let p = std.sys.Poll.open()?
         let w = try p.waker(std.sys.Token { raw: WAKE })
         match move w {
-            .Ok(w) => { send_boot(boot, move w, page_ms(config), seed, config.link >= 0); p }
+            .Ok(w) => { send_boot(boot, move w, page_ms(config), seed, linked); p }
             .Err(e) => { let _ = try std.sys.Poll.close(mut p); fail e }
         }
     } catch {
@@ -305,7 +319,7 @@ priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.
         conns: Vec.new_linear<Conn>(), free_conns: [], open: 0
         dns: blank_dns(sip), lookups: Vec.new_linear<DnsWait>()
         roots: [], root_checks: Vec.new_linear<RootCheck>()
-        blocklist: if served || config.link >= 0 { Blocklist.empty() } else { Blocklist.builtin() }
+        blocklist: if served || linked { Blocklist.empty() } else { Blocklist.builtin() }
         jar: std.sync.Shared.new_mutex(Jar.new()), link: Vec.new_linear<Link>(), exposed: config.exposed, desk: Vec.new_linear<std.sync.Shared<std.sync.Mutex<Desk>>>(), spaces: Map.new(), cache: Cache.new(config.cache_bytes, config.cache_dir), sockets: []
         rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
         net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
