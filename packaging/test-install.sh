@@ -14,7 +14,7 @@ git archive HEAD | timeout 1800 docker run --rm -i "$image" sh -ec '
         apt-get install -y --no-install-recommends git curl ca-certificates fonts-liberation </dev/null
         . /etc/os-release
         case "$VERSION_ID" in
-            12) apt-get install -y --no-install-recommends clang-16 lld-16 </dev/null ;;
+            12) apt-get install -y --no-install-recommends clang-19 lld-19 </dev/null ;;
             24.04) apt-get install -y --no-install-recommends clang-18 lld-18 </dev/null ;;
         esac
     fi
