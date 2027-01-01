@@ -378,7 +378,9 @@ test "framebuffers are logged with the canvas, in order, and nothing is drawn he
         pass(mut g2,0,3)
         if x == 0 { g = move g2 } else { plain = move g2 }
     }
-    assert g.error == 0 && g.log.frames == 4 && g.caught_up() == 0 && g.log.missed == "" && g.tex.textures[2].levels[0].rgba.all({ b => b == 0 })
+    assert g.error == 0 && g.log.frames == 4 && g.caught_up() == 0 && g.log.missed == "" && g.tex.textures[2].levels[0].rgba.is_empty()
+    assert g.bytes == plain.bytes && g.tex.textures[3].levels[0].rgba.is_empty() && g.tex.textures[3].levels[0].fp.is_empty()
+    assert g.frames.rb[1].target.depth.is_empty() && g.frames.rb[1].target.stencil.is_empty()
     let .Some(f) = g.gpu_frame() else { assert false; return }
     // The canvas's clear is where its pass begins.
     assert targets_of(f) == [1u32,1,2,2,0] && f.fresh && f.targets.len() == 2
@@ -389,6 +391,87 @@ test "framebuffers are logged with the canvas, in order, and nothing is drawn he
     assert seen(mut g) == seen(mut plain) && g.caught_up() == 1
     assert seen_frame(mut g,1) == seen_frame(mut plain,1) && seen_frame(mut g,2) == seen_frame(mut plain,2) && g.caught_up() == 1
     assert seen_frame(mut g,1).any({ b => b != 0 })
+    assert g.bytes == plain.bytes && g.tex.textures[3].levels[0].rgba.len() == 16*12*8
+    assert g.frames.rb[1].target.depth.len() == 16*12 && g.frames.rb[1].target.stencil.len() == 16*12
+}
+
+test "a partial upload keeps half bits through Metal layers and readPixels" {
+    let g = studio()
+    let bytes = g.bytes
+    to_texture(mut g,3)
+    // Negative zero, smallest subnormal, infinity and a NaN payload.
+    let px: Vec<u8> = [0,128,1,0,0,124,37,126]
+    let _ = execute(mut g,"texSubImage2D",Args { u:[3553,0,2,1,1,1,6408,5131,0,0,0,0],bytes:px.clone() })
+    assert g.error == 0 && g.bytes == bytes
+    let v = g.tex.textures[3].version
+    let .Some(data) = g.gpu_layers(3,v,0,0,1) else { assert false; return }
+    assert data.len() == 16*12*8 && std.slice.eq(data[144..152],px) && std.bytes.load_u64_le(data,136) == 0
+    assert std.slice.eq(data,g.gpu_converted(3,v,0,0,1))
+    to_frame(mut g,2)
+    let .Bytes(got) = execute(mut g,"readPixels",Args { u:[2,1,1,1,6408,5131,0,0,0,0,0,0],count:8 }) else { assert false; return }
+    assert got == px
+    empty_texture(mut g,4,34842,5131,1,1)
+    gl(mut g,"pixelStorei",[3316,4])
+    gl(mut g,"copyTexSubImage2D",[3553,0,0,0,2,1,1,1])
+    assert g.error == 0 && g.tex.textures[4].levels[0].rgba == px
+    gl(mut g,"copyTexImage2D",[3553,0,34842,2,1,1,1,0])
+    assert g.error == 0 && g.tex.textures[4].levels[0].rgba == px
+}
+
+test "a layer clear leaves other half layers and deferred mip levels intact" {
+    let g = studio()
+    let _ = execute(mut g,"bindTexture",Args { u:[35866,0,0,0,0,0,0,0,0,0,0,0],id:[0,4,0] })
+    gl(mut g,"texStorage3D",[35866,2,33325,2,2,2])
+    assert g.error == 0 && texture_bytes(g.tex.textures[4]) == 80
+    assert texel(g.tex.textures[4].levels[0],0,0,0) == [0.0,0.0,0.0,1.0]
+    gl(mut g,"createFramebuffer",[])
+    to_frame(mut g,3)
+    let _ = execute(mut g,"framebufferTextureLayer",Args { u:[36160,36064,0,0,1,0,0,0,0,0,0,0],id:[0,0,4] })
+    g.state.clear = [2.0,3.0,4.0,5.0]
+    gl(mut g,"clear",[16384])
+    assert g.error == 0 && g.tex.textures[4].levels[0].deferred
+    g.fall_back("test")
+    assert texel(g.tex.textures[4].levels[0],1,1,0) == [0.0,0.0,0.0,1.0]
+    assert texel(g.tex.textures[4].levels[0],1,1,1) == [2.0,0.0,0.0,1.0]
+    let v = g.tex.textures[4].version
+    let .Some(data) = g.gpu_layers(4,v,0,1,1) else { assert false; return }
+    assert data.len() == 32 && half_at(data,0) == 2.0
+    assert g.gpu_converted(4,v,1,1,1) == [0u8,0,0,0,0,0,0,60] && g.tex.textures[4].levels[1].deferred
+}
+
+test "a depth upload omits the stencil, even when the level is deferred" {
+    let g = studio()
+    to_texture(mut g,4)
+    gl(mut g,"texStorage2D",[3553,1,35056,2,2])
+    assert g.error == 0 && texture_bytes(g.tex.textures[4]) == 20
+    let v = g.tex.textures[4].version
+    assert g.gpu_converted(4,v,0,0,1) == Vec.filled(16,0u8)
+    materialize(mut g.tex.textures[4].levels[0])
+    g.tex.textures[4].levels[0].depth[3] = 0.5
+    let data = g.gpu_converted(4,v,0,0,1)
+    assert data.len() == 16 && std.bytes.load_u32_le(data,12) == 0x3f000000
+}
+
+test "a deferred half renderbuffer has a format and a budget before its first read" {
+    let g = studio()
+    let before = g.bytes-rb_size(g.frames.rb[2])
+    gl(mut g,"renderbufferStorage",[36161,33327,16,12])
+    assert g.bytes == before+16*12*8 && g.frames.rb[2].target.rgba.is_empty()
+    assert call(mut g,"getRenderbufferParameter",[36161,36176]) is .Int(n) && n == 16
+    assert call(mut g,"getRenderbufferParameter",[36161,36179]) is .Int(n) && n == 0
+    to_frame(mut g,2)
+    let _ = execute(mut g,"framebufferRenderbuffer",Args { u:[36160,36096,36161,0,0,0,0,0,0,0,0,0],attachment:0 })
+    let _ = execute(mut g,"framebufferRenderbuffer",Args { u:[36160,36064,36161,0,0,0,0,0,0,0,0,0],attachment:2 })
+    assert status(g,2) == 36053
+    g.state.clear = [-2.5,0.3333,7.0,0.25]
+    gl(mut g,"clear",[16384])
+    assert g.frames.rb[2].target.rgba.is_empty() && g.caught_up() == 0
+    let .Bytes(got) = execute(mut g,"readPixels",Args { u:[1,1,1,1,6408,5131,0,0,0,0,0,0],count:8 }) else { assert false; return }
+    assert got == [0u8,193,85,53,0,0,0,60] && g.frames.rb[2].target.rgba.len() == 16*12*8
+    gl(mut g,"renderbufferStorage",[36161,34842,8192,4096])
+    assert g.error == 1285 && g.bytes == before+16*12*8
+    let _ = execute(mut g,"deleteRenderbuffer",Args { id:[2,0,0] })
+    assert g.bytes == before
 }
 
 test "an effect that runs for ever sends its textures once and keeps one frame of steps" {
