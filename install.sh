@@ -126,7 +126,7 @@ if test "$action" = update-build; then
     exec ./install.sh build --prefix "$prefix"
 fi
 version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)
-test "$version" = 0.0.28 || { echo "update the pinned installer digest for Blood $version" >&2; exit 1; }
+test "$version" = 0.0.30 || { echo "update the pinned installer digest for Blood $version" >&2; exit 1; }
 export PATH="$HOME/.blood/bin:$PATH"
 
 # GNU timeout is not installed on stock macOS.
@@ -157,7 +157,7 @@ case "$os $(uname -m)" in
             font_fix='sudo dnf install liberation-fonts-all'
             cert_fix='sudo dnf reinstall ca-certificates'
         elif grep -qs '^VERSION_ID="12"$' /etc/os-release; then
-            build_fix='sudo apt-get install clang-16 lld-16 curl git ca-certificates'
+            build_fix='sudo apt-get install clang-19 lld-19 curl git ca-certificates'
         elif grep -qs '^VERSION_ID="22.04"$' /etc/os-release; then
             build_fix='sudo apt-get install curl git ca-certificates && sudo sh packaging/jammy-llvm.sh'
         fi
@@ -168,12 +168,18 @@ case "$os $(uname -m)" in
     *) echo "Unsupported platform: $(uname -sm)" >&2; exit 1 ;;
 esac
 for tool in git curl tar gzip; do command -v "$tool" >/dev/null || need "$tool" "$build_fix"; done
+# Blood wants a newer Clang to compile for Arm64. Apple counts its versions differently.
+case "$os $(uname -m)" in
+    'Darwin arm64') least=17 ;;
+    'Linux aarch64') least=18 ;;
+    *) least=16 ;;
+esac
 # Debian ships versioned tools without an unversioned clang.
 compiler=
 for cc in ${BLOOD_CC:+"$BLOOD_CC"} clang clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16; do
     if command -v "$cc" >/dev/null; then
         major=$("$cc" --version 2>/dev/null | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
-        if test "${major:-0}" -ge 16; then compiler=$(command -v "$cc"); break; fi
+        if test "${major:-0}" -ge "$least"; then compiler=$(command -v "$cc"); break; fi
     fi
     test -z "${BLOOD_CC:-}" || break
 done
@@ -187,7 +193,7 @@ if test -n "$compiler"; then
         export ORDER_CLANG="$BLOOD_CC" BLOOD_CC="$PWD/tools/order/clang" BLOOD_DIRECT_LD=0
     fi
 else
-    need 'Clang 16+' "$build_fix"
+    need "Clang $least+" "$build_fix"
 fi
 # Fonts aren't required for a build (e.g. the build stage of a container).
 fonts=$(find "$@" -type f \( -iname '*.ttf' -o -iname '*.otf' -o -iname '*.ttc' -o -iname '*.otc' -o -iname '*.dfont' \) -print 2>/dev/null | head -1)
@@ -211,7 +217,7 @@ if ! blood --version 2>/dev/null | grep -Fq "blood $version "; then
         "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
     (
         cd "$work"
-        echo '29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251  install' >digest
+        echo 'aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e  install' >digest
         if command -v sha256sum >/dev/null; then sha256sum -c digest; else shasum -a 256 -c digest; fi
     )
     bounded 600 sh "$work/install" --version "$version"

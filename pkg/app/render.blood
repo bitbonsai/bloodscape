@@ -5,18 +5,19 @@ namespace app
 /// the service calls this only in a worker process.
 pub fn render(job: Job) -> Output needs { std.sys.Host, std.tasks.Tasks, std.sys.Env } {
     let single = web.WorkerFonts.new(false)
-    render_worker(job.clone(), mut single, -1, { _ => [] })
+    render_worker(job.clone(), mut single, .None, { _ => [] })
 }
 
-/// `link`: the socket to the network process, -1 when the network is in this process. `gpu` is for `draw_canvases`.
-priv fn render_worker(job: Job, mut cache: web.WorkerFonts, link: i32, gpu: [u8] -> Vec<u8>) -> Output needs { std.sys.Host, std.tasks.Tasks, std.sys.Env } {
+/// `link`: the socket to the network process, none when the network is in this process. `gpu` is for `draw_canvases`.
+priv fn render_worker(job: Job, mut cache: web.WorkerFonts, move link: Option<std.os.Fd>, gpu: [u8] -> Vec<u8>) -> Output needs { std.sys.Host, std.tasks.Tasks, std.sys.Env } {
     if job.width == 0 || job.height == 0 || job.width > 1_000_000 || job.height > 1_000_000
         || !(job.scale.to_f32() > 0.01 && job.scale.to_f32() < 100.0) {
+        net.keep_open(move link)
         return Output.failed(.BadJob, "invalid viewport or device scale")
     }
     let started = std.perf.now_ns()
     let timezone = if job.timezone.is_empty() { std.sys.Env.var("TZ") ?? "" } else { job.timezone.clone() }
-    let config = net_config(job) catch { web.LoadError { kind, message } => return Output.failed(fail_kind(kind), message) }
+    let config = net_config(job) catch { web.LoadError { kind, message } => { net.keep_open(move link); return Output.failed(fail_kind(kind), message) } }
     // A fixed date and PRNG seed alone must not change the event loop.
     // Task tie-breaking is experimental and can affect visual outcomes.
     let replay = job.clock_ms > 0.0 && !job.seed.is_empty() && std.sys.Env.var("BLOOD_REPLAY_TASKS") == .Some("1")
@@ -24,7 +25,6 @@ priv fn render_worker(job: Job, mut cache: web.WorkerFonts, link: i32, gpu: [u8]
     let cap = std.num.parse_u64(std.sys.Env.var("BLOOD_DATA_CAP") ?? "") ?? 150
     let trace_turns = job.timings && std.sys.Env.var("BLOOD_LOAD_TRACE") == .Some("1")
     config.trace_transport = trace_turns
-    config.link = link
     let ready = std.perf.now_ns()
     let prime = !cache.has_ua() && job.what is .Screenshot | .Markdown | .Text
     let (out, finished) = net.with_io_prepared(config, { =>
@@ -42,7 +42,7 @@ priv fn render_worker(job: Job, mut cache: web.WorkerFonts, link: i32, gpu: [u8]
             r.timings.push(Timing { stage: "io start", us: (up - ready) / 1000 })
         }
         (move r, std.perf.now_ns())
-    })
+    }, move link)
     if job.timings {
         out.timings.push(Timing { stage: "io join", us: (std.perf.now_ns() - finished) / 1000 })
     }

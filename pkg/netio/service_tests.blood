@@ -97,7 +97,7 @@ priv fn sent_to(from: str, url: str, dest: Dest = .Document) -> Request { Reques
 priv fn refused_home(s: str) -> bool { s.starts_with("ErrorKind.Blocked home network: blocked") }
 
 priv fn with_network(run: (mut Handle, mut TestBrowser, u16) -> bool, keep: bool = false) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc } {
     let listener = match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})) { .Ok(l) => move l, .Err(_) => return false }
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener) ?? 0
@@ -117,12 +117,12 @@ priv fn with_network(run: (mut Handle, mut TestBrowser, u16) -> bool, keep: bool
         let network = fork { serve_network(std.os.from_raw(theirs_raw), sockets) }
         let up = browser.hear() is .Some(.Ready)
         browser.say(.Attach { link: 1, keep, opener: 0, config: config.clone() })
-        let (ok, closed) = with_io(Config { link: page_raw }, { move io =>
+        let (ok, closed) = with_io(Config {}, { move io =>
             let h = move io
             let ok = h.linked && run(mut h, mut browser, port)
             h.close()
             (ok, std.perf.now_ns())
-        })
+        }, .Some(std.os.from_raw(page_raw)))
         // Both sides agree that it is over, and nobody waits for a limit.
         let quick = std.perf.now_ns() - closed < 1_000_000_000
         browser.close()
@@ -139,7 +139,7 @@ priv fn with_network(run: (mut Handle, mut TestBrowser, u16) -> bool, keep: bool
 
 /// What one more page process gets, that page process `opener` opened. It ends with this.
 priv fn opened_page(mut b: TestBrowser, link: u32, opener: u32, asks: Vec<Request>, keep: bool = false) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
     let (page_raw, served_raw) = test_pair() ?? return []
     let _ = b.sockets.send(served_raw)
     b.say(.Attach { link, keep, opener, config: b.config.clone() })
@@ -150,7 +150,7 @@ priv fn opened_page(mut b: TestBrowser, link: u32, opener: u32, asks: Vec<Reques
 
 /// The same for the page process at this end of its socket.
 priv fn page_gets(page_raw: i32, asks: Vec<Request>) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
     // `with_io`, without what it asks of the environment.
     let cmds: std.sync.Channel<Cmd> = std.sync.Channel.unbounded()
     let evs: std.sync.Channel<Event> = std.sync.Channel.unbounded()
@@ -159,7 +159,7 @@ priv fn page_gets(page_raw: i32, asks: Vec<Request>) -> Vec<str>
     let tx = cmds.sink()
     let got: Vec<str> = []
     scope {
-        let io = fork { run(Config { link: page_raw }, cmds, into, boot) }
+        let io = fork { run(Config {}, cmds, into, boot, .Some(std.os.from_raw(page_raw))) }
         let first = match move (try boot.recv()) { .Ok(b) => b, .Err(_) => Boot.disabled(0.0, [0u8; 32]) }
         let h = Handle.make(move tx, move evs, move first)
         for a in asks { let r = fetched(mut h, a.clone()); got.push(if refused_home(r) { "refused" } else { r }) }
@@ -174,7 +174,7 @@ priv fn page_gets(page_raw: i32, asks: Vec<Request>) -> Vec<str>
 }
 
 test "Shields share Profile rules and report counts by link, including a pooled page" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut b, _port =>
             b.say(.ShieldRules("||tracker.test^"))
             b.say(.Shields { enabled: true, off: [] })
@@ -202,7 +202,7 @@ test "Shields share Profile rules and report counts by link, including a pooled 
 }
 
 test "a page loads over the network process, and answers local addresses itself" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut _b, port =>
             fetched(mut h, document("http://127.0.0.1:$port/a")) == "body of /a"
                 && fetched(mut h, Request { url: "data:,here" }) == "here"
@@ -214,7 +214,7 @@ test "a page loads over the network process, and answers local addresses itself"
 }
 
 test "a public page gets nothing from the home network" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut _b, port =>
             let page = "http://public.test/"
             let first = fetched(mut h, document(page)) == "body of /"
@@ -241,7 +241,7 @@ test "a public page gets nothing from the home network" {
 }
 
 test "a public page opens no WebSocket to the home network" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut _b, port =>
             let first = fetched(mut h, document("http://public.test/")) == "body of /"
             let all = true
@@ -257,7 +257,7 @@ test "a public page opens no WebSocket to the home network" {
 }
 
 test "a page of the home network uses it, and what it frames from the internet doesn't" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut _b, port =>
             let page = "http://localhost:$port/"
             fetched(mut h, document(page)) == "body of /"
@@ -272,7 +272,7 @@ test "a page of the home network uses it, and what it frames from the internet d
 }
 
 test "a public frame in a local page ends what the process may do at home, whoever it says is asking" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut b, port =>
             // Two local origins that use each other, and then an advertisement in one of them.
             let page = "http://localhost:$port/"
@@ -311,7 +311,7 @@ test "a public frame in a local page ends what the process may do at home, whoev
 }
 
 test "a public window that a local page opened can't send any window home" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut b, port =>
             let page = "http://localhost:$port/"
             let child = "http://public.test/child"
@@ -342,7 +342,7 @@ test "a public window that a local page opened can't send any window home" {
 }
 
 test "a public server can't point a frame of a local page at the home network" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut _b, port =>
             let page = "http://localhost:$port/"
             let hop = "http://public.test/to?http://127.0.0.1:PORT/x"
@@ -362,7 +362,7 @@ test "a public server can't point a frame of a local page at the home network" {
 }
 
 test "a page process starts with what the one that opened it may do" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut b, port =>
             let page = "http://localhost:$port/"
             let own = "${page}api"
@@ -386,7 +386,7 @@ test "a page process starts with what the one that opened it may do" {
 }
 
 test "the user goes home from a public page, the page doesn't" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut b, port =>
             let home = "http://127.0.0.1:$port/"
             let public = fetched(mut h, document("http://public.test/")) == "body of /"
@@ -410,7 +410,7 @@ test "the user goes home from a public page, the page doesn't" {
 }
 
 test "a public server can't send a navigation home, and a download leaves a local page local" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut _b, port =>
             let page = "http://127.0.0.1:$port/"
             refused_home(fetched(mut h, document("http://public.test/to?http://127.0.0.1:PORT/x")))
@@ -433,7 +433,7 @@ priv fn next_but_documents(mut b: TestBrowser) -> Option<HostSay> needs { std.sy
 }
 
 test "cookies belong to the browser: it hears of changes, sets them, and pages can't" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let ok = with_network({ mut h, mut b, port =>
             let url = "http://127.0.0.1:$port/"
             let set = fetched(mut h, document("${url}set")) == "body of /set"
@@ -484,7 +484,7 @@ priv fn secrets_said(mut b: TestBrowser, n: u64) -> Vec<Secret> needs { std.sys.
 }
 
 test "a page process never gets an HttpOnly cookie, not by asking and not by looking on" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let seen = std.sync.Channel.unbounded<str>()
         let ok = with_network({ mut h, mut b, port =>
             let page = "http://127.0.0.1:$port/"
@@ -534,7 +534,7 @@ priv fn with_cookies(mut h: Handle, url: str, cookies: str) -> str {
 }
 
 test "a mask is only to show: sent back it brings no cookie, and none that is gone" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let seen = std.sync.Channel.unbounded<str>()
         let ok = with_network({ mut h, mut b, port =>
             let page = "http://127.0.0.1:$port/"
@@ -599,7 +599,7 @@ priv fn proxy_asked(mut h: Handle, b: TestBrowser, url: str, token: str) -> bool
 }
 
 test "a client changes the cookies of one request, and no other takes them" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let seen = std.sync.Channel.unbounded<str>()
         let ok = with_network({ mut h, mut b, port =>
             let page = "http://127.0.0.1:$port/"
@@ -672,7 +672,7 @@ test "a client changes the cookies of one request, and no other takes them" {
 }
 
 test "a page that sends what no page sends is cut off" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let id = ReqId { raw: 1 }
         let host = std.bytes.Bytes.new()
         put_host_command(mut host, .ReplaceCookies([]))
@@ -723,7 +723,7 @@ priv fn job_of(mut h: Handle, mut b: TestBrowser, port: u16, ticket: u64, previo
 }
 
 test "a worker's page process takes one job after the other, and lets go of each at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let seen = std.sync.Channel.unbounded<str>()
         let mine: Vec<Cookie> = [Cookie { name: "mine", value: "1", domain: "127.0.0.1", host_only: true }]
         let ok = with_network({ mut h, mut b, port =>
@@ -746,7 +746,7 @@ priv fn heard_documents(mut b: TestBrowser, count: u64) -> Vec<str> needs { std.
 }
 
 test "the browser process hears where each document of a window came from, and of nothing else" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let seen = std.sync.Channel.unbounded<str>()
         let ok = with_network({ mut h, mut b, port =>
             let home = "http://127.0.0.1:$port"
@@ -770,7 +770,7 @@ test "the browser process hears where each document of a window came from, and o
 }
 
 test "a document from the cache counts, and what a page process had counts for its whole life" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let seen = std.sync.Channel.unbounded<str>()
         let ok = with_network({ mut h, mut b, port =>
             let config = Config {}

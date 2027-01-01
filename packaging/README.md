@@ -89,14 +89,14 @@ override it. With eight available CPUs and enough memory on Linux,
 `BLOOD_JOBS=8 ./install.sh build` can use all eight for compilation instead of
 Clang's conservative default. [Build measurements](../tests/buildtime/README.md).
 
-Prerequisites include Clang 16+, git, curl, a CA store and fonts:
+Prerequisites include Clang 16+ (18+ on Arm64 Linux, Apple Clang 17+ on a Mac), git, curl, a CA store and fonts:
 
 - Apple silicon: `xcode-select --install` (current Command Line Tools).
 - Ubuntu 24.04: `sudo apt-get install clang-18 lld-18 curl git ca-certificates fonts-liberation`.
 - Ubuntu 22.04: `sudo apt-get install curl git ca-certificates fonts-liberation`,
   then review and run `sudo sh packaging/jammy-llvm.sh` (adds the signed
   apt.llvm.org Jammy repository for Clang 18).
-- Debian 12: `sudo apt-get install clang-16 lld-16 curl git ca-certificates fonts-liberation`.
+- Debian 12: `sudo apt-get install clang-19 lld-19 curl git ca-certificates fonts-liberation`.
 - Fedora: `sudo dnf install clang lld curl git ca-certificates liberation-fonts-all tar gzip findutils`.
 
 This uses the workspace toolchain pin and lockfile. If Blood isn't available
