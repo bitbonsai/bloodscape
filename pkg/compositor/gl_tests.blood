@@ -689,3 +689,298 @@ test "fans, loops and flat values on the GPU, and a canvas read back" {
         assert !s.gpu.gl_read(5, mut read)
     }
 }
+
+// -- framebuffers ---------------------------------------------------------------------------------------------
+
+/// A step of `gl_shape` that fills what it draws on with `color`, or a clear of that.
+priv fn add_step(mut f: GlFrame, target: u32, w: u32, h: u32, clear: u32, color: [f32; 4], look: u32 = 1) {
+    let c = GlCmd { clear, target, state: gl_state(w, h) }
+    let bits: [u32; 4] = [0; 4]
+    for i in 0u64..4u64 { bits[i] = color[i].to_bits() }
+    if clear != 0 { for i in 0u64..4u64 { c.state[39 + i] = bits[i] } } else {
+        c.program = 1
+        c.first = 3
+        c.count = 6
+        c.attrs = f.attrs.len().to_u32()
+        c.attr_count = 2
+        c.looks = f.looks.len().to_u32()
+        c.look_count = 1
+        c.words = f.words.len().to_u32()
+        c.word_count = 7
+        f.attrs.push(GlAttr { location: 0, slot: 1, stride: 12, size: 3 })
+        f.attrs.push(GlAttr { location: 1, value: bits })
+        f.looks.push(GlLook { vertex: 0, index: 0, slot: look })
+        for x in [0u32, 0, 0, 0, 0, (1.0f32).to_bits(), 0] { f.words.push(x) }
+    }
+    f.cmds.push(c)
+}
+priv fn on_texture(slot: u32, depth: u32 = 0) -> GlTarget { GlTarget { color: GL_TEXTURE.to_u32(), slot, depth: if depth == 0 { 0 } else { GL_RENDER.to_u32() }, depth_slot: depth } }
+/// Textures 2 (halves) and 3 (bytes) of 16 by 8, and depths 1 (that stays), 2 (that doesn't) and 3 (with a stencil).
+priv fn gl_targets() -> Vec<Vec<u8>> {
+    [
+        encode_gl_blank(Head {}, 5, 2, GlTexture { w: 16, h: 8, format: 2 }, false), encode_gl_blank(Head {}, 5, 3, GlTexture { w: 16, h: 8 }, true)
+        encode_gl_render(Head {}, 5, 1, GlRender { w: 16, h: 8, format: 4 }), encode_gl_render(Head {}, 5, 2, GlRender { w: 16, h: 8, format: 4, flags: GL_TRANSIENT })
+        encode_gl_render(Head {}, 5, 3, GlRender { w: 16, h: 8, format: 7 })
+    ]
+}
+
+test "steps on framebuffers become passes, and what begins with a clear loads nothing" {
+    let c = standing()
+    for m in gl_targets() { assert take(mut c, m).is_none() }
+    assert c.gl_bytes() == 32 * 16 * 4 + 124 + 128 * (8 + 4 + 4 + 4 + 8)
+    let f = GlFrame { targets: [on_texture(2, 2), on_texture(3)] }
+    add_step(mut f, 1, 16, 8, 16640, [2.0, 0.5, 0.0, 1.0])
+    add_step(mut f, 1, 16, 8, 0, [1.0; 4])
+    add_step(mut f, 2, 16, 8, 0, [1.0; 4], 2)
+    add_step(mut f, 2, 16, 8, 16384, [0.25; 4])
+    add_step(mut f, 0, 32, 16, 0, [1.0; 4], 3)
+    let sent = encode_gl_frame(Head {}, 5, f)
+    let .Ok(m) = decode(sent) else { assert false; return }
+    let .Gl { id: _, op } = m.op else { assert false; return }
+    let .Frame(got) = op else { assert false; return }
+    assert encode_gl_frame(Head {}, 5, got) == sent
+    assert c.gl_frame(5, mut got) is .Ok(_)
+    let p = got.passes
+    assert p.len() == 3 && p[0].target == 1 && p[0].first == 1 && p[0].count == 1 && p[0].clear == 16640 && p[0].color == [2.0f32, 0.5, 0.0, 1.0]
+    assert p[1].target == 2 && p[1].first == 2 && p[1].count == 2 && p[1].clear == 0 && p[2].target == 0 && p[2].clear == 17664 && p[2].count == 1
+    assert got.targets[0].w == 16 && got.targets[0].h == 8 && got.targets[0].flags == GL_DEPTH && got.targets[1].flags == 0
+    // A canvas that only begins has a pass too.
+    let bare = GlFrame {}
+    assert c.gl_frame(5, mut bare) is .Ok(_) && bare.passes.len() == 1 && bare.passes[0].count == 0
+    // A part of it, or not all of its channels, is a step.
+    for k in 0u32..2 {
+        let part = GlFrame { targets: [on_texture(3)] }
+        add_step(mut part, 1, 16, 8, 16384, [0.5; 4])
+        if k == 0 { part.cmds[0].state[6] = 15 } else { part.cmds[0].state[10] = 0x700 }
+        assert c.gl_frame(5, mut part) is .Ok(_) && part.passes[0].count == 1 && part.passes[0].clear == 0 && part.cmds[0].clear == 16384
+    }
+}
+
+test "a page can't draw on what isn't there, read what it draws on, or load what was never kept" {
+    let c = standing()
+    for m in gl_targets() { assert take(mut c, m).is_none() }
+    assert take(mut c, part(GlTexture { w: 16, h: 8, format: 5 }, 0, 0, 1)).is_none()
+    assert take(mut c, encode_gl_texture(Head {}, 5, 4, GlTexture { w: 16, h: 8, levels: 2 }, 0, 0, 1, Vec.filled(512, 0u8))).is_none()
+    assert take(mut c, encode_gl_blank(Head {}, 5, 5, GlTexture { w: 16, h: 8, format: 3 }, false)).is_none()
+    assert take(mut c, encode_gl_blank(Head {}, 5, 6, GlTexture { w: 8, h: 8, d: 6, shape: 1, levels: 2 }, false)).is_none()
+    assert take(mut c, encode_gl_render(Head {}, 5, 4, GlRender { w: 16, h: 8, samples: 4 })).is_none()
+    assert take(mut c, encode_gl_render(Head {}, 5, 5, GlRender { w: 8, h: 8, format: 4 })).is_none()
+    let (tex, rb) = (GL_TEXTURE.to_u32(), GL_RENDER.to_u32())
+    let tries: Vec<(GlTarget, Option<Bad>)> = [
+        (on_texture(2), .None), (on_texture(2, 1), .None), (on_texture(2, 3), .None), (GlTarget { color: rb, slot: 4 }, .None), (GlTarget { color: 7, slot: 2 }, .Some(.Form))
+        (on_texture(9), .Some(.Id)), (on_texture(0), .Some(.Id)), (GlTarget { color: rb, slot: 9 }, .Some(.Id)), (GlTarget { color: rb, slot: 0 }, .Some(.Id))
+        // Integers, half a texture, a level and a layer too many.
+        (on_texture(1), .Some(.Form)), (on_texture(4), .Some(.Partial)), (GlTarget { level: 1, ..on_texture(2) }, .Some(.Range)), (GlTarget { layer: 1, ..on_texture(2) }, .Some(.Range)), (GlTarget { color: rb, slot: 4, level: 1 }, .Some(.Range))
+        // A depth that is a colour, of another size, or with other samples. A colour that is a depth.
+        (GlTarget { depth: tex, depth_slot: 3, ..on_texture(2) }, .Some(.Form)), (on_texture(2, 5), .Some(.Form)), (GlTarget { color: rb, slot: 4, depth: rb, depth_slot: 1 }, .Some(.Form)), (GlTarget { color: rb, slot: 1 }, .Some(.Form))
+        // Its samples were in tile memory.
+        (on_texture(2, 2), .Some(.Order))
+    ]
+    for (t, want) in tries {
+        let f = GlFrame { targets: [t] }
+        add_step(mut f, 1, 16, 8, 0, [1.0; 4], 3)
+        if t.color == tex && t.slot == 3 { continue }
+        assert take(mut c, encode_gl_frame(Head {}, 5, f)) == want
+    }
+    // A face of a level of a cube is 4 by 4.
+    for w in [4u32, 5] {
+        let f = GlFrame { targets: [GlTarget { level: 1, layer: 5, ..on_texture(6) }] }
+        add_step(mut f, 1, w, 4, 0, [1.0; 4], 3)
+        assert take(mut c, encode_gl_frame(Head {}, 5, f)) == (if w == 4 { .None } else { .Some(.Range) })
+    }
+    for way in 0u32..14 {
+        let f = GlFrame { targets: [on_texture(2, 1), on_texture(3), on_texture(2, 2), on_texture(5)] }
+        add_step(mut f, 1, 16, 8, 0, [1.0; 4], 3)
+        let bad = true
+        match way {
+            0 => bad = false
+            1 => f.looks[0].slot = 2
+            2 => f.cmds[0].target = 5
+            3 => { f.cmds[0].target = 4; f.cmds[0].state[10] = f.cmds[0].state[10] | 1 }
+            // A canvas in two passes, without its samples and depth between them.
+            4 => { f.cmds[0] = GlCmd { clear: 16384, state: gl_state(32, 16) }; add_step(mut f, 1, 16, 8, 16384, [1.0; 4]); f.cmds.push(GlCmd { clear: 16384, state: gl_state(32, 16) }) }
+            // Copies: to itself, to the canvas, from nowhere, of a depth there isn't or that is gone, and far away.
+            _ => {
+                let b = GlCmd { target: 2, blit: 16384, from: 1, state: gl_state(16, 8) }
+                for i in 0u64..2u64 { b.state[21 + i] = [16u32, 8][i]; b.state[41 + i] = [16.0f32, 8.0][i].to_bits() }
+                match way {
+                    5 => bad = false
+                    6 => b.target = 3
+                    7 => b.target = 0
+                    8 => b.from = 0
+                    9 => b.blit = 256
+                    10 => { b.target = 1; b.from = 3; b.blit = 256 }
+                    11 => b.state[19] = 40000
+                    12 => b.state[39] = (0.0f32 / 0.0).to_bits()
+                    _ => { b.from = 4; b.smooth = 1 }
+                }
+                f.cmds.push(b)
+            }
+        }
+        assert take(mut c, encode_gl_frame(Head {}, 5, f)).is_some() == bad
+    }
+    for bad in [GlRender { w: 0, h: 1 }, GlRender { w: 1, h: MAX_SIDE + 1 }, GlRender { w: 1, h: 1, format: 5 }, GlRender { w: 1, h: 1, samples: 2 }, GlRender { w: 1, h: 1, format: 3, samples: 4 }, GlRender { w: 1, h: 1, flags: GL_TRANSIENT }, GlRender { w: 1, h: 1, format: 4, flags: 4 }] {
+        assert gl_refused(encode_gl_render(Head {}, 5, 1, bad)) == .Some(.Range)
+    }
+    for bad in [GlTexture { w: 0, h: 1 }, GlTexture { w: 1, h: 1, format: 5 }, GlTexture { w: 4, h: 4, d: 2, shape: 2 }, GlTexture { w: 1, h: 1, d: 65, shape: 3 }, GlTexture { w: 4, h: 4, levels: 4 }] {
+        assert gl_refused(encode_gl_blank(Head {}, 5, 1, bad, false)) == .Some(.Range)
+    }
+    // All of it counts: 134 MB, and the same again.
+    assert take(mut c, encode_gl_blank(Head {}, 5, 7, GlTexture { w: 4096, h: 4096, format: 2 }, false)).is_none()
+    assert take(mut c, encode_gl_render(Head {}, 5, 7, GlRender { w: 4096, h: 4096, format: 2 })) == .Some(.Memory)
+    let had = c.gl_bytes()
+    assert take(mut c, encode_gl_free(Head {}, 5, [(GL_TEXTURE, 7u32), (GL_RENDER, 1u32), (GL_RENDER, 99u32)])).is_none() && c.gl_bytes() == had - 134_217_728 - 512
+}
+
+/// A frame that uses all there is: passes with clears, a copy, and the canvas at the end.
+priv fn gl_busy() -> GlFrame {
+    let f = GlFrame { targets: [on_texture(2, 1), on_texture(3)] }
+    add_step(mut f, 1, 16, 8, 16640, [0.5; 4])
+    add_step(mut f, 1, 16, 8, 0, [1.0; 4])
+    add_step(mut f, 2, 16, 8, 0, [1.0; 4], 2)
+    let b = GlCmd { target: 2, blit: 16384, from: 1, state: gl_state(16, 8) }
+    b.state[21] = 16
+    b.state[22] = 8
+    b.state[41] = (16.0f32).to_bits()
+    b.state[42] = (8.0f32).to_bits()
+    f.cmds.push(b)
+    add_step(mut f, 0, 32, 16, 0, [1.0; 4], 3)
+    f
+}
+/// `good` with up to three bytes changed.
+priv fn bend(good: [u8], mut x: u64) -> Vec<u8> {
+    let bent = good.to_vec()
+    for _ in 0..1 + x % 3 {
+        x = x ^ ((x & 0x7_FFFF_FFFF_FFFF) << 13)
+        x = x ^ (x >> 7)
+        x = x ^ ((x & 0x7FFF_FFFF_FFFF) << 17)
+        bent[(x >> 8) % bent.len()] = if x % 5 == 0 { 255 } else if x % 5 == 1 { 0 } else if x % 5 == 2 { ((x >> 40) % 8).to_u8() } else { (x >> 40).to_u8() }
+    }
+    bent
+}
+
+test "bent messages for framebuffers never trap" (seed: u64) {
+    let x = seed * 0x9E37_79B9 + 88172645463325252
+    let good = gl_targets()
+    for _ in 0..4 { good.push(encode_gl_frame(Head {}, 5, gl_busy())) }
+    let c = standing()
+    for m in gl_targets() { assert take(mut c, m).is_none() }
+    assert take(mut c, good[5]) == .None
+    let passed: u64 = 0
+    for round in 0..1500u64 {
+        if take(mut c, bend(good[round % good.len()], mut x)).is_none() { passed += 1 }
+        assert c.gl_bytes() <= MAX_GL_BYTES
+        if round % 50 == 49 { c = standing(); for m in gl_targets() { assert take(mut c, m).is_none() } }
+    }
+    assert passed > 0
+}
+
+/// Worth most with MTL_DEBUG_LAYER=1, which ends the process at a call Metal doesn't allow.
+test "what passes the checks is something Metal can do" (seed: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let x = seed * 0x9E37_79B9 + 88172645463325252
+        let good = gl_targets()
+        for _ in 0..8 { good.push(encode_gl_frame(Head {}, 5, gl_busy())) }
+        let s = gl_open(32, 16, if seed % 2 == 0 { 0 } else { 15 })
+        defer s.close()
+        for m in gl_targets() { assert s.receive(m) is .Ok(_) }
+        assert s.receive(good[5]) is .Ok(_)
+        assert s.failed.is_empty() && s.gl_frames == 1
+        let drawn: u64 = 0
+        let ready = false
+        for round in 0..400u64 {
+            if !ready {
+                s.failed.clear()
+                s.clear()
+                s.state.epoch = 0
+                for m in gl_setup(32, 16, if seed % 2 == 0 { 0 } else { 15 }) { assert s.receive(m) is .Ok(_) }
+                for m in gl_targets() { assert s.receive(m) is .Ok(_) }
+            }
+            let had = s.gl_frames
+            ready = s.receive(bend(good[round % good.len()], mut x)) is .Ok(_) && s.failed.is_empty() && s.state.epoch == 0 && round % 20 != 19
+            drawn += s.gl_frames - had
+        }
+        let _ = s.gpu.wait()
+        assert drawn > 0
+    }
+}
+
+test "what one pass draws the next one reads, in one frame on the GPU" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        for flags in [0u32, GL_SMOOTH | GL_DEPTH] {
+            let s = gl_open(32, 32, flags)
+            defer s.close()
+            for m in gl_targets() { assert s.receive(m) is .Ok(_) }
+            for depth in 1u32..4 {
+                let f = GlFrame { targets: [on_texture(2, depth), on_texture(3)] }
+                // Twice as bright as bytes could be, then a quarter of it.
+                add_step(mut f, 1, 16, 8, 17664, [4.0, 2.0, 0.0, 1.0])
+                f.cmds[0].state[4] = 0
+                add_step(mut f, 2, 16, 8, 0, [0.25, 0.25, 0.25, 1.0], 2)
+                add_step(mut f, 0, 32, 32, 0, [1.0; 4], 3)
+                let c = gl_at(gl_shot(mut s, f, 32, 32), 32, 16, 16)
+                assert c[0] == 255 && (c[1] - 128).abs() <= 1 && c[2] == 0
+            }
+            // A blank one is black, and opaque where it has no alpha.
+            assert s.receive(encode_gl_blank(Head {}, 5, 3, GlTexture { w: 16, h: 8 }, true)) is .Ok(_)
+            let plain = GlFrame {}
+            add_step(mut plain, 0, 32, 32, 0, [1.0; 4], 3)
+            assert gl_at(gl_shot(mut s, plain, 32, 32), 32, 16, 16) == [0, 0, 0]
+        }
+    }
+}
+
+test "copies between targets of every kind, on the GPU" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Metal } {
+        let s = gl_open(32, 32, GL_KEEP | GL_SMOOTH | GL_DEPTH)
+        defer s.close()
+        for m in gl_targets() { assert s.receive(m) is .Ok(_) }
+        let rb = GL_RENDER.to_u32()
+        for (slot, r) in [(4u32, GlRender { w: 16, h: 8, samples: 4 }), (5, GlRender { w: 16, h: 8, format: 4, samples: 4 }), (6, GlRender { w: 16, h: 8, format: 1, flags: GL_OPAQUE }), (7, GlRender { w: 16, h: 8, format: 3 })] {
+            assert s.receive(encode_gl_render(Head {}, 5, slot, r)) is .Ok(_)
+        }
+        for (slot, t) in [(4u32, GlTexture { w: 8, h: 8, d: 6, shape: 1, levels: 2 }), (5, GlTexture { w: 16, h: 8, format: 4 }), (6, GlTexture { w: 16, h: 8, d: 3, shape: 3, format: 2 })] {
+            assert s.receive(encode_gl_blank(Head {}, 5, slot, t, false)) is .Ok(_)
+        }
+        // From each of these, with a depth where it has one, to texture 3 and from there to the canvas.
+        for (from, w, h) in [
+            (GlTarget { color: rb, slot: 4, depth: rb, depth_slot: 5 }, 16u32, 8u32), (GlTarget { color: rb, slot: 6, depth: rb, depth_slot: 3 }, 16, 8), (GlTarget { color: rb, slot: 7, depth: GL_TEXTURE.to_u32(), depth_slot: 5 }, 16, 8)
+            (GlTarget { color: GL_TEXTURE.to_u32(), slot: 4, level: 1, layer: 4 }, 4, 4), (GlTarget { color: GL_TEXTURE.to_u32(), slot: 6, layer: 2 }, 16, 8)
+        ] {
+            for smooth in 0u32..2 {
+                if smooth == 1 && from.color == rb && from.slot == 7 { continue }
+                let f = GlFrame { targets: [from, on_texture(3, 1)] }
+                add_step(mut f, 1, w, h, 17664, [0.0, 1.0, 0.0, 1.0])
+                f.cmds[0].state[43] = (0.25f32).to_bits()
+                add_step(mut f, 2, 16, 8, 16640, [1.0, 0.0, 0.0, 1.0])
+                let b = GlCmd { target: 2, blit: 16384, from: 1, smooth, state: gl_state(16, 8) }
+                // The left half of it, upside down.
+                b.state[6] = 8
+                b.state[21] = 8
+                b.state[22] = 8
+                for i in 0u64..4u64 { b.state[39 + i] = [0.0f32, h.to_f32(), w.to_f32(), 0.0][i].to_bits() }
+                f.cmds.push(b)
+                if from.depth != 0 {
+                    b.blit = 256
+                    b.smooth = 0
+                    f.cmds.push(b)
+                    // Blue is farther than what was copied, and nearer than the rest.
+                    add_step(mut f, 2, 16, 8, 0, [0.0, 0.0, 1.0, 1.0], 0)
+                    let n = f.cmds.len() - 1
+                    f.looks[n - 4].slot = 1
+                    f.cmds[n].state[10] = f.cmds[n].state[10] | 2
+                }
+                add_step(mut f, 0, 32, 32, 0, [1.0; 4], 3)
+                // The canvas again, after something else.
+                add_step(mut f, 2, 16, 8, 16384, [0.0; 4])
+                f.cmds.push(GlCmd { clear: 256, state: gl_state(32, 32) })
+                let px = gl_shot(mut s, f, 32, 32)
+                assert gl_at(px, 32, 8, 16) == [0, 255, 0]
+                assert gl_at(px, 32, 24, 16) == (if from.depth != 0 { [0, 0, 255] } else { [255, 0, 0] })
+            }
+        }
+    }
+}

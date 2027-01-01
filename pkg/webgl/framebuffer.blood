@@ -21,6 +21,13 @@ priv struct Renderbuffer {
     format: u32 = 32854
     samples: u32 = 0
     target: Target = Target {}
+    /// As those of a texture.
+    version: u64 = 0
+    used_in: u64 = 0
+    drawn_in: u64 = 0
+    asked: u32 = 0
+    /// The planes of which the GPU has or can make what is in them: all, until something is drawn here.
+    known: u32 = 17664
 }
 priv struct Frames {
     fb: Vec<Frame> = [Frame {}]
@@ -50,6 +57,8 @@ priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
     let color = kept.store != 3
     if color && (kept.store == 1 || kept.store == 2) && !g.float_color { return error(mut g,1280) }
     if used+n*(if kept.store == 0 || kept.store == 3 { 5u64 } else { 16u64 }) > GL_MEMORY { return error(mut g,1285) }
+    g.release(false,i)
+    let used = g.bytes-rb_size(g.frames.rb[i])
     let t = Target { w,h,format:if color { kept } else { Format {} } }
     if kept.depth != 0 { t.depth = Vec.filled(n,1.0); t.depth_bits = kept.depth }
     if kept.stencil { t.stencil = Vec.filled(n,0) }
@@ -60,7 +69,7 @@ priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
         t.fp = Vec.filled(n*4,0.0)
         if kept.channels < 4 { for j in 0..n { t.fp[j*4+3] = if kept.store == 4 { as_bits(1) } else { 1.0 } } }
     }
-    g.frames.rb[i] = Renderbuffer { format,samples,target:move t }
+    g.frames.rb[i] = Renderbuffer { format,samples,target:move t,version:g.stamp(),asked:g.frames.rb[i].asked }
     g.bytes = used+rb_size(g.frames.rb[i])
     .Void
 }
@@ -106,7 +115,9 @@ priv fn status(g: Context, id: u32) -> u32 {
 /// Takes the storage of the attachments for drawing on it, or lends a copy of one layer.
 priv fn target_in(mut g: Context, id: u32) -> Target {
     if id == 0 { return std.mem.replace(mut g.target,Target {}) }
-    let f = g.frames.fb[id]
+    target_of(mut g,g.frames.fb[id])
+}
+priv fn target_of(mut g: Context, f: Frame) -> Target {
     let t = Target {}
     if f.color.id != 0 {
         let sz = dimensions(g,f.color,0)
@@ -166,7 +177,9 @@ priv fn stencil_back(mut l: Level, at: u64, move s: Vec<u8>) {
 }
 priv fn target_out(mut g: Context, id: u32, move t: Target) {
     if id == 0 { g.target = move t; return }
-    let f = g.frames.fb[id]
+    target_back(mut g,g.frames.fb[id],move t)
+}
+priv fn target_back(mut g: Context, f: Frame, move t: Target) {
     let n = t.w.to_u64()*t.h.to_u64()
     if f.color.id != 0 {
         if f.color.kind == TEXTURE {
@@ -203,33 +216,42 @@ priv fn blit(mut g: Context, a: Args) -> Reply {
     let draw = g.frames.draw
     if read == draw { return error(mut g,1282) }
     if status(g,read) != 36053 || status(g,draw) != 36053 { return error(mut g,1286) }
+    let b = Blit { mask:a.u[8],src:[a.f[0],a.f[1],a.f[2],a.f[3]],dst:[a.u[4].to_i32(),a.u[5].to_i32(),a.u[6].to_i32(),a.u[7].to_i32()],linear:a.u[9] == 9729 }
     if draw == 0 { g.fall_back("a copy to the canvas") }
     if read == 0 { replay(mut g,serial_draw) }
-    g.touch_frame(draw)
+    if g.logs_blit(read,draw,b) { return .Void }
+    g.ask_frame(read,serial_draw)
+    g.touch_frame(draw,false,serial_draw)
     let s = target_in(mut g,read)
     let t = target_in(mut g,draw)
-    let r = clip_rect(t,g.state)
-    let x0 = a.u[4].to_i32()
-    let x1 = a.u[6].to_i32()
-    let y0 = a.u[5].to_i32()
-    let y1 = a.u[7].to_i32()
-    let mask = a.u[8]
+    copy_planes(s,mut t,g.state,b)
+    target_out(mut g,read,move s)
+    target_out(mut g,draw,move t)
+    .Void
+}
+priv fn copy_planes(s: Target, mut t: Target, state: State, b: Blit) {
+    let r = clip_rect(t,state)
+    let x0 = b.dst[0]
+    let y0 = b.dst[1]
+    let x1 = b.dst[2]
+    let y1 = b.dst[3]
+    let mask = b.mask
     let dx = x1.to_f32()-x0.to_f32()
     let dy = y1.to_f32()-y0.to_f32()
     let has = (!s.color.is_empty() || !s.fp.is_empty()) && (!t.color.is_empty() || !t.fp.is_empty())
     let same = !s.color.is_empty() && !t.color.is_empty() && s.format.srgb == t.format.srgb
-    let smooth = a.u[9] == 9729 && s.format.store != 4 && ((a.f[2]-a.f[0]).abs() != dx.abs() || (a.f[3]-a.f[1]).abs() != dy.abs())
+    let smooth = b.linear && s.format.store != 4 && ((b.src[2]-b.src[0]).abs() != dx.abs() || (b.src[3]-b.src[1]).abs() != dy.abs())
     if dx != 0.0 && dy != 0.0 {
-        let scale_x = (a.f[2]-a.f[0])/dx
-        let scale_y = (a.f[3]-a.f[1])/dy
+        let scale_x = (b.src[2]-b.src[0])/dx
+        let scale_y = (b.src[3]-b.src[1])/dy
         let top = std.num.min(r[3],std.num.max(y0,y1))
         let right = std.num.min(r[2],std.num.max(x0,x1))
         let y = std.num.max(r[1],std.num.min(y0,y1))
         while y < top {
-            let fy = a.f[1]+(y.to_f32()+0.5-y0.to_f32())*scale_y
+            let fy = b.src[1]+(y.to_f32()+0.5-y0.to_f32())*scale_y
             let x = std.num.max(r[0],std.num.min(x0,x1))
             while x < right {
-                let fx = a.f[0]+(x.to_f32()+0.5-x0.to_f32())*scale_x
+                let fx = b.src[0]+(x.to_f32()+0.5-x0.to_f32())*scale_x
                 if fx >= 0.0 && fy >= 0.0 && fx < s.w.to_f32() && fy < s.h.to_f32() {
                     let i = fy.to_u32()*s.w+fx.to_u32()
                     let j = y.to_u32()*t.w+x.to_u32()
@@ -261,9 +283,6 @@ priv fn blit(mut g: Context, a: Args) -> Reply {
             y += 1
         }
     }
-    target_out(mut g,read,move s)
-    target_out(mut g,draw,move t)
-    .Void
 }
 
 priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
@@ -299,8 +318,9 @@ priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
         let id = a.id[0]
         if id > 0 && id < g.frames.rb.len() {
             if g.frames.render == id { g.frames.render = 0 }
+            g.release(false,id)
             g.bytes -= rb_size(g.frames.rb[id])
-            g.frames.rb[id] = Renderbuffer {}
+            g.frames.rb[id] = Renderbuffer { version:g.stamp() }
         }
         return .Void
     }

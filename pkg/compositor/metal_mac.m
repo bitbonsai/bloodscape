@@ -19,17 +19,21 @@ typedef struct { uint32_t slot, clear, first, count; float ink[4]; } Pass;
 _Static_assert(sizeof(Cmd) == 32 && sizeof(Pass) == 32, "plan.blood");
 
 // As in gl.blood.
-enum { GL_SLOTS = 1025, GL_DEPTH = 1, GL_STENCIL = 2, GL_SMOOTH = 4, GL_KEEP = 8, UNIFORMS = 16, SHAPES = 4, KINDS = 4 };
+enum { GL_SLOTS = 1025, GL_DEPTH = 1, GL_STENCIL = 2, GL_SMOOTH = 4, GL_KEEP = 8, UNIFORMS = 16, SHAPES = 4, KINDS = 4, GL_TEXTURE = 2, GL_RENDER = 3, GL_TRANSIENT = 1, GL_OPAQUE = 2 };
 #define GL_EXTRA UINT32_MAX
 typedef struct { uint32_t w, h, d, shape, format, levels; } GlTexture;
+typedef struct { uint32_t w, h, format, samples, flags; } GlRender;
+typedef struct { uint32_t color, slot, level, layer, depth, depth_slot, depth_level, depth_layer, w, h, samples, flags; } GlTarget;
+typedef struct { uint32_t target, first, count, clear; float color[4]; float depth; uint32_t stencil, pad[2]; } GlPass;
 typedef struct { uint32_t location, slot, offset, stride, divisor, kind, size, flags, value[4]; } GlAttr;
 typedef struct { uint32_t vertex, index, slot, min, mag, wrap_s, wrap_t, wrap_r, compare, what, pad; float min_lod, max_lod; } GlLook;
 typedef struct {
     uint32_t clear, program, mode, first, count, instances, index, index_slot, attrs, attr_count, looks, look_count, words, word_count;
-    uint32_t state[45], pad[5];
+    uint32_t state[45], target, blit, from, smooth, pad;
 } GlCmd;
 typedef struct { uint32_t fresh, stencil; float depth; uint32_t pad; float color[4]; } GlStart;
 _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 256 && sizeof(GlStart) == 32, "gl.blood");
+_Static_assert(sizeof(GlRender) == 20 && sizeof(GlTarget) == 48 && sizeof(GlPass) == 48, "gl.blood");
 
 #define BUSY 0uLL
 #define FAILED UINT64_MAX
@@ -65,6 +69,9 @@ _Static_assert(sizeof(GlAttr) == 48 && sizeof(GlLook) == 52 && sizeof(GlCmd) == 
     id<MTLTexture> smooth, depth;
     id<MTLBuffer> buffers[GL_SLOTS];
     id<MTLTexture> textures[GL_SLOTS];
+    // A depth texture as shaders read it. What is drawn on can't have its channels in another order.
+    id<MTLTexture> views[GL_SLOTS];
+    id<MTLTexture> rbs[GL_SLOTS];
     NSMutableDictionary<NSNumber *, BloodscapeProgram *> *programs;
     NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *pipes;
     NSMutableDictionary<NSData *, id<MTLDepthStencilState>> *depths;
@@ -574,10 +581,17 @@ static id<MTLTexture> gl_make_texture(BloodscapeGpu *g, GlTexture t) {
     d.arrayLength = t.shape == 3 ? t.d : 1;
     d.mipmapLevelCount = t.levels;
     d.usage = MTLTextureUsageShaderRead;
+    // Framebuffers may draw on all but integers and volumes.
+    if (t.format <= 4 && t.shape != 2) d.usage |= MTLTextureUsageRenderTarget;
     d.storageMode = MTLStorageModePrivate;
-    // WebGL reads a depth as red alone. Apple's GPUs would give it in green and blue too.
-    if (t.format == 4) d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleOne);
     return [g->device newTextureWithDescriptor:d];
+}
+// What shaders read of it. WebGL has a depth in red alone, and Apple's GPUs would give it in green and blue too.
+static id<MTLTexture> gl_view(id<MTLTexture> t, GlTexture of) {
+    if (!t || of.format != 4) return t;
+    return [t newTextureViewWithPixelFormat:t.pixelFormat textureType:t.textureType levels:NSMakeRange(0, t.mipmapLevelCount)
+                                     slices:NSMakeRange(0, t.textureType == MTLTextureTypeCube ? 6 : t.arrayLength)
+                                    swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleOne)];
 }
 // Copies `n` layers of a level from `z` on. The command buffer is on its way then, or nil.
 static id<MTLCommandBuffer> gl_fill(BloodscapeGpu *g, id<MTLTexture> to, GlTexture t, uint32_t level, uint32_t z, uint32_t n, const uint8_t *px, size_t len) {
@@ -610,14 +624,94 @@ uint64_t bloodscape_gpu_gl_texture(uint64_t handle, uint32_t slot, uint32_t id_,
         BloodscapeCanvas *c = canvas_of(g, slot);
         GlTexture t = *image;
         if (!c) return 0;
-        if (t.w == 0) { c->textures[id_] = nil; return 1; }
-        if (level == 0 && z == 0) c->textures[id_] = gl_make_texture(g, t);
+        if (t.w == 0) { c->textures[id_] = c->views[id_] = nil; return 1; }
+        if (level == 0 && z == 0) {
+            c->textures[id_] = gl_make_texture(g, t);
+            c->views[id_] = gl_view(c->textures[id_], t);
+        }
         id<MTLTexture> to = c->textures[id_];
         if (!to || to.width != t.w || to.height != t.h || to.mipmapLevelCount != t.levels) return 0;
         id<MTLCommandBuffer> cb = gl_fill(g, to, t, level, z, n, px, len);
         if (!cb) return 0;
         gl_watch(c, cb);
         [cb commit];
+        return 1;
+    }
+}
+
+static bool gl_is_depth(MTLPixelFormat f) { return f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8; }
+// Clears all of it. Fresh memory may hold what another page has drawn. The command buffer is on its way then, or nil.
+static id<MTLCommandBuffer> gl_wipe(BloodscapeGpu *g, id<MTLTexture> t, bool opaque, double far) {
+    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+    NSUInteger slices = t.textureType == MTLTextureTypeCube ? 6 : t.arrayLength;
+    for (NSUInteger level = 0; level < t.mipmapLevelCount; level++) {
+        for (NSUInteger slice = 0; slice < slices; slice++) {
+            MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor new];
+            bool deep = gl_is_depth(t.pixelFormat);
+            MTLRenderPassAttachmentDescriptor *a = deep ? (MTLRenderPassAttachmentDescriptor *)p.depthAttachment : p.colorAttachments[0];
+            a.texture = t;
+            a.level = level;
+            a.slice = slice;
+            a.loadAction = MTLLoadActionClear;
+            a.storeAction = MTLStoreActionStore;
+            if (deep) p.depthAttachment.clearDepth = far;
+            else p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, opaque ? 1 : 0);
+            if (t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+                p.stencilAttachment.texture = t;
+                p.stencilAttachment.loadAction = MTLLoadActionClear;
+                p.stencilAttachment.storeAction = MTLStoreActionStore;
+            }
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+            if (!e) return nil;
+            [e endEncoding];
+        }
+    }
+    return cb;
+}
+
+// Makes a texture that holds nothing yet, for a framebuffer to draw on.
+uint64_t bloodscape_gpu_gl_blank(uint64_t handle, uint32_t slot, uint32_t id_, const GlTexture *image, uint32_t opaque) {
+    if (!handle || !image || id_ == 0 || id_ >= GL_SLOTS || image->format > 4 || image->shape == 2) return 0;
+    @autoreleasepool {
+        BloodscapeGpu *g = gpu_of(handle);
+        BloodscapeCanvas *c = canvas_of(g, slot);
+        if (!c) return 0;
+        id<MTLTexture> t = c->textures[id_] = gl_make_texture(g, *image);
+        c->views[id_] = gl_view(t, *image);
+        id<MTLCommandBuffer> cb = t ? gl_wipe(g, t, opaque, 0) : nil;
+        if (!cb) return 0;
+        gl_watch(c, cb);
+        [cb commit];
+        return 1;
+    }
+}
+
+// Makes a renderbuffer, or frees it with w 0.
+uint64_t bloodscape_gpu_gl_render(uint64_t handle, uint32_t slot, uint32_t id_, const GlRender *r) {
+    static const MTLPixelFormat formats[8] = { MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm_sRGB, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA32Float, MTLPixelFormatDepth32Float, 0, 0, MTLPixelFormatDepth32Float_Stencil8 };
+    if (!handle || !r || id_ == 0 || id_ >= GL_SLOTS) return 0;
+    @autoreleasepool {
+        BloodscapeGpu *g = gpu_of(handle);
+        BloodscapeCanvas *c = canvas_of(g, slot);
+        if (!c) return 0;
+        c->rbs[id_] = nil;
+        if (r->w == 0) return 1;
+        if (r->format >= 8 || !formats[r->format] || (r->samples != 1 && r->samples != 4)) return 0;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[r->format] width:r->w height:r->h mipmapped:NO];
+        if (r->samples == 4) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = 4; }
+        // Every pass clears it and no pass needs it afterwards, so it stays in the tile memory of an Apple GPU.
+        bool passing = (r->flags & GL_TRANSIENT) && tiled(g);
+        d.storageMode = passing ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget | (passing ? 0 : MTLTextureUsageShaderRead);
+        id<MTLTexture> t = [g->device newTextureWithDescriptor:d];
+        if (!t) return 0;
+        if (!passing) {
+            id<MTLCommandBuffer> cb = gl_wipe(g, t, r->flags & GL_OPAQUE, 1);
+            if (!cb) return 0;
+            gl_watch(c, cb);
+            [cb commit];
+        }
+        c->rbs[id_] = t;
         return 1;
     }
 }
@@ -637,7 +731,7 @@ static id<MTLTexture> gl_black(BloodscapeGpu *g, uint32_t what) {
     id<MTLCommandBuffer> cb = gl_fill(g, made, t, 0, 0, t.d, px, sizes[kind] * t.d);
     if (!cb) return nil;
     [cb commit];
-    return g->black[what] = made;
+    return g->black[what] = gl_view(made, t);
 }
 
 // Compiles a program. 0 when Metal can't.
@@ -769,12 +863,18 @@ static bool stage_ok(NSArray<id<MTLBinding>> *list, uint32_t uniforms, uint32_t 
     return true;
 }
 
-typedef struct { uint32_t program, how, src, dst, src_a, dst_a, eq, eq_a; struct { uint32_t kind, size, flags, stride, divisor; } in[16]; } PipeKey;
+// What a pass draws on.
+typedef struct { uint32_t w, h, samples; MTLPixelFormat color, depth; bool deep, stencil; } Surface;
 
-static id<MTLRenderPipelineState> gl_pipe(BloodscapeGpu *g, BloodscapeCanvas *c, const GlCmd *m, const GlAttr *attrs, const GlLook *looks) {
+typedef struct { uint32_t program, color, depth, samples, how, src, dst, src_a, dst_a, eq, eq_a; struct { uint32_t kind, size, flags, stride, divisor; } in[16]; } PipeKey;
+
+static id<MTLRenderPipelineState> gl_pipe(BloodscapeGpu *g, BloodscapeCanvas *c, const GlCmd *m, const GlAttr *attrs, const GlLook *looks, Surface u) {
     const uint32_t *s = m->state;
     PipeKey key;
     memset(&key, 0, sizeof key);
+    key.color = (uint32_t)u.color;
+    key.depth = (uint32_t)u.depth;
+    key.samples = u.samples;
     // Clears have no program: `how` keeps the colour mask and what else goes into a pipeline.
     key.how = s[10] & 0xF81;
     if (m->clear) {
@@ -796,15 +896,15 @@ static id<MTLRenderPipelineState> gl_pipe(BloodscapeGpu *g, BloodscapeCanvas *c,
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = p ? p->vertex : [g->gl_clear newFunctionWithName:@"clear_vs"];
     d.fragmentFunction = p ? p->fragment : [g->gl_clear newFunctionWithName:@"clear_fs"];
-    d.rasterSampleCount = c->flags & GL_SMOOTH ? 4 : 1;
-    if (c->depth) d.depthAttachmentPixelFormat = c->depth.pixelFormat;
-    if (c->flags & GL_STENCIL) d.stencilAttachmentPixelFormat = c->depth.pixelFormat;
+    d.rasterSampleCount = u.samples;
+    d.depthAttachmentPixelFormat = u.depth;
+    if (u.depth == MTLPixelFormatDepth32Float_Stencil8) d.stencilAttachmentPixelFormat = u.depth;
     MTLRenderPipelineColorAttachmentDescriptor *a = d.colorAttachments[0];
-    a.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    a.pixelFormat = u.color;
     a.writeMask = (key.how & 0x100 ? MTLColorWriteMaskRed : 0) | (key.how & 0x200 ? MTLColorWriteMaskGreen : 0) | (key.how & 0x400 ? MTLColorWriteMaskBlue : 0) | (key.how & 0x800 ? MTLColorWriteMaskAlpha : 0);
     uint32_t inputs = 0;
     if (p) {
-        d.alphaToCoverageEnabled = (key.how & 0x80) && (c->flags & GL_SMOOTH);
+        d.alphaToCoverageEnabled = (key.how & 0x80) && u.samples > 1;
         if (key.how & 1) {
             a.blendingEnabled = YES;
             a.sourceRGBBlendFactor = gl_factor(key.src);
@@ -873,10 +973,12 @@ static MTLStencilDescriptor *gl_side(const uint32_t *s) {
     return d;
 }
 
-static id<MTLDepthStencilState> gl_depth(BloodscapeGpu *g, BloodscapeCanvas *c, const GlCmd *m) {
+static id<MTLDepthStencilState> gl_depth(BloodscapeGpu *g, BloodscapeCanvas *c, const GlCmd *m, Surface u) {
     const uint32_t *s = m->state;
     uint32_t key[16] = { 0 };
-    if (m->clear) {
+    if (m->blit) {
+        key[0] = 4 | (m->blit & 256);
+    } else if (m->clear) {
         key[0] = 1 | (m->clear & 1280);
         key[1] = m->clear & 1024 ? s[28] : 0;
     } else {
@@ -886,22 +988,25 @@ static id<MTLDepthStencilState> gl_depth(BloodscapeGpu *g, BloodscapeCanvas *c, 
         // The reference isn't part of the state object.
         key[3] = key[10] = 0;
     }
+    key[0] |= (u.deep ? 1u << 16 : 0) | (u.stencil ? 1u << 17 : 0);
     NSData *name = [NSData dataWithBytes:key length:sizeof key];
     id<MTLDepthStencilState> had = c->depths[name];
     if (had) return had;
     MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
-    if (m->clear) {
-        d.depthWriteEnabled = c->flags & GL_DEPTH && m->clear & 256;
-        if (c->flags & GL_STENCIL && m->clear & 1024) {
+    if (m->blit) {
+        d.depthWriteEnabled = u.deep && m->blit & 256;
+    } else if (m->clear) {
+        d.depthWriteEnabled = u.deep && m->clear & 256;
+        if (u.stencil && m->clear & 1024) {
             uint32_t set[7] = { 519, 0, 255, s[28], 7681, 7681, 7681 };
             d.frontFaceStencil = d.backFaceStencil = gl_side(set);
         }
     } else {
-        if (c->flags & GL_DEPTH && s[10] & 2) {
+        if (u.deep && s[10] & 2) {
             d.depthCompareFunction = gl_compare(s[11]);
             d.depthWriteEnabled = (s[10] & 4) != 0;
         }
-        if (c->flags & GL_STENCIL && s[10] & 8) {
+        if (u.stencil && s[10] & 8) {
             d.frontFaceStencil = gl_side(s + 25);
             d.backFaceStencil = gl_side(s + 32);
         }
@@ -945,11 +1050,126 @@ static id<MTLSamplerState> gl_sampler(BloodscapeGpu *g, BloodscapeCanvas *c, GlL
 static NSString *const CLEAR_MSL = @"#include <metal_stdlib>\nusing namespace metal;\n"
     "struct Clear { float4 color; float depth; };\n"
     "vertex float4 clear_vs(uint v [[vertex_id]], constant Clear &c [[buffer(0)]]) { return float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, c.depth, 1); }\n"
-    "fragment float4 clear_fs(constant Clear &c [[buffer(0)]]) { return c.color; }\n";
+    "fragment float4 clear_fs(constant Clear &c [[buffer(0)]]) { return c.color; }\n"
+    // blitFramebuffer. Pixel centres go back to where they come from, and nothing comes from beside the picture.
+    "struct Blit { float2 to, from, scale, size; };\n"
+    "struct Deep { float z [[depth(any)]]; };\n"
+    "vertex float4 blit_vs(uint v [[vertex_id]]) { return float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0, 1); }\n"
+    "static float2 blit_at(float4 at, constant Blit &b) { float2 f = b.from + (at.xy - b.to) * b.scale; if (any(f < 0.0f) || any(f >= b.size)) discard_fragment(); return f; }\n"
+    "fragment float4 blit_fs(float4 at [[position]], constant Blit &b [[buffer(0)]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(max(blit_at(at, b), 0.0f))); }\n"
+    "fragment float4 blit_smooth_fs(float4 at [[position]], constant Blit &b [[buffer(0)]], texture2d<float> t [[texture(0)]]) {\n"
+    "  constexpr sampler s(filter::linear, address::clamp_to_edge); return t.sample(s, blit_at(at, b) / b.size, level(0)); }\n"
+    "fragment float4 blit_ms_fs(float4 at [[position]], constant Blit &b [[buffer(0)]], texture2d_ms<float> t [[texture(0)]]) {\n"
+    "  uint2 p = uint2(max(blit_at(at, b), 0.0f)); return (t.read(p, 0) + t.read(p, 1) + t.read(p, 2) + t.read(p, 3)) * 0.25; }\n"
+    "fragment Deep blit_depth_fs(float4 at [[position]], constant Blit &b [[buffer(0)]], depth2d<float> t [[texture(0)]]) { return { t.read(uint2(max(blit_at(at, b), 0.0f))) }; }\n"
+    "fragment Deep blit_depth_ms_fs(float4 at [[position]], constant Blit &b [[buffer(0)]], depth2d_ms<float> t [[texture(0)]]) { return { t.read(uint2(max(blit_at(at, b), 0.0f)), 0) }; }\n";
+
+// The level and layer of a texture, or the renderbuffer, that a target names.
+static id<MTLTexture> gl_held(BloodscapeCanvas *c, uint32_t kind, uint32_t slot) {
+    return slot == 0 || slot >= GL_SLOTS ? nil : kind == GL_RENDER ? c->rbs[slot] : kind == GL_TEXTURE ? c->textures[slot] : nil;
+}
+
+// One plane of a copy, after gl_frame has set the scissor and the viewport.
+static bool gl_blit(BloodscapeGpu *g, BloodscapeCanvas *c, id<MTLRenderCommandEncoder> e, const GlCmd *m, const GlTarget *from, Surface u, bool deep) {
+    const uint32_t *s = m->state;
+    float f[4];
+    memcpy(f, s + 39, sizeof f);
+    id<MTLTexture> t = deep ? gl_held(c, from->depth, from->depth_slot) : gl_held(c, from->color, from->slot);
+    uint32_t level = deep ? from->depth_level : from->level, layer = deep ? from->depth_layer : from->layer;
+    if (!t || t.storageMode == MTLStorageModeMemoryless || gl_is_depth(t.pixelFormat) != deep) return false;
+    bool ms = t.textureType == MTLTextureType2DMultisample;
+    if (!ms && (t.textureType != MTLTextureType2D || t.mipmapLevelCount > 1))
+        t = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(level, 1) slices:NSMakeRange(layer, 1)];
+    if (!t) return false;
+    PipeKey key;
+    memset(&key, 0, sizeof key);
+    key.color = (uint32_t)u.color;
+    key.depth = (uint32_t)u.depth;
+    key.samples = u.samples;
+    key.how = 0x10000 | (deep ? 1 : s[10] & 0xF00) | (ms ? 2 : 0) | (!ms && m->smooth ? 4 : 0);
+    NSData *name = [NSData dataWithBytes:&key length:sizeof key];
+    id<MTLRenderPipelineState> pipe = c->pipes[name];
+    if (!pipe) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [g->gl_clear newFunctionWithName:@"blit_vs"];
+        d.fragmentFunction = [g->gl_clear newFunctionWithName:deep ? (ms ? @"blit_depth_ms_fs" : @"blit_depth_fs") : ms ? @"blit_ms_fs" : m->smooth ? @"blit_smooth_fs" : @"blit_fs"];
+        d.rasterSampleCount = u.samples;
+        d.colorAttachments[0].pixelFormat = u.color;
+        d.colorAttachments[0].writeMask = deep ? 0 : (s[10] & 0x100 ? MTLColorWriteMaskRed : 0) | (s[10] & 0x200 ? MTLColorWriteMaskGreen : 0) | (s[10] & 0x400 ? MTLColorWriteMaskBlue : 0) | (s[10] & 0x800 ? MTLColorWriteMaskAlpha : 0);
+        d.depthAttachmentPixelFormat = u.depth;
+        if (u.depth == MTLPixelFormatDepth32Float_Stencil8) d.stencilAttachmentPixelFormat = u.depth;
+        pipe = [g->device newRenderPipelineStateWithDescriptor:d error:nil];
+        if (!pipe) return false;
+        if (c->pipes.count >= 512) [c->pipes removeAllObjects];
+        c->pipes[name] = pipe;
+    }
+    GlCmd one = *m;
+    one.blit = deep ? 256 : 16384;
+    id<MTLDepthStencilState> depth = gl_depth(g, c, &one, u);
+    if (!depth) return false;
+    float x0 = (int32_t)s[19], y0 = (int32_t)s[20], x1 = (int32_t)s[21], y1 = (int32_t)s[22];
+    if (x0 == x1 || y0 == y1) return true;
+    struct { float to[2], from[2], scale[2], size[2]; } b = { { x0, y0 }, { f[0], f[1] }, { (f[2] - f[0]) / (x1 - x0), (f[3] - f[1]) / (y1 - y0) }, { t.width, t.height } };
+    [e setRenderPipelineState:pipe];
+    [e setDepthStencilState:depth];
+    [e setCullMode:MTLCullModeNone];
+    [e setDepthBias:0 slopeScale:0 clamp:0];
+    [e setFragmentBytes:&b length:sizeof b atIndex:0];
+    [e setFragmentTexture:t atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return true;
+}
+
+// The encoder of a pass, and what it draws on. What a later pass may need is stored.
+static id<MTLRenderCommandEncoder> gl_begin(BloodscapeGpu *g, BloodscapeCanvas *c, id<MTLCommandBuffer> cb, id<MTLTexture> shown, const GlPass *p, const GlTarget *t, Surface *u) {
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor new];
+    MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
+    id<MTLTexture> depth = nil;
+    bool keep = true;
+    if (!t) {
+        keep = c->flags & GL_KEEP;
+        a.texture = c->smooth ? c->smooth : shown;
+        a.resolveTexture = c->smooth ? shown : nil;
+        a.storeAction = !c->smooth ? MTLStoreActionStore : keep ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionMultisampleResolve;
+        depth = c->depth;
+        *u = (Surface){ c->w, c->h, c->smooth ? 4 : 1, MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, c->flags & GL_DEPTH, c->flags & GL_STENCIL };
+    } else {
+        a.texture = gl_held(c, t->color, t->slot);
+        if (!a.texture || a.texture.sampleCount != t->samples || t->level >= a.texture.mipmapLevelCount) return nil;
+        if (MAX(a.texture.width >> t->level, 1u) != t->w || MAX(a.texture.height >> t->level, 1u) != t->h) return nil;
+        a.level = t->level;
+        a.slice = t->layer;
+        a.storeAction = MTLStoreActionStore;
+        depth = t->depth ? gl_held(c, t->depth, t->depth_slot) : nil;
+        if (t->depth && (!depth || depth.sampleCount != t->samples)) return nil;
+        keep = depth.storageMode != MTLStorageModeMemoryless;
+        if (!keep && !(p->clear & 256)) return nil;
+        d.depthAttachment.level = d.stencilAttachment.level = t->depth_level;
+        d.depthAttachment.slice = d.stencilAttachment.slice = t->depth_layer;
+        *u = (Surface){ t->w, t->h, t->samples, a.texture.pixelFormat, MTLPixelFormatInvalid, t->flags & GL_DEPTH, t->flags & GL_STENCIL };
+    }
+    a.loadAction = p->clear & 16384 ? MTLLoadActionClear : MTLLoadActionLoad;
+    a.clearColor = MTLClearColorMake(p->color[0], p->color[1], p->color[2], p->color[3]);
+    if (depth) {
+        u->depth = depth.pixelFormat;
+        d.depthAttachment.texture = depth;
+        d.depthAttachment.loadAction = p->clear & 256 ? MTLLoadActionClear : MTLLoadActionLoad;
+        d.depthAttachment.storeAction = keep ? MTLStoreActionStore : MTLStoreActionDontCare;
+        d.depthAttachment.clearDepth = p->depth;
+        if (depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+            d.stencilAttachment.texture = depth;
+            d.stencilAttachment.loadAction = p->clear & 1024 ? MTLLoadActionClear : MTLLoadActionLoad;
+            d.stencilAttachment.storeAction = keep ? MTLStoreActionStore : MTLStoreActionDontCare;
+            d.stencilAttachment.clearStencil = p->stencil;
+        }
+    }
+    return [cb renderCommandEncoderWithDescriptor:d];
+}
 
 // Draws a frame of a canvas. Its turn, or FAILED when Metal can't do all of it.
 uint64_t bloodscape_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *start, const GlCmd *cmds, size_t n_cmds, const GlAttr *attrs, size_t n_attrs,
-                             const GlLook *looks, size_t n_looks, const uint32_t *words, size_t n_words, const uint32_t *extra, size_t n_extra) {
+                             const GlLook *looks, size_t n_looks, const uint32_t *words, size_t n_words, const uint32_t *extra, size_t n_extra,
+                             const GlTarget *targets, size_t n_targets, const GlPass *passes, size_t n_passes) {
     if (!handle || !start) return FAILED;
     @autoreleasepool {
         BloodscapeGpu *g = gpu_of(handle);
@@ -962,46 +1182,40 @@ uint64_t bloodscape_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *
         // Indices that gl.blood has written.
         id<MTLBuffer> xb = n_extra ? buffer_of(g, extra, n_extra * 4) : nil;
         if (!ub || !cb || !g->gl_clear || (n_extra && !xb)) return FAILED;
-        bool keep = c->flags & GL_KEEP;
-        MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor new];
-        MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
-        a.texture = c->smooth ? c->smooth : shown;
-        a.resolveTexture = c->smooth ? shown : nil;
-        a.loadAction = start->fresh ? MTLLoadActionClear : MTLLoadActionLoad;
-        a.storeAction = !c->smooth ? MTLStoreActionStore : keep ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionMultisampleResolve;
-        a.clearColor = MTLClearColorMake(start->color[0], start->color[1], start->color[2], start->color[3]);
-        if (c->depth) {
-            d.depthAttachment.texture = c->depth;
-            d.depthAttachment.loadAction = start->fresh ? MTLLoadActionClear : MTLLoadActionLoad;
-            d.depthAttachment.storeAction = keep ? MTLStoreActionStore : MTLStoreActionDontCare;
-            d.depthAttachment.clearDepth = start->depth;
-        }
-        if (c->flags & GL_STENCIL) {
-            d.stencilAttachment.texture = c->depth;
-            d.stencilAttachment.loadAction = start->fresh ? MTLLoadActionClear : MTLLoadActionLoad;
-            d.stencilAttachment.storeAction = keep ? MTLStoreActionStore : MTLStoreActionDontCare;
-            d.stencilAttachment.clearStencil = start->stencil;
-        }
-        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
-        if (!e) return FAILED;
         bool whole = true;
-        for (size_t k = 0; k < n_cmds; k++) {
+        // One command buffer: what a pass has drawn, the next one reads without the CPU.
+        for (size_t n = 0; n < n_passes; n++) {
+        const GlPass *pass = &passes[n];
+        if (pass->target > n_targets || (size_t)pass->first + pass->count > n_cmds) return FAILED;
+        Surface u;
+        id<MTLRenderCommandEncoder> e = gl_begin(g, c, cb, shown, pass, pass->target ? &targets[pass->target - 1] : NULL, &u);
+        if (!e) return FAILED;
+        for (size_t k = pass->first; k < (size_t)pass->first + pass->count; k++) {
             const GlCmd *m = &cmds[k];
             const uint32_t *s = m->state;
             float f[45];
             memcpy(f, s, sizeof f);
             // As in the compositor's own frames: checked already, looked at again.
-            if (s[6] == 0 || s[7] == 0 || s[4] >= c->w || s[5] >= c->h || s[6] > c->w - s[4] || s[7] > c->h - s[5]) continue;
+            if (s[6] == 0 || s[7] == 0 || s[4] >= u.w || s[5] >= u.h || s[6] > u.w - s[4] || s[7] > u.h - s[5]) continue;
             if ((size_t)m->attrs + m->attr_count > n_attrs || (size_t)m->looks + m->look_count > n_looks || (size_t)m->words + m->word_count > n_words) continue;
-            id<MTLRenderPipelineState> pipe = gl_pipe(g, c, m, attrs + m->attrs, looks + m->looks);
-            id<MTLDepthStencilState> depth = gl_depth(g, c, m);
+            if (m->blit) {
+                if (m->from == 0 || m->from > n_targets) { whole = false; continue; }
+                [e setScissorRect:(MTLScissorRect){ s[4], s[5], s[6], s[7] }];
+                [e setViewport:(MTLViewport){ 0, 0, u.w, u.h, 0, 1 }];
+                const GlTarget *from = &targets[m->from - 1];
+                if ((m->blit & 16384) && !gl_blit(g, c, e, m, from, u, false)) whole = false;
+                if ((m->blit & 256) && !gl_blit(g, c, e, m, from, u, true)) whole = false;
+                continue;
+            }
+            id<MTLRenderPipelineState> pipe = gl_pipe(g, c, m, attrs + m->attrs, looks + m->looks, u);
+            id<MTLDepthStencilState> depth = gl_depth(g, c, m, u);
             if (!pipe || !depth) { whole = false; continue; }
             [e setRenderPipelineState:pipe];
             [e setDepthStencilState:depth];
             [e setScissorRect:(MTLScissorRect){ s[4], s[5], s[6], s[7] }];
             if (m->clear) {
                 struct { float color[4], depth, pad[3]; } v = { { f[39], f[40], f[41], f[42] }, f[43], { 0 } };
-                [e setViewport:(MTLViewport){ 0, 0, c->w, c->h, 0, 1 }];
+                [e setViewport:(MTLViewport){ 0, 0, u.w, u.h, 0, 1 }];
                 [e setCullMode:MTLCullModeNone];
                 [e setDepthBias:0 slopeScale:0 clamp:0];
                 [e setStencilReferenceValue:s[44]];
@@ -1034,7 +1248,7 @@ uint64_t bloodscape_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *
             }
             for (uint32_t i = 0; i < m->look_count && ready; i++) {
                 GlLook l = looks[m->looks + i];
-                id<MTLTexture> t = l.slot == 0 ? gl_black(g, l.what) : l.slot < GL_SLOTS ? c->textures[l.slot] : nil;
+                id<MTLTexture> t = l.slot == 0 ? gl_black(g, l.what) : l.slot < GL_SLOTS ? c->views[l.slot] : nil;
                 id<MTLSamplerState> r = gl_sampler(g, c, l);
                 if (!t || !r) { ready = false; break; }
                 // Not every GPU can. The page draws this canvas itself then.
@@ -1058,6 +1272,7 @@ uint64_t bloodscape_gpu_gl_frame(uint64_t handle, uint32_t slot, const GlStart *
             }
         }
         [e endEncoding];
+        }
         uint64_t turn = g->gl_next++;
         g->gl_last = cb;
         BloodscapeTurns *turns = g->turns;

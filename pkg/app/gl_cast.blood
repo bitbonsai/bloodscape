@@ -87,6 +87,11 @@ priv fn gl_send(mut l: LayerCast, mut p: web.Page, head: compositor.Head, mut ou
             if !g.gpu_ready() { refused = true; return }
             let (w, h) = (g.width(), g.height())
             let flags = gl_flags(g.settings, g.samples())
+            // Framebuffers come between its draws, so its samples and depth have to outlast a pass.
+            if g.splits() {
+                flags = flags | compositor.GL_KEEP
+                if compositor.gl_canvas_bytes(w, h, flags, tiled) > GL_KEPT_SMOOTH { flags = flags & ~compositor.GL_SMOOTH }
+            }
             let begins = !x.told || x.w != w || x.h != h || x.flags != flags
             if begins { if x.told { g.gpu_restart() } else { g.gpu_forget() } }
             let .Some(f) = g.gpu_frame() else {
@@ -118,6 +123,8 @@ priv fn gl_send(mut l: LayerCast, mut p: web.Page, head: compositor.Head, mut ou
     }
 }
 
+priv fn gl_held(render: bool) -> u32 { if render { compositor.GL_RENDER.to_u32() } else { compositor.GL_TEXTURE.to_u32() } }
+
 /// What the window needs for a frame, and the frame.
 priv fn gl_messages(g: webgl.Context, head: compositor.Head, id: u32, f: webgl.GpuFrame) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
@@ -126,6 +133,7 @@ priv fn gl_messages(g: webgl.Context, head: compositor.Head, id: u32, f: webgl.G
     for n in f.needs {
         if n is .FreeBuffer { slot } { free.push((compositor.GL_BUFFER, slot)) }
         if n is .FreeTexture { slot } { free.push((compositor.GL_TEXTURE, slot)) }
+        if n is .FreeRender { slot } { free.push((compositor.GL_RENDER, slot)) }
     }
     if !free.is_empty() { out.push(compositor.encode_gl_free(head, id, free)) }
     for n in f.needs {
@@ -150,15 +158,31 @@ priv fn gl_messages(g: webgl.Context, head: compositor.Head, id: u32, f: webgl.G
                     }
                 }
             }
-            .FreeBuffer { .. } | .FreeTexture { .. } => {}
+            .Blank { slot, id: texture, version, opaque } => {
+                let t = g.gpu_texture(texture, version)
+                out.push(compositor.encode_gl_blank(head, id, slot, compositor.GlTexture { w: t.w, h: t.h, d: t.d, shape: t.shape, format: t.format, levels: t.levels }, opaque))
+            }
+            .Render { slot, id: render, version, transient } => {
+                let r = g.gpu_render(render, version)
+                let flags = (if transient { compositor.GL_TRANSIENT } else { 0u32 }) | (if r.opaque { compositor.GL_OPAQUE } else { 0u32 })
+                out.push(compositor.encode_gl_render(head, id, slot, compositor.GlRender { w: r.w, h: r.h, format: r.format, samples: r.samples, flags }))
+            }
+            .FreeBuffer { .. } | .FreeTexture { .. } | .FreeRender { .. } => {}
         }
     }
     let to = compositor.GlFrame { start: compositor.GlStart { fresh: if f.fresh { 1 } else { 0 }, stencil: f.clear_s, depth: f.clear_z, color: f.clear } }
+    for t in f.targets {
+        to.targets.push(compositor.GlTarget {
+            color: gl_held(t.render), slot: t.slot, level: t.level, layer: t.layer
+            depth: if t.depth_slot == 0 { 0 } else { gl_held(t.depth_render) }, depth_slot: t.depth_slot, depth_level: t.depth_level, depth_layer: t.depth_layer
+        })
+    }
     for d in f.draws {
         let c = compositor.GlCmd {
             clear: d.clear, program: d.program, mode: d.mode, first: d.first, count: d.count, instances: d.instances, index: d.index, index_slot: d.index_slot
             attrs: to.attrs.len().to_u32(), attr_count: d.attributes.len().to_u32(), looks: to.looks.len().to_u32(), look_count: d.looks.len().to_u32()
             words: to.words.len().to_u32(), word_count: d.words.len().to_u32(), state: d.state
+            target: d.target, blit: d.blit, from: d.from, smooth: if d.smooth { 1 } else { 0 }
         }
         to.cmds.push(c)
         for a in d.attributes {
