@@ -60,6 +60,22 @@ static BOOL tighten(NSWindow *win) {
     return YES;
 }
 
+// AppKit can notify several times in one turn. Read the main window's final state after the poll.
+static BOOL g_visibility_dirty = YES;
+
+int32_t bloodscape_window_occluded(uint64_t host) {
+    if (!host || !g_visibility_dirty) return -1;
+    @autoreleasepool {
+        g_visibility_dirty = NO;
+        for (NSWindow *win in NSApp.windows) {
+            NSView *v = ours_in(win);
+            if (v && [[v valueForKey:@"shellHandle"] unsignedLongLongValue] == host)
+                return win.miniaturized || !(win.occlusionState & NSWindowOcclusionStateVisible);
+        }
+        return -1; // Headless shells have no NSWindow.
+    }
+}
+
 static id g_seen;
 
 // Tightens each new window. Its first update comes before it is on the screen. Once none is left nothing listens any more.
@@ -205,6 +221,13 @@ void bloodscape_take_window_edge(void) {
             NSWindow *win = n.object;
             for (NSView *v in win.contentView.subviews) if ([v isKindOfClass:view]) { begin_edge(win); break; }
         }];
+        for (NSNotificationName name in @[NSWindowDidChangeOcclusionStateNotification, NSWindowDidMiniaturizeNotification, NSWindowDidDeminiaturizeNotification])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+                if (g_visibility_dirty || !ours_in(n.object)) return;
+                g_visibility_dirty = YES;
+                [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+                                                  timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
+            }];
         // A pointer that moves without a drag has no button down: the release was lost.
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp | NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *e) {
             // One of ours may still have been on its way when the drag ended. The view must not hear of it.

@@ -277,7 +277,7 @@ test "a drop after its tree doesn't hold up the frame, and then the window sleep
         assert k.sent > 0
         assert s.gpu.wait() == k.sent
         k.took(mut LayerFed {}, k.sent)
-        assert rest_layers(mut s, mut k, false, t) == 0
+        assert rest_layers(mut s, mut k, false, t) == t + 2_000_000_000
         // One that takes away what shows waits for the next tree.
         let sent = k.sent
         let _ = feed_layers(mut s, mut k, .None, [note_of(compositor.encode_drop(layer_head(1), [1u32]))], t + 50_000_000)
@@ -290,7 +290,62 @@ test "a drop after its tree doesn't hold up the frame, and then the window sleep
         assert k.batch == 0 && k.sent > sent
         assert s.gpu.wait() == k.sent
         k.took(mut LayerFed {}, k.sent)
-        assert rest_layers(mut s, mut k, false, end) == 0
+        let due = end + 2_000_000_000
+        assert rest_layers(mut s, mut k, false, end) == due
+        assert rest_layers(mut s, mut k, false, due) == 0 && k.trim_at == 0
+        assert s.gpu.surface() is .Some(f) && f.turn == k.sent
+    }
+}
+
+test "occlusion waits for grace and calls, parks once and resumes with a fresh epoch" {
+    let w = Scene.new(View { w: 100, h: 100, scale: 1.0 })
+    layered(mut w)
+    w.browser.layer_cast = true
+    let old = w.browser.epoch
+    let cmds = ui.Cmds.new<Msg>()
+    update_scene(mut w, .Occluded(true), mut cmds)
+    assert w.evict_at != 0 && !w.rest_cast()
+    update_scene(mut w, .Occluded(false), mut cmds)
+    assert w.evict_at == 0 && !w.rest_cast() && w.browser.out == ""
+    update_scene(mut w, .Occluded(true), mut cmds)
+    w.evict_at = 0
+    w.browser.calls.push(Call { tab: w.browser.tab, session: "S", page: 1, busy: true })
+    assert !w.rest_cast() && w.browser.out == ""
+    w.browser.calls.clear()
+    assert w.rest_cast() && w.browser.layer_begin && w.browser.epoch == old + 1
+    assert std.mem.take(mut w.browser.out).contains("Page.bloodscapeTrimMemory")
+    w.browser.hear(read_note(layer_wire(compositor.encode_commit(layer_head(old), long_tree()))))
+    assert !w.rest_cast() && w.browser.out == "" && w.browser.layer_notes.is_empty()
+    update_scene(mut w, .Occluded(false), mut cmds)
+    assert !w.rest_cast() && std.mem.take(mut w.browser.out).contains("Page.startScreencast")
+    assert !w.rest_cast() && w.browser.out == ""
+}
+
+test "the first frame after eviction shows the last upload of the new batch" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { compositor.Metal } {
+        let s = compositor.Screen.open()
+        defer s.close()
+        let k = LayerClock {}
+        let t: u64 = 1_000_000_000
+        let _ = feed_layers(mut s, mut k, .None, [pixels(1), note_of(compositor.encode_commit(layer_head(1), long_tree()))], t)
+        let _ = draw_layers(mut s, mut k, 100, 100, 1.0, t)
+        let old = s.gpu.wait()
+        assert old > 0 && feed_layers(mut s, mut k, .Some(2), [], t + LAYER_FRAME).unbind
+        s.gpu.trim_all()
+        assert s.gpu.surface().is_none() && s.state.texture_bytes == 0 && !k.takes(old)
+        let head = layer_head(2)
+        let up = compositor.Upload.whole(1, 1, 1)
+        let now = t + 5_000_000_000
+        let fed = feed_layers(mut s, mut k, .None, [
+            note_of(compositor.encode_upload(head, up, [0u8, 0, 0, 255]))
+            note_of(compositor.encode_upload(head, up, [255u8, 0, 0, 255]))
+            note_of(compositor.encode_commit(head, long_tree()))
+        ], now)
+        assert !fed.broken && !draw_layers(mut s, mut k, 100, 100, 1.0, now)
+        assert k.sent == old + 1 && s.gpu.wait() == k.sent && k.takes(k.sent)
+        let px = Vec.filled(40_000, 0u8)
+        assert s.gpu.read(mut px) == px.len() && px[20_202] == 255 && px[20_200] == 0
     }
 }
 
@@ -343,6 +398,6 @@ test "the GPU's own late frame is fenced off too" {
         let fed = feed_layers(mut s, mut k, .Some(2), [], now + 1_000_000)
         let f = s.gpu.surface() ?? compositor.Surface { object: 0, turn: 0 }
         assert f.turn == late && !k.takes(f.turn) && fed.unbind
-        assert rest_layers(mut s, mut k, false, now + 1_000_000) == 0
+        assert rest_layers(mut s, mut k, false, now + 1_000_000) == k.trim_at && k.trim_at > now
     }
 }
