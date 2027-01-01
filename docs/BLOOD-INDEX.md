@@ -2,8 +2,8 @@
 
 *Living index — updated whenever we check `anomalyco/blood` releases/packages, macOS frameworks, or memory-saving patterns. Check this before building new subsystems so we reuse Blood's std/pkg libraries and avoid Chromium-scale bloat.*
 
-**Last updated:** 2026-12-30  
-**Bloodscape Blood toolchain:** **`v0.0.28`** (published 2026-12-30, the latest upstream release on the date above — releases drop roughly daily!).
+**Last updated:** 2027-01-01  
+**Bloodscape Blood toolchain:** **`v0.0.30`** (published 2027-01-01, the latest upstream release on the date above — releases drop roughly daily!).
 
 ---
 
@@ -28,6 +28,31 @@ Blood bundles first-party libraries directly in `anomalyco/blood/pkg/` (no exter
 | **`pkg/svg`, `pkg/image`, `pkg/bitmap`, `pkg/color`, `pkg/text`** | Pure-Blood graphics & text primitives | Shared image/color/text utilities |
 | **`pkg/crypto`** (new in `v0.0.26`) | Swappable `crypto.Crypto` service with no capabilities: AES-GCM, Ed25519, HMAC, PBKDF2, Argon2 | Candidate for encrypting Profile data with a Keychain-held key *(unaudited, upstream says not for production)* |
 | **`pkg/mcp`, `pkg/jsonrpc`, `pkg/http`, `pkg/tls`, `pkg/watch`** | Networking, RPC, MCP, file watching | Agent space MCP control, local IPC, live config reload *(note: `pkg/tls` is unaudited — borrow macOS `SecTrust`/Network for real accounts)* |
+
+### New in `v0.0.29` and `v0.0.30`
+
+Checked against the release notes of [`v0.0.29`](https://github.com/anomalyco/blood/releases/tag/v0.0.29) and [`v0.0.30`](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and their `UPGRADE.md`. `v0.0.30` only fixes things: its API is that of `v0.0.29`. Speedups are upstream's claims, not measured here.
+
+| Addition | What it is | For Bloodscape |
+|---|---|---|
+| **`@sealed`** | Closes a `trait`, `service` or `struct`: other packages can't implement it, provide a layer for it or build it from a literal | Services that hold authority, such as those of `pkg/sandbox`, and tokens that only their own package may make. Not used yet |
+| **Stores per package** | `blood check`, `blood test` and `blood build` load only the packages that the target needs | Quicker runs on one package, such as `blood test pkg/net` |
+| **`Ffi.links`** | One list of `Link` entries in a manifest, each with an optional target, in place of the `common`, `macos`, `linux` and `windows` sections | The seven packages with a `macos: Link` section still build, since the old form is accepted for now. `blood rewrite --pass ffi-links --apply` moves them |
+| **`std.Log.Sim`** | A log that a test can read back (`std.sim.Log.events()`, `spans()`, `drain()`), without `pkg/log` | Tests of anything that logs through `std.Log` |
+| **RSA and ECDSA in `crypto.Crypto`** | Sign and verify with RSA (PKCS#1 v1.5 and PSS), P-256 and P-384, with types in `crypto.rsa`, `crypto.p256` and `crypto.p384`. Only `crypto.awslc` implements them: `crypto.Unaudited` answers `Error.Unsupported` | Not used. `pkg/webcrypto` and `pkg/tls12` have RSA and ECDSA of their own. AWS-LC could replace them for native code. Needs `allow_ffi` and `caps: [.Random]` |
+| **`pkg/s3/sigv4`** | Signs S3 requests and URLs. No capabilities, no FFI | None today. Would suit sync or backup to the user's own bucket |
+| **`pkg/epub`** | Reads EPUB 2 and 3 and writes EPUB 3. No capabilities, no FFI | Open books in a tab, or save Reader pages as a book |
+| **`pkg/bibtex`** | Reads BibTeX files | None today |
+| **`pkg/html`, `pkg/xml`, `pkg/pdf`** | A tolerant HTML parser with limits, a streaming XML writer, and document info, page boxes and outlines of a PDF | The PDF outline suits a table of contents in the viewer. Pages keep `pkg/html5` |
+| **`View.editor` with `EditorSpec`** | One text editor view with input methods, scrolling and selection | Candidate for longer text in the window, such as Site Search or userscripts |
+
+What this upgrade asked of our code, and will ask of new code:
+- **`std.os.from_raw` needs `std.os.Libc`.** Making a descriptor out of a number is authority now, and only `main` and tests can provide it. Hand over an owned `std.os.Fd` where you can: the I/O thread gets its socket to the network process that way, so `net.Config` has no `link` any more. `pkg/netio` declares `ffi: Ffi {}` for the network process, which gets its sockets as numbers, and packages that use it say `allow_ffi: true`.
+- **`std.sys.Poller` can't be copied,** nor can a struct that holds one. `let _ = line` on such a parameter is an error. Leave it out.
+- **`impl` takes no `pub`, and neither do its methods or the operations of a `layer`.** `priv impl` is only for a type or trait that is itself `priv`.
+- **Don't assign to a borrowed local while something borrowed from it is in use.** Returning or storing a `view buf<T>` made from one fails with `view_escapes`. Bind a new name or `.clone()`.
+- **Arm64 needs Clang 18, or Apple Clang 17.** `install.sh` checks it. Debian 12 has `clang-19`.
+- **`blood` refuses a checkout pinned below `0.0.30`** (`OLDEST_CHECKOUT_PIN`). In an older branch set `BLOOD_TOOLCHAIN=0.0.28`, or merge the new pin.
 
 ### New in `v0.0.27` and `v0.0.28`
 
@@ -71,7 +96,7 @@ What the upgrade asked of our code, and will ask of new code:
 - **`{ CONST }` in a pattern always binds a new name, silently.** Write `{ name: CONST }` to compare.
 - **`wyhash` digests changed and `kv` files of older versions are refused.** Bloodscape stores neither.
 
-**Watchlist for upcoming Blood releases (`v0.0.29+`):**
+**Watchlist for upcoming Blood releases (`v0.0.31+`):**
 - `pkg/ui`: extra accessibility roles (links, headings, tables), file drop, custom macOS menus, Linux IME/Wayland improvements.
 - Compiler / runtime: incremental build speed & build-RAM reductions (currently ~16–20 GB for `app.main`), arena/allocator tuning.
 - New `pkg/` additions: check `gh api repos/anomalyco/blood/contents/pkg` and `gh api 'repos/anomalyco/blood/releases?per_page=5'` before each major wave.
