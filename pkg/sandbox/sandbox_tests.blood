@@ -43,3 +43,122 @@ test "certificates survive the way to a page process, or none do" {
     b.push(0)
     assert unpack(b).is_none()
 }
+
+priv const DAY: i64 = 86_400_000_000_000
+
+test "a kept answer counts only whole, for its key and for a day" {
+    let key = [7u8; 32]
+    let other = [8u8; 32]
+    let answer = pack([[1, 2, 3], [4]], [[9]], true)
+    let b = seal_kept(answer, key, 1000)
+    assert open_kept(b, key, 1000) is .Some(a) && a == answer && open_kept(b, key, 999 + DAY) is .Some(c) && c == answer
+    assert open_kept(b, other, 1000).is_none()
+    assert open_kept(b, key, 1000 + DAY).is_none() && open_kept(b, key, 999).is_none()
+    for n in 0..b.len() {
+        assert open_kept(b[..n], key, 1000).is_none()
+        let bad = b.clone()
+        bad[n] ^= 1
+        assert open_kept(bad, key, 1000).is_none()
+    }
+    b.push(0)
+    assert open_kept(b, key, 1000).is_none()
+    // Nor does one without certificates, or what isn't an answer.
+    assert open_kept(seal_kept(pack([], [], false), key, 1000), key, 1000).is_none()
+    assert open_kept(seal_kept([1, 2, 3], key, 1000), key, 1000).is_none()
+}
+
+/// What `run` says of a new folder, which is gone afterwards.
+priv fn in_folder<R>(run: (str) -> R) -> Option<R> needs { std.sys.Fs, std.sys.Env } {
+    let (pid, n) = std.sys.Fs.temp_seed("bloodscape-sandbox")
+    let folder = std.os.temp_name(std.sys.Env.var("TMPDIR") ?? "/tmp", "bloodscape-sandbox", pid, n)
+    std.sys.Fs.create_dir_mode(folder, 0o700) ?? return .None
+    let r = run(folder)
+    std.sys.Fs.remove_tree(folder) ?? ()
+    .Some(r)
+}
+
+test "a kept answer is read only from a file that is this user's alone" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let key = [7u8; 32]
+        let answer = pack([[1, 2, 3]], [], true)
+        let got = in_folder({ folder =>
+            let path = "$folder/$KEPT"
+            write_kept(path, answer, key, 1000)
+            let fd = std.sys.Fs.open(path, .Read) ?? return []
+            let uid = owner(fd) ?? 0
+            std.sys.Fs.close_quiet(move fd)
+            let good = read_kept(path, uid, key, 1000) is .Some(a) && a == answer
+            let stranger = read_kept(path, uid + 1, key, 1000).is_none()
+            std.sys.Fs.symlink(path, "$folder/link") ?? ()
+            let link = std.sys.Fs.exists("$folder/link") ?? false
+            let linked = link && read_kept("$folder/link", uid, key, 1000).is_none()
+            // Open to others, whatever it contains.
+            let wide = std.sys.AtomicFile.create("$folder/wide", 0o644) ?? return []
+            wide.write_all(seal_kept(answer, key, 1000)) catch { _ => { wide.abort(); return [] } }
+            wide.commit() ?? ()
+            let open = (std.sys.Fs.exists("$folder/wide") ?? false) && read_kept("$folder/wide", uid, key, 1000).is_none()
+            let folder_itself = read_kept(folder, uid, key, 1000).is_none() && read_kept("$folder/none", uid, key, 1000).is_none()
+            // A second name for it.
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$folder/twin")) ?? ()
+            let twin = (std.sys.Fs.exists("$folder/twin") ?? false) && read_kept(path, uid, key, 1000).is_none()
+            let all: Vec<bool> = [good, stranger, linked, open, folder_itself, twin]
+            all
+        })
+        assert got is .Some(all) && all == [true, true, true, true, true, true]
+    }
+}
+
+test "the key changes with the user's keychains, and there is none when they can't be told" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc, Os } {
+        let got = in_folder({ home =>
+            let chains = "$home/Library/Keychains"
+            let a = trust_key(home, 501)
+            std.sys.Fs.make_dir_all(chains) ?? ()
+            std.sys.Fs.write("$chains/login.keychain-db", [1]) ?? ()
+            let b = trust_key(home, 501)
+            let same = trust_key(home, 501) == b
+            std.sys.Fs.write("$chains/login.keychain-db", [2]) ?? ()
+            let c = trust_key(home, 501)
+            std.sys.Fs.write("$chains/more.keychain-db", [1]) ?? ()
+            let d = trust_key(home, 501)
+            std.sys.Fs.symlink("$chains/login.keychain-db", "$chains/link.keychain-db") ?? ()
+            let all: Vec<bool> = [a.is_some(), same, a != b, b != c, c != d, trust_key(home, 501).is_none(), trust_key("relative", 501).is_none()]
+            all
+        })
+        assert got is .Some(all) && all == [true, true, true, true, true, true, true]
+    }
+}
+
+/// A machine that says how often it was asked, by what it answers.
+priv fn answered(folder: str, home: str) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.TlsRoots, std.tasks.Tasks, Os } {
+    with_roots(folder, home, { =>
+        // As a network process does, at the parent's own ends.
+        let _ = put_all(KEEP, [0u8])
+        let _ = wait_byte(KEEP + 1)
+        let part = [0u8; 4096]
+        let n = std.os.Libc.pread(KEEP + 2, mut part, 0) ?? 0
+        std.slice.to_vec(part[..n.to_u64()])
+    })
+}
+
+test "macOS is asked once, and again when a keychain has changed" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Os } {
+        let got = provide { std.sys.TlsRoots.Test } { in_folder({ home =>
+            std.sys.TlsRoots.TestControl.set_der([[1]])
+            let first = answered(home, home)
+            // What macOS says now is not heard, because nothing that it keeps trust in has changed.
+            std.sys.TlsRoots.TestControl.set_der([[2]])
+            let second = answered(home, home)
+            std.sys.Fs.make_dir_all("$home/Library/Keychains") ?? ()
+            std.sys.Fs.write("$home/Library/Keychains/login.keychain-db", [1]) ?? ()
+            let third = answered(home, home)
+            let some = first is .Some(a) && !a.is_empty()
+            let all: Vec<bool> = [some, first == second, third.is_some() && third != first]
+            all
+        }) }
+        assert got is .Some(all) && all == [true, true, true]
+    }
+}

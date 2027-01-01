@@ -496,3 +496,133 @@ test "closing a secure preconnect never pools a plaintext socket or underflows i
         assert got == [true, true, true, true, true, true]
     }
 }
+
+test "IPv6 gets a shorter start after it hung, until it answers or some time has passed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let got = with_still_io({ mut a => with_still_io({ mut b =>
+            let mine = test_desk(mut a) ?? return []
+            let other = test_desk(mut b) ?? { mine.release_mutex_with({ move d => d.close() }); return [] }
+            let ends = [a.seat(mine), b.seat(other)]
+            let usual = a.head_start() == STAGGER_NS
+            // IPv4 won, and nothing was wrong with IPv6.
+            mine.with_mutex({ mut d => d.dialed(false, false, a.now) })
+            let calm = a.head_start() == STAGGER_NS
+            mine.with_mutex({ mut d => d.dialed(false, true, a.now) })
+            let short = a.head_start() == STAGGER_SLOW_NS
+            // Another profile knows nothing of it.
+            let apart = b.head_start() == STAGGER_NS
+            mine.with_mutex({ mut d => d.dialed(true, false, a.now) })
+            let back = a.head_start() == STAGGER_NS
+            mine.with_mutex({ mut d => d.dialed(false, true, a.now) })
+            a.now += SLOW6_NS
+            let over = a.head_start() == STAGGER_NS
+            for fd in ends { std.sys.close_raw(fd) }
+            mine.release_mutex_with({ move d => d.close() })
+            other.release_mutex_with({ move d => d.close() })
+            [usual, calm, short, apart, back, over]
+        }) })
+        assert got == [true, true, true, true, true, true]
+    }
+}
+
+test "a TLS session belongs to the site in the address bar and the server" {
+    provide { std.sys.Host, std.os.Libc } {
+        let got = with_still_io({ mut io =>
+            let desk = test_desk(mut io) ?? return []
+            let end = io.seat(desk)
+            io.load_roots()
+            let c = Conn.empty(0)
+            c.live = true
+            c.secure = true
+            c.host = "cdn.test"
+            c.port = 443
+            let ci = io.conn_place(move c, NONE).to_u64()
+            // For nobody in particular: no session.
+            io.session_take(ci)
+            let nobody = io.conns[ci].session_place.is_empty()
+            io.conns[ci].site = "https://a.test"
+            io.session_take(ci)
+            let first = io.conns[ci].session_place.clone()
+            io.conns[ci].site = "https://b.test"
+            io.session_take(ci)
+            let second = io.conns[ci].session_place.clone()
+            io.conns[ci].mixed = true
+            io.session_take(ci)
+            let mixed = io.conns[ci].session_place.is_empty()
+            // A worker's jobs are of different sessions.
+            io.conns[ci].mixed = false
+            io.link[0].keep = true
+            io.conns[ci].session_place = ""
+            io.session_take(ci)
+            let worker = io.conns[ci].session_place.is_empty()
+            std.sys.close_raw(end)
+            desk.release_mutex_with({ move d => d.close() })
+            [nobody, first == "https://a.test cdn.test:443", second == "https://b.test cdn.test:443", mixed, worker]
+        })
+        assert got == [true, true, true, true, true]
+    }
+}
+
+test "IPv6 hung only if its dial was still open when IPv4 won" {
+    provide { std.sys.Host, std.os.Libc } {
+        let got = with_still_io({ mut io =>
+            let (near, far) = test_pair() ?? return []
+            let desk = test_desk(mut io) ?? return []
+            let end = io.seat(desk)
+            let c = Conn.empty(0)
+            c.live = true
+            c.six = [true, false]
+            let open = Vec.new_linear<std.os.Fd>()
+            open.push_linear(std.os.from_raw(near))
+            c.dials.push_linear(move open)
+            c.dials.push_linear(Vec.new_linear<std.os.Fd>())
+            let ci = io.conn_place(move c, NONE).to_u64()
+            io.note_dialed(ci, 1)
+            let hung = io.head_start() == STAGGER_SLOW_NS
+            io.note_dialed(ci, 0)
+            let works = io.head_start() == STAGGER_NS
+            // It was refused, and IPv4 came next.
+            if move (try io.conns[ci].dials[0].pop_linear()) is .Ok(f) { std.sys.Net.close_quiet(move f) }
+            io.note_dialed(ci, 1)
+            let refused = io.head_start() == STAGGER_NS
+            std.sys.close_raw(far)
+            std.sys.close_raw(end)
+            desk.release_mutex_with({ move d => d.close() })
+            [hung, works, refused]
+        })
+        assert got == [true, true, true]
+    }
+}
+
+test "a handshake is for the site that waited, and another site's page makes the connection mixed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let got = with_still_io({ mut io =>
+            let desk = test_desk(mut io) ?? return []
+            let end = io.seat(desk)
+            io.load_roots()
+            for page in ["https://a.test/", "https://a.test/more", "https://b.test/"] {
+                let req = fetch_from(page, "https://cdn.test/x.js")
+                let u = std.url.parse(req.url) ?? continue
+                io.jobs.push(Job { req: move req, url: move u, method: "GET" })
+            }
+            io.groups.push(Group { key: "https://cdn.test:443", host: "cdn.test", port: 443, secure: true, direct: true, waiting: [0u32] })
+            let c = Conn.empty(0)
+            c.live = true
+            c.secure = true
+            c.host = "cdn.test"
+            c.port = 443
+            let ci = io.conn_place(move c, 0).to_u64()
+            io.session_take(ci)
+            let taken = !io.conns[ci].session_place.is_empty() && !io.conns[ci].site.is_empty()
+            io.note_site(ci, 1)
+            let same = !io.conns[ci].mixed
+            // The tab went to another site before the handshake was over. Its tickets are nobody's now.
+            io.note_site(ci, 2)
+            let other = io.conns[ci].mixed
+            std.sys.close_raw(end)
+            desk.release_mutex_with({ move d => d.close() })
+            [io.jobs.len() == 3, taken, same, other]
+        })
+        assert got == [true, true, true, true]
+    }
+}
