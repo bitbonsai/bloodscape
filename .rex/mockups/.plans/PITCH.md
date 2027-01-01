@@ -2,7 +2,7 @@
 
 Bloodscape keeps the page in focus. People should be able to follow a link, switch contexts and return to work without losing their place.
 
-Profiles give related Spaces a shared visual identity. The command bar makes existing tabs and site searches reachable from the keyboard. Routing lets people decide when a link should interrupt their current task.
+Profiles give related Spaces a shared visual identity. Search and download preferences follow the person across Profiles. Site data stays isolated. The command bar makes existing tabs and site searches reachable from the keyboard. Routing lets people decide when a link should interrupt their current task.
 
 ## Ready for native handoff
 
